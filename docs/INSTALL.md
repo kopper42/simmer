@@ -170,7 +170,7 @@ What the image is:
 | Stopping | `docker stop` (SIGTERM): the server finishes requests in flight and exits with status 0 within a few seconds |
 | Health | `simmer healthcheck` asks the server for `/ready`; `docker ps` shows `healthy` |
 | Inside | the server with its web UI built in, `git`, `ssh`, `yt-dlp` with its JavaScript runtime `deno` (for video links), and `tini` as process 1 |
-| Size | about 375 MB unpacked (about 140 MB to download): Debian 87, git with ssh and Python 150, deno 96, the server 43 |
+| Size | about 435 MB unpacked (about 165 MB to download): Debian 87, git with ssh and Python 179, yt-dlp with deno 99, the server 67 |
 
 Other commands run as `docker run --rm IMAGE <command>`, for example `check-config` or
 `--version`. Against a running container, use `docker exec`:
