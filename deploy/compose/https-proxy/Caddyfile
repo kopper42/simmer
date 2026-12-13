@@ -1,0 +1,26 @@
+# Caddy configuration for deploy/compose/https-proxy/compose.yaml.
+#
+# {$SIMMER_HOST} is the name from the .env file. With a public name, Caddy gets a
+# certificate from Let's Encrypt by itself and redirects http:// to https://.
+{$SIMMER_HOST} {
+	# A name that only exists on your home network cannot get a public certificate.
+	# Remove the "#" of the next line and Caddy signs one itself; browsers then warn until
+	# Caddy's root certificate is trusted on each device
+	# (docker compose exec caddy cat /data/caddy/pki/authorities/local/root.crt).
+	#tls internal
+
+	# Simmer compresses its own answers; Caddy passes those through unchanged (they carry
+	# Content-Encoding) and compresses only the rest (docs/HTTPS_ROLLOUT.md, section 1b).
+	encode zstd gzip
+
+	# Caddy sets X-Forwarded-For and X-Forwarded-Proto itself and ignores such headers
+	# sent by a client, which is what Simmer's SIMMER_TRUSTED_PROXIES setting relies on.
+	# compression off: forward the browser's Accept-Encoding as it is. Otherwise Caddy asks
+	# Simmer for gzip when a client asks for nothing, unpacks it, and passes the plain body on
+	# under the ETag of the gzip copy.
+	reverse_proxy simmer:8080 {
+		transport http {
+			compression off
+		}
+	}
+}

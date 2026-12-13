@@ -1,0 +1,88 @@
+# An example systemd unit for Simmer on a Linux host (docs/INSTALL.md, "As a service").
+# Nothing in it names a particular site: with this file alone the server keeps a SQLite
+# database and a local recipe repository in /var/lib/simmer.
+#
+#   useradd --system --home-dir /var/lib/simmer --create-home --shell /usr/sbin/nologin simmer
+#   install -m 755 target/release/simmer /usr/local/bin/simmer
+#   install -m 644 deploy/simmer.service /etc/systemd/system/simmer.service
+#   install -d -m 755 /etc/simmer && install -m 600 /dev/null /etc/simmer/env
+#   systemctl daemon-reload && systemctl enable --now simmer
+#
+# No root is needed to run Simmer at all: `simmer serve` as yourself works, and
+# docs/INSTALL.md has a short user unit (`systemctl --user`) for that.
+[Unit]
+Description=Simmer: recipe server
+After=network-online.target
+Wants=network-online.target
+# give up after 5 failed starts in 2 minutes instead of restarting forever
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+User=simmer
+Group=simmer
+WorkingDirectory=/var/lib/simmer
+# Settings come from three places (docs/SETTINGS.md); `simmer check-config`, run through
+# simmer-mcp-stdio, prints every one with its value and its source:
+#   1. /etc/simmer/env below: secrets and this host's settings, as SIMMER_<NAME>=value lines
+#      (deploy/simmer.env.example). Root-only (mode 600), read by systemd. It OVERRIDES the
+#      Environment= lines. The "-" makes it optional.
+#   2. the Environment= lines here and in drop-ins (/etc/systemd/system/simmer.service.d/*.conf).
+#      A site's own hosts, paths and service user belong in a drop-in, not in this file:
+#      deploy/site-example/10-site.conf is one.
+#   3. optionally /var/lib/simmer/config.toml (deploy/config.example.toml); variables win over it.
+# Names have the SIMMER_ prefix. A name from before the prefix (BIND, LLM_MODEL, ...) in the env
+# file is still read in this release when the prefixed name is NOT set, with a warning. If the
+# env file sets an old name that an Environment= line sets under its new name, to a different
+# value, the service refuses to start and names the two: rename the entry in the env file.
+# DATABASE_URL keeps its name.
+# A secret named by a ..._FILE setting is read by the service ITSELF as the service user: the
+# file must be readable by that user. A named file that is missing, unreadable or empty stops
+# the start.
+EnvironmentFile=-/etc/simmer/env
+# HOME is where yt-dlp keeps its cache and where ssh looks for keys; it locates nothing else.
+Environment=HOME=/var/lib/simmer
+# The data directory: the database, the recipe repository, the clone, config.toml and the
+# copies made before an upgrade all live here unless a setting names another place.
+Environment=SIMMER_DATA_DIR=/var/lib/simmer
+Environment=RUST_LOG=info
+# The listen address is a setting like any other (default 0.0.0.0:8080). Behind an HTTPS
+# proxy on the same host set SIMMER_BIND=127.0.0.1:8080 in /etc/simmer/env.
+#
+# With the release scripts (scripts/install-release.sh, scripts/rollback.sh, docs/OPERATIONS.md)
+# /usr/local/bin/simmer is a symlink to /opt/simmer/current/bin/simmer, and this file is
+# installed from the active release's deploy/ directory on every install.
+ExecStart=/usr/local/bin/simmer serve
+Restart=on-failure
+RestartSec=3
+# The server stops on SIGTERM: it takes no new connections and gives requests in flight 8
+# seconds, so a stop normally takes well under 10 seconds.
+TimeoutStopSec=20
+
+# Hardening. All of these also work inside an unprivileged LXC container (they use the mount
+# namespace that PrivateTmp/ProtectSystem already need, or seccomp). Check the result with
+# `systemd-analyze security simmer`. If a new directive makes the unit fail with
+# status=226/NAMESPACE, remove that line: install-release.sh switches back automatically.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# Covers the clone (/var/lib/simmer/repo) AND its cross-process lock file, which lives
+# beside it (/var/lib/simmer/repo.lock, created on first use, owned by the service user). The stdio
+# wrapper and CLI commands run as that user outside this sandbox and lock the same file; flock works
+# across the unit's mount namespace because it is the same inode. If SIMMER_REPO_DIR is ever moved, its
+# parent directory must stay writable here (the lock file is created there).
+ReadWritePaths=/var/lib/simmer
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Candidates to try on a test start (may not be permitted in every LXC configuration):
+#   PrivateDevices=true  ProtectKernelTunables=true  ProtectKernelModules=true
+#   ProtectControlGroups=true  ProtectClock=true  RestrictNamespaces=true
+
+[Install]
+WantedBy=multi-user.target

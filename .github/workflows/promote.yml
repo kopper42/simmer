@@ -1,0 +1,62 @@
+# Moves the tags X.Y and latest to a published release (GitHub only), by hand, after the
+# release has been checked from outside (docs/RELEASING.md). release.yml never does this.
+#
+# Which tags move follows from the version and the published tags (scripts/release-tags.sh):
+# a prerelease moves nothing; a patch on an older minor line moves X.Y only. The new tags
+# point at the same image as the exact tag; nothing is built.
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The published version to promote, without v (e.g. 0.1.0)"
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    # Add required reviewers to this environment (Settings, Environments) to make the
+    # promotion wait for an approval.
+    environment: release
+    steps:
+      - name: Check out, with the tags
+        env:
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          auth="$(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=Authorization: Basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA" '+refs/tags/*:refs/tags/*'
+          git checkout -q -f --detach "$GITHUB_SHA"
+
+      - name: Promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null || { echo "no tag v$VERSION"; exit 1; }
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker manifest inspect "$image:$VERSION" >/dev/null || { echo "$image:$VERSION is not published"; exit 1; }
+          published="$(git tag -l 'v*' | sed 's/^v//')"
+          # shellcheck disable=SC2086
+          moving="$(scripts/release-tags.sh "$VERSION" $published | sed -n 's/^promote //p')"
+          if [ -z "$moving" ]; then echo "nothing to move for $VERSION"; exit 0; fi
+          args=()
+          for t in $moving; do args+=(-t "$image:$t"); done
+          docker buildx imagetools create "${args[@]}" "$image:$VERSION"
+          for t in $moving; do
+            echo "$image:$t -> $(docker buildx imagetools inspect "$image:$t" --format '{{json .Manifest.Digest}}')" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

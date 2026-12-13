@@ -1,0 +1,55 @@
+name: Something does not work
+description: A bug, a wrong answer, a failed install or upgrade.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. A security problem goes to the Security tab instead, never here.
+        Remove passwords, tokens, keys and private addresses from everything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`simmer --version`, or the footer of the web page"
+      placeholder: simmer 0.1.0 (commit 0123456789ab, built ...)
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How it is installed
+      options:
+        - compose (single)
+        - compose (postgres)
+        - compose (https-proxy)
+        - docker run / a NAS screen
+        - Podman
+        - from source
+        - other (say below)
+    validations:
+      required: true
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      options: [SQLite, PostgreSQL, not sure]
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did
+      description: The steps, from the start, so that someone else can do the same.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened instead
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: "`docker compose logs simmer` (or `journalctl --user -u simmer`) around the time it happened, with secrets removed."
+      render: text

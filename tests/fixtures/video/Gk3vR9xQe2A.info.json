@@ -1,0 +1,101 @@
+{
+ "id": "Gk3vR9xQe2A",
+ "title": "Garlic Confit  &  Confit Garlic Pasta (2 recipes!)",
+ "thumbnail": "https://i.ytimg.com/vi/Gk3vR9xQe2A/maxresdefault.jpg",
+ "description": "Two garlic recipes in one video.\n\nFull recipes: https://blog.example/garlic-confit?utm_source=youtube&utm_medium=desc\nPasta: https://blog.example/confit-garlic-pasta/ (printable)\n\nMy knife: https://amzn.to/3xYzAbc\nShop: https://www.amazon.co.uk/dp/B000TEST\nInstagram: https://www.instagram.com/simmer.kitchen/\nAll links: https://linktr.ee/simmerkitchen\nSubscribe: https://www.youtube.com/@simmerkitchen?sub_confirmation=1\nhttps://youtu.be/AAAAAAAAAAA\n\n0:00 Intro\n0:20 Garlic confit\n1:10 Confit garlic pasta\n2:00 Tasting",
+ "channel_id": "UCxxxxxxxxxxxxxxxxxxxxxx",
+ "channel": "Simmer Kitchen",
+ "uploader": "Simmer Kitchen Uploads",
+ "duration": 131,
+ "view_count": 12345,
+ "webpage_url": "https://www.youtube.com/watch?v=Gk3vR9xQe2A",
+ "chapters": [
+  {
+   "start_time": 0.0,
+   "title": "Intro",
+   "end_time": 20.0
+  },
+  {
+   "start_time": 20.0,
+   "title": "Garlic confit",
+   "end_time": 70.0
+  },
+  {
+   "start_time": 70.0,
+   "title": "Confit garlic pasta",
+   "end_time": 120.0
+  },
+  {
+   "start_time": 120.0,
+   "title": "Tasting",
+   "end_time": 131.0
+  }
+ ],
+ "subtitles": {
+  "live_chat": [
+   {
+    "ext": "json",
+    "url": "https://www.youtube.com/live_chat_replay?x=1"
+   }
+  ]
+ },
+ "automatic_captions": {
+  "en": [
+   {
+    "ext": "vtt",
+    "url": "https://www.youtube.com/api/timedtext?v=Gk3vR9xQe2A&lang=en&fmt=vtt",
+    "name": "English"
+   }
+  ],
+  "en-orig": [
+   {
+    "ext": "vtt",
+    "url": "https://www.youtube.com/api/timedtext?v=Gk3vR9xQe2A&lang=en-orig&fmt=vtt",
+    "name": "English (Original)"
+   }
+  ],
+  "de": [
+   {
+    "ext": "vtt",
+    "url": "https://www.youtube.com/api/timedtext?v=Gk3vR9xQe2A&lang=de&tlang=de&fmt=vtt",
+    "name": "German"
+   }
+  ]
+ },
+ "comment_count": 3,
+ "comments": [
+  {
+   "id": "c1",
+   "text": "Great video! What size jar?",
+   "author": "@viewer1",
+   "author_is_uploader": false,
+   "is_pinned": false,
+   "like_count": 3,
+   "parent": "root"
+  },
+  {
+   "id": "c2",
+   "text": "Correction: the confit needs 300 ml oil, not 250 ml.\nPrintable recipe: https://blog.example/garlic-confit and my pan https://geni.us/pan123",
+   "author": "@simmerkitchen",
+   "author_is_uploader": true,
+   "is_pinned": true,
+   "like_count": 50,
+   "parent": "root"
+  },
+  {
+   "id": "c3",
+   "text": "Tried it, amazing",
+   "author": "@viewer2",
+   "author_is_uploader": false,
+   "is_pinned": false,
+   "like_count": 1,
+   "parent": "root"
+  }
+ ],
+ "extractor": "youtube",
+ "_type": "video",
+ "_version": {
+  "version": "2026.12.06",
+  "repository": "yt-dlp/yt-dlp"
+ }
+}

@@ -1,0 +1,112 @@
+# Simmer with PostgreSQL in a second container.
+#
+# Most installations do not need this: the single container (../single/) keeps a SQLite
+# database and is enough for a household. Choose PostgreSQL if you already run and back up
+# Postgres databases, or expect many people writing at the same time.
+#
+# Run every command in this file's directory (see ../single/compose.yaml for why). Besides
+# this file there is nothing to download.
+#
+# Before the first start, make the two secret files. Both hold the same password; the server
+# wants it as part of an address, Postgres on its own:
+#
+#   mkdir -m 700 secrets
+#   pw="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+#   printf '%s' "$pw" > secrets/postgres-password
+#   printf 'postgres://simmer:%s@db:5432/simmer' "$pw" > secrets/database-url
+#   chmod 644 secrets/*
+#
+# (The files are readable inside the directory because the server reads its file as an
+# ordinary user, number 10001; the directory itself is closed to other users of this
+# computer. A password you choose yourself must be written URL-encoded in database-url if it
+# has characters such as @ : / ? #.)
+#
+#   docker compose up -d          then open http://localhost:8080
+#
+# The password is never in this file, in a variable or in `docker inspect`.
+#
+# The first start shows the setup screen. The database is set here, so it is not asked:
+# the screen asks for the administrator's password and where the recipes are kept.
+# For a start with no screen at all, give the administrator's first password in a third
+# secret file and switch on the lines marked "unattended" below:
+#
+#   printf '%s' 'a password of 8 characters or more' > secrets/admin-password
+#   chmod 644 secrets/admin-password
+#
+# The server makes the account "admin" with it at the first start and never changes the
+# account again, so change the password in the web UI afterwards. (SIMMER_SETUP=skip alone
+# starts without the screen and without an administrator; `docker compose exec simmer
+# simmer set-admin-password` makes one then.)
+# The recipes are NOT in Postgres: they are files in the git repository in the volume
+# "<directory>_simmer-data", with the settings and the server's own secrets. The database
+# holds the accounts and the shopping lists, which exist nowhere else, and the search index
+# (rebuilt from the recipes when needed). A full backup is the volume, a dump of the
+# database and a copy of secrets/ (docs/INSTALL.md, section 4). Before an upgrade, take a
+# dump:
+#
+#   docker compose exec -T db pg_dump -U simmer -Fc simmer > simmer-before-upgrade.dump
+services:
+  simmer:
+    image: ${SIMMER_IMAGE:-ghcr.io/kopper42/simmer:0.1.0-rc.7}
+    restart: unless-stopped
+    # The image carries this check already; it is repeated here because Podman forgets
+    # the check of an image stored in OCI format. `docker compose ps` shows "healthy".
+    healthcheck:
+      test: ["CMD", "simmer", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      # This computer only; SIMMER_LISTEN_ADDRESS=0.0.0.0 in .env opens it to your network
+      # (see ../single/). Another port on your computer: SIMMER_PORT=9000 in .env.
+      - "${SIMMER_LISTEN_ADDRESS:-127.0.0.1}:${SIMMER_PORT:-8080}:8080"
+    environment:
+      # A file that holds the database address, password included (a secret, below).
+      SIMMER_DATABASE_URL_FILE: /run/secrets/database-url
+      # Unattended: no setup screen. The administrator's first password, from a file.
+      #SIMMER_SETUP: skip
+      #SIMMER_ADMIN_PASSWORD_FILE: /run/secrets/admin-password
+    secrets:
+      - database-url
+      # Unattended:
+      #- admin-password
+    volumes:
+      # Still needed: the recipe repository and the settings file live here. Local disk only.
+      - simmer-data:/data
+
+  db:
+    # Version 16 is what Simmer is tested with. A new major version of Postgres needs a
+    # dump and restore, so change this number deliberately.
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: simmer
+      POSTGRES_DB: simmer
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+    secrets:
+      - postgres-password
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U simmer -d simmer"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    # No ports: only the simmer container can reach the database.
+
+secrets:
+  database-url:
+    file: ./secrets/database-url
+  postgres-password:
+    file: ./secrets/postgres-password
+  # Unattended:
+  #admin-password:
+  #  file: ./secrets/admin-password
+
+volumes:
+  simmer-data:
+  postgres-data:

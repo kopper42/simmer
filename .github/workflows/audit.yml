@@ -1,0 +1,40 @@
+# Known vulnerabilities in the Rust dependencies and the image (GitHub only). Weekly and by
+# hand; it does not run on pull requests, so a new advisory never blocks unrelated work.
+# A release needs a passing run on the release commit (docs/RELEASING.md). Accepted findings:
+# .cargo/audit.toml and .trivyignore, each with its reason. See docs/CI.md.
+name: audit
+
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        env:
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          auth="$(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=Authorization: Basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q -f --detach FETCH_HEAD
+          git log -1 --format='checked out %H %s'
+
+      - name: Rust dependencies (cargo audit)
+        run: bash scripts/ci/audit.sh deps
+
+      - name: The image (Trivy)
+        if: ${{ !cancelled() }}
+        run: |
+          scripts/build-image.sh -t simmer:audit
+          bash scripts/ci/audit.sh image simmer:audit

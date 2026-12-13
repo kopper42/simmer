@@ -1,0 +1,63 @@
+# Simmer in one container: the simplest way to run it, on a desktop or a small server.
+#
+#   docker compose up -d          start it (podman compose works the same way)
+#   open http://localhost:8080
+#   docker compose logs -f        what it is doing
+#   docker compose down           stop it; your recipes stay in the volume
+#
+# Run every command in this file's directory. Compose names the installation after the
+# directory, and the volume after both: "<directory>_simmer-data". The same file started
+# elsewhere, or with -p, is another installation with an empty volume.
+#
+# Nothing has to be configured. On the first start the server makes a SQLite database and a
+# git repository for your recipes inside the volume; together with any .env and
+# compose.override.yaml beside this file, that volume is all there is to back up
+# (docs/INSTALL.md, section 4).
+#
+# Keep your changes out of this file, in .env (the variables used below) or in a
+# compose.override.yaml, so that an upgrade can replace this file with the next release's
+# copy (docs/INSTALL.md, section 5). SIMMER_IMAGE names another image, for example one you
+# built yourself with `scripts/build-image.sh -t simmer:local`.
+services:
+  simmer:
+    image: ${SIMMER_IMAGE:-ghcr.io/kopper42/simmer:0.1.0-rc.7}
+    restart: unless-stopped
+    # The image carries this check already; it is repeated here because Podman forgets
+    # the check of an image stored in OCI format. `docker compose ps` shows "healthy".
+    healthcheck:
+      test: ["CMD", "simmer", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    ports:
+      # Reachable from this computer only. To open it to your home network, put
+      # SIMMER_LISTEN_ADDRESS=0.0.0.0 in .env; others then use http://<this computer>:8080.
+      # Passwords travel unencrypted over plain HTTP: fine at home, not on the internet
+      # (for that, see ../https-proxy/).
+      # The port on your computer: SIMMER_PORT=9000 in .env if 8080 is taken there.
+      - "${SIMMER_LISTEN_ADDRESS:-127.0.0.1}:${SIMMER_PORT:-8080}:8080"
+    volumes:
+      # Everything the server writes. It must be on a local disk: a named volume like this
+      # one, or a folder ("/srv/simmer:/data"), never a network share (NFS, SMB); SQLite and
+      # git can lose data there. A folder must belong to the user the container runs as:
+      # user 10001 by default, or set `user:` below to its owner.
+      - simmer-data:/data
+    # In a compose.override.yaml beside this file (docs/INSTALL.md, section 1):
+    #
+    # Run as another user, for example the owner of a folder mounted at /data on a NAS:
+    #   user: "1000:1000"
+    #
+    # Settings are optional. Each one is a variable (docs/SETTINGS.md lists them all); the
+    # same settings can live in /data/config.toml instead. Examples:
+    #   environment:
+    #     SIMMER_GIT_AUTHOR_NAME: "Our kitchen"     # the name on the recipe history
+    #     TZ: Europe/Berlin
+    #
+    # Optional hardening: nothing but /data and /tmp is written.
+    #   read_only: true
+    #   tmpfs:
+    #     - /tmp
+
+volumes:
+  simmer-data:

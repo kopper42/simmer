@@ -1,0 +1,18 @@
+# Everything is left out of the image build except what the Dockerfile copies: the smaller
+# the build context, the faster the build, and nothing private can slip into a layer.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/
+!migrations/
+!migrations-sqlite/
+!static/
+!samples/
+!LICENSE
+!THIRD_PARTY_NOTICES.txt
+!THIRD_PARTY_NOTICES-deno.txt
+# editor and OS leftovers inside the directories above
+**/*.swp
+**/*~
+**/.DS_Store

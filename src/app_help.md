@@ -1,0 +1,159 @@
+<!--
+The guide to the web UI that the general Ask (POST /api/ask, the Ask button on Home) sends to the
+model with every question (src/app_help.rs). Written for the person using the app, not for
+developers.
+
+Rules:
+- One "## " section per subject. A section is sent only when what it describes is on: a line
+  `<!-- needs: key, key -->` right under the heading names the conditions (all must hold). The keys
+  are listed in src/app_help.rs (`Switches`). A section without that line is always sent.
+- Name buttons and menus by the words the UI shows. Do not describe what an administrator cannot
+  change from the UI as if a user could. Keep it short: every Ask question carries all of it.
+- When a control or a screen changes, change this file in the same commit.
+-->
+
+## About Simmer
+Simmer is a recipe collection that runs on the household's own server. Recipes are stored as Cooklang text files, and every change is kept in a history. What each person sees depends on what they are allowed to do: reading, adding, changing, removing recipes, using the AI features, the shopping lists, and administering the server. Buttons for things someone may not do are not shown. Some features can be switched off by the administrator; this guide only lists the features that are on.
+
+## The top bar and the menu
+- The search field (a magnifier button on a phone) searches the recipes and opens Home with the results.
+- "Add recipe" opens the Add screen.
+- "Shopping list" opens the shopping list (where the lists are on).
+- The menu (top right) holds: Shopping list, Library, Theme (colour palette and light, dark or match device), "Open on phone" (a QR code of the page you are on, to open it on a phone or print as a label), Settings (administrators), "Connect an AI assistant" (where it is offered), "Change password" (local accounts), and Log in or Log out.
+
+## Home: the recipe list
+- Home lists every recipe as cards or as a list (a switch; the choice is kept in this browser).
+- Filters: a category and tags, as pills, or as menus when the administrator set up tag groups. Each option shows how many recipes it would give. Filters and search are part of the address, so a filtered list can be bookmarked.
+- Recipes that are variations of another recipe carry a "Variation" badge; a "Variations" switch (All, Only, Hide) appears once the collection has any.
+- "Select" puts the list in select mode: tick recipes (or "Select all" for everything matching the search and filters), then Export them as a backup archive or Remove them (with permission; a preview is shown first). Escape or Done leaves select mode.
+
+## Home: Ask
+<!-- needs: ask -->
+The Ask button on Home answers general cooking questions and questions about using Simmer. It does not see the recipes in the collection. For a question about one recipe, open the recipe and use its own Ask button. Asking needs a login and the permission to use AI.
+
+## A recipe's page
+- At the top: title, description, time and servings, categories and tags. A saved variation says which recipe it was adapted from.
+- Ingredients are a checklist: tap to tick (ticks last for this tab; "Clear" under the list resets them). On a phone the list folds away.
+- Method steps show ingredient, cookware and timer chips. Tapping a timer chip starts a timer in the timer dock at the bottom of the screen (pause, +1 minute, cancel; it beeps when done). Timers keep running while you move around the app.
+- Buttons: Cook, Scale, and depending on what is on and allowed: "Add to list", Ask, Variation.
+- The "More actions" menu (the … button): Download .cook, Share, Print, History, "Keep screen on", and for those who may change recipes, Edit and Delete.
+- "Add a note" under the method (logged in) adds a dated remark with your name to a Notes section of the recipe, without opening the editor. To change or remove a note, edit the recipe.
+- Variations of the recipe are listed under the method. "Original pictures" (the card or page a recipe was read from) are a small row near the end.
+- The raw recipe file is in a disclosure at the end of the page.
+
+## Cook mode
+"Cook" opens a full-screen view with one step at a time in large type and the ingredients that step uses. Move with Previous and Next, the arrow keys, Space, or a swipe. "Ingredients" opens the whole list as a checklist (shared with the recipe page). Timer chips work as on the page. The screen stays on while cooking where the browser allows it. After the last step comes a Done screen. Cook mode works without logging in.
+
+## Keep screen on
+"Keep screen on" in a recipe's "More actions" menu stops the screen going dark while a recipe page is open (where the browser supports it). It is on until turned off, and the choice is kept in this browser.
+
+## Scaling a recipe
+"Scale" opens a sheet. "Scale by" chooses how: Servings, Factor, or Ingredient (pick an ingredient and enter how much of it you have). The result updates as you type, and a scaled amount can be edited by hand. Nothing is saved, but "Save as new recipe" (logged in) opens the scaled recipe in the editor as a new recipe, marked as a variation of the original.
+
+## Smart scaling with AI
+<!-- needs: smart_scale -->
+In the Scale sheet, "Refine with AI" asks the AI for the same target and shows where its amounts differ from simple multiplication, with advice such as practical amounts (whole eggs) and changes to steps or pan sizes. You can add notes such as "I have 3 eggs". The advice is shown beside the recipe, never written into it.
+
+## Amounts by weight
+A "By weight" toggle beside the Ingredients heading (shown when the recipe has amounts that can be weighed) converts cups and spoons to grams on the page, in the list and in the steps. By default only dry ingredients are weighed; "Weigh liquids too" switches that. Converted amounts are estimates and say what they were converted from. Ingredients the weight table does not know stay as written. "Keep these weights" (for those who may change recipes) saves the weights into the recipe. The choice applies to every recipe page in this browser, and to Scale, Cook mode, Share and Print.
+
+## Looking up weights with AI
+<!-- needs: smart_scale -->
+When "By weight" leaves some ingredients as written because the weight table does not know them, "Look up with AI" asks the AI for their weight.
+
+## Asking about a recipe
+<!-- needs: ask -->
+A recipe's Ask button opens a chat about that recipe (the AI sees the recipe). Each ingredient row has a Substitute button that opens Ask with "What can I use instead of ...?" filled in, plus chips such as "Dairy free". AI answers can be wrong and need checking. Under an answer, "Make this a variation" turns the answer into a variation.
+
+## Variations
+<!-- needs: ask, drafts -->
+"Variation" on a recipe page asks the AI to rewrite the recipe as a new one: say what to change in your own words or tap an example (Easier on heartburn, Vegetarian, Less sugar, Dairy-free). "Copy the original main picture" keeps the picture. Then:
+- "Make the variation" opens the result in the editor as a new recipe, marked as a variation of the original. The original is never changed.
+- "Use once" keeps the result only in this browser for a while, as a temporary recipe you can cook from and print without saving. From there you can "Save as a recipe", "Replace the original…" (with permission), or Discard.
+
+## Marking a variation by hand
+In the editor, "Mark as a variation of…" (under Advanced for a new recipe, under File for an existing one) links a recipe to the one it was adapted from; Remove in the "Variation of" row drops the link.
+
+## Sharing, printing and downloading
+- More actions → Share: send the recipe as text (and its picture if ticked) through the phone's share sheet, copy it as text, or save it as a PDF. It never includes this server's address, since the server is usually only reachable at home.
+- More actions → Print prints a clean page.
+- More actions → Download .cook saves the recipe file.
+- "Open on phone" in the main menu shows a QR code of the page.
+
+## History and restoring
+More actions → History lists every saved version of the recipe, newest first, with the date and who saved it. Open a version to see the recipe as it was, "Show changes" to see what that save changed, and "Restore this version" (for those who may edit) to bring it back. Restoring saves the old text as a new version, so nothing is lost.
+
+## Deleted recipes
+A deleted recipe can be brought back by an administrator: Settings → Recently deleted → Preview or Restore.
+
+## Adding a recipe
+"Add recipe" offers four ways:
+- "Type it in" opens an empty editor.
+- From a web address: paste the link to a recipe page. Pages that carry recipe data are read without AI.
+- The other ways are listed below when they are available.
+Nothing is saved until you press Save in the editor. A link to the original can be added and is kept as the recipe's source.
+
+## Adding from text, web pages without recipe data, and several recipes at once
+<!-- needs: drafts -->
+- From text: paste a recipe from anywhere and the AI turns it into a draft.
+- Web pages without recipe data are read by the AI too.
+- When the material holds several recipes, Simmer lists them: tick the ones you want. One opens in the editor; several are walked through one after another ("Save and next", Skip). "Draft as one recipe" keeps them together.
+- AI drafts can be wrong: check them before saving.
+
+## Adding from pictures
+<!-- needs: picture_drafts -->
+From a picture: take or upload photos of a recipe card, a cookbook page or a screenshot, and the AI reads them into a draft. The photos are kept with the recipe as "Original pictures".
+
+## Adding from a video
+<!-- needs: video -->
+A link to a cooking video (YouTube, Instagram, TikTok, Facebook, Vimeo, Dailymotion) pasted into the web address field is read as a video and turned into a draft by the AI.
+
+## The editor
+"Edit" (More actions menu) or a new recipe opens the editor: "About" (title, description, servings, times, source, author, categories, tags, pictures) and "Ingredients and steps" written in Cooklang, with an insert toolbar and a help disclosure that explains the notation (for example: Cook @spaghetti{200%g} in a #large pot{} for ~{9%minutes}.). A live preview shows the result (on a phone, switch between Form and Preview). "Suggestions" under the steps point out possible mistakes but never block saving. Pictures can be uploaded in the Pictures section or placed in a step with the toolbar's Picture button. Leaving with unsaved changes asks first.
+
+## Pictures made by AI
+<!-- needs: picture_gen -->
+A recipe without a main picture offers "Create a picture with AI" where the picture would be (logged in). An optional hint says how it should look. It takes a minute or two; then choose "Use this picture", "Try again" or Cancel. The editor's Pictures section offers the same. AI pictures carry a small label.
+
+## Importing and the sample recipes
+Import (the "Import them" link on the Add screen, or Library → Backup and import) brings in:
+- a Simmer backup archive, a zip of .cook files or loose .cook files;
+- exports of other recipe apps: Paprika, Mealie, Tandoor, Nextcloud Cookbook, schema.org Recipe JSON;
+- a git repository, or (administrators) a folder on the server;
+- a list of web addresses (typed, pasted, or from a bookmarks file).
+A preview shows what is new, already here, or matches an existing recipe; for each match choose keep mine, use the imported one, or keep both, and "Compare" shows both side by side. Nothing changes until you apply. The sample recipes can be added with one button there, and removed again with "Remove the sample recipes".
+
+## Backups and the Library
+The Library (main menu) shows the sync state, any recipe files that could not be read, and "Backup and import": Export backup downloads every recipe and picture as one archive. Administrators also find Backup in Settings, with the option to include accounts.
+
+## Shopping lists
+<!-- needs: shopping_lists -->
+- On a recipe, "Add to list" shows a preview before anything is written: pick the list and the servings, untick lines you don't need, answer questions about amounts that cannot simply be added, and add sub-recipes' ingredients. Staples (things you always have) are left out; one tap adds one back. Then "Add".
+- The list (Shopping list in the top bar) groups lines by aisle in your store's order, or by recipe. Tick a line to move it to "In the cart"; "Clear" empties the cart. Type in the field to add items (a pasted text of several lines adds each line). A line's menu edits it, deletes it (with Undo), or marks it "I always have this" to make it a staple.
+- The side panel lists the recipes on the list: change their servings, refresh one that changed, or remove it.
+- The list picker beside the title makes a new list; the list menu renames, sets the default, archives or deletes lists.
+- "Send": copy the list as text, print it (with a QR code back to the list), or see its sync state with a linked app.
+- "Staples and aisles" (from the list menu): your staples (with synonyms and "Running low"), "Skip staples when adding recipes", the order of the store's aisles (drag or use the arrow keys), and which aisle each food goes in.
+- Lists change live: another phone's ticks show within seconds.
+
+## Shopping list suggestions by AI
+<!-- needs: shopping_lists, shopping -->
+When a food is new, the AI suggests its aisle, and it suggests how to combine amounts that cannot simply be added. Suggestions are marked "suggested by AI" and can be changed.
+
+## Shopping lists in other apps
+<!-- needs: shopping_lists -->
+An administrator can link the lists to Home Assistant, a CalDAV task list or a webhook (Settings → Shopping lists → "Where lists go"), with "Test connection", "Which list goes where", "Sync now" and "Stop syncing".
+
+## Using the shopping list without a connection
+<!-- needs: shopping_lists -->
+When an administrator turns on offline use (Settings → Shopping lists; the server must be reached over https), a list that was opened once stays readable in the shop without a connection. Ticks made offline wait and are sent when the connection is back.
+
+## AI assistants (MCP)
+<!-- needs: mcp -->
+"Connect an AI assistant" in the main menu shows the address an AI assistant (such as Claude) can use to reach the collection over MCP, and whether it may only read or also change recipes. Administrators also see the access token and ready-made setup for common clients, and can generate or replace the token.
+
+## Accounts and logging in
+Log in and Log out are in the main menu. A local account can use "Change password" there. Administrators add people, change their role, set passwords and remove accounts in Settings → People, and set what each group may do in "Who may do what".
+
+## Settings (administrators)
+Settings (main menu, administrators only) has these sections: People, Who may do what, Logging in, AI features (switch features on and off, choose the provider and models), AI assistants (MCP), Shopping lists, How this server is reached, Database and recipe store, Backup, Recently deleted, Video import tools (check and update yt-dlp), Logs, and Other settings. Changes apply when saved; a few say "applies after a restart".

@@ -1,0 +1,66 @@
+{
+  "pasta": {
+    "path": "images/b1/b1dd3116eee5afca0a9c20ecb5e3e9bc71f296d34a6c42aa7bd042a865904ebe.jpg",
+    "thumb": "images/b1/b1dd3116eee5afca0a9c20ecb5e3e9bc71f296d34a6c42aa7bd042a865904ebe.thumb.jpg",
+    "width": 1200,
+    "height": 800,
+    "bytes": 58359,
+    "thumb_bytes": 17667
+  },
+  "bread": {
+    "path": "images/00/00ccaf5ad3474d10e1eea531d21eb555d9a3e260aa4cd563350ffb72a99677da.jpg",
+    "thumb": "images/00/00ccaf5ad3474d10e1eea531d21eb555d9a3e260aa4cd563350ffb72a99677da.thumb.jpg",
+    "width": 1200,
+    "height": 900,
+    "bytes": 79695,
+    "thumb_bytes": 18799
+  },
+  "soup": {
+    "path": "images/b4/b4e055aa855a2b76f97087de95fafa9ee4ab2869429233d5f20d783bac17b87b.jpg",
+    "thumb": "images/b4/b4e055aa855a2b76f97087de95fafa9ee4ab2869429233d5f20d783bac17b87b.thumb.jpg",
+    "width": 1000,
+    "height": 1000,
+    "bytes": 56783,
+    "thumb_bytes": 24074
+  },
+  "salad": {
+    "path": "images/9c/9c77f938f241d4ade8bc3bb205b2fe7d00c902420cefcf79143d52c74d31eca0.jpg",
+    "thumb": "images/9c/9c77f938f241d4ade8bc3bb205b2fe7d00c902420cefcf79143d52c74d31eca0.thumb.jpg",
+    "width": 810,
+    "height": 1080,
+    "bytes": 84108,
+    "thumb_bytes": 24062
+  },
+  "pancakes": {
+    "path": "images/2c/2ce7b34700d576c7512a0c8845ad3a2f52e23749a00ee594156a67cd72c899cf.jpg",
+    "thumb": "images/2c/2ce7b34700d576c7512a0c8845ad3a2f52e23749a00ee594156a67cd72c899cf.thumb.jpg",
+    "width": 1280,
+    "height": 720,
+    "bytes": 72458,
+    "thumb_bytes": 15277
+  },
+  "garlic-pan": {
+    "path": "images/e1/e11631efd015312ac1ac27e9a79e475d5b7c710ad4d60d495170ded48f1ee79e.jpg",
+    "thumb": "images/e1/e11631efd015312ac1ac27e9a79e475d5b7c710ad4d60d495170ded48f1ee79e.thumb.jpg",
+    "width": 1050,
+    "height": 700,
+    "bytes": 35078,
+    "thumb_bytes": 12868
+  },
+  "pot": {
+    "path": "images/5c/5c6825a85a033fe27c2ee226c64ea2670c5c08d6be1b182d56f3c2452c015c27.jpg",
+    "thumb": "images/5c/5c6825a85a033fe27c2ee226c64ea2670c5c08d6be1b182d56f3c2452c015c27.thumb.jpg",
+    "width": 900,
+    "height": 1200,
+    "bytes": 46203,
+    "thumb_bytes": 14425
+  },
+  "plated": {
+    "path": "images/20/20bd6dd02b6764cddebeba2daa8f82bce7af1d9390442fe64530080c54c84ccc.jpg",
+    "thumb": "images/20/20bd6dd02b6764cddebeba2daa8f82bce7af1d9390442fe64530080c54c84ccc.thumb.jpg",
+    "width": 1200,
+    "height": 800,
+    "bytes": 56763,
+    "thumb_bytes": 16951
+  }
+}

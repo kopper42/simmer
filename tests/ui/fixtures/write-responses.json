@@ -1,0 +1,383 @@
+{
+  "create_saved": {
+    "status": 201,
+    "body": {
+      "operation_id": "k-dump-create",
+      "outcome": "saved_indexed",
+      "indexed": true,
+      "changed": true,
+      "replayed": false,
+      "commit": "bd2d8821a8344108218cf04e368870e0d582a174",
+      "path": "toast.cook",
+      "id": "37452517-5cdf-4b38-9765-986769a58756",
+      "revision": "ece5915188460302293d6fc554df2a0ea21d807c",
+      "recipe": {
+        "id": "37452517-5cdf-4b38-9765-986769a58756",
+        "id_source": "persistent",
+        "id_status": "unique",
+        "path": "toast.cook",
+        "slug": "toast",
+        "title": "Toast",
+        "description": null,
+        "servings": null,
+        "prep_minutes": null,
+        "cook_minutes": null,
+        "total_minutes": null,
+        "source": null,
+        "tags": [
+          "quick"
+        ],
+        "categories": [],
+        "blob_sha": "ece5915188460302293d6fc554df2a0ea21d807c",
+        "commit_sha": "bd2d8821a8344108218cf04e368870e0d582a174",
+        "updated_at": "2026-12-05T21:21:54.468879Z",
+        "stale": false,
+        "diagnostic": null,
+        "servings_text": null,
+        "created_at": "2026-12-05T21:21:54.468879Z",
+        "metadata": {
+          "id": "37452517-5cdf-4b38-9765-986769a58756",
+          "tags": [
+            "quick"
+          ],
+          "title": "Toast"
+        },
+        "sections": [
+          {
+            "name": null,
+            "items": [
+              {
+                "type": "step",
+                "segments": [
+                  {
+                    "type": "text",
+                    "text": "Toast "
+                  },
+                  {
+                    "type": "ingredient",
+                    "index": 0,
+                    "name": "bread",
+                    "quantity": "2",
+                    "quantity_value": 2.0,
+                    "unit": "slices",
+                    "note": null
+                  },
+                  {
+                    "type": "text",
+                    "text": "."
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "position": 0,
+            "section": null,
+            "text": "Toast 2 slices bread.",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Toast "
+              },
+              {
+                "type": "ingredient",
+                "index": 0,
+                "name": "bread",
+                "quantity": "2",
+                "quantity_value": 2.0,
+                "unit": "slices",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ],
+            "timer_seconds": null
+          }
+        ],
+        "ingredients": [
+          {
+            "index": 0,
+            "step": 0,
+            "name": "bread",
+            "quantity": "2",
+            "quantity_value": 2.0,
+            "unit": "slices",
+            "note": null,
+            "modifiers": "",
+            "fixed": false
+          }
+        ],
+        "cookware": [],
+        "timers": [],
+        "cook_source": "---\ntitle: Toast\ntags: quick\nid: 37452517-5cdf-4b38-9765-986769a58756\n---\nToast @bread{2%slices}.\n"
+      },
+      "indexable": true,
+      "diagnostic": null
+    }
+  },
+  "create_replayed": {
+    "status": 201,
+    "body": {
+      "operation_id": "k-dump-create",
+      "outcome": "saved_indexed",
+      "indexed": true,
+      "changed": true,
+      "replayed": true,
+      "commit": "bd2d8821a8344108218cf04e368870e0d582a174",
+      "path": "toast.cook",
+      "id": "37452517-5cdf-4b38-9765-986769a58756",
+      "revision": "ece5915188460302293d6fc554df2a0ea21d807c",
+      "recipe": {
+        "id": "37452517-5cdf-4b38-9765-986769a58756",
+        "id_source": "persistent",
+        "id_status": "unique",
+        "path": "toast.cook",
+        "slug": "toast",
+        "title": "Toast",
+        "description": null,
+        "servings": null,
+        "prep_minutes": null,
+        "cook_minutes": null,
+        "total_minutes": null,
+        "source": null,
+        "tags": [
+          "quick"
+        ],
+        "categories": [],
+        "blob_sha": "ece5915188460302293d6fc554df2a0ea21d807c",
+        "commit_sha": "bd2d8821a8344108218cf04e368870e0d582a174",
+        "updated_at": "2026-12-05T21:21:54.468879Z",
+        "stale": false,
+        "diagnostic": null,
+        "servings_text": null,
+        "created_at": "2026-12-05T21:21:54.468879Z",
+        "metadata": {
+          "id": "37452517-5cdf-4b38-9765-986769a58756",
+          "tags": [
+            "quick"
+          ],
+          "title": "Toast"
+        },
+        "sections": [
+          {
+            "name": null,
+            "items": [
+              {
+                "type": "step",
+                "segments": [
+                  {
+                    "type": "text",
+                    "text": "Toast "
+                  },
+                  {
+                    "type": "ingredient",
+                    "index": 0,
+                    "name": "bread",
+                    "quantity": "2",
+                    "quantity_value": 2.0,
+                    "unit": "slices",
+                    "note": null
+                  },
+                  {
+                    "type": "text",
+                    "text": "."
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "steps": [
+          {
+            "position": 0,
+            "section": null,
+            "text": "Toast 2 slices bread.",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Toast "
+              },
+              {
+                "type": "ingredient",
+                "index": 0,
+                "name": "bread",
+                "quantity": "2",
+                "quantity_value": 2.0,
+                "unit": "slices",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ],
+            "timer_seconds": null
+          }
+        ],
+        "ingredients": [
+          {
+            "index": 0,
+            "step": 0,
+            "name": "bread",
+            "quantity": "2",
+            "quantity_value": 2.0,
+            "unit": "slices",
+            "note": null,
+            "modifiers": "",
+            "fixed": false
+          }
+        ],
+        "cookware": [],
+        "timers": [],
+        "cook_source": "---\ntitle: Toast\ntags: quick\nid: 37452517-5cdf-4b38-9765-986769a58756\n---\nToast @bread{2%slices}.\n"
+      },
+      "indexable": true,
+      "diagnostic": null
+    }
+  },
+  "create_key_reused": {
+    "status": 422,
+    "body": {
+      "error": {
+        "code": "idempotency_key_reused",
+        "message": "idempotency key \"k-dump-create\" was already used for a different request; use a new key for a new request",
+        "operation_id": "k-dump-create"
+      }
+    }
+  },
+  "create_already_exists": {
+    "status": 409,
+    "body": {
+      "error": {
+        "code": "conflict",
+        "message": "toast.cook already exists; use a different title or slug, or update that recipe",
+        "reason": "already_exists",
+        "path": "toast.cook",
+        "expected_revision": null,
+        "current_revision": "ece5915188460302293d6fc554df2a0ea21d807c",
+        "operation_id": "op-5c09003b-7fd5-4e8a-a31b-6f9684cf6a2e"
+      }
+    }
+  },
+  "update_revision_required": {
+    "status": 428,
+    "body": {
+      "error": {
+        "code": "revision_required",
+        "message": "update needs the recipe's current revision: send `expected_revision` (the `blob_sha` from GET /api/recipes/{id} or recipes_get) in the request body or query string, or an If-Match header; this protects against overwriting a newer edit"
+      }
+    }
+  },
+  "update_revision_mismatch": {
+    "status": 409,
+    "body": {
+      "error": {
+        "code": "conflict",
+        "message": "garlic-pasta.cook was changed after you loaded it (your revision a7e35e30a9a3f66662a4c8bafb8b95968cfcb078, current 5c8935c84f49b1b012175a812a0bd463b3e1a871); reload it and apply your edit again",
+        "reason": "revision_mismatch",
+        "path": "garlic-pasta.cook",
+        "expected_revision": "a7e35e30a9a3f66662a4c8bafb8b95968cfcb078",
+        "current_revision": "5c8935c84f49b1b012175a812a0bd463b3e1a871",
+        "operation_id": "op-69ea90af-02d1-463a-bce7-80c1f2c683d9"
+      }
+    }
+  },
+  "create_nul_refused": {
+    "status": 400,
+    "body": {
+      "error": {
+        "code": "bad_request",
+        "message": "the recipe text contains a NUL byte (at offset 21), which cannot be indexed; remove it. Nothing was saved"
+      }
+    }
+  },
+  "update_remote_busy": {
+    "status": 409,
+    "body": {
+      "error": {
+        "code": "conflict",
+        "message": "the recipe repository kept changing while saving; nothing was saved, reload and try again",
+        "reason": "remote_busy",
+        "path": "toast.cook",
+        "expected_revision": null,
+        "current_revision": null,
+        "operation_id": "k-dump-busy"
+      }
+    }
+  },
+  "update_not_saved": {
+    "status": 502,
+    "body": {
+      "error": {
+        "code": "not_saved",
+        "message": "not saved: the remote refused the push: [remote rejected] (pre-receive hook declined)",
+        "operation_id": "k-dump-declined",
+        "outcome": "not_saved"
+      }
+    }
+  },
+  "operation_not_saved": {
+    "status": 200,
+    "body": {
+      "operation_id": "k-dump-declined",
+      "status": "not_saved",
+      "outcome": "not_saved",
+      "indexed": false,
+      "op_type": null,
+      "commit": null,
+      "committed_at": null,
+      "path": null,
+      "id": null,
+      "revision": null,
+      "message": "no commit with this operation id is on the remote (searched the last 90 days); it was not saved, and retrying with the same idempotency key is safe"
+    }
+  },
+  "update_outcome_unknown": {
+    "status": 502,
+    "body": {
+      "error": {
+        "code": "outcome_unknown",
+        "message": "the save may or may not have reached the recipe repository (push: fatal: '/tmp/.tmpZ2pWT4/remote.git' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.; check: git: git fetch --prune origin main: fatal: '/tmp/.tmpZ2pWT4/remote.git' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.); resolve it with GET /api/operations/k-dump-unknown and do not create the recipe again",
+        "operation_id": "k-dump-unknown",
+        "outcome": "unknown",
+        "commit": "48f823bf8203256a8e2f0db59656a539a8bba282"
+      }
+    }
+  },
+  "operation_unknown": {
+    "status": 200,
+    "body": {
+      "operation_id": "k-dump-unknown",
+      "status": "unknown",
+      "outcome": "unknown",
+      "indexed": false,
+      "op_type": null,
+      "commit": null,
+      "committed_at": null,
+      "path": null,
+      "id": null,
+      "revision": null,
+      "message": "the recipe repository cannot be reached to check this operation: git: git fetch --prune origin main: fatal: '/tmp/.tmpZ2pWT4/remote.git' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
+    }
+  },
+  "operation_saved_indexed": {
+    "status": 200,
+    "body": {
+      "operation_id": "k-dump-pending",
+      "status": "saved",
+      "outcome": "saved_indexed",
+      "indexed": true,
+      "op_type": "create",
+      "commit": "4abf8a19e4fa76f4957b4ca525cf9a3a3f6686b2",
+      "committed_at": "2026-12-05T21:21:56Z",
+      "path": "jam.cook",
+      "id": "18d1bebb-94ba-4f78-9513-ce519d7eafb0",
+      "revision": "9c849e3cce630d9645e8c7a20aef67896a8767b4",
+      "message": null
+    }
+  }
+}

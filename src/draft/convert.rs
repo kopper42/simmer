@@ -1,0 +1,513 @@
+//! schema.org Recipe -> draft, without AI.
+//!
+//! The ingredient list of a page is free text ("2 cups flour") and the Cooklang body needs
+//! the ingredients inline in the steps. This is done literally: each line is parsed
+//! ([`super::ingredients::parse_line`]); its first mention by name in the step text becomes
+//! `@name{qty%unit}`; ingredients no step names go into a first "Gather ..." step, so every
+//! ingredient keeps its quantity; every guess is named in a warning. Nothing is invented: a
+//! quantity is only ever copied from the ingredient line.
+
+use super::ingredients::{parse_line, IngredientLine};
+use super::jsonld::{servings_from_yield, Instruction, LdRecipe};
+use super::{cap_chars, one_line, Draft, AUTHOR_MAX, SERVINGS_TEXT_MAX};
+
+/// Most tags taken from a page's `keywords`.
+const MAX_KEYWORD_TAGS: usize = 8;
+
+/// Step text as plain Cooklang text: nothing in it may be read as markup. `{}` become
+/// parentheses, a `@`/`#` directly before a word gets a space, `--` (comment) and `[-`
+/// (block comment) are broken up, and a line start that means a note, section or metadata
+/// (`>`, `=`) is removed.
+pub fn plain_cooklang_text(s: &str) -> String {
+    let s = one_line(s).replace('{', "(").replace('}', ")").replace("--", "–").replace("[-", "[ -").replace("-]", "- ]");
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if (c == '@' || c == '#' || c == '~') && chars.peek().is_some_and(|n| n.is_alphanumeric() || matches!(n, '.' | '&' | '?' | '+' | '-' | '{')) {
+            out.push(' ');
+        }
+    }
+    out.trim_start_matches(|c: char| c == '>' || c == '=' || c.is_whitespace()).trim_end_matches(|c: char| c == '=' || c.is_whitespace()).to_string()
+}
+
+#[derive(Debug, Clone)]
+enum Piece {
+    Text(String),
+    Token(String),
+}
+
+/// A step being marked up: plain text pieces, and tokens already placed (never searched again).
+#[derive(Debug, Clone)]
+struct MarkedStep {
+    pieces: Vec<Piece>,
+}
+
+impl MarkedStep {
+    fn render(&self) -> String {
+        self.pieces.iter().map(|p| match p { Piece::Text(t) | Piece::Token(t) => t.as_str() }).collect()
+    }
+
+    /// Replace the first whole-word, case-insensitive occurrence of `phrase` in the text
+    /// pieces with `token`. When the mention is directly preceded by one of `amounts` (the
+    /// ingredient's own quantity as the page writes it, e.g. "100g "), that is taken into the
+    /// token too, so the amount is not written twice. True when found.
+    fn place(&mut self, phrase: &str, token: &str, amounts: &[String]) -> bool {
+        for k in 0..self.pieces.len() {
+            let Piece::Text(t) = &self.pieces[k] else { continue };
+            if let Some((mut a, b)) = find_word(t, phrase) {
+                for amt in amounts {
+                    let before = t[..a].strip_suffix(' ').unwrap_or(&t[..a]);
+                    if before.len() >= amt.len()
+                        && before.is_char_boundary(before.len() - amt.len())
+                        && before[before.len() - amt.len()..].eq_ignore_ascii_case(amt)
+                        && before[..before.len() - amt.len()].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '/' && c != '.')
+                    {
+                        a = before.len() - amt.len();
+                        break;
+                    }
+                }
+                let (before, after) = (t[..a].to_string(), t[b..].to_string());
+                let mut repl = vec![];
+                if !before.is_empty() {
+                    repl.push(Piece::Text(before));
+                }
+                repl.push(Piece::Token(token.to_string()));
+                if !after.is_empty() {
+                    repl.push(Piece::Text(after));
+                }
+                self.pieces.splice(k..=k, repl);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Byte range of the first case-insensitive occurrence of `phrase` in `text` that is a
+/// whole word (no letter or digit right before or after).
+fn find_word(text: &str, phrase: &str) -> Option<(usize, usize)> {
+    let want = phrase.to_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    let n_chars = want.chars().count();
+    for (i, _) in text.char_indices() {
+        let mut end = i;
+        let mut count = 0;
+        for (off, c) in text[i..].char_indices() {
+            if count == n_chars {
+                break;
+            }
+            end = i + off + c.len_utf8();
+            count += 1;
+        }
+        if count < n_chars {
+            return None;
+        }
+        if text[i..end].to_lowercase() != want {
+            continue;
+        }
+        let before_ok = text[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = text[end..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return Some((i, end));
+        }
+    }
+    None
+}
+
+/// The ways a page writes an ingredient's amount right before its name ("100g", "1 tbsp",
+/// "2 cups of", "2"), longest first.
+fn amount_spellings(l: &IngredientLine) -> Vec<String> {
+    let Some(q) = &l.quantity else { return vec![] };
+    let mut v = vec![];
+    if let Some(u) = &l.unit {
+        for form in [format!("{q} {u} of"), format!("{q}{u} of"), format!("{q} {u}."), format!("{q} {u}"), format!("{q}{u}")] {
+            v.push(form);
+        }
+    } else {
+        v.push(q.clone());
+    }
+    v
+}
+
+/// Last words that do not name an ingredient on their own ("sliced", "juices"): never used
+/// as a shorter name.
+const NOT_A_HEAD: &[&str] = &[
+    "diced", "sliced", "chopped", "minced", "grated", "crushed", "peeled", "melted", "softened", "juice", "juices", "zest", "large", "small", "medium", "fresh",
+    "extra", "cooked", "uncooked", "divided", "powder", "leaves", "seeds", "oil", "sauce", "stock", "broth", "paste", "cream", "water", "mix", "pieces", "can",
+];
+
+/// Singular/plural spellings of the last word of `name` ("eggs" <-> "egg", "berries" <->
+/// "berry", "tomatoes" <-> "tomato").
+fn number_variants(name: &str) -> Vec<String> {
+    let (head, last) = match name.rsplit_once(' ') {
+        Some((h, l)) => (format!("{h} "), l.to_string()),
+        None => (String::new(), name.to_string()),
+    };
+    let l = last.to_lowercase();
+    let mut v = vec![];
+    if let Some(s) = l.strip_suffix("ies") {
+        v.push(format!("{s}y"));
+    }
+    if let Some(s) = l.strip_suffix("oes") {
+        v.push(format!("{s}o"));
+    }
+    if let Some(s) = l.strip_suffix("es").filter(|s| s.ends_with(['s', 'x', 'z']) || s.ends_with("ch") || s.ends_with("sh")) {
+        v.push(s.to_string());
+    }
+    if let Some(s) = l.strip_suffix('s').filter(|s| !s.ends_with('s')) {
+        v.push(s.to_string());
+    }
+    if let Some(s) = l.strip_suffix('y') {
+        v.push(format!("{s}ies"));
+    }
+    if l.ends_with('o') {
+        v.push(format!("{l}es"));
+    }
+    if l.ends_with(['s', 'x', 'z']) || l.ends_with("ch") || l.ends_with("sh") {
+        v.push(format!("{l}es"));
+    } else if !l.ends_with('y') {
+        v.push(format!("{l}s"));
+    }
+    v.into_iter().filter(|w| w.len() > 1 && *w != l).map(|w| format!("{head}{w}")).collect()
+}
+
+/// The result of converting a page's structured data.
+pub struct Converted {
+    pub draft: Draft,
+    pub warnings: Vec<String>,
+}
+
+/// Convert a schema.org Recipe into a draft. `page_url` becomes the draft's `source`.
+/// Returns `None` when the data has no name or no ingredients.
+pub fn structured_draft(r: &LdRecipe, page_url: &str) -> Option<Converted> {
+    structured_draft_from(r, page_url, Material::Page)
+}
+
+/// Where the structured data came from: the warnings speak of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Material {
+    /// A web page's schema.org data (a draft). A recipe without ingredients is not converted.
+    Page,
+    /// A file of another recipe app (Import, `src/import_formats`). A recipe without
+    /// ingredients is converted when it has steps.
+    File,
+}
+
+/// [`structured_draft`] for data from `material`.
+pub fn structured_draft_from(r: &LdRecipe, page_url: &str, material: Material) -> Option<Converted> {
+    let title = r.name.clone().filter(|t| !t.trim().is_empty())?;
+    if r.ingredients.is_empty() && (material == Material::Page || r.instructions.is_empty()) {
+        return None;
+    }
+    let (the, the_s) = match material {
+        Material::Page => ("The page", "the page's"),
+        Material::File => ("The file", "the file's"),
+    };
+    let first = match material {
+        Material::Page => "Converted from the page's schema.org recipe data without AI. Ingredient lines were split into quantity, unit and name by a simple parser and placed at their first mention in the steps; check the ingredients.",
+        Material::File => "Converted to Cooklang without AI. Ingredient lines were split into quantity, unit and name by a simple parser and placed at their first mention in the steps; check the ingredients.",
+    };
+    let mut warnings = vec![first.to_string()];
+
+    // ingredients
+    let lines: Vec<IngredientLine> = r.ingredients.iter().map(|l| parse_line(l)).collect();
+    let usable: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].name.is_empty()).collect();
+    let unusable: Vec<String> = lines.iter().filter(|l| l.name.is_empty()).map(|l| plain_cooklang_text(&l.original)).filter(|s| !s.is_empty()).collect();
+
+    // steps (sections and tips stay in place)
+    enum Block {
+        Section(String),
+        Step(MarkedStep),
+        Tip(String),
+    }
+    let mut blocks: Vec<Block> = vec![];
+    for ins in &r.instructions {
+        match ins {
+            Instruction::Section(s) => {
+                let n = plain_cooklang_text(s).replace('=', " ");
+                let n = one_line(&n);
+                if !n.is_empty() {
+                    blocks.push(Block::Section(n));
+                }
+            }
+            Instruction::Step(s) => {
+                let t = plain_cooklang_text(s);
+                if !t.is_empty() {
+                    blocks.push(Block::Step(MarkedStep { pieces: vec![Piece::Text(t)] }));
+                }
+            }
+            Instruction::Tip(s) => {
+                let t = plain_cooklang_text(s);
+                if !t.is_empty() {
+                    blocks.push(Block::Tip(t));
+                }
+            }
+        }
+    }
+
+    // place each ingredient at its first mention; longest names first, so "brown sugar"
+    // claims its words before "sugar" looks
+    let last_word = |n: &str| n.rsplit(' ').next().unwrap_or(n).to_lowercase();
+    let mut order = usable.clone();
+    order.sort_by_key(|&i| std::cmp::Reverse(lines[i].name.chars().count()));
+    let mut placed = vec![false; lines.len()];
+    let mut shortened: Vec<String> = vec![];
+    for &i in &order {
+        let l = &lines[i];
+        let token = l.markup();
+        let amounts = amount_spellings(l);
+        let mut candidates: Vec<(String, bool)> = vec![(l.name.clone(), false)];
+        candidates.extend(number_variants(&l.name).into_iter().map(|v| (v, false)));
+        if l.name.contains(' ') {
+            let head = last_word(&l.name);
+            let shared = usable.iter().any(|&j| j != i && last_word(&lines[j].name) == head);
+            if !shared && head.chars().count() > 2 && !NOT_A_HEAD.contains(&head.as_str()) {
+                candidates.push((head.clone(), true));
+                candidates.extend(number_variants(&head).into_iter().map(|v| (v, true)));
+            }
+        }
+        'found: for (phrase, short) in &candidates {
+            for b in blocks.iter_mut() {
+                if let Block::Step(st) = b
+                    && st.place(phrase, &token, &amounts)
+                {
+                    placed[i] = true;
+                    if *short {
+                        shortened.push(format!("{} (as \"{phrase}\")", l.name));
+                    }
+                    break 'found;
+                }
+            }
+        }
+    }
+    let gather: Vec<String> = usable.iter().filter(|&&i| !placed[i]).map(|&i| lines[i].markup()).collect();
+    let gather_names: Vec<String> = usable.iter().filter(|&&i| !placed[i]).map(|&i| lines[i].name.clone()).collect();
+
+    // body (the author is a draft field now, not a note in the method)
+    let mut paras: Vec<String> = vec![];
+    if !gather.is_empty() || !unusable.is_empty() {
+        let mut s = String::new();
+        if !gather.is_empty() {
+            s.push_str(&format!("Gather {}.", gather.join(", ")));
+        }
+        if !unusable.is_empty() {
+            if !s.is_empty() {
+                s.push(' ');
+            }
+            s.push_str(&format!("Also: {}.", unusable.join("; ")));
+        }
+        paras.push(s);
+    }
+    let mut steps = 0;
+    for b in &blocks {
+        match b {
+            Block::Section(n) => paras.push(format!("== {n} ==")),
+            Block::Step(st) => {
+                steps += 1;
+                paras.push(st.render());
+            }
+            Block::Tip(t) => paras.push(format!("> {t}")),
+        }
+    }
+    let body = format!("{}\n", paras.join("\n\n"));
+
+    if !gather_names.is_empty() {
+        warnings.push(format!("Not mentioned by name in any step, so listed in a first \"Gather\" step: {}.", gather_names.join(", ")));
+    }
+    if !shortened.is_empty() {
+        warnings.push(format!("Matched to a shorter name in the steps (check these): {}.", shortened.join(", ")));
+    }
+    if !unusable.is_empty() {
+        warnings.push(format!("These ingredient lines could not be read as ingredients and are kept as plain text in the first step: {}.", unusable.join("; ")));
+    }
+    if steps == 0 {
+        warnings.push(match material {
+            Material::Page => "The page's recipe data has no steps; only the ingredients were taken.".to_string(),
+            Material::File => "The file has no steps; only the ingredients were taken.".to_string(),
+        });
+    }
+
+    // servings, times: the number only for one plain number of servings, else the yield as text
+    let mut servings_text = None;
+    let servings = match r.yield_text.as_deref() {
+        None => {
+            warnings.push(format!("{the} did not say how many servings."));
+            None
+        }
+        Some(y) => match servings_from_yield(y) {
+            Some(n) => Some(n),
+            None => {
+                // without "Serves" / "Makes": the page shows "Serves 2-3" / "Makes 15 rolls" itself
+                let y = cap_chars(&one_line(crate::cooklang::strip_yield_word(y)), SERVINGS_TEXT_MAX);
+                warnings.push(format!("{the} gives the yield as \"{}\", which is not a number of servings; it is kept as the servings text.", cap_chars(&one_line(r.yield_text.as_deref().unwrap_or_default()), 60)));
+                servings_text = Some(y);
+                None
+            }
+        },
+    };
+    let sane = |m: Option<i32>| m.filter(|m| (1..=10_080).contains(m));
+    let prep_minutes = sane(r.prep_minutes);
+    let cook_minutes = sane(r.cook_minutes);
+    if prep_minutes.is_none() && cook_minutes.is_none() {
+        if let Some(t) = sane(r.total_minutes) {
+            warnings.push(format!("{the} gives only a total time of {t} minutes; prep and cook time are left empty."));
+        }
+    }
+
+    // keywords that only repeat the title or the author are not tags
+    let title_l = title.to_lowercase();
+    let author_l = r.author.as_deref().unwrap_or("").to_lowercase();
+    let mut tags: Vec<String> = vec![];
+    for k in r.keywords.iter().map(|k| k.to_lowercase()) {
+        if k != title_l && k != author_l && !tags.contains(&k) {
+            tags.push(k);
+        }
+    }
+    let mut extra_keywords: Vec<String> = vec![];
+    if tags.len() > MAX_KEYWORD_TAGS {
+        warnings.push(format!("{the} lists {} keywords; only the first {MAX_KEYWORD_TAGS} were taken as tags.", tags.len()));
+        extra_keywords = tags.split_off(MAX_KEYWORD_TAGS);
+    }
+    // suggestion candidates (the service keeps only existing labels, see `ai::Labels::structured`):
+    // cuisines, categories and the keywords not taken as tags
+    let suggested_tags: Vec<String> = r.cuisines.iter().chain(&r.categories).cloned().chain(extra_keywords).collect();
+    let suggested_categories: Vec<String> = r.categories.iter().chain(&r.cuisines).cloned().collect();
+    if !tags.is_empty() {
+        warnings.push(format!("Tags were taken from {the_s} keywords; check them."));
+    }
+
+    let draft = Draft {
+        title: cap_chars(&title, 200),
+        description: r.description.clone().map(|d| cap_chars(&d, 2000)),
+        author: r.author.as_deref().map(one_line).filter(|a| !a.is_empty()).map(|a| cap_chars(&a, AUTHOR_MAX)),
+        servings,
+        servings_text,
+        prep_minutes,
+        cook_minutes,
+        source: Some(page_url.to_string()),
+        tags,
+        categories: r.categories.clone(),
+        suggested_tags,
+        suggested_categories,
+        body,
+        image: None,
+        image_generated: false,
+        source_images: vec![],
+        adapted_from: None,
+    };
+    Some(Converted { draft, warnings })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recipe(ings: &[&str], steps: &[&str]) -> LdRecipe {
+        LdRecipe {
+            name: Some("Pancakes".into()),
+            yield_text: Some("4 servings".into()),
+            ingredients: ings.iter().map(|s| s.to_string()).collect(),
+            instructions: steps.iter().map(|s| Instruction::Step(s.to_string())).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ingredients_are_placed_at_first_mention_and_the_rest_gathered() {
+        let r = recipe(
+            &["2 cups all-purpose flour", "2 eggs", "1 cup brown sugar", "1 tbsp sugar", "1 tsp vanilla extract", "Salt to taste"],
+            &["Whisk the flour with the sugar and the brown sugar.", "Beat in the egg. Add more flour if needed.", "Fry."],
+        );
+        let c = structured_draft(&r, "https://example.com/p").unwrap();
+        assert_eq!(
+            c.draft.body,
+            "Gather @vanilla extract{1%tsp}, @salt{}(to taste).\n\n\
+             Whisk the @all-purpose flour{2%cups} with the @sugar{1%tbsp} and the @brown sugar{1%cups}.\n\n\
+             Beat in the @eggs{2}. Add more flour if needed.\n\nFry.\n"
+                .replace("{1%cups}", "{1%cup}")
+        );
+        assert_eq!(c.draft.servings, Some(4));
+        assert_eq!(c.draft.source.as_deref(), Some("https://example.com/p"));
+        let w = c.warnings.join("\n");
+        assert!(w.contains("listed in a first \"Gather\" step: vanilla extract, salt."), "{w}");
+        assert!(w.contains("all-purpose flour (as \"flour\")"), "{w}");
+        // every ingredient is in the parsed recipe with its quantity
+        let mut parsed = crate::cooklang::parse(&c.draft.body);
+        parsed.finalize();
+        let ings: Vec<(String, Option<String>)> = parsed.ingredients().into_iter().map(|i| (i.name, i.quantity)).collect();
+        assert_eq!(ings.len(), 6, "{ings:?}");
+        assert!(ings.contains(&("all-purpose flour".into(), Some("2".into()))));
+        assert!(ings.contains(&("salt".into(), None)));
+    }
+
+    #[test]
+    fn markup_in_page_text_is_neutralised() {
+        let r = recipe(&["1 egg"], &["Bake @200C for {20} minutes -- or #until done. > not a note", "== not a section =="]);
+        let c = structured_draft(&r, "u").unwrap();
+        let parsed = crate::cooklang::parse(&c.draft.body);
+        assert!(crate::cooklang::lint(&c.draft.body).is_empty(), "{:?}", crate::cooklang::lint(&c.draft.body));
+        let mut p = parsed.clone();
+        p.finalize();
+        assert_eq!(p.ingredients().len(), 1, "{}", c.draft.body);
+        assert!(p.cookware().is_empty() && p.timers().is_empty(), "{}", c.draft.body);
+        assert!(c.draft.body.contains("@ 200C for (20) minutes – or # until done."), "{}", c.draft.body);
+    }
+
+    #[test]
+    fn yields_and_times_are_not_guessed() {
+        let mut r = recipe(&["1 loaf bread"], &["Slice the bread."]);
+        r.yield_text = Some("1 loaf".into());
+        r.total_minutes = Some(30);
+        let c = structured_draft(&r, "u").unwrap();
+        assert_eq!(c.draft.servings, None);
+        assert_eq!((c.draft.prep_minutes, c.draft.cook_minutes), (None, None));
+        let w = c.warnings.join("\n");
+        assert!(w.contains("not a number of servings") && w.contains("only a total time of 30 minutes"), "{w}");
+        assert_eq!(c.draft.servings_text.as_deref(), Some("1 loaf"));
+        r.yield_text = Some("5 - 6 people".into());
+        r.author = Some("Karina Carrel (Cafe Delites)".into());
+        let c = structured_draft(&r, "u").unwrap();
+        assert_eq!((c.draft.servings, c.draft.servings_text.as_deref()), (None, Some("5 - 6 people")));
+        assert_eq!(c.draft.author.as_deref(), Some("Karina Carrel (Cafe Delites)"));
+        r.yield_text = Some("Makes 15 rolls".into());
+        assert_eq!(structured_draft(&r, "u").unwrap().draft.servings_text.as_deref(), Some("15 rolls"), "no yield word in the text");
+        // suggestion candidates: cuisines, categories and the keywords beyond the first 8
+        r.cuisines = vec!["Thai".into()];
+        r.categories = vec!["Dinner".into()];
+        r.keywords = (1..=10).map(|i| format!("k{i}")).collect();
+        let c = structured_draft(&r, "u").unwrap();
+        assert_eq!(c.draft.tags.len(), 8);
+        assert_eq!(c.draft.suggested_tags, vec!["Thai", "Dinner", "k9", "k10"]);
+        assert_eq!(c.draft.suggested_categories, vec!["Dinner", "Thai"]);
+        assert!(!c.draft.body.contains("Recipe by"), "{}", c.draft.body);
+        r.yield_text = None;
+        assert!(structured_draft(&r, "u").unwrap().warnings.iter().any(|w| w == "The page did not say how many servings."));
+        r.ingredients.clear();
+        assert!(structured_draft(&r, "u").is_none());
+    }
+
+    #[test]
+    fn the_amount_before_a_mention_is_taken_into_the_token() {
+        let r = recipe(&["100g plain flour", "2 large eggs", "1 tbsp sunflower oil", "1 yellow onion diced ($0.95)"], &["Put 100g plain flour, 2 large eggs and 1 tbsp sunflower oil in a bowl.", "Add the yellow onion and 1/2 of the flour."]);
+        let c = structured_draft(&r, "u").unwrap();
+        assert_eq!(c.draft.body, "Put @plain flour{100%g}, @large eggs{2} and @sunflower oil{1%tbsp} in a bowl.\n\nAdd the @yellow onion{1}(diced) and 1/2 of the flour.\n");
+        // a preparation word is never taken for the ingredient
+        let r = recipe(&["3 green onions sliced"], &["Top with the sliced green onions."]);
+        let c = structured_draft(&r, "u").unwrap();
+        assert_eq!(c.draft.body, "Top with the sliced @green onions{3}(sliced).\n");
+    }
+
+    #[test]
+    fn plural_variants() {
+        assert!(number_variants("eggs").contains(&"egg".to_string()));
+        assert!(number_variants("egg").contains(&"eggs".to_string()));
+        assert!(number_variants("fresh berries").contains(&"fresh berry".to_string()));
+        assert!(number_variants("tomatoes").contains(&"tomato".to_string()));
+        assert!(number_variants("tomato").contains(&"tomatoes".to_string()));
+        assert_eq!(find_word("Add the eggs, then eggplant", "egg"), None);
+        assert_eq!(find_word("Add the Eggs.", "eggs"), Some((8, 12)));
+    }
+}

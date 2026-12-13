@@ -1,0 +1,10 @@
+# Accepted RustSec advisories for `cargo audit` (scripts/ci/audit.sh deps). Each entry needs a
+# comment with the reason and the date it was accepted; remove it once the dependency is
+# updated. docs/CI.md, "Vulnerability checks".
+[advisories]
+ignore = [
+  # RUSTSEC-2026-0543, chrono is unmaintained (no vulnerability, no fixed version). Accepted
+  # 2026-12-12: chrono is used for timestamps and RFC 3339 formatting only; replacing it
+  # (e.g. with jiff or time) is a separate change. Review at the next minor release.
+  "RUSTSEC-2026-0543",
+]

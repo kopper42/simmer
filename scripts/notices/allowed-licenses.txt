@@ -1,0 +1,22 @@
+# Licenses a Rust crate of Simmer may carry: scripts/third-party-notices.py --check fails when a
+# crate needed to build the binary has none of these (for "A OR B", one alternative must be made
+# only of licenses listed here). One SPDX identifier per line; "# ..." is a comment.
+#
+# All are permissive and compatible with distributing Simmer under MIT. Adding a license here is
+# a decision about what Simmer may ship: a copyleft license (GPL, LGPL, AGPL, MPL, EPL, ...)
+# needs the maintainer's agreement first, recorded in the commit that adds it.
+MIT
+MIT-0
+Apache-2.0
+Apache-2.0 WITH LLVM-exception
+BSD-2-Clause
+BSD-3-Clause
+ISC
+Zlib
+0BSD
+Unicode-3.0
+Unicode-DFS-2016
+Unlicense
+CC0-1.0
+BSL-1.0
+bzip2-1.0.6

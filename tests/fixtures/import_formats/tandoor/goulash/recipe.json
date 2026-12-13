@@ -1,0 +1,23 @@
+{
+  "name": "Goulash",
+  "description": "A slow stew.",
+  "keywords": [{"name": "stew", "description": ""}, {"name": "beef", "description": ""}],
+  "working_time": 20,
+  "waiting_time": 120,
+  "internal": true,
+  "nutrition": null,
+  "servings": 6,
+  "servings_text": "",
+  "source_url": "https://example.org/goulash",
+  "image": "image.jpg",
+  "steps": [
+    {"name": "Brown", "instruction": "Brown the beef in batches.", "time": 15, "order": 0, "show_as_header": true,
+     "ingredients": [
+       {"food": {"name": "Meat"}, "unit": null, "amount": 0, "note": "", "is_header": true, "no_amount": true},
+       {"food": {"name": "beef"}, "unit": {"name": "g"}, "amount": "800.000", "note": "cubed", "is_header": false, "no_amount": false},
+       {"food": {"name": "salt"}, "unit": null, "amount": 0, "note": "", "is_header": false, "no_amount": true}
+     ]},
+    {"name": "", "instruction": "Add the paprika and simmer for two hours.", "time": 120, "order": 1,
+     "ingredients": [{"food": {"name": "paprika"}, "unit": {"name": "tbsp"}, "amount": 2, "note": "", "is_header": false, "no_amount": false}]}
+  ]
+}

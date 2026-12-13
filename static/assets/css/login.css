@@ -1,0 +1,18 @@
+/* Log in (views/login.js): a centred card. */
+.login-page {
+  min-height: calc(100dvh - 160px); display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: var(--s4); padding: var(--s5) var(--gutter);
+}
+.login-card { width: 100%; max-width: 400px; display: flex; flex-direction: column; gap: var(--s3); }
+.login-wordmark { align-self: center; font-size: 1.75rem; margin-bottom: var(--s2); }
+.login-wordmark .mark { width: 30px; height: 30px; }
+.login-card h1 { text-align: center; }
+.login-intro { text-align: center; font-size: var(--fs-sm); margin-bottom: var(--s2); }
+.login-form { gap: var(--s4); }
+.login-form .btn { margin-top: var(--s2); }
+.login-error:empty { display: none; }
+.login-foot { text-align: center; max-width: 400px; }
+@media (max-width: 599px) {
+  .login-page { justify-content: flex-start; padding-top: var(--s4); min-height: 0; }
+  .login-card.card-lg { padding: var(--s5) var(--s4); }
+}

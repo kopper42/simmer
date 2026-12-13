@@ -1,0 +1,154 @@
+/* The server's settings: the first-run setup screen (views/setup.js), the settings sections of
+ * the settings page (views/settings/server.js) and the controls both are made of
+ * (views/config/*.js, class prefix cfg-). Shared components keep their look; this file lays
+ * them out. */
+
+/* ---------- the setup screen: alone on the page ---------- */
+html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: none; }
+.setup-page { width: 100%; max-width: calc(760px + 2 * var(--gutter)); margin-inline: auto; padding-inline: var(--gutter); display: flex; flex-direction: column; gap: var(--s5); }
+.setup-head { display: flex; justify-content: center; }
+.setup-wordmark { font-size: 1.75rem; }
+.setup-wordmark .mark { width: 30px; height: 30px; }
+.setup-card { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+.setup-card[hidden] { display: none; }
+.setup-card h1:focus, .setup-card h2:focus, .setup-title:focus { outline: none; }
+.setup-card h1:focus-visible, .setup-card h2:focus-visible, .setup-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: var(--r-sm); }
+.setup-code, .setup-done, .setup-finished { max-width: 560px; width: 100%; margin-inline: auto; }
+.setup-where { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: var(--s2); color: var(--ink-2); }
+.setup-where code, .setup-report code, .cfg-panel code, .setup-summary code { font-family: var(--font-mono); font-size: 0.9375em; overflow-wrap: anywhere; }
+.setup-code-form { gap: var(--s4); }
+.setup-code-form .input { font-family: var(--font-mono); letter-spacing: 0.04em; text-transform: uppercase; }
+.setup-code-form .input::placeholder { text-transform: none; letter-spacing: 0; }
+
+.setup-wizard { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+.setup-title { text-align: center; }
+.setup-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s1) var(--s2); justify-content: center; }
+.setup-step-link {
+  display: inline-flex; align-items: center; gap: var(--s2); min-height: var(--tap); padding: 0 var(--s3) 0 var(--s2);
+  border: 1px solid transparent; border-radius: var(--r-pill); background: none; color: var(--ink-2); font: inherit; font-size: var(--fs-sm); cursor: pointer;
+}
+.setup-step-link:hover:not(:disabled) { color: var(--ink); background: var(--surface-2); }
+.setup-step-link:disabled { cursor: default; }
+.setup-step-link[aria-current="step"] { color: var(--ink); font-weight: 650; background: var(--surface); border-color: var(--line); }
+.setup-step-n { display: inline-grid; place-items: center; min-width: 1.75em; height: 1.75em; border-radius: var(--r-pill); background: var(--surface-2); color: var(--ink); font-size: var(--fs-xs); font-weight: 650; }
+.setup-step-link[aria-current="step"] .setup-step-n, .is-done .setup-step-n { background: var(--accent); color: var(--accent-ink); }
+.setup-count { margin: 0; }
+.setup-step-body { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+.setup-actions { justify-content: space-between; padding-top: var(--s2); }
+.setup-actions > :only-child { margin-left: auto; }
+.setup-summary { margin: 0; display: flex; flex-direction: column; }
+.setup-summary-row { display: grid; grid-template-columns: minmax(9em, 1fr) minmax(0, 2.4fr); gap: var(--s2) var(--s4); padding: var(--s3) 0; border-top: 1px solid var(--line); }
+.setup-summary-row:last-child { border-bottom: 1px solid var(--line); }
+.setup-summary dt { font-weight: 650; }
+.setup-summary dd { margin: 0; display: flex; flex-direction: column; gap: var(--s2); align-items: flex-start; min-width: 0; }
+.setup-summary ul, .setup-report, .setup-warnings ul, .cfg-warnings { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: var(--s1); overflow-wrap: anywhere; }
+.setup-summary dd .btn { --btn-line: var(--line); }
+.setup-warnings { display: flex; flex-direction: column; gap: var(--s2); color: var(--ink-2); font-size: var(--fs-sm); }
+.setup-warnings h2 { font-size: var(--fs-md); color: var(--ink); }
+.setup-card .form-error .banner-msg { white-space: pre-line; }
+/* the quick screen: the parts that are asked, one under the other in one card */
+.setup-switch { margin: 0; display: flex; justify-content: center; }
+.setup-part { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; padding-top: var(--s4); border-top: 1px solid var(--line); }
+.setup-part > h2 { font-size: var(--fs-lg); }
+.setup-proxy { padding-top: var(--s4); border-top: 1px solid var(--line); }
+.setup-proxy .check { align-items: flex-start; overflow-wrap: anywhere; }
+.setup-proxy .check span { min-width: 0; }
+.setup-quick-card .setup-samples { padding-top: var(--s4); border-top: 1px solid var(--line); }
+.setup-quick-card .setup-shopping { margin-top: var(--s3); }
+.setup-fixed { margin: 0; padding: var(--s4) 0 0 1.2em; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: var(--s1); color: var(--ink-2); overflow-wrap: anywhere; }
+@media (max-width: 599px) {
+  .setup-card.card-lg { padding: var(--s5) var(--s4); }
+  .setup-summary-row { grid-template-columns: 1fr; }
+  /* on a phone the list of steps is the current step only; the count above the heading says where it is */
+  .setup-steps li:not(:has([aria-current="step"])) { display: none; }
+  .setup-actions .btn { flex: 1 1 auto; }
+}
+
+/* ---------- the controls ---------- */
+.cfg-panel { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+.cfg-panel p, .cfg-form > .banner { max-width: var(--reading); }
+.cfg-lead { margin: 0; overflow-wrap: anywhere; }
+.cfg-note { margin: 0; font-size: var(--fs-sm); }
+.cfg-note:empty { display: none; }
+.cfg-open-note { color: var(--warn); font-weight: 500; }
+.cfg-fields { display: grid; grid-template-columns: 1fr; gap: var(--s4); min-width: 0; }
+.cfg-fields:empty { display: none; }
+.cfg-field .hint, .cfg-fixed .hint { overflow-wrap: anywhere; }
+.cfg-source { font-style: italic; }
+.cfg-restart { color: var(--warn); font-weight: 600; }
+.cfg-list { min-height: 0; font-family: var(--font-mono); font-size: 0.9375rem; }
+.cfg-check .check { align-self: flex-start; font-weight: 600; }
+.cfg-secret-remove { align-self: flex-start; font-size: var(--fs-sm); }
+.cfg-fixed { padding: var(--s3) var(--s4); border: 1px dashed var(--field-line); border-radius: var(--r); background: var(--surface-2); }
+.cfg-fixed:focus { outline: none; }
+.cfg-fixed:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cfg-fixed-value { font-weight: 600; overflow-wrap: anywhere; }
+.cfg-sub { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; padding-left: var(--s4); border-left: 3px solid var(--line); }
+.cfg-sub[hidden], .cfg-fields[hidden] { display: none; }
+.cfg-subhead { font-size: var(--fs-lg); padding-top: var(--s2); }
+
+/* a choice: radio buttons, each a row with a name and a sentence */
+.cfg-choice { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: var(--s2); }
+.cfg-choice > legend { padding: 0; margin-bottom: var(--s2); }
+.cfg-options { display: flex; flex-direction: column; gap: var(--s2); }
+.cfg-option {
+  display: flex; gap: var(--s3); align-items: flex-start; padding: var(--s3) var(--s4); min-height: var(--tap);
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); cursor: pointer;
+}
+.cfg-option:hover { border-color: var(--field-line); }
+.cfg-option input { flex: none; width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--accent); }
+.cfg-option:has(input:checked) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.cfg-option-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cfg-option-name { font-weight: 600; overflow-wrap: anywhere; }
+.cfg-option-text { color: var(--ink-2); font-size: var(--fs-sm); }
+.cfg-ldap-test, .cfg-features { padding: var(--s4); border: 1px solid var(--line); border-radius: var(--r); }
+.cfg-features { gap: 0; }
+@media (forced-colors: active) { .cfg-option:has(input:checked) { outline: 2px solid Highlight; outline-offset: -1px; } }
+
+/* who may do what */
+.cfg-table-wrap { overflow-x: auto; min-width: 0; }
+.cfg-table { width: 100%; border-collapse: collapse; }
+.cfg-table caption { text-align: left; color: var(--ink-2); font-size: var(--fs-sm); padding-bottom: var(--s2); }
+.cfg-table th, .cfg-table td { text-align: left; padding: var(--s2) var(--s3) var(--s2) 0; border-top: 1px solid var(--line); vertical-align: middle; overflow-wrap: anywhere; }
+.cfg-table thead th { border-top: 0; font-size: var(--fs-xs); font-weight: 600; color: var(--ink-2); text-transform: uppercase; letter-spacing: 0.05em; }
+.cfg-table tbody th { font-weight: 600; }
+.cfg-table .select { min-height: var(--tap); max-width: 100%; }
+.cfg-other { font-size: var(--fs-sm); }
+.cfg-other td, .cfg-other th { vertical-align: top; }
+@media (max-width: 599px) {
+  .cfg-table:not(.cfg-other) tr { display: flex; flex-direction: column; padding: var(--s2) 0; border-top: 1px solid var(--line); }
+  .cfg-table:not(.cfg-other) thead { display: none; }
+  .cfg-table:not(.cfg-other) th, .cfg-table:not(.cfg-other) td { border-top: 0; padding: 2px 0; }
+  .cfg-table .select { width: 100%; }
+  .cfg-sub { padding-left: var(--s3); }
+}
+
+/* a Test button and its answer */
+.cfg-test-block { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
+.cfg-test-result:empty { display: none; }
+.cfg-checks { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--s1); }
+.cfg-check-mark { font-weight: 650; }
+.cfg-checks .is-note { color: var(--ink-2); }
+
+/* the settings page */
+.cfg-form { gap: var(--s4); }
+.cfg-actions { align-items: center; gap: var(--s2) var(--s4); }
+.cfg-locked { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; padding-top: var(--s4); border-top: 1px solid var(--line); }
+.cfg-locked h3 { font-size: var(--fs-lg); }
+.cfg-saved p { margin: 0; }
+
+/* The models an AI endpoint offers: a "Choose…" button beside a model field, and its dialog */
+.cfg-model-row { display: flex; gap: var(--s2); align-items: center; min-width: 0; }
+.cfg-model-row .input { flex: 1 1 auto; min-width: 0; }
+.cfg-model-row .cfg-model-choose { flex: none; min-height: var(--tap); --btn-line: var(--line); }
+.cfg-model-dialog { width: min(560px, calc(100% - 2 * var(--gutter))); }
+.cfg-model-from, .cfg-model-said { margin: 0; overflow-wrap: anywhere; }
+.cfg-model-said:empty { display: none; }
+.cfg-model-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--r); overflow-y: auto; max-height: min(50vh, 26rem); min-height: 3rem; }
+.cfg-model-list li + li { border-top: 1px solid var(--line); }
+.cfg-model-item { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); width: 100%; min-height: var(--tap); padding: var(--s2) var(--s3); border: 0; background: none; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.cfg-model-item:hover { background: var(--surface-2); }
+.cfg-model-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cfg-model-item.is-current { background: var(--accent-soft); font-weight: 600; }
+.cfg-model-name { overflow-wrap: anywhere; min-width: 0; }
+.cfg-model-mark { flex: none; display: inline-flex; align-items: center; gap: var(--s1); font-size: var(--fs-sm); font-weight: 600; color: var(--ink); }

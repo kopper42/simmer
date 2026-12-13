@@ -1,0 +1,269 @@
+{
+  "_comment": "Shaped by hand from dev/DRAFT_CONTRACT.md, dev/VIDEO_DRAFTS_CONTRACT.md and dev/RECIPE_QUALITY_WAVE_B.md (`author`, `servings_text`, `suggested_tags`, `suggested_categories`; POST /api/recipes/draft and the GET /api/me `drafts` object), not produced by the real server. The stub fills `preview` with its own POST /api/recipes/preview answer for the draft. `choose_*` are `kind: \"choose\"` answers.",
+  "me_drafts": {
+    "url": true,
+    "text": true,
+    "image": true,
+    "video": false,
+    "max_images": 4,
+    "max_image_bytes": 6291456,
+    "max_text_chars": 60000
+  },
+  "url_structured": {
+    "status": 200,
+    "body": {
+      "kind": "draft",
+      "draft": {
+        "title": "Pancakes",
+        "description": "Fluffy weekend pancakes.",
+        "servings": 4,
+        "servings_text": null,
+        "prep_minutes": 10,
+        "cook_minutes": 15,
+        "source": "https://example.com/pancakes",
+        "author": "Ann Baker (Example Kitchen)",
+        "tags": [
+          "breakfast"
+        ],
+        "categories": [],
+        "suggested_tags": [
+          "quick",
+          "vegetarian"
+        ],
+        "suggested_categories": [],
+        "body": "Mix @flour{2%cups} and @eggs{2} in a #bowl{}.\n\nFry for ~{3%minutes} per side.\n"
+      },
+      "method": "structured_data",
+      "model": null,
+      "warnings": [
+        "The page did not say how many servings."
+      ],
+      "preview": null
+    }
+  },
+  "text_ai": {
+    "status": 200,
+    "body": {
+      "kind": "draft",
+      "draft": {
+        "title": "Grandma's Pancakes",
+        "description": null,
+        "servings": null,
+        "servings_text": "2-3",
+        "prep_minutes": null,
+        "cook_minutes": 20,
+        "source": null,
+        "author": "Grandma",
+        "tags": [
+          "breakfast",
+          "sweet"
+        ],
+        "categories": [
+          "Breakfast"
+        ],
+        "suggested_tags": [
+          "quick"
+        ],
+        "suggested_categories": [
+          "Dinner"
+        ],
+        "body": "Whisk @flour{2%cups}, @milk{300%ml} and @eggs{2} in a #bowl{}.\n\nFry in a #pan{} for ~{3%minutes} per side.\n"
+      },
+      "method": "ai",
+      "model": "Qwen3.8-27B-UD-Q5_K_XL",
+      "warnings": [],
+      "preview": null
+    }
+  },
+  "image_ai": {
+    "status": 200,
+    "body": {
+      "kind": "draft",
+      "draft": {
+        "title": "Apple Crumble",
+        "description": "From the red cookbook, page 112.",
+        "servings": 6,
+        "servings_text": null,
+        "prep_minutes": 20,
+        "cook_minutes": 40,
+        "source": "The Red Cookbook",
+        "author": null,
+        "tags": [
+          "dessert"
+        ],
+        "categories": [
+          "Dessert"
+        ],
+        "suggested_tags": [
+          "baking"
+        ],
+        "suggested_categories": [],
+        "body": "== Filling ==\nSlice @apples{6} into a #baking dish{}.\n\n== Topping ==\nRub @butter{100%g} into @flour{150%g}.\n\n> The oven temperature was hard to read.\n\nBake for ~{40%minutes}.\n"
+      },
+      "method": "ai",
+      "model": "Qwen3.8-27B-UD-Q4_K_XL-vision",
+      "warnings": [
+        "The amount of sugar could not be read.",
+        "The oven temperature is a guess."
+      ],
+      "preview": null
+    }
+  },
+  "choose_video": {
+    "status": 200,
+    "body": {
+      "kind": "choose",
+      "method": "ai",
+      "model": "Qwen3.8-27B-UD-Q5_K_XL",
+      "warnings": [],
+      "choices": [
+        {
+          "title": "Garlic confit",
+          "hint": "0:45 to 6:10",
+          "start_secs": 45,
+          "end_secs": 370,
+          "url": null,
+          "existing": null
+        },
+        {
+          "title": "Confit garlic pasta",
+          "hint": "from 6:10",
+          "start_secs": 370,
+          "end_secs": null,
+          "url": null,
+          "existing": {
+            "id": "4380bdd6-9afa-53d0-b469-947a22366a98",
+            "title": "Garlic Pasta"
+          }
+        },
+        {
+          "title": "Garlic bread",
+          "hint": "12:45 to 15:00",
+          "start_secs": 765,
+          "end_secs": 900,
+          "url": null,
+          "existing": null
+        }
+      ]
+    }
+  },
+  "choose_page": {
+    "status": 200,
+    "body": {
+      "kind": "choose",
+      "method": "links",
+      "model": null,
+      "warnings": [],
+      "choices": [
+        {
+          "title": "Lemon tart",
+          "hint": "blog.example",
+          "start_secs": null,
+          "end_secs": null,
+          "url": "https://blog.example/lemon-tart",
+          "existing": null
+        },
+        {
+          "title": "Shortcrust pastry",
+          "hint": "blog.example",
+          "start_secs": null,
+          "end_secs": null,
+          "url": "https://blog.example/shortcrust",
+          "existing": null
+        }
+      ]
+    }
+  },
+  "choose_text": {
+    "status": 200,
+    "body": {
+      "kind": "choose",
+      "method": "ai",
+      "model": "Qwen3.8-27B-UD-Q5_K_XL",
+      "warnings": [],
+      "choices": [
+        {
+          "title": "Pancakes",
+          "hint": null,
+          "start_secs": null,
+          "end_secs": null,
+          "url": null,
+          "existing": null
+        },
+        {
+          "title": "Blueberry syrup",
+          "hint": null,
+          "start_secs": null,
+          "end_secs": null,
+          "url": null,
+          "existing": null
+        }
+      ]
+    }
+  },
+  "errors": {
+    "bad_request": {
+      "status": 400,
+      "body": {
+        "error": {
+          "code": "bad_request",
+          "message": "unsupported image type image/gif"
+        }
+      }
+    },
+    "payload_too_large": {
+      "status": 413,
+      "body": {
+        "error": {
+          "code": "payload_too_large",
+          "message": "the picture is larger than 6291456 bytes"
+        }
+      }
+    },
+    "no_recipe_found": {
+      "status": 422,
+      "body": {
+        "error": {
+          "code": "no_recipe_found",
+          "message": "No recipe was found in what you sent."
+        }
+      }
+    },
+    "url_not_allowed": {
+      "status": 422,
+      "body": {
+        "error": {
+          "code": "url_not_allowed",
+          "message": "That address points to a private network and cannot be fetched."
+        }
+      }
+    },
+    "fetch_failed": {
+      "status": 502,
+      "body": {
+        "error": {
+          "code": "fetch_failed",
+          "message": "The page could not be fetched: HTTP 404 Not Found."
+        }
+      }
+    },
+    "ai_unavailable": {
+      "status": 503,
+      "body": {
+        "error": {
+          "code": "ai_unavailable",
+          "message": "No AI model is reachable right now."
+        }
+      }
+    },
+    "too_many_requests": {
+      "status": 429,
+      "body": {
+        "error": {
+          "code": "busy",
+          "message": "all AI slots are busy; try again shortly"
+        }
+      }
+    }
+  }
+}

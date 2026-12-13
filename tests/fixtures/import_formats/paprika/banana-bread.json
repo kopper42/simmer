@@ -1,0 +1,25 @@
+{
+ "uid": "A1B2C3",
+ "name": "Banana Bread",
+ "ingredients": "For the loaf:\n3 bananas\n200 g flour\n\n1 tsp baking soda",
+ "directions": "Mash the bananas.\n\nMix in the flour and baking soda.\n\nBake for 50 minutes.",
+ "description": "Uses old bananas.",
+ "notes": "Keeps three days.",
+ "servings": "1 loaf",
+ "prep_time": "15 min",
+ "cook_time": "50 min",
+ "total_time": "1 hr 5 min",
+ "source": "Example Kitchen",
+ "source_url": "https://example.org/banana-bread",
+ "categories": [
+  "Baking",
+  "Snacks"
+ ],
+ "photo_data": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0dHx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh7/wAARCAAUACADASIAAhEBAxEB/8QAFwABAQEBAAAAAAAAAAAAAAAAAAYFB//EABkQAQACAwAAAAAAAAAAAAAAAAAUYQITUf/EABcBAQEBAQAAAAAAAAAAAAAAAAAIBgf/xAAcEQABBAMBAAAAAAAAAAAAAAAAAQITYhYXUVL/2gAMAwEAAhEDEQA/AOPS7Jdp+XZLtp9e1O3ZzYoJdku0/Lsl2a9qM5sYmzPpsz6CmomeUJ5kf1Rsz6bM+gRM8oJH9U//2Q==",
+ "image_url": "",
+ "rating": 4,
+ "difficulty": "",
+ "nutritional_info": "",
+ "created": "2024-01-01 10:00:00",
+ "hash": "x"
+}

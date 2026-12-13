@@ -1,0 +1,121 @@
+# Runs the test suites on every push to main, on tags, and on every pull request. See docs/CI.md.
+#
+# There are two copies: .forgejo/workflows/test.yml (Forgejo) and .github/workflows/test.yml
+# (GitHub). They differ in the runs-on lines only; scripts/tests/workflows.test.sh fails when
+# they differ in anything else, so change both together.
+#
+# The steps are plain shell: no ready-made actions, so no Node is needed in the job containers.
+# Each suite is one script in scripts/ci/ that can also be run by hand.
+name: test
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+# Reading the code is all these jobs need. Publishing is in another workflow (GitHub only).
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name || matrix.suite }}
+    # The runner label, here and in the image job: the only lines in which the two copies differ.
+    # Forgejo: a label of your runner whose
+    # backend is docker (the runner's default registration has "docker"). GitHub: ubuntu-latest.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Rust release toolchain: the same image as the Dockerfile's build stage.
+          - suite: rust
+            image: rust:1.100.1-trixie
+          # The whole Rust suite once more on SQLite, the default database. Tests that are about
+          # Postgres itself say "skipped on SQLite" and pass.
+          - suite: rust
+            name: rust-sqlite
+            image: rust:1.100.1-trixie
+            database_url: sqlite:/tmp/ci-sqlite.db
+          # The tag is the Playwright version pinned in tests/ui/package.json; change both together.
+          - suite: ui
+            image: mcr.microsoft.com/playwright:v1.65.1-noble
+          # Debian 13 like dev/tools.Dockerfile, with cargo to build the program for the database tests.
+          - suite: script
+            image: rust:1.100.1-trixie
+    container:
+      image: ${{ matrix.image }}
+    services:
+      # Reached from the job container as host "postgres". Each suite gets its own, empty one.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+    env:
+      DATABASE_URL: ${{ matrix.database_url || 'postgres://ci:ci@postgres/ci' }}
+      TEST_DATABASE_URL: ${{ matrix.database_url || 'postgres://ci:ci@postgres/ci' }}
+      CI_REQUIRE_DB_TESTS: "1"
+    steps:
+      # What the usual checkout action does, with git alone: fetch the one commit this run is
+      # for, over HTTPS, with the token the runner hands out for this run. The same variables
+      # exist on Forgejo and GitHub.
+      - name: Check out
+        env:
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git --version
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          auth="$(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=Authorization: Basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q -f --detach FETCH_HEAD
+          git log -1 --format='checked out %H %s'
+
+      - name: Run the ${{ matrix.suite }} tests
+        run: bash "scripts/ci/${{ matrix.suite }}-tests.sh"
+
+  # ---------------------------------------------------------------------------------------------
+  # OPTIONAL JOB: builds the container image (Dockerfile) and starts it once, so that the
+  # Dockerfile cannot rot. It publishes nothing.
+  #
+  # Unlike the jobs above it needs a docker daemon: the job container holds only the docker
+  # command line and talks to the daemon of the runner's host through its socket.
+  #   Forgejo: the runner must hand the socket to job containers (config.yaml of the runner:
+  #            container.docker_host: "automount"). Without it this job fails with a message
+  #            that says so.
+  #   GitHub:  the hosted runners mount the socket into job containers already.
+  # TO SWITCH IT OFF: set the repository variable CI_IMAGE_BUILD to "off"
+  # (Settings -> Actions -> Variables), or delete this job. See docs/CI.md, "The image job".
+  # ---------------------------------------------------------------------------------------------
+  image:
+    name: image (optional, needs docker)
+    if: ${{ vars.CI_IMAGE_BUILD != 'off' }}
+    runs-on: ubuntu-latest
+    container:
+      image: docker:29-cli
+    steps:
+      - name: Tools the docker image lacks
+        run: apk add --no-cache bash git
+
+      # The same check-out as above.
+      - name: Check out
+        env:
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git --version
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          auth="$(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=Authorization: Basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q -f --detach FETCH_HEAD
+          git log -1 --format='checked out %H %s'
+
+      - name: Build the image and start it once
+        run: bash scripts/ci/image-build.sh

@@ -1,0 +1,29 @@
+[
+  {
+    "@context": "https://schema.org",
+    "@type": "Recipe",
+    "name": "Tomato Soup",
+    "description": "A quick soup.",
+    "author": {"@type": "Person", "name": "Ann Example"},
+    "url": "https://example.org/tomato-soup",
+    "recipeYield": "4 servings",
+    "prepTime": "PT10M",
+    "cookTime": "PT25M",
+    "keywords": "soup, vegetarian",
+    "recipeCategory": "Starter",
+    "recipeIngredient": ["800 g tomatoes", "1 onion", "500 ml stock"],
+    "recipeInstructions": [
+      {"@type": "HowToStep", "text": "Chop the onion and the tomatoes."},
+      {"@type": "HowToStep", "text": "Simmer them in the stock for 25 minutes."}
+    ],
+    "image": "https://example.org/tomato-soup.jpg"
+  },
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {"@type": "WebPage", "name": "Toast page"},
+      {"@type": ["Recipe"], "name": "Garlic Toast", "recipeIngredient": ["2 slices bread", "1 clove garlic"],
+       "recipeInstructions": "Toast the bread.\nRub it with the garlic."}
+    ]
+  }
+]

@@ -1,0 +1,564 @@
+/* Recipe view (views/recipe.js, recipe-scale.js, recipe-ask.js). Lays out shared components;
+ * colours, radii and sizes come from the tokens only. */
+
+/* ---------- header ---------- */
+.recipe-head { display: flex; flex-direction: column; gap: var(--s4); margin-bottom: var(--s5); }
+.recipe-head .page-head { margin-bottom: 0; }
+.recipe-title { overflow-wrap: anywhere; }
+.recipe-head .lead { max-width: var(--reading); overflow-wrap: anywhere; }
+/* a long description folds level with the bottom of the main picture (views/recipe.js foldLead) */
+.recipe-head .lead.is-folded { max-height: var(--lead-max, 12em); overflow: hidden; }
+.recipe-head .lead.is-over { -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 2.2em), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 2.2em), transparent); }
+.recipe-lead-more { align-self: flex-start; font-size: var(--fs-md); }
+/* with a picture: the description, then one line with the labels left and More right (views/recipe.js);
+ * the box has the description's font size so its width in ch matches the text above */
+.recipe-desc { display: flex; flex-direction: column; gap: var(--s2); font-size: var(--fs-lg); max-width: var(--reading); }
+.recipe-desc-foot { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s2) var(--s4); font-size: var(--fs-md); }
+.recipe-desc-foot > .recipe-lead-more { margin-left: auto; align-self: center; }
+.recipe-head.has-hero .page-head .recipe-desc > .lead { max-width: none; }
+/* the facts read as one quiet line of text (not five filled pills): icon, words, generous gaps */
+.recipe-meta { list-style: none; padding: 0; margin: 0; gap: var(--s1) var(--s5); }
+.recipe-meta > li { display: inline-flex; min-width: 0; max-width: 100%; }
+.meta-pill {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 28px; max-width: 100%;
+  color: var(--ink); font-size: var(--fs-md); font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.meta-pill .icon { width: 18px; height: 18px; color: var(--ink-2); flex: none; }
+a.meta-pill { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+a.meta-pill .icon { color: currentColor; }
+a.meta-pill:hover { color: var(--accent-hover, var(--accent)); text-decoration-thickness: 2px; }
+.recipe-tags .tag { white-space: normal; overflow-wrap: anywhere; }
+/* the labels come after the actions: on a phone Cook stays near the top however many tags there are */
+.recipe-head > .recipe-tags { order: 1; }
+.recipe-actions { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; margin-top: var(--s1); }
+.recipe-actions .recipe-cook { padding-inline: var(--s5); }
+@media (max-width: 599px) {
+  .recipe-actions { display: grid; grid-template-columns: 1fr 1fr auto; }
+  .recipe-actions .recipe-cook { grid-column: 1 / -1; }
+  .recipe-actions .btn { padding-inline: var(--s3); }
+}
+.recipe-status:not(:empty), .recipe-stale { margin-bottom: var(--s5); }
+
+/* ---------- the main picture: a modest frame beside the title block from 700px, a short banner
+ * under the title on phones. It is cropped from the centre so the ingredients stay near the top of
+ * the page; the lightbox shows the whole picture. ---------- */
+.recipe-head-text { display: contents; }
+.recipe-head.has-hero .page-head { order: 0; }
+.recipe-head.has-hero .recipe-hero { order: 0; }
+.recipe-head.has-hero .recipe-meta { order: 1; }
+.recipe-head.has-hero .recipe-actions { order: 2; }
+.recipe-head.has-hero .recipe-tags { order: 0; }
+.recipe-hero { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+/* the actions and labels sit under the picture from 700px (views/recipe.js); on phones the picture
+ * box dissolves so they keep their place after the facts */
+.recipe-hero > .recipe-actions { margin-top: var(--s2); display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); }
+.recipe-hero > .recipe-actions .btn { padding-inline: var(--s3); min-width: 0; }
+.recipe-hero > .recipe-actions .recipe-cook { grid-column: auto; }
+/* with a picture, Ask and the menu sit on the top line, right of the back link */
+.recipe-topline { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); }
+.recipe-topline .back-link { align-self: center; }
+.recipe-tools { display: flex; align-items: center; gap: var(--s2); }
+/* with a mouse the 32px buttons hang into the space around the line, so the title does not move down */
+@media (pointer: fine) and (min-width: 600px) { .recipe-tools { margin-block: calc((1.5 * var(--fs-sm) - 32px) / 2); } }
+@media (max-width: 699px) {
+  .recipe-head.has-hero .recipe-hero { display: contents; }
+  .recipe-hero > .recipe-strip, .recipe-hero > .recipe-hero-ai { margin-top: calc(var(--s2) - var(--s4)); }
+  .recipe-hero > .recipe-actions { margin-top: var(--s1); }
+}
+.recipe-hero-btn { width: 100%; border-radius: var(--r); }
+.recipe-hero-pic.pic { border-radius: var(--r); aspect-ratio: 16 / 9; max-height: 200px; }
+@media (min-width: 600px) { .recipe-hero-pic.pic { max-height: 240px; } }
+.recipe-strip { list-style: none; margin: 0; padding: 2px; display: flex; gap: var(--s2); overflow-x: auto; scrollbar-width: thin; }
+.recipe-strip > li { flex: none; }
+.recipe-strip-pic { width: 64px; }
+@media (pointer: coarse), (max-width: 599px) { .recipe-strip-pic { width: 60px; } }
+@media (min-width: 700px) {
+  .recipe-head.has-hero { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: var(--s5); align-items: start; }
+  .recipe-head.has-hero .recipe-hero { grid-column: 1; grid-row: 1; }
+  .recipe-head.has-hero .recipe-head-text { grid-column: 2; grid-row: 1; }
+  .recipe-head-text { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+  .recipe-head.has-hero .recipe-hero { order: 0; }
+  .recipe-hero-pic.pic { aspect-ratio: 3 / 2; max-height: none; }
+  .recipe-head.has-hero .page-head .lead { max-width: 52ch; }
+  .recipe-head.has-hero .recipe-desc { max-width: 52ch; }
+}
+/* beside the text the picture starts level with the title, under the back link (views/recipe.js alignHero) */
+@media screen and (min-width: 700px) { .recipe-head.has-hero .recipe-hero { margin-top: var(--hero-top, 0px); } }
+@media (min-width: 900px) {
+  /* the same tracks as the body below (ingredients 1fr | gap | method 2fr), with the method column
+   * split around the picture, so the picture is centred over the method */
+  .recipe-head.has-hero {
+    grid-template-columns: max(260px, calc((100% - var(--s7)) / 3)) var(--s7) minmax(0, 1fr) 360px minmax(0, 1fr);
+    column-gap: 0;
+  }
+  .recipe-head.has-hero .recipe-head-text { grid-column: 3 / 6; grid-row: 1; }
+  .recipe-head.has-hero .recipe-hero { grid-column: 1; grid-row: 1; }
+  /* the description runs across the column, leaving about as much space on its right (to the edge of
+   * the window) as the gap on its left (to the picture) */
+  .recipe-head.has-hero .page-head .lead, .recipe-head.has-hero .recipe-desc { max-width: min(75ch, calc(100% - var(--s7) + var(--gutter))); }
+}
+
+/* ---------- body: ingredients beside the method ---------- */
+/* each column starts right under its own column of the header (views/recipe.js pullBody) */
+@media screen and (min-width: 900px) {
+  .recipe-layout > .recipe-aside { margin-top: calc(-1 * var(--pull-aside, 0px)); }
+  .recipe-layout > .recipe-main { margin-top: calc(-1 * var(--pull-main, 0px)); }
+}
+.recipe-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s6); align-items: start; }
+.recipe-aside { display: flex; flex-direction: column; gap: var(--s5); min-width: 0; }
+.recipe-main { min-width: 0; }
+.chip-glue { white-space: nowrap; }
+.chip-glue > .chip-ing, .chip-glue > .chip-cw { white-space: normal; }
+.recipe-aside .recipe-section-title { margin-bottom: var(--s3); }
+.recipe-main .recipe-section-title { margin-bottom: var(--s4); }
+.recipe-panel {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
+  padding: var(--s4) var(--s4) var(--s3);
+}
+.recipe-panel .ingredients { font-size: var(--fs-md); }
+/* one line down to a 360px phone and the 260px column; narrower (400% zoom) the tools go under the title */
+.ing-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s1) var(--s2); margin-bottom: var(--s2); min-height: 40px; }
+@media (pointer: coarse), (max-width: 599px) { .ing-head { min-height: var(--tap); } }
+.ing-head .recipe-section-title { margin-bottom: 0; }
+.ing-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; align-items: center; gap: var(--s1); margin-right: calc(-1 * var(--s2)); }
+.ing-toggle { padding-inline: var(--s2); }
+.ing-toggle .icon { width: 18px; height: 18px; transition: transform var(--fast) var(--ease); }
+.ing-toggle[aria-expanded="false"] .icon { transform: rotate(-90deg); }
+/* under the list: "2 of 8 ticked" and a small Clear, only once something is ticked */
+.tick-line { display: flex; align-items: center; gap: var(--s2); padding-top: var(--s2); }
+.tick-line:has(> .tick-count:empty) { display: none; }
+.tick-line .clear-ticks { padding-inline: var(--s2); }
+.recipe-cookware .recipe-section-title { font-size: var(--fs-lg); }
+/* amounts by weight (views/recipe-weights.js): a small toggle in the heading row, an error under
+ * that row, the notes and what is weighed under the list. It is quieter than the title: plain
+ * small text like Hide beside it, and when pressed a tinted chip only as tall as the text line.
+ * The chip is drawn by ::after, so the button keeps its full touch height around it. The text
+ * weight does not change, so the width stays (a 360px phone has the title, this and Hide on one
+ * line). */
+.weights-toggle {
+  position: relative; isolation: isolate; min-height: 32px; padding-inline: var(--s2) 10px; gap: var(--s1);
+  border-color: transparent; background: transparent; color: var(--ink-2); font-size: var(--fs-xs);
+}
+.weights-toggle::after {
+  content: ""; position: absolute; z-index: -1; inset-inline: 0; top: 50%; height: 24px; transform: translateY(-50%);
+  border-radius: var(--r-pill); transition: background-color var(--fast) var(--ease);
+}
+.weights-toggle:hover, .weights-toggle[aria-pressed="true"] { border-color: transparent; background: transparent; }
+.weights-toggle:hover { color: var(--ink); }
+.weights-toggle:hover::after { background: var(--surface-2); }
+.weights-toggle[aria-pressed="true"] { color: var(--accent); font-weight: 500; }
+.weights-toggle[aria-pressed="true"]::after { background: var(--accent-soft); }
+/* the focus ring is around the chip, not the taller touch area, and only for the keyboard: after a
+ * tap or a click the focus stays on the toggle (it is the same node), without a ring */
+.weights-toggle:focus-visible { outline: none; }
+.weights-toggle:focus-visible::after { outline: 2px solid var(--accent); outline-offset: 2px; }
+.weights-toggle.by-pointer:focus-visible::after { outline: none; }
+@media (forced-colors: active) { .weights-toggle[aria-pressed="true"]::after { outline: 1px solid Highlight; } }
+@media (pointer: coarse), (max-width: 599px) { .weights-toggle { min-height: var(--tap); } }
+.weights-toggle .icon { width: 14px; height: 14px; }
+.weights-toggle.is-converting .icon { display: none; }
+.weights-toggle.is-converting::before {
+  content: ""; width: 14px; height: 14px; box-sizing: border-box; border-radius: 50%; flex: none;
+  border: 2px solid currentColor; border-right-color: transparent; animation: spin 0.8s linear infinite;
+}
+@media (min-width: 900px) { .ing-tools:has(> .weights-toggle) { margin-right: 0; } }
+.weights-error { margin-bottom: var(--s3); }
+.weights-error:empty { display: none; }
+.ing-weights-foot { display: flex; flex-direction: column; gap: var(--s2); padding-top: var(--s3); }
+.ing-weights-foot:empty { display: none; }
+.ing-weights-foot p { margin: 0; }
+.weights-unknown:focus { outline: none; }
+.weights-unknown:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.weights-keep-row { margin-left: calc(-1 * var(--s2)); }
+/* an amount by weight: "≈" before an estimate, the amount it replaced under the name (core/render.js) */
+.ing-approx { margin-right: 0.15em; color: var(--ink-2); font-weight: 400; }
+.ingredient .ing-from { display: block; color: var(--ink-2); font-size: var(--fs-sm); }
+.ingredients.checklist input:checked + .ing-text .ing-from { text-decoration: none; }
+/* a tablet has room for the checklist in two columns: half the scrolling before the method */
+@media (min-width: 600px) and (max-width: 899px) {
+  .recipe-panel .ingredients { display: block; columns: 2; column-gap: var(--s6); }
+  .recipe-panel .ingredient { break-inside: avoid; }
+}
+@media (max-width: 899px) {
+  .recipe-panel.is-collapsed .ingredients, .recipe-panel.is-collapsed .tick-line,
+  .recipe-panel.is-collapsed .ing-weights-foot { display: none; }
+  .recipe-panel.is-collapsed .ing-head { margin-bottom: 0; }
+}
+@media (min-width: 900px) {
+  .recipe-layout { grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr); gap: var(--s7); }
+  .recipe-layout.is-single { grid-template-columns: minmax(0, 1fr); }
+  .recipe-aside {
+    position: sticky; top: calc(var(--topbar-h) + var(--s4));
+    max-height: calc(100dvh - var(--topbar-h) - var(--s5) - var(--dock-h)); overflow-y: auto; overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+  .ing-toggle { display: none; }
+  .recipe-main { padding-top: calc(var(--s4) + 1px); }
+}
+/* "Add a note" under the method (views/recipe-note.js): a quiet button that opens a small form in place */
+.recipe-note-add { margin-top: var(--s5); max-width: var(--reading); }
+.recipe-note-open { margin-left: calc(-1 * var(--s2)); }
+.recipe-note-text { width: 100%; min-height: 5.5rem; resize: vertical; }
+.recipe-note-actions { align-items: center; }
+.recipe-note-count { margin-left: auto; }
+.recipe-note-count.is-over { color: var(--bad); font-weight: 500; }
+.recipe-note-status:empty { display: none; }
+.recipe-source { margin-top: var(--s7); padding-top: var(--s4); border-top: 1px solid var(--line); }
+/* a quiet footnote: small, secondary ink, regular weight; the accent only on hover */
+.recipe-source .disclosure > summary { font-size: var(--fs-sm); font-weight: 400; color: var(--ink-2); overflow-wrap: anywhere; }
+.recipe-source .disclosure > summary:hover { color: var(--ink); }
+/* a read-only textarea (so Ctrl-A selects the file alone) dressed as a code block: no border or
+ * resize grip, the page's mono type, wrapped lines; a focus ring like the other fields */
+.source-pre {
+  display: block; width: 100%; box-sizing: border-box; margin: 0; border: 1px solid transparent; resize: none;
+  font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--ink); background: var(--surface-2); border-radius: var(--r); padding: var(--s3) var(--s4); max-height: 60vh; overflow: auto;
+}
+.source-pre:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+
+/* ---------- Scale sheet ---------- */
+.scale-fields { display: grid; gap: var(--s3); grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 600px) { .scale-fields { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); } }
+.scale-fields .select { width: 100%; }
+.scale-form .segmented { align-self: flex-start; }
+.scale-panel[hidden] { display: none; }
+.scale-stepper { display: inline-flex; align-items: center; gap: var(--s2); }
+.scale-num { width: 7em; font-variant-numeric: tabular-nums; }
+.scale-stepper .scale-num { text-align: center; }
+.scale-chips { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.scale-busy { display: inline-flex; align-items: center; gap: var(--s2); }
+.scale-busy[hidden] { display: none; }
+.scale-idle:empty { display: none; }
+.scale-refine .hint { max-width: 60ch; }
+.scale-refine-out:empty { display: none; }
+.scale-diff-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); }
+.scale-diff-note { margin: 0; }
+.scale-reduced { margin: 0; font-weight: 600; }
+.scale-yield { margin: 0; }
+.cmp .scale-practical, .cmp .scale-from { font-weight: 400; white-space: normal; min-width: 10em; }
+.scale-preview .scale-practical, .scale-preview .scale-from { margin-top: 2px; }
+.scale-step-note {
+  margin: var(--s2) 0 0; padding: var(--s2) var(--s3); border-left: 3px solid var(--accent);
+  border-radius: 0 var(--r) var(--r) 0; background: var(--surface-2); color: var(--ink); font-style: normal;
+}
+.scale-step-note-label { font-weight: 700; color: var(--accent); }
+.scale-out:empty { display: none; }
+.scale-out { padding-top: var(--s4); border-top: 1px solid var(--line); }
+.scale-result-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s3); }
+.scale-factor {
+  font-family: var(--font-display); font-size: var(--fs-2xl); font-weight: 600; color: var(--accent); line-height: 1;
+}
+.cmp-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); }
+.cmp { width: 100%; }
+.cmp th, .cmp td { padding: var(--s2) var(--s3); }
+.cmp tbody tr:last-child td { border-bottom: 0; }
+.cmp .num-col { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cmp td.orig { color: var(--ink-2); }
+.cmp td.scaled { font-weight: 700; }
+.cmp td.src { font-size: var(--fs-xs); min-width: 7em; }
+.scale-source { display: inline-block; padding: 0 var(--s2); border-radius: var(--r-pill); background: var(--surface-2); color: var(--ink-2); white-space: nowrap; }
+.scale-source.is-rule { background: var(--warn-soft); color: var(--warn); }
+.scale-source.is-edited { background: var(--accent-soft); color: var(--ink); }
+.cmp tr.is-changed td:first-child { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); font-weight: 700; }
+.cmp.only-changes tbody tr:not(.is-changed) { display: none; }
+.cmp .scale-edit { width: 6em; min-height: 32px; padding: 0 var(--s2); font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; }
+.cmp .scale-unit { font-weight: 700; }
+/* on a phone the number box leaves room for the unit beside it ("3.75 cloves") */
+@media (max-width: 599px) { .cmp .scale-edit { width: 4.5em; } }
+.scale-preview .recipe-section-title { font-size: var(--fs-lg); margin-bottom: var(--s2); }
+.scale-preview .recipe-text { font-size: var(--fs-md); }
+.scale-preview.recipe-body { gap: var(--s4); }
+@media (max-width: 599px) {
+  .cmp th:nth-child(4), .cmp td.src { padding-left: 0; }
+  .cmp th, .cmp td { padding: var(--s2); }
+}
+
+/* ---------- Ask panel ---------- */
+.ask-sheet .dialog-body { gap: var(--s3); }
+.ask-note { display: flex; gap: var(--s2); align-items: flex-start; color: var(--warn); background: var(--warn-soft); border-radius: var(--r); padding: var(--s2) var(--s3); }
+.ask-note .icon { width: 18px; height: 18px; margin-top: 1px; flex: none; }
+.ask-empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s2); padding: var(--s6) var(--s3); color: var(--ink); }
+.ask-empty .empty-icon { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); }
+.chat { display: flex; flex-direction: column; gap: var(--s3); }
+.chat:empty { display: none; }
+.msg { display: flex; flex-direction: column; gap: var(--s1); max-width: 88%; }
+.msg-user { align-self: flex-end; align-items: flex-end; }
+.msg-assistant { align-self: flex-start; }
+.bubble { padding: var(--s2) var(--s3); border-radius: 14px; line-height: var(--lh-read); overflow-wrap: anywhere; white-space: pre-wrap; }
+.bubble.user { background: var(--accent-soft); color: var(--ink); border-bottom-right-radius: var(--r-sm); }
+.bubble.assistant { background: var(--surface-2); color: var(--ink); border-bottom-left-radius: var(--r-sm); white-space: normal; }
+.bubble.is-pending { display: inline-flex; align-items: center; gap: var(--s2); color: var(--ink-2); }
+.msg-meta { padding-inline: var(--s1); }
+.ask-sheet .dialog-foot { display: block; }
+.ask-foot { display: flex; flex-direction: column; gap: var(--s2); width: 100%; }
+.ask-error:empty { display: none; }
+.ask-form { display: flex; gap: var(--s2); align-items: stretch; }
+.ask-form .input { flex: 1 1 auto; min-width: 0; }
+/* a substitute question (openAsk with `about`): the ingredient as a pill above the box, chips that
+ * add a wish to the question */
+.ask-swap { display: flex; flex-direction: column; gap: var(--s2); }
+.ask-pill {
+  display: inline-flex; align-items: center; gap: var(--s2); align-self: flex-start; max-width: 100%;
+  padding-left: var(--s3); border-radius: var(--r-pill); background: var(--ing); color: var(--ing-ink);
+  font-size: var(--fs-sm); font-weight: 600;
+}
+.ask-pill > .icon { width: 16px; height: 16px; flex: none; }
+.ask-pill-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.ask-pill-clear {
+  display: grid; place-items: center; flex: none; width: 36px; height: 36px; border: 0; border-radius: var(--r-pill);
+  background: none; color: inherit; cursor: pointer;
+}
+@media (pointer: coarse), (max-width: 599px) { .ask-pill-clear { width: var(--tap); height: var(--tap); } }
+.ask-pill-clear:hover { background: var(--line); }
+.ask-pill-clear .icon { width: 16px; height: 16px; }
+.ask-chips { display: flex; gap: var(--s2); overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+@media (min-width: 600px) { .ask-chips { flex-wrap: wrap; overflow: visible; } }
+/* cook mode has no Substitute buttons; this keeps it so should a list there ever pass one */
+html[data-route="cook"] .ing-swap { display: none; }
+/* "Make this a variation" under an answer about a recipe: quiet, under the meta line */
+.msg-vary { align-self: flex-start; }
+
+/* ---------- Variation sheet (views/recipe-variation.js) ---------- */
+.variation-sheet .dialog-body { gap: var(--s3); }
+.variation-text { min-height: 7.5em; }
+.variation-examples .suggest-chip { text-align: left; }
+.variation-copy { display: flex; gap: var(--s3); align-items: flex-start; }
+.variation-copy-pic { flex: none; width: 84px; }
+.variation-copy-pic .pic { border-radius: var(--r-sm); }
+.variation-copy-text { display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
+.variation-copy-text .hint { margin: 0; }
+.variation-plan { display: flex; gap: var(--s2); align-items: flex-start; }
+.variation-plan .icon { flex: none; margin-top: 2px; }
+.variation-sheet .dialog-foot { display: block; }
+.variation-foot { display: flex; flex-direction: column; gap: var(--s2); width: 100%; }
+.variation-foot .btn-row { justify-content: flex-end; }
+.variation-status:empty, .variation-error:empty { display: none; }
+
+/* "Adapted from <title>" under the title of a saved variation */
+.recipe-adapted { display: flex; gap: var(--s1); align-items: center; margin: 0; }
+.recipe-adapted .icon { flex: none; }
+
+/* "Variations": the recipes adapted from this one, under the method */
+.recipe-variations { margin-top: var(--s6); }
+.recipe-main .recipe-variations .recipe-section-title { display: flex; gap: var(--s2); align-items: center; font-size: var(--fs-lg); margin-bottom: var(--s2); }
+.recipe-variations .recipe-section-title .icon { flex: none; color: var(--ink-2); }
+.recipe-variation-list { margin: 0; padding-inline-start: var(--s5); display: grid; gap: var(--s1); }
+.recipe-variation-list a { overflow-wrap: anywhere; }
+
+/* "Original pictures": the card or page the recipe was read from, a row of thumbnails under the
+ * method (never the hero or the strip); not printed */
+.recipe-originals { margin-top: var(--s6); }
+.recipe-main .recipe-originals .recipe-section-title { display: flex; gap: var(--s2); align-items: center; font-size: var(--fs-lg); margin-bottom: var(--s1); }
+.recipe-originals .recipe-section-title .icon { flex: none; color: var(--ink-2); }
+.recipe-originals > p { margin: 0 0 var(--s2); }
+.recipe-originals-list { list-style: none; margin: 0; padding: 2px; display: flex; flex-wrap: wrap; gap: var(--s2); }
+.recipe-originals-list > li { flex: none; }
+.recipe-original-pic { width: 88px; }
+@media (pointer: coarse), (max-width: 599px) { .recipe-original-pic { width: 76px; } }
+
+/* ---------- print: a recipe card. The title block with the picture at the top right and a rule
+ * under it; the ingredients in two columns (and the cookware in a line) across the page; the method
+ * numbered at full width. Black on white, hairlines, serif titles; see print.css ---------- */
+@media print {
+  /* header: title, description, one line of facts, then a rule */
+  .recipe-head { display: block; margin-bottom: 14pt; padding-bottom: 10pt; border-bottom: 1.5pt solid #000; }
+  .recipe-head > *, .recipe-head-text > * { margin: 0; }
+  .recipe-head .page-head { display: flex; flex-direction: column; gap: 6pt; }
+  .recipe-title { font-size: 26pt; line-height: 1.1; letter-spacing: -0.015em; }
+  .recipe-head .lead, .recipe-desc { font-size: 12pt; line-height: 1.35; color: #333; font-family: var(--font-display); font-style: italic; max-width: none; }
+  .recipe-head .lead.is-folded { max-height: none; overflow: visible; -webkit-mask-image: none; mask-image: none; }
+  .recipe-lead-more, .recipe-desc-foot { display: none; }
+  .recipe-head .recipe-meta { margin-top: 10pt; gap: 2pt 8pt; font-size: 9.5pt; letter-spacing: 0.02em; text-transform: uppercase; color: #444; }
+  /* the dot follows its item, so a wrapped line never starts with one */
+  .recipe-head .recipe-meta > li:not(:last-child)::after { content: "\00B7"; margin-left: 8pt; color: #888; }
+  .meta-pill, a.meta-pill { background: none !important; padding: 0; min-height: 0; color: inherit !important; font-size: inherit; font-weight: 500; text-decoration: none; }
+  .meta-pill .icon { display: none; }
+  /* with a picture: the text left, the picture small at the top right, whatever the screen layout */
+  .recipe-head.has-hero { display: grid; grid-template-columns: minmax(0, 1fr) 50mm; gap: 0 16pt; align-items: start; }
+  .recipe-head.has-hero .recipe-head-text { grid-column: 1; grid-row: 1; margin: 0; }
+  .recipe-head.has-hero .recipe-hero { grid-column: 2; grid-row: 1; margin: 0; }
+  .recipe-head-text { display: flex; flex-direction: column; gap: 6pt; }
+  .recipe-hero { width: 50mm; gap: 3pt; }
+  .recipe-hero-btn { border-radius: 3pt; }
+  .recipe-hero-pic.pic { max-height: none; aspect-ratio: 4 / 3; border-radius: 3pt; }
+  .recipe-hero-ai { font-size: 7.5pt; color: #666; }
+  .recipe-hero-ai .icon { display: none; }
+  .recipe-strip, .recipe-gen, .recipe-originals { display: none !important; }
+  .recipe-tags, .recipe-status, .recipe-source, .recipe-topline, .ing-tools, .tick-line, .recipe-stale .banner-actions { display: none !important; }
+  .recipe-stale { margin-bottom: 10pt; }
+  .recipe-stale .banner { border: 1px solid #bbb; background: none; padding: 4pt 8pt; font-size: 9.5pt; }
+
+  /* body: ingredients and cookware first, across the page; the method under them */
+  .recipe-layout { display: block; }
+  .recipe-layout > .recipe-aside, .recipe-layout > .recipe-main { margin-top: 0; }
+  .recipe-aside { display: block; position: static; max-height: none; overflow: visible; margin-bottom: 14pt; }
+  .recipe-panel { border: 0; padding: 0; background: none; }
+  .recipe-panel.is-collapsed .ingredients { display: block !important; }
+  .ing-head { display: block; min-height: 0; margin: 0; }
+  .recipe-section-title {
+    font-size: 11pt; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; font-family: var(--font-ui);
+    color: #000; margin: 0 0 6pt; padding-bottom: 3pt; border-bottom: 0.75pt solid #c8c8c8;
+  }
+  .recipe-cookware .recipe-section-title { font-size: 11pt; }
+  .recipe-panel .ingredients { display: block; columns: 2; column-gap: 28pt; font-size: 10.5pt; line-height: 1.4; margin: 4pt 0 0; padding: 0; }
+  .recipe-panel .ingredient { padding: 2pt 0; }
+  .recipe-panel .ingredients.checklist label { display: block; }
+  .recipe-panel .ingredients.checklist input:checked + .ing-text { text-decoration: none; color: #000; }
+  .ingredient .qty { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .ingredient .ing-note, .ingredient .ing-opt, .ingredient .ing-from, .ing-approx { color: #555; }
+  .ingredient .ing-from { font-size: 9pt; }
+  /* by weight: the disclaimer once, small, under the ingredients */
+  .ing-weights-foot, .recipe-panel.is-collapsed .ing-weights-foot { display: block !important; padding-top: 4pt; }
+  .weights-disclaimer { font-size: 8.5pt; color: #555; }
+  .recipe-cookware { break-inside: avoid; margin-top: 12pt; }
+  .cookware-list { display: block; font-size: 10.5pt; margin-top: 4pt; }
+  .cookware-list > li { display: inline; }
+  .cookware-list > li + li::before { content: "\00B7"; margin: 0 6pt; color: #888; }
+  .cookware-list .chip { font-weight: 400; display: inline; }
+
+  /* the method: steps with hanging serif numbers, section titles as quiet subheads */
+  .recipe-main .recipe-section-title { margin-bottom: 8pt; }
+  .recipe-text { font-size: 11pt; line-height: 1.45; }
+  .method { gap: 8pt; }
+  .method-section-title { font-family: var(--font-display); font-size: 13pt; font-weight: 600; color: #000; border-bottom: 0; padding-bottom: 0; margin: 6pt 0 0; }
+  .steps { gap: 7pt; padding-left: 2em; }
+  .steps > li { padding-left: 0.4em; max-width: none; }
+  .steps > li::marker { color: #000; font-size: 12pt; }
+  .method .chip-ing, .method .chip-cw { display: inline; font-weight: 400; line-height: inherit; }
+  .method .chip-qty { font-weight: 500; }
+  .recipe-main .chip-timer { display: inline; min-height: 0; font: inherit; font-weight: 600; white-space: normal; }
+  .note { max-width: none; padding: 2pt 10pt; border-left: 1.5pt solid #999; color: #333; font-family: var(--font-display); font-size: 11pt; }
+
+  /* the links as QR codes in a footer at the bottom of the last page: this recipe on Simmer and,
+   * when the source is a URL, the original. The page is a column at least one sheet tall (100vh is
+   * the page box in print) and the footer takes the slack; a recipe longer than a sheet is followed
+   * by the footer on its last page */
+  .recipe-page { display: flex; flex-direction: column; min-height: 100vh; }
+  .recipe-page > * { flex: none; }
+  .recipe-print-links { display: flex; gap: 24pt; margin-top: auto; padding-top: 10pt; border-top: 0.75pt solid #c8c8c8; break-inside: avoid; }
+  .recipe-layout { margin-bottom: 18pt; }
+  .print-link { display: grid; grid-template-columns: 22mm minmax(0, 1fr); gap: 0 8pt; align-items: center; margin: 0; max-width: 90mm; }
+  .print-qr { display: block; width: 22mm; height: 22mm; }
+  .print-link figcaption { display: flex; flex-direction: column; gap: 2pt; font-size: 8.5pt; line-height: 1.3; color: #444; min-width: 0; }
+  .print-link-title { font-weight: 600; color: #000; letter-spacing: 0.04em; text-transform: uppercase; font-size: 8pt; }
+  .print-link-url { overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 7.5pt; }
+  /* printed for sharing (Share > Save as PDF, body.print-sharing set by views/recipe.js
+   * printRecipe): this server's address leads nowhere outside the home, so its code goes; the
+   * original's stays, and without one there is no footer */
+  .print-sharing .print-link-own { display: none; }
+  .print-sharing .recipe-print-links:not(.has-source) { display: none; }
+}
+
+/* ---------- Share dialog (views/recipe-share.js) ---------- */
+/* the text at the size of any field (smaller text would make iOS zoom in when it is selected) */
+.share-recipe .share-text { min-height: 0; max-height: 40vh; }
+.share-pic { display: flex; flex-direction: column; gap: var(--s1); }
+.share-pic .hint, .share-pdf-hint { margin: 0; }
+.share-status:empty { display: none; }
+
+/* ---------- "Create a picture with AI" (views/recipe-picture.js) ---------- */
+/* a small quiet panel where the picture would be: under the actions on phones, at the top right of
+ * the header from 900px; with a picture strip it sits under the strip */
+.recipe-gen { min-width: 0; }
+.recipe-head.has-offer > .recipe-gen { order: 2; }
+.recipe-gen-idle {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--s3);
+  padding: var(--s3) var(--s4); border: 1px dashed var(--field-line); border-radius: var(--r); background: var(--surface-2);
+}
+.recipe-gen-icon {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 36px; height: 36px; border-radius: var(--r-pill); background: var(--surface); color: var(--ink-2);
+}
+.recipe-gen-text { min-width: 0; }
+.recipe-gen-text p { margin: 0; }
+.recipe-gen-title { font-weight: 600; }
+.recipe-gen-go { grid-column: 1 / -1; justify-self: start; }
+@media (min-width: 480px) and (max-width: 899px) {
+  .recipe-gen-idle { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .recipe-gen-go { grid-column: auto; }
+}
+/* the hint takes its own row; the button then sits under it */
+.recipe-gen-idle .recipe-gen-hint, .recipe-gen-idle .recipe-gen-hint ~ .recipe-gen-go { grid-column: 1 / -1; }
+.recipe-gen .gen-problem { margin-bottom: var(--s3); }
+.recipe-gen .gen-problem + .recipe-gen-idle { display: none; }
+@media (min-width: 900px) {
+  .recipe-head.has-offer { display: grid; grid-template-columns: minmax(0, 1fr) minmax(16rem, 19rem); column-gap: var(--s6); align-items: start; }
+  .recipe-head.has-offer > * { grid-column: 1; }
+  .recipe-head.has-offer > .recipe-gen { grid-column: 2; grid-row: 1 / span 6; order: 0; margin-top: var(--s5); }
+}
+.recipe-hero .recipe-gen { margin-top: var(--s2); }
+/* the label of a main picture made by AI, right under it */
+.recipe-hero-ai { display: flex; align-items: center; gap: 6px; margin: 0; }
+.recipe-hero-ai .icon { flex: none; }
+
+/* the result dialog: the picture, the note, the save status */
+.dialog.gen-dialog { width: min(640px, calc(100% - 2 * var(--gutter))); }
+.gen-dialog .dialog-title { overflow-wrap: anywhere; }
+.gen-stage { display: flex; justify-content: center; min-height: 8rem; }
+.gen-stage .gen-wait { width: 100%; align-self: center; }
+.gen-pic.pic { width: auto; max-width: 100%; border-radius: var(--r); }
+.gen-pic.pic > img { width: auto; height: auto; max-width: 100%; max-height: min(56dvh, 520px); }
+.gen-pic.pic-free, .gen-pic.is-failed { width: 100%; }
+.gen-note { display: flex; align-items: flex-start; gap: var(--s2); margin: 0; color: var(--ink-2); font-size: var(--fs-sm); line-height: var(--lh-ui); }
+.gen-note .icon { flex: none; margin-top: 2px; }
+.gen-status:empty { display: none; }
+.gen-prompt-box:empty { display: none; }
+.gen-retry-hint-label { margin: 0; }
+@media (max-width: 599px) {
+  .gen-dialog .dialog-foot { flex-wrap: wrap; }
+  .gen-dialog .dialog-foot .btn-primary { order: -1; flex: 1 1 100%; }
+  .gen-dialog .dialog-foot .btn:not(.btn-primary) { flex: 1 1 0; }
+}
+
+/* ---------- History sheet (views/recipe-history.js) ---------- */
+.history-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
+.history-row {
+  display: grid; gap: var(--s1); width: 100%; min-height: var(--tap); text-align: left; cursor: pointer;
+  padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); color: var(--ink);
+  font: inherit; overflow-wrap: anywhere;
+}
+.history-row:hover { border-color: var(--accent); }
+.history-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.history-when { font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.history-current { font-size: var(--fs-xs); font-weight: 500; padding: 0 var(--s2); border-radius: var(--r-pill); background: var(--accent-soft); color: var(--ink); }
+.history-who { display: inline-flex; align-items: center; gap: var(--s1); }
+.history-what { color: var(--ink-2); }
+.history-more:empty, .history-status:empty { display: none; }
+.history-back { align-self: flex-start; margin-left: calc(-1 * var(--s2)); }
+.history-version-head > * { margin: 0; }
+.history-version-head p { overflow-wrap: anywhere; }
+.history-version { display: grid; gap: var(--s4); min-width: 0; }
+.history-recipe-title { margin: 0; font-size: var(--fs-lg); }
+.history-diff {
+  margin: 0; padding: var(--s3); border-radius: var(--r); background: var(--surface-2); color: var(--ink);
+  font-family: var(--font-mono); font-size: var(--fs-sm); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto;
+}
+.history-diff span { display: block; padding: 0 var(--s1); }
+.history-diff .diff-add { background: var(--ok-soft); }
+.history-diff .diff-del { background: var(--bad-soft); }
+.history-diff .diff-hunk { color: var(--ink-2); }
+
+/* ---------- Temporary variation (views/recipe-once.js, core/once.js) ----------
+ * The recipe uses the recipe page's classes; these add the notice above it, the action row and
+ * the "Temporary, not saved" mark in the original's Variations list. */
+.once-notice { margin-bottom: var(--s5); max-width: var(--reading); }
+.once-notice .banner-msg > p { margin: 0 0 var(--s2); }
+.once-notice .banner-msg > p:last-child { margin-bottom: 0; }
+.once-notice .banner-title a { overflow-wrap: anywhere; }
+.once-asked { overflow-wrap: anywhere; white-space: pre-line; }
+.once-asked-label { font-weight: 600; }
+.once-notice .draft-warnings { margin: 0 0 var(--s2); }
+.once-notice .ask-note { background: none; padding: 0; }
+.once-actions { flex-wrap: wrap; }
+.once-list { margin-top: var(--s2); }
+.once-item { overflow-wrap: anywhere; }
+.once-mark {
+  display: inline-flex; align-items: center; min-height: 22px; padding: 0 8px; border-radius: var(--r-pill);
+  background: var(--warn-soft); color: var(--ink); font-size: var(--fs-xs); font-weight: 500; white-space: nowrap;
+}
+.once-gone .empty-state { margin-top: var(--s5); }
+@media print {
+  .once-notice { border: 1px solid currentColor; }
+  .once-notice .ask-note .icon { display: none; }
+  .once-notice .once-fold { display: none; }
+}

@@ -1,0 +1,76 @@
+# The container image, tested the way docs/INSTALL.md promises (GitHub only; see docs/CI.md).
+#
+# Unlike the image job of test.yml, these steps run on the runner host itself, not in a job
+# container: scripts/image-test.sh publishes ports and mounts host folders,
+# scripts/compose-drill.py runs compose projects, and the journey tests' browser must reach
+# the port the container publishes, none of which a job container can do.
+# Nothing is pushed or published.
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: image test and compose drills (amd64, native)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      # For the journey tests on PostgreSQL; published on the runner host, where they run.
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports:
+          - 127.0.0.1:5432:5432
+    steps:
+      - name: Check out
+        env:
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          auth="$(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=Authorization: Basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q -f --detach FETCH_HEAD
+          git log -1 --format='checked out %H %s'
+
+      - name: Tools
+        run: |
+          docker version --format 'docker {{.Server.Version}}'
+          docker compose version
+          python3 --version
+          uname -m
+
+      - name: Build the image
+        run: scripts/build-image.sh -t simmer:ci
+
+      - name: Run-time checks (scripts/image-test.sh)
+        run: scripts/image-test.sh simmer:ci
+
+      - name: Backup and restore drill, SQLite
+        run: python3 scripts/compose-drill.py --image simmer:ci --backend sqlite --scenario backup
+
+      - name: Backup and restore drill, PostgreSQL
+        run: python3 scripts/compose-drill.py --image simmer:ci --backend postgres --scenario backup
+
+      - name: Recovery shell finds the installation's volume
+        run: python3 scripts/compose-drill.py --image simmer:ci --backend sqlite --scenario project
+
+      # The browser journey against the real server from the image: first setup, the real
+      # login, a recipe made and edited, a shopping list, reload and restart (docs/CI.md).
+      - name: Journey tests, SQLite
+        run: SIMMER_IMAGE=simmer:ci bash tests/ui/run-journey.sh
+
+      - name: Journey tests, PostgreSQL
+        run: TEST_DATABASE_URL=postgres://ci:ci@127.0.0.1:5432/ci SIMMER_IMAGE=simmer:ci bash tests/ui/run-journey.sh

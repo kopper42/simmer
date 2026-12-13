@@ -1,0 +1,125 @@
+#!/bin/bash
+# MCP over stdio for local clients: runs `simmer mcp-stdio` as the service user with the
+# service's environment. Needs root (it reads /etc/simmer/env), e.g.:
+#   ssh root@simmer.example.org /usr/local/bin/simmer-mcp-stdio
+#
+# Installed as a symlink: /usr/local/bin/simmer-mcp-stdio ->
+#   /opt/simmer/current/deploy/simmer-mcp-stdio, so it always matches the binary
+#   of the current release (/usr/local/bin/simmer -> current/bin/simmer).
+#
+# Environment: the same as the service, built the way systemd builds it, with no list of
+# variables to keep in step by hand:
+#   1. the unit's Environment= values (`systemctl show -p Environment`, so drop-ins count; if
+#      systemd cannot answer, the Environment= lines of the unit file beside this wrapper),
+#   2. RUST_LOG=warn (stdout is the MCP channel; logs go to stderr),
+#   3. /etc/simmer/env, which overrides both (like EnvironmentFile=). It is PARSED as
+#      KEY=VALUE lines, never sourced, so nothing in it is executed,
+#   4. secrets only the HTTP server needs are removed: SIMMER_MCP_TOKEN, SIMMER_WEBHOOK_SECRET,
+#      SIMMER_SESSION_SECRET, SIMMER_LDAP_BIND_PASSWORD (each also as ..._FILE, and under its
+#      old name without the SIMMER_ prefix); and SIMMER_REQUIRE_REVISION is set to true, so
+#      stdio always requires revisions even while the HTTP side runs a compatibility window.
+# The AI settings (SIMMER_LLM_*, including SIMMER_LLM_VISION_MODEL for recipes_draft pictures)
+# and the SIMMER_DRAFT_* limits come through steps 1 and 3 like every other setting.
+# Settings in the config file (<data directory>/config.toml) are read by the stdio process
+# itself, like the service does; step 4 does not reach them.
+# Nothing of the caller's environment is passed on (no SSH agent, no root HOME), and every value
+# travels in the environment of the exec'd process, never on a command line, so DATABASE_URL does
+# not show up in `ps` or in shell history.
+#
+# NOTE: this starts a SECOND simmer process that opens the same clone
+# (/var/lib/simmer/repo) and database as the running service. Both processes take the
+# cross-process repository lock /var/lib/simmer/repo.lock (an flock beside the clone) for
+# every clone operation, so their writes are serialised; that is why this must run as `recipes`,
+# the owner of the clone and of the lock file (simmer refuses to run as another user).
+# The same holds for the yt-dlp copies the service installs (docs/VIDEO_TOOLS.md): a video read
+# here holds /var/lib/simmer/tools/yt-dlp/.lock shared, so the service never removes the copy
+# in use, and this process follows the service's state.json without a restart.
+#
+# With arguments it runs that simmer subcommand instead, with the same environment, e.g.
+#   simmer-mcp-stdio sync
+#   simmer-mcp-stdio assign-ids --dry-run
+# which is the way to run CLI subcommands by hand (docs/OPERATIONS.md, "Running CLI commands").
+#
+# Caller identity: stdio writes are attributed to SIMMER_MCP_STDIO_ACTOR. Unless the env file sets it,
+# it is "stdio:<user who ran this wrapper>" (SUDO_USER if set, else the login user, e.g. root).
+#
+# Overridable for tests (read before the environment is cleared): SIMMER_ENV_FILE,
+# SIMMER_UNIT_FILE, SIMMER_BIN, SIMMER_SERVICE, SYSTEMCTL, RUNUSER,
+# SIMMER_USER.
+set -euo pipefail
+here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+env_file="${SIMMER_ENV_FILE:-/etc/simmer/env}"
+unit_file="${SIMMER_UNIT_FILE:-$here/simmer.service}"
+bin="${SIMMER_BIN:-/usr/local/bin/simmer}"
+service="${SIMMER_SERVICE:-simmer}"
+systemctl_cmd="${SYSTEMCTL:-systemctl}"
+runuser_cmd="${RUNUSER:-runuser}"
+run_user="${SIMMER_USER:-recipes}"
+actor="stdio:${SUDO_USER:-$(id -un 2>/dev/null || id -u)}"
+path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+[ -r "$env_file" ] || { echo "simmer-mcp-stdio: cannot read $env_file (run as root)" >&2; exit 1; }
+
+# Collect the unit's Environment= assignments, one per line (systemd quotes values with spaces).
+unit_env=""
+if unit_env="$("$systemctl_cmd" show -p Environment --value "$service" 2>/dev/null)" && [ -n "$unit_env" ]; then
+  unit_env="$(printf '%s\n' "$unit_env" | xargs -n 1 printf '%s\n')"
+elif [ -r "$unit_file" ]; then
+  unit_env="$(sed -n 's/^[[:space:]]*Environment=//p' "$unit_file" | xargs -n 1 printf '%s\n')"
+else
+  echo "simmer-mcp-stdio: cannot read the unit's environment (systemctl show $service, $unit_file)" >&2
+  exit 1
+fi
+# The env file, read before the environment is cleared (bash builtins only: no subprocess sees it).
+env_lines=()
+while IFS= read -r line || [ -n "$line" ]; do
+  env_lines+=("$line")
+done < "$env_file"
+
+# From here on: only what is set below.
+for v in $(compgen -e); do
+  unset "$v" 2>/dev/null || true
+done
+export PATH="$path"
+
+assign() {  # KEY=VALUE as systemd's EnvironmentFile= reads it (comments, blank lines, quotes)
+  local l="$1" k v
+  l="${l#"${l%%[![:space:]]*}"}"
+  case "$l" in ''|'#'*|';'*) return 0 ;; esac
+  [[ "$l" =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] || return 0
+  k="${BASH_REMATCH[1]}"
+  v="${BASH_REMATCH[2]}"
+  v="${v%"${v##*[![:space:]]}"}"
+  if [[ "$v" =~ ^\"(.*)\"$ ]] || [[ "$v" =~ ^\'(.*)\'$ ]]; then v="${BASH_REMATCH[1]}"; fi
+  export "$k=$v"
+}
+while IFS= read -r line; do assign "$line"; done <<<"$unit_env"
+export RUST_LOG=warn
+for line in "${env_lines[@]}"; do assign "$line"; done
+unset env_lines line unit_env
+
+for v in MCP_TOKEN WEBHOOK_SECRET SESSION_SECRET LDAP_BIND_PASSWORD; do
+  unset "$v" "${v}_FILE" "SIMMER_$v" "SIMMER_${v}_FILE"
+done
+unset v REQUIRE_REVISION
+export SIMMER_REQUIRE_REVISION=true
+export PATH="$path"
+: "${HOME:=/var/lib/simmer}"
+# the old name MCP_STDIO_ACTOR in the env file still counts (the server reads it, with a warning)
+[ -n "${SIMMER_MCP_STDIO_ACTOR:-}${MCP_STDIO_ACTOR:-}" ] || export SIMMER_MCP_STDIO_ACTOR="$actor"
+export HOME
+cd "$HOME" 2>/dev/null || cd /
+if [ $# -eq 0 ]; then
+  if [ "$(basename "$0")" = simmer-admin ]; then
+    # under this name it runs one-off commands; with nothing to run, say what it is for
+    echo "usage: simmer-admin COMMAND [ARGUMENTS]" >&2
+    echo "Runs a simmer command with the service's settings, as the service's user. For example:" >&2
+    echo "  simmer-admin set-admin-password" >&2
+    echo "  simmer-admin check-config" >&2
+    echo "  simmer-admin export-backup /tmp/backup.zip" >&2
+    echo "\`simmer --help\` lists the commands." >&2
+    exit 2
+  fi
+  set -- mcp-stdio
+fi
+exec "$runuser_cmd" -u "$run_user" -m -- "$bin" "$@"

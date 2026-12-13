@@ -1,0 +1,35 @@
+{
+  "_comment": "Shaped by hand from src/models.rs IdentityDiagnostic and the messages in src/service/ids.rs and src/service.rs (GET /api/sync/status `identity_diagnostics`), not produced by the real server. An id conflict has one row per file, each naming all the files.",
+  "identity_diagnostics": [
+    {
+      "path": "bread.cook",
+      "class": "id_conflict",
+      "severity": "error",
+      "recipe_id": "5b0f3e1c-2a4d-4f6e-9b1a-7c3d2e1f0a9b",
+      "paths": ["bread.cook", "bread-copy.cook"],
+      "winner": "bread.cook",
+      "message": "recipe id 5b0f3e1c-2a4d-4f6e-9b1a-7c3d2e1f0a9b is carried by 2 files (bread.cook, bread-copy.cook); bread.cook carried it first in history and keeps it for id-addressed reads. Every file stays readable and writable by its path; writes addressed by the id are refused until the repair operation gives one of the files a new id",
+      "commit_sha": "d4133c3825dc62a258bfaa01148e88bb835fb96e"
+    },
+    {
+      "path": "bread-copy.cook",
+      "class": "id_conflict",
+      "severity": "error",
+      "recipe_id": "5b0f3e1c-2a4d-4f6e-9b1a-7c3d2e1f0a9b",
+      "paths": ["bread.cook", "bread-copy.cook"],
+      "winner": "bread.cook",
+      "message": "recipe id 5b0f3e1c-2a4d-4f6e-9b1a-7c3d2e1f0a9b is carried by 2 files (bread.cook, bread-copy.cook); bread.cook carried it first in history and keeps it for id-addressed reads. Every file stays readable and writable by its path; writes addressed by the id are refused until the repair operation gives one of the files a new id",
+      "commit_sha": "d4133c3825dc62a258bfaa01148e88bb835fb96e"
+    },
+    {
+      "path": "garlic-pasta.cook",
+      "class": "id_invalid",
+      "severity": "warning",
+      "recipe_id": null,
+      "paths": ["garlic-pasta.cook"],
+      "winner": null,
+      "message": "the `id` key cannot be used (not a UUID); the file is addressed by its path-derived id until the key is fixed",
+      "commit_sha": "d4133c3825dc62a258bfaa01148e88bb835fb96e"
+    }
+  ]
+}

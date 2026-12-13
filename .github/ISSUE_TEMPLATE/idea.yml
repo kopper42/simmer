@@ -1,0 +1,20 @@
+name: An idea
+description: Something Simmer could do, or do differently.
+labels: [idea]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: The situation and what gets in the way today, rather than a finished design.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could work
+  - type: input
+    id: version
+    attributes:
+      label: Version you use
+      description: "`simmer --version`"

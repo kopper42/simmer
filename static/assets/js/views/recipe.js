@@ -1,0 +1,985 @@
+// Recipe (#/r/:id): header (back link, title, "Adapted from" for a saved variation, description,
+// meta pills, categories and tags), action row (Cook, Scale, "Add to list" where the shopping
+// lists are on and the visitor may change them (views/shopping-add.js), Ask, Variation
+// (views/recipe-variation.js), "More" menu with Download .cook, Share (views/recipe-share.js: the
+// recipe as text, with its picture, through the share sheet or the clipboard, or as a PDF of the
+// printed page without this server's address), Print, History (views/recipe-history.js), "Keep
+// screen on" and, logged in, Edit and Delete),
+// "Add a note" under the method when logged in (views/recipe-note.js), the recipe's Variations under
+// the method when it has any (GET /api/recipes?adapted_from=<id>) together with the temporary
+// variations of it kept in this browser (core/once.js, "Use once": marked temporary, with the date
+// they are kept until), a Substitute button on each
+// ingredient row under the same rule as Ask (opens Ask with the question filled in),
+// the stale banner, and the body in two columns from 900px: Ingredients as a checklist (ticks kept
+// for the tab, the count with a small "Clear" under the list; for a recipe with amounts that could
+// be weighed, a "By weight" toggle in the heading row, views/recipe-weights.js, which converts the
+// list and the steps in place and offers "Keep these weights" under the list) and Cookware on the
+// left (sticky), Method on the right. On phones
+// one column with Ingredients first (collapsible). The raw source file sits in a quiet disclosure
+// at the end. The original pictures (GET /api/recipes/{id} `source_images`: the card or page the
+// recipe was read from) are a small row "Original pictures" at the end of the method column, after
+// the notes and before the Variations; never the hero, the strip or the Home tile, and not printed.
+// Delete follows the write contract (revision, idempotency key
+// per attempt, every outcome). Everything from the recipe goes in as text.
+//
+// "Keep screen on" (only where the browser has the Screen Wake Lock API, core/wake-lock.js) holds
+// the lock while a recipe page is shown and lets it go on leaving; while it is held the menu item
+// reads "Screen stays on", ticked. It is on until the visitor turns it off (a phone propped up by
+// the stove should not go dark); a browser that refuses leaves it off.
+//
+// Kept for this browser (localStorage):
+//   simmer-keep-awake   true or false (JSON): the "Keep screen on" choice, for every recipe page;
+//                       missing means on
+//   simmer-weights      the amounts-by-weight choice, for every recipe page (core/weights.js)
+
+import { el, setKids, uid, vh } from '../core/dom.js';
+import { icon } from '../core/icons.js';
+import { api, WriteContract, saveAttempts, ensureDrafts } from '../core/api.js';
+import { link, setTitle, setSubject, navigate, reload, onRoute } from '../core/router.js';
+import { renderRecipeBody, metaItems, staleBanner, recipePictures, swapName } from '../core/render.js';
+import { picture, pictureButton, openLightbox, GEN_LABEL } from '../core/pictures.js';
+import { shortSha } from '../core/format.js';
+import { printLink, qrWhenIdle, printWithQr } from '../core/print-links.js';
+import { pageHead, button, banner, errorBanner, busyLine, loading, skeleton, tag, menu, confirmDialog, toast, disclosure, withModule } from '../core/ui.js';
+import * as state from '../core/state.js';
+import * as once from '../core/once.js';
+import { wakeLock, wakeLockSupported } from '../core/wake-lock.js';
+
+// Loaded when first used (core/ui.js withModule), so the recipe can be asked for at once: the
+// sheets behind Scale, Ask, Variation and History, the Share dialog, ...
+const loadScale = () => import('./recipe-scale.js');
+const loadAsk = () => import('./recipe-ask.js');
+const loadVariation = () => import('./recipe-variation.js');
+const loadHistory = () => import('./recipe-history.js');
+const loadShare = () => import('./recipe-share.js');
+const loadShopAdd = () => import('./shopping-add.js');
+// ... the panels "Add a note" and the picture offer, loaded next to the recipe request when this
+// visitor may see them (loadPanels), and the "By weight" toggle for everyone ...
+const loadNote = () => import('./recipe-note.js');
+const loadPicture = () => import('./recipe-picture.js');
+const loadWeights = () => import('./recipe-weights.js');
+// ... and the QR codes of the printed page with their 57 KB encoder (printLinks; core/print-links.js
+// loads it)
+
+/**
+ * Show one recipe.
+ * @param {{ main: HTMLElement, params: { id: string }, query: object, current: () => boolean }} ctx
+ */
+export async function show(ctx) {
+  setKids(ctx.main, el('div', { class: 'page recipe-page' },
+    loading('Loading recipe…', skeleton('title'), skeleton('text', { lines: 2 }),
+      el('div', { class: 'cluster', 'aria-hidden': 'true' }, skeleton('pill'), skeleton('pill'), skeleton('pill')),
+      skeleton('text', { lines: 6 }))));
+  let r;
+  // after a login through the form, GET /api/me again for this user's capabilities (images.generate)
+  const caps = state.loggedIn() ? ensureDrafts() : null;
+  // what decides which tools the page shows: what the visitor may do and which AI features are on
+  const toolsKey = () => { const s = state.getSession(); return JSON.stringify([s.can, s.ai, s.images.generate, state.shoppingOn()]); };
+  // the panels this visitor may see load while the recipe is asked for
+  const panelsReady = loadPanels();
+  try { r = await api('/api/recipes/' + encodeURIComponent(ctx.params.id)); } catch (e) {
+    if (!ctx.current()) return;
+    setKids(ctx.main, el('div', { class: 'page stack recipe-page' },
+      pageHead({ title: e.status === 404 ? 'Recipe not found' : 'Recipe', back: { href: link.home(), label: 'All recipes' } }),
+      errorBanner(e, ' ', e.status === 404 ? el('a', { href: link.home() }, 'Back to all recipes') : button({ label: 'Try again', size: 'sm', onClick: () => reload() }))));
+    return;
+  }
+  if (caps) await caps;
+  await panelsReady;
+  // the session may have changed meanwhile (ensureDrafts): load what it now allows too
+  await loadPanels();
+  if (!ctx.current()) return;
+  // amounts by weight on: the conversion first, so the page opens by weight; a slow answer is not
+  // waited for (the switch shows it is busy and the body changes in place when it comes)
+  const weighing = panels.weights && panels.weights.prefetch(r);
+  if (weighing) {
+    await Promise.race([weighing, new Promise((ok) => setTimeout(ok, WEIGH_WAIT_MS))]);
+    if (!ctx.current()) return;
+  }
+  setTitle(r.title);
+  setSubject({ kind: 'recipe', name: r.title, hash: link.recipe(r.id) });
+  // a visit asks for the Variations again (a repaint of the same visit does not)
+  variationsOf = null;
+  ctx.main.replaceChildren(recipePage(r));
+  // the QR encoder for the printed page, once the page is up (printing from the browser's own
+  // menu then finds the codes in place; the Print item waits for it, printWithQr)
+  qrWhenIdle();
+
+  // "Keep screen on": hold the lock while this page is shown. leave() lets it go; so does the
+  // router's onRoute (fired after every navigation), for a navigation that does not ask leave()
+  offRoute?.();
+  offRoute = onRoute(() => { if (!ctx.current()) { offRoute?.(); offRoute = null; keepAwake(false); stopLayout(); panels.weights?.stop(); } });
+  keepAwake(readKeepAwake());
+
+  // the tools that follow the rules (Add a note, Edit and Delete in the menu, Ask, the picture
+  // offer) come and go with what the visitor may do: logging out in the menu, a 401, or a refusal
+  // that made the page ask /api/me again shows the page again without them, in place
+  unsubscribe?.();
+  let was = toolsKey();
+  unsubscribe = state.onSession(async () => {
+    if (!ctx.current()) { unsubscribe?.(); unsubscribe = null; return; }
+    if (toolsKey() === was) return;
+    was = toolsKey();
+    await loadPanels();
+    const old = ctx.main.querySelector('article.recipe-page');
+    if (!ctx.current() || !old || !latest) return;
+    panels.picture?.abortPictureWork();
+    old.replaceWith(recipePage(latest, old.querySelector('.recipe-status')));
+  });
+}
+
+/** The recipe on the page now (a saved note or picture replaces the one that was loaded). */
+let latest = null;
+/** How long the page waits for a conversion by weight before it shows the recipe as written. */
+const WEIGH_WAIT_MS = 800;
+/** Stops listening for session changes. */
+let unsubscribe = null;
+
+/**
+ * Leaving the page inside the app cancels a picture that is still being made (unloading it does
+ * not, so a reload can follow it again), stops following the layout (its
+ * ResizeObserver and media query listener) and lets the screen sleep again (nothing else to
+ * keep). Never blocks navigation.
+ * @param {{ unload?: boolean }} [opts]
+ * @returns {true}
+ */
+export function leave({ unload } = {}) {
+  // a reload or a closed tab leaves a picture being made running on the server: the reloaded
+  // page follows it again (views/recipe-picture.js)
+  if (!unload) panels.picture?.abortPictureWork();
+  panels.weights?.stop();
+  unsubscribe?.();
+  unsubscribe = null;
+  endSharingPrint();
+  if (!unload) {
+    stopLayout();
+    offRoute?.();
+    offRoute = null;
+    keepAwake(false);
+  }
+  return true;
+}
+
+// ---- modules loaded on demand ------------------------------------------------------------------
+
+/** The panels' modules once loaded: `note` (views/recipe-note.js), `picture` (views/recipe-picture.js), `weights` (views/recipe-weights.js). */
+const panels = { note: null, picture: null, weights: null };
+const panelLoads = new Map();
+
+/**
+ * Load the panels this visitor may see now: "Add a note" with `can.note`, the picture offer with
+ * `can.modify` and the picture feature, the switch by weight always (the modules decide the rest:
+ * it shows only on a recipe that has something to weigh). Resolves when they are
+ * there or have failed (withModule says so; the page is then shown without them).
+ * @returns {Promise<void>}
+ */
+function loadPanels() {
+  const one = (key, load) => {
+    if (panels[key]) return null;
+    if (!panelLoads.has(key)) panelLoads.set(key, withModule(load, (m) => { panels[key] = m; }).finally(() => panelLoads.delete(key)));
+    return panelLoads.get(key);
+  };
+  return Promise.all([
+    state.can('note') ? one('note', loadNote) : null,
+    state.can('modify') && state.aiOn('picture_gen') ? one('picture', loadPicture) : null,
+    one('weights', loadWeights),
+  ]).then(() => {});
+}
+
+// ---- keep screen on --------------------------------------------------------------------------
+
+const AWAKE_KEY = 'simmer-keep-awake';
+const AWAKE_LABEL = { off: 'Keep screen on', on: 'Screen stays on' };
+
+/** The stored "Keep screen on" choice of this browser; on when missing or unreadable. */
+function readKeepAwake() {
+  try { return JSON.parse(localStorage.getItem(AWAKE_KEY)) !== false; } catch { return true; }
+}
+function writeKeepAwake(on) {
+  try { localStorage.setItem(AWAKE_KEY, JSON.stringify(!!on)); } catch { /* this browser keeps nothing */ }
+}
+
+/**
+ * The wake lock of the recipe page shown now (null when not asked for), whether the browser
+ * holds it, and the menu item that shows it (rebuilt with the action row).
+ */
+const awake = { lock: null, held: false, item: null };
+/** Stops listening for navigations (the wake lock's second way out). */
+let offRoute = null;
+
+/** Show the state on the menu item: "Screen stays on", ticked, while the lock is held. */
+function paintAwake() {
+  const it = awake.item;
+  if (!it) return;
+  it.setAttribute('aria-checked', String(awake.held));
+  setKids(it.querySelector('.menu-check'), awake.held ? icon('check') : null);
+  it.querySelector('.menu-label').textContent = awake.held ? AWAKE_LABEL.on : AWAKE_LABEL.off;
+}
+
+/**
+ * Ask for the wake lock, or let it go. The tick on the menu item is the only answer. `asked` marks
+ * the visitor's own click: a refusal then says so in a toast and turns the stored choice off
+ * again. A refusal of the stored choice on arriving stays quiet and keeps the choice (the browser
+ * may agree next time).
+ * @param {boolean} on
+ * @param {{ asked?: boolean }} [opts]
+ */
+function keepAwake(on, { asked = false } = {}) {
+  if (!on) {
+    const lock = awake.lock;
+    awake.lock = null;
+    awake.held = false;
+    if (lock) lock.release();
+    paintAwake();
+    return;
+  }
+  if (awake.lock || !wakeLockSupported()) return;
+  const lock = wakeLock((held) => {
+    if (awake.lock !== lock) return;
+    awake.held = held;
+    paintAwake();
+  }, {
+    onRefused: () => {
+      if (awake.lock !== lock) return;
+      keepAwake(false);
+      if (!asked) return;
+      writeKeepAwake(false);
+      toast('The browser would not keep the screen on.', { kind: 'info' });
+    },
+  });
+  awake.lock = lock;
+}
+
+/** The menu's "Keep screen on": turn it on or off, and keep the choice for this browser. */
+function toggleAwake() {
+  const on = !awake.lock;
+  writeKeepAwake(on);
+  keepAwake(on, { asked: true });
+}
+
+/**
+ * The whole recipe page for a recipe detail.
+ * @param {object} r recipe detail from GET /api/recipes/{id}
+ * @returns {HTMLElement}
+ */
+function recipePage(r, keepStatus) {
+  latest = r;
+  // the page this one replaces stops measuring itself
+  stopLayout();
+  const ctl = pageLayout();
+  layout = ctl;
+  // `keepStatus`: the banner slot of the page this one replaces, so a message that explains why
+  // the tools changed (a refusal, a session that ended) stays on screen
+  const status = keepStatus || el('div', { class: 'page-banners recipe-status' });
+  // every picture of the recipe, in reading order; any of them opens the lightbox at its place
+  const pics = recipePictures(r);
+  // a main picture made by AI says so wherever it is shown large (docs/IMAGES.md, "Pictures made by AI")
+  if (r.image && r.image.generated === true && pics[0] && pics[0].kind === 'main') pics[0] = { ...pics[0], caption: GEN_LABEL };
+  const openAt = (i) => openLightbox(pics, i, { title: r.title });
+  const openRef = (ref) => openAt(Math.max(0, pics.findIndex((p) => p.ref === ref)));
+  const parts = [
+    pageHead({ title: r.title, titleClass: 'title-xl recipe-title', back: { href: link.home(), label: 'All recipes' }, lead: r.description || null }),
+    metaPills(r),
+    (r.categories || []).length || (r.tags || []).length
+      ? el('div', { class: 'tags recipe-tags', role: 'list', 'aria-label': 'Categories and tags' }, (r.categories || []).map((c) => tag(c, 'cat', { role: 'listitem' })),
+        (r.tags || []).filter((t) => !(r.categories || []).some((c) => c.toLowerCase() === t.toLowerCase())).map((t) => tag(t, 'tag', { role: 'listitem' })))
+      : null,
+    pics.some((p) => p.kind !== 'step') ? null : actionRow(r, status)];
+  // a saved variation names its original under the title (GET /api/recipes/{id} `adapted_from`)
+  const adapted = adaptedFrom(r);
+  if (adapted) parts[0].querySelector('h1').after(adapted);
+  // logged in, no main picture and a server that can make one: offer it where the picture would be
+  let article = null;
+  const offer = panels.picture && panels.picture.pictureOffer(r, {
+    status,
+    onSaved: (fresh) => {
+      if (!article || !article.isConnected) return;
+      const next = recipePage(fresh);
+      article.replaceWith(next);
+      next.querySelector('.recipe-hero-btn')?.focus({ preventScroll: true });
+    },
+  });
+  const heroBox = hero(r, pics, openAt, offer);
+  if (heroBox) {
+    // with a picture: Cook and Scale go under it (on phones they keep their place after the facts,
+    // CSS); Ask and the menu go on the top line, right of the back link
+    const [row, tools] = actionRow(r, status, true);
+    parts.splice(3, 1);
+    heroBox.append(row);
+    // the labels go under the description, before the facts
+    parts.splice(1, 0, parts.splice(2, 1)[0]);
+    const back = parts[0].querySelector('.back-link');
+    const top = el('div', { class: 'recipe-topline' });
+    back.replaceWith(top);
+    top.append(back, tools);
+  }
+  // a long description folds to the height of the main picture, with More to open it
+  foldLead(ctl, parts[0].querySelector('.lead'), heroBox && heroBox.querySelector('.recipe-hero-btn'));
+  // with a picture the labels share a line with More under the description: labels left, More at
+  // the right edge of the text
+  const lead = parts[0].querySelector('.lead');
+  if (heroBox && lead && parts[1] && parts[1].classList.contains('recipe-tags')) {
+    const box = el('div', { class: 'recipe-desc' });
+    lead.replaceWith(box);
+    box.append(lead, el('div', { class: 'recipe-desc-foot' }, parts.splice(1, 1)[0], parts[0].querySelector('.recipe-lead-more')));
+  }
+  // without pictures the header is exactly as before; with them the text sits beside the picture
+  const head = heroBox
+    ? el('header', { class: 'recipe-head has-hero' }, el('div', { class: 'recipe-head-text' }, parts), heroBox)
+    : el('header', { class: ['recipe-head', offer && 'has-offer'] }, parts, offer);
+  if (heroBox) alignHero(ctl, head, parts[0].querySelector('h1'));
+  article = el('article', { class: 'page recipe-page' },
+    head,
+    status,
+    r.stale ? el('div', { class: 'recipe-stale' }, staleBanner(r)) : null,
+    body(r, openRef),
+    printLinks(r),
+    sourceDisclosure(r));
+  // logged in: a note can be added under the method without opening the editor
+  const adder = panels.note && panels.note.noteAdder(r, {
+    onSaved: (fresh) => {
+      if (!article.isConnected) return;
+      const next = recipePage(fresh);
+      article.replaceWith(next);
+      // the new note is the last one on the page
+      const notes = next.querySelectorAll('.recipe-main .note');
+      notes[notes.length - 1]?.scrollIntoView({ block: 'nearest' });
+      next.querySelector('.recipe-note-open')?.focus({ preventScroll: true });
+    },
+  });
+  if (adder) article.querySelector('.recipe-main').append(adder);
+  article.querySelector('.recipe-main').append(...[originalsSection(r), variationsSection(r)].filter(Boolean));
+  if (heroBox) pullBody(ctl, article, head, status);
+  // the first pass runs before the page is first painted (it is in the document by then)
+  ctl.schedule();
+  return article;
+}
+
+// ---- layout that follows the page: the folded description, the picture's top, the pulled-up body ----
+// Three measurements shape the header: foldLead() (the description folds level with the picture),
+// alignHero() (the picture starts level with the title) and pullBody() (each body column starts under
+// its own column of the header). One ResizeObserver and one media query listener for all three ask
+// for one pass in the next animation frame; a pass first measures, then writes. The body's pull is
+// measured in a second step of the same pass, because it depends on the header's height after the
+// first writes (the description's fold and the picture's offset): one forced layout per step, no
+// reading after each write. leave() and a new page stop the observer and the listener.
+
+/** The layout of the recipe page shown now (see pageLayout()), or null. */
+let layout = null;
+
+/** Stop the layout work of the page shown now. */
+function stopLayout() {
+  layout?.stop();
+  layout = null;
+}
+
+/**
+ * The layout work of one recipe page: `fold`, `align` and `pull` are filled in by foldLead(),
+ * alignHero() and pullBody(), each `{ measure(), write(m) }`. `run()` does one pass now;
+ * `schedule()` asks for one in the next animation frame (repeated calls before it share it).
+ */
+function pageLayout() {
+  let ro = null, frame = 0, stopped = false;
+  const listeners = [];
+  const ctl = {
+    fold: null, align: null, pull: null,
+    observe(...nodes) {
+      if (stopped) return;
+      if (!ro) ro = new ResizeObserver(() => ctl.schedule());
+      for (const n of nodes) if (n) ro.observe(n);
+    },
+    /** A media query whose change asks for a pass; returns its MediaQueryList. */
+    listen(query) {
+      const mql = window.matchMedia(query);
+      const fn = () => ctl.schedule();
+      mql.addEventListener('change', fn);
+      listeners.push([mql, fn]);
+      return mql;
+    },
+    schedule() {
+      if (stopped || frame) return;
+      frame = requestAnimationFrame(() => { frame = 0; ctl.run(); });
+    },
+    run() {
+      if (stopped) return;
+      // step 1: the picture's offset and the description's fold, measured together; the fold
+      // allows for the move of the picture that the new offset will make
+      const a = ctl.align ? ctl.align.measure() : null;
+      const f = ctl.fold ? ctl.fold.measure(a ? a.shift : 0) : null;
+      if (a) ctl.align.write(a);
+      if (f) ctl.fold.write(f);
+      // step 2: the body's pull, from the header as those writes left it
+      const p = ctl.pull ? ctl.pull.measure() : null;
+      if (p) ctl.pull.write(p);
+    },
+    stop() {
+      stopped = true;
+      ro?.disconnect();
+      ro = null;
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      for (const [mql, fn] of listeners) mql.removeEventListener('change', fn);
+      listeners.length = 0;
+    },
+  };
+  return ctl;
+}
+
+/** Set a custom property only when its value changes (an unchanged write would still invalidate the style). */
+function setVar(node, name, value) {
+  if (node.style.getPropertyValue(name) !== value) node.style.setProperty(name, value);
+}
+
+/**
+ * Fold a long description so it ends no lower than the bottom of the main picture beside it (no
+ * taller than the picture when it sits under the text, about eight lines when there is none), with a More / Less button under it. The height follows the picture as the
+ * layout changes; a description that fits gets no button. Print shows the whole text.
+ * @param {ReturnType<typeof pageLayout>} ctl
+ * @param {HTMLElement|null} lead the description paragraph
+ * @param {HTMLElement|null} pic the main picture to match, or null
+ */
+function foldLead(ctl, lead, pic) {
+  if (!lead || typeof ResizeObserver === 'undefined') return;
+  lead.id = uid('recipe-desc');
+  lead.classList.add('is-folded');
+  const more = el('button', { type: 'button', class: 'link-btn recipe-lead-more', 'aria-expanded': 'false', 'aria-controls': lead.id }, 'More');
+  more.hidden = true;
+  lead.after(more);
+  let open = false;
+  ctl.fold = {
+    /** `shift`: how far the picture moves down when the pass writes the picture's new offset. */
+    measure(shift) {
+      if (!lead.isConnected) return null;
+      const line = parseFloat(getComputedStyle(lead).lineHeight) || 24;
+      const p = pic ? pic.getBoundingClientRect() : null;
+      const l = lead.getBoundingClientRect();
+      // beside the text the fold ends level with the bottom of the picture; under it (phones) it is
+      // as tall as the picture
+      const h = !p || p.height <= 0 ? line * 8 : (p.left >= l.right - 1 || p.right <= l.left + 1) ? p.bottom + shift - l.top : p.height;
+      // whole lines only, so the fold never cuts a line in half
+      const lines = Math.max(3, Math.floor(h / line));
+      return { max: lines * line, over: lead.scrollHeight > lines * line + 1 };
+    },
+    write({ max, over }) {
+      setVar(lead, '--lead-max', `${max}px`);
+      if (lead.classList.contains('is-over') !== (over && !open)) lead.classList.toggle('is-over', over && !open);
+      if (more.hidden !== (!over && !open)) more.hidden = !over && !open;
+    },
+  };
+  more.addEventListener('click', () => {
+    open = !open;
+    lead.classList.toggle('is-folded', !open);
+    more.setAttribute('aria-expanded', String(open));
+    more.textContent = open ? 'Less' : 'More';
+    ctl.run();
+    if (!open && lead.getBoundingClientRect().top < 0) lead.scrollIntoView({ block: 'start' });
+  });
+  ctl.observe(lead, pic);
+}
+
+/**
+ * From 900px the picture sits over the ingredients and the text over the method, and each column of
+ * the body starts right under its own column of the header instead of under the taller one: the
+ * Ingredients and the Method are pulled up into the free space by --pull-aside / --pull-main
+ * (recipe.css). Never above a banner shown between the header and the body. Follows the layout.
+ * @param {ReturnType<typeof pageLayout>} ctl
+ * @param {HTMLElement} article
+ * @param {HTMLElement} head the header with the hero
+ * @param {HTMLElement} status the status banners
+ */
+function pullBody(ctl, article, head, status) {
+  if (typeof ResizeObserver === 'undefined') return;
+  const hero = head.querySelector('.recipe-hero');
+  const text = head.querySelector('.recipe-head-text');
+  const wide = ctl.listen('(min-width: 900px)');
+  ctl.pull = {
+    measure() {
+      if (!article.isConnected) return null;
+      const box = article.querySelector('.recipe-layout');
+      if (!box) return null;
+      const aside = box.querySelector('.recipe-aside');
+      let pullAside = 0, pullMain = 0;
+      if (wide.matches) {
+        const gap = parseFloat(getComputedStyle(head).marginBottom) || 0;
+        const top = box.getBoundingClientRect().top;
+        // the lowest thing between the header and the body (a status or stale banner) stays clear
+        let floor = head.getBoundingClientRect().top;
+        for (const n of [status, article.querySelector('.recipe-stale')]) {
+          if (n && n.getBoundingClientRect().height > 0) floor = Math.max(floor, n.getBoundingClientRect().bottom + gap);
+        }
+        const pull = (col) => Math.max(0, Math.round(top - Math.max(floor, col.getBoundingClientRect().bottom + gap)));
+        pullAside = aside ? pull(hero) : 0;
+        pullMain = pull(text);
+      }
+      return { box, pullAside, pullMain };
+    },
+    write({ box, pullAside, pullMain }) {
+      setVar(box, '--pull-aside', `${pullAside}px`);
+      setVar(box, '--pull-main', `${pullMain}px`);
+    },
+  };
+  ctl.observe(hero, text, status, article);
+}
+
+/**
+ * Beside the text, the picture starts level with the top of the title's letters, under the back
+ * link, rather than at the top of the header. The offset goes in --hero-top on the header (used
+ * from 700px, see recipe.css) and follows the layout.
+ * @param {ReturnType<typeof pageLayout>} ctl
+ * @param {HTMLElement} head the header with the hero
+ * @param {HTMLElement} h1 the title
+ */
+function alignHero(ctl, head, h1) {
+  if (typeof ResizeObserver === 'undefined') return;
+  const text = head.querySelector('.recipe-head-text');
+  const hero = head.querySelector('.recipe-hero');
+  // the media query of recipe.css under which --hero-top moves the picture
+  const applies = window.matchMedia('screen and (min-width: 700px)');
+  ctl.align = {
+    measure() {
+      if (!head.isConnected) return null;
+      const cs = getComputedStyle(h1);
+      // the half-leading above the first line, so the picture meets the letters, not the line box
+      const leading = Math.max(0, (parseFloat(cs.lineHeight) - parseFloat(cs.fontSize)) / 2) || 0;
+      const top = Math.max(0, Math.round(h1.getBoundingClientRect().top - text.getBoundingClientRect().top + leading));
+      // how far the picture will move: from its margin now to the one the new offset gives
+      const now = parseFloat(getComputedStyle(hero).marginTop) || 0;
+      return { top, shift: (applies.matches ? top : 0) - now };
+    },
+    write({ top }) { setVar(head, '--hero-top', `${top}px`); },
+  };
+  ctl.observe(text);
+}
+
+/**
+ * How wide the main picture is shown (recipe.css): the width of the page on phones, 280px from
+ * 700px, a third of the page (at most about 340px) from 900px. With it the browser takes the
+ * thumbnail where that is sharp enough.
+ */
+export const HERO_SIZES = '(min-width: 900px) 340px, (min-width: 700px) 280px, 100vw';
+
+/**
+ * The main picture as the hero (a button that opens the lightbox) and a strip of the other
+ * pictures of the dish under it. Without a main picture the first gallery picture leads.
+ * Null when the recipe has no pictures of the dish (step pictures stay with their steps).
+ */
+function hero(r, pics, openAt, offer) {
+  const dish = pics.filter((p) => p.kind !== 'step');
+  if (!dish.length) return null;
+  // a main picture made by AI carries a discreet label under it
+  const label = dish[0].kind === 'main' && r.image && r.image.generated === true
+    ? el('p', { class: 'recipe-hero-ai muted xsmall' }, icon('info', { size: 'sm' }), el('span', {}, GEN_LABEL))
+    : null;
+  const [lead, ...rest] = dish;
+  const big = el('button', { type: 'button', class: 'pic-btn recipe-hero-btn', 'aria-label': `${lead.alt}, show larger` },
+    picture(lead.ref, { alt: lead.alt, lazy: false, priority: 'high', sizes: HERO_SIZES, ratio: '3 / 2', title: r.title, class: 'recipe-hero-pic' }));
+  big.addEventListener('click', () => openAt(0));
+  const strip = rest.length
+    ? el('ul', { class: 'recipe-strip', 'aria-label': 'More pictures' }, rest.map((p, i) => el('li', {}, pictureButton(p.ref, { alt: p.alt, ratio: '1 / 1', title: r.title, class: 'recipe-strip-pic', onOpen: () => openAt(i + 1) }))))
+    : null;
+  return el('div', { class: 'recipe-hero' }, big, label, strip, offer);
+}
+
+/**
+ * "Adapted from <title>" for a recipe saved from a variation, linking to the original; nothing when
+ * the server found no original (the key is absent, or the original is gone).
+ */
+function adaptedFrom(r) {
+  const a = r.adapted_from;
+  if (!a || typeof a !== 'object' || !a.id) return null;
+  return el('p', { class: 'recipe-adapted muted small' }, icon('variation', { size: 'sm' }),
+    el('span', {}, 'Adapted from ', el('a', { href: link.recipe(a.id) }, String(a.title || 'another recipe'))));
+}
+
+/** The variations of the recipe on the page, `{ id, data }`, so a repaint of the page does not ask again. */
+let variationsOf = null;
+
+/**
+ * "Variations": the recipes whose front matter names this one as their original (the list's
+ * `adapted_from` filter, one request, answered from the index), title links, and after them the
+ * temporary variations of this recipe kept in this browser for this visitor (core/once.js), each
+ * marked "Temporary, not saved" with the date it is kept until. Hidden while there is nothing to
+ * list; the saved ones come when the answer is in, and a failed request leaves only the temporary
+ * ones: it is a courtesy. Shown whatever the AI features: it is about saved recipes and this
+ * browser's own. Built again on every visit, so a discarded one is gone when the visitor comes back.
+ */
+function variationsSection(r) {
+  const hid = uid('variations');
+  const box = el('section', { class: 'recipe-variations no-print', hidden: true });
+  const temp = once.list(r.id);
+  const fill = (data) => {
+    const list = (data && data.recipes) || [];
+    if (!list.length && !temp.length) { box.hidden = true; return; }
+    const more = list.length ? (data.total || 0) - list.length : 0;
+    setKids(box,
+      el('h2', { class: 'recipe-section-title', id: hid }, icon('variation', { size: 'sm' }), el('span', {}, 'Variations')),
+      list.length ? el('ul', { class: 'recipe-variation-list' }, list.map((v) => el('li', {}, el('a', { href: link.recipe(v.id) }, v.title)))) : null,
+      more > 0 ? el('p', { class: 'muted small' }, `and ${more} more`) : null,
+      temp.length ? el('ul', { class: 'recipe-variation-list once-list', 'aria-label': 'Temporary variations in this browser' }, temp.map((e) => el('li', { class: 'once-item' },
+        el('a', { href: link.once(r.id, e.key) }, String((e.draft && e.draft.title) || 'Variation')),
+        ' ', el('span', { class: 'once-mark' }, 'Temporary, not saved'),
+        ' ', el('span', { class: 'once-until muted small' }, `kept in this browser until ${once.keptUntilText(e)}`)))) : null);
+    box.setAttribute('aria-labelledby', hid);
+    box.hidden = false;
+  };
+  fill(null);
+  if (variationsOf && variationsOf.id === r.id) fill(variationsOf.data);
+  else {
+    api('/api/recipes?' + new URLSearchParams({ adapted_from: r.id, limit: '50' }))
+      .then((data) => { variationsOf = { id: r.id, data }; fill(data); })
+      .catch(() => { /* no list: the temporary ones stay, the page is complete without it */ });
+  }
+  return box;
+}
+
+/**
+ * "Original pictures": the card or page the recipe was read from (`source_images`), as a row of
+ * thumbnails that open their own lightbox. Null when there are none (or the server does not say).
+ * Not part of recipePictures(): they are never the hero or in the strip of the dish.
+ */
+function originalsSection(r) {
+  const refs = (Array.isArray(r.source_images) ? r.source_images : []).filter((x) => x && x.url);
+  if (!refs.length) return null;
+  const hid = uid('originals');
+  const items = refs.map((ref, i) => ({ ref, alt: `Original picture ${i + 1} of ${refs.length} of ${r.title}`, caption: null }));
+  return el('section', { class: 'recipe-originals no-print', 'aria-labelledby': hid },
+    el('h2', { class: 'recipe-section-title', id: hid }, icon('file', { size: 'sm' }), el('span', {}, 'Original pictures')),
+    el('p', { class: 'muted small' }, refs.length === 1 ? 'The card or page this recipe was read from.' : 'The cards or pages this recipe was read from.'),
+    el('ul', { class: 'recipe-originals-list' }, items.map((it, i) => el('li', {},
+      pictureButton(it.ref, { alt: it.alt, ratio: '1 / 1', title: r.title, class: 'recipe-original-pic', onOpen: () => openLightbox(items, i, { title: `Original pictures of ${r.title}` }) })))));
+}
+
+/** Meta facts (serves, prep, cook, total, source) as quiet pills; the source links out when it is a URL. */
+export function metaPills(r) {
+  const items = metaItems(r);
+  if (!items.length) return null;
+  return el('ul', { class: 'meta recipe-meta', 'aria-label': 'About this recipe' }, items.map((m) => el('li', { dataset: { meta: m.key } },
+    m.href
+      ? el('a', { class: 'meta-pill', href: m.href, target: '_blank', rel: 'noopener noreferrer' }, icon(m.icon), el('span', {}, m.text))
+      : el('span', { class: 'meta-pill' }, icon(m.icon), el('span', {}, m.text)))));
+}
+
+/**
+ * Cook (primary), Scale, Ask, Variation and the "More" menu (Download .cook, Share, Print, History,
+ * Keep screen on, Edit, Delete). Edit needs `can.modify`, Delete `can.remove`, Ask the `ask` feature and `can.ai`
+ * (core/state.js), Variation also the `drafts` feature and `can.add`; Keep screen on needs a browser with the Screen Wake Lock API.
+ * Share is there for every visitor: it sends the recipe as the page shows it (by weight while the
+ * page shows weights, see `shown`) and prints for sharing through printRecipe({ sharing: true }).
+ */
+function actionRow(r, status, split = false) {
+  // a sheet whose module arrives after the visitor has left the page is not opened
+  const here = () => status.isConnected;
+  const items = [
+    { label: 'Download .cook', icon: 'download', href: '/api/recipes/' + encodeURIComponent(r.id) + '/cook' },
+    { label: 'Share', icon: 'share', onSelect: () => withModule(loadShare, (m) => m.openShare(shownRecipe(r), { print: () => printRecipe({ sharing: true }) }), here) },
+    { label: 'Print', icon: 'print', onSelect: () => printRecipe() },
+    // every saved version; restoring one needs can.modify (views/recipe-history.js)
+    { label: 'History', icon: 'clock', onSelect: () => withModule(loadHistory, (m) => m.openHistory(r), here) },
+  ];
+  // a setting (ticked while the lock is held), so it has the tick's column and no icon of its own
+  if (wakeLockSupported()) items.push({ label: AWAKE_LABEL.off, checked: false, toggle: true, onSelect: toggleAwake });
+  const changes = [
+    state.can('modify') && { label: 'Edit', icon: 'edit', href: link.edit(r.id) },
+    state.can('remove') && { label: 'Delete', icon: 'trash', danger: true, onSelect: () => deleteFlow(r, status).run() },
+  ].filter(Boolean);
+  if (changes.length) items.push({ separator: true }, ...changes);
+  const more = menu({ trigger: button({ label: 'More actions', icon: 'more', iconOnly: true }), label: 'More actions', items, align: 'end' });
+  const dl = more.list.querySelector('a[href$="/cook"]');
+  if (dl) dl.setAttribute('download', (r.slug || r.id) + '.cook');
+  awake.item = more.list.querySelector('[role=menuitemcheckbox]');
+  paintAwake();
+  const cook = button({ label: 'Cook', icon: 'cook', variant: 'primary', href: link.cook(r.id), class: 'recipe-cook' });
+  const scale = button({ label: 'Scale', icon: 'scale', onClick: () => withModule(loadScale, (m) => m.openScale(r), here) });
+  // "Add to list" (views/shopping-add.js): a quiet cart button beside Scale, icon only under a
+  // picture and on phones (css/shopping.css), with the same name everywhere
+  const shop = state.shoppingOn() && state.can('shopping_write')
+    ? button({ label: 'Add to list', icon: 'cart', class: 'recipe-shop', onClick: () => withModule(loadShopAdd, (m) => m.openAddToList(r), here), attrs: { 'aria-label': 'Add to list', title: 'Add to list' } })
+    : null;
+  const ask = state.aiOn('ask') ? button({ label: 'Ask', icon: 'ask', onClick: () => withModule(loadAsk, (m) => m.openAsk(r), here), size: split ? 'sm' : undefined }) : null;
+  // a variation is a new recipe written by the AI: it needs Ask, AI drafts and the right to add
+  const vary = state.variationsOffered() ? button({ label: 'Variation', icon: 'variation', onClick: () => withModule(loadVariation, (m) => m.openVariation(r), here), size: split ? 'sm' : undefined, class: 'recipe-variation' }) : null;
+  if (!split) return el('div', { class: ['btn-row recipe-actions no-print', shop && 'has-shop'] }, cook, scale, shop, ask, vary, more.wrap);
+  // with a picture: Cook and Scale under the picture, Ask, Variation and the menu at the top beside the back link
+  more.wrap.querySelector('.btn').classList.add('btn-sm');
+  return [el('div', { class: ['btn-row recipe-actions no-print', shop && 'has-shop'] }, cook, scale, shop), el('div', { class: 'recipe-tools no-print' }, ask, vary, more.wrap)];
+}
+
+/**
+ * The two-column body: Ingredients (checklist) and Cookware beside the Method. With amounts by
+ * weight (views/recipe-weights.js) the "By weight" toggle goes into the Ingredients heading row
+ * (before the phone Hide toggle), its error banner under that row and its notes under the list; it
+ * shows the converted recipe by swapping the rows of the list and the method in place, so the
+ * ticks, the panel's controls, the layout and the focus on the toggle stay.
+ */
+function body(r, openPicture) {
+  // under the same rule as Ask, each ingredient row ends in a quiet Substitute button
+  const ingredientAction = state.aiOn('ask') ? (i) => swapButton(r, i) : null;
+  const build = (rec) => renderRecipeBody(rec, el('div'), { recipeId: r.id, recipeTitle: r.title, checklist: { key: r.id }, openPicture, ingredientAction });
+  const w = panels.weights;
+  shown = { r, rec: (w && w.cached(r)) || r };
+  const parts = build(shown.rec);
+  const aside = el('div', { class: 'recipe-aside' });
+  const layout = el('div', { class: ['recipe-layout'] });
+  if (parts.ingredients) {
+    const panel = ingredientsPanel(parts.ingredients);
+    const weights = w && w.weightsControl(r, { paint: (rec) => { shown = { r, rec: rec || r }; swapBody(layout, build(rec || r)); } });
+    if (weights) {
+      panel.querySelector('.ing-tools').prepend(weights.toggle);
+      panel.querySelector('.ing-head').after(weights.error);
+      panel.append(weights.foot);
+    }
+    aside.append(panel);
+  }
+  if (parts.cookware) aside.append(parts.cookware);
+  if (!aside.children.length) layout.classList.add('is-single');
+  if (aside.children.length) layout.append(aside);
+  layout.append(el('div', { class: 'recipe-main' }, parts.method));
+  gluePunctuation(parts.method);
+  return layout;
+}
+
+/**
+ * The recipe as the body shows it now, `{ r, rec }`: `rec` is `r` by weight while the page shows
+ * amounts by weight (body() and its `paint`), else `r` itself. Share sends `rec`.
+ */
+let shown = null;
+const shownRecipe = (r) => (shown && shown.r === r ? shown.rec : r);
+
+/**
+ * Show other amounts in a body: the rows of the new ingredient list move into the list on the
+ * page (its panel keeps listening to it), and the new method replaces the old one.
+ * @param {HTMLElement} layout the page's `.recipe-layout`
+ * @param {{ ingredients: HTMLElement|null, method: HTMLElement }} parts renderRecipeBody's parts
+ */
+function swapBody(layout, parts) {
+  const list = layout.querySelector('.recipe-panel ul.ingredients');
+  const rows = parts.ingredients && parts.ingredients.querySelector('ul.ingredients');
+  if (list && rows) list.replaceChildren(...rows.children);
+  const old = layout.querySelector('.recipe-main > .recipe-method');
+  if (old) {
+    old.replaceWith(parts.method);
+    gluePunctuation(parts.method);
+  }
+}
+
+/**
+ * The Substitute button at the end of an ingredient row: opens Ask about this recipe with "What can
+ * I use instead of …?" ready to send. A row with no name gets none. It sits outside the row's
+ * checkbox label, so a tap never ticks the box.
+ * @param {object} r the recipe
+ * @param {object} i the ingredient from the API
+ * @returns {HTMLButtonElement|null}
+ */
+function swapButton(r, i) {
+  const name = swapName(i);
+  if (!name) return null;
+  const b = button({ label: 'Substitute ' + name, icon: 'swap', variant: 'quiet', iconOnly: true, round: true, class: 'ing-swap no-print',
+    onClick: () => withModule(loadAsk, (m) => m.openAsk(r, { about: i }), () => b.isConnected) });
+  return b;
+}
+
+/**
+ * Keep punctuation that follows a chip on the chip's line ("for [2 minutes]." never leaves the
+ * full stop alone on the next line): the chip and the punctuation go into one nowrap span.
+ * @param {HTMLElement} root
+ */
+export function gluePunctuation(root) {
+  for (const chip of root.querySelectorAll('.steps .chip')) {
+    const next = chip.nextSibling;
+    if (!next || next.nodeType !== Node.TEXT_NODE) continue;
+    const m = /^[.,;:!?)…]+/.exec(next.data);
+    if (!m) continue;
+    next.data = next.data.slice(m[0].length);
+    const glue = el('span', { class: 'chip-glue' });
+    chip.replaceWith(glue);
+    glue.append(chip, m[0]);
+  }
+}
+
+/**
+ * Add the ingredient panel controls to render.js's ingredients section: under the list, once any
+ * box is ticked, one line "2 of 8 ticked" with a small "Clear" (named "Clear ticks"); in the heading
+ * row on phones a Hide/Show toggle (the list collapses). The heading row's `.ing-tools` also takes
+ * the "By weight" toggle (body()).
+ */
+export function ingredientsPanel(section) {
+  const title = section.querySelector('.recipe-section-title');
+  const list = section.querySelector('ul.ingredients');
+  if (!list.id) list.id = uid('ings');
+  const boxes = () => [...list.querySelectorAll('input[type=checkbox]')];
+  const clear = button({ label: 'Clear', size: 'sm', variant: 'quiet', class: 'clear-ticks', attrs: { 'aria-label': 'Clear ticks' }, onClick: () => {
+    boxes().forEach((b) => { if (b.checked) { b.checked = false; b.dispatchEvent(new Event('change', { bubbles: true })); } });
+    list.querySelector('input')?.focus();
+  } });
+  const count = el('span', { class: 'tick-count muted small', 'aria-live': 'polite' });
+  const paint = () => {
+    const n = boxes().filter((b) => b.checked).length;
+    clear.hidden = n === 0;
+    count.textContent = n ? `${n} of ${boxes().length} ticked` : '';
+  };
+  list.addEventListener('change', paint);
+  const toggle = el('button', { type: 'button', class: 'btn btn-quiet btn-sm ing-toggle', 'aria-expanded': 'true', 'aria-controls': list.id },
+    el('span', {}, 'Hide'), vh(' ingredients'), icon('chevron-down'));
+  toggle.addEventListener('click', () => {
+    const open = toggle.getAttribute('aria-expanded') !== 'true';
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.querySelector('span').textContent = open ? 'Hide' : 'Show';
+    section.classList.toggle('is-collapsed', !open);
+  });
+  const headRow = el('div', { class: 'ing-head' });
+  title.replaceWith(headRow);
+  headRow.append(title, el('div', { class: 'ing-tools no-print' }, toggle));
+  list.after(el('div', { class: 'tick-line no-print' }, count, clear));
+  paint();
+  section.classList.add('recipe-panel');
+  return section;
+}
+
+/** The raw .cook source at the end of the page: a plain "Recipe file" footnote; the file name and
+ * revision ("path @ revision") only inside, for whoever opens it. The text sits in a read-only
+ * textarea so Ctrl-A copies the file, not the page. */
+function sourceDisclosure(r) {
+  const rev = shortSha(WriteContract.revisionOf(r) || '');
+  const text = sourceText(r.cook_source || '');
+  const d = disclosure({
+    plain: true,
+    summary: 'Recipe file',
+    body: el('div', { class: 'stack-sm' },
+      el('p', { class: 'source-meta muted small' }, `${r.path} @ ${rev}` + (r.stale ? ' (current file, not indexed)' : '')),
+      text),
+  });
+  // A closed <details> still gives its contents a layout box (Chromium), so a focusable field
+  // inside would count as a target and a tab stop nobody can reach; hide it until opened.
+  text.hidden = !d.open;
+  d.addEventListener('toggle', () => { text.hidden = !d.open; });
+  return el('div', { class: 'recipe-source no-print' }, d);
+}
+
+/** The file's text in a read-only textarea rather than a <pre>: clicking into it and pressing
+ * Ctrl-A selects the file alone, not the whole page. Sized to the text (capped by the CSS
+ * max-height, which scrolls); the field never submits or edits anything. */
+function sourceText(text) {
+  const t = el('textarea', { class: 'source-pre', readonly: true, spellcheck: 'false', wrap: 'off',
+    rows: Math.min(40, Math.max(3, text.split('\n').length + 1)), 'aria-label': 'Recipe file' });
+  t.value = text;
+  return t;
+}
+
+/**
+ * The footer of the printed page only (`.print-only`), QR codes of the links: the recipe's own
+ * address on this server and, when the source is a URL, the original. Each code is captioned with what it opens and the
+ * address written out, so the paper still leads somewhere without a camera.
+ *
+ * The codes need core/qr.js (and its encoder), which the page loads when the browser is idle
+ * after showing the recipe, and the Print item waits for (core/print-links.js): until then each
+ * figure holds only its caption.
+ */
+function printLinks(r) {
+  const own = new URL(link.recipe(r.id), location.href).href;
+  const codes = [printLink(own, 'This recipe on Simmer', own, { cls: 'print-link-own' })];
+  const src = metaItems(r).find((m) => m.key === 'source' && m.href);
+  if (src) codes.push(printLink(src.href, 'Original recipe', src.href, { cls: 'print-link-source' }));
+  // printed for sharing (body.print-sharing, recipe.css) only the original's code stays
+  return el('footer', { class: ['recipe-print-links print-only', src && 'has-source'], 'aria-hidden': 'true' }, codes);
+}
+
+/**
+ * More > Print: the QR codes first, then the browser's print dialog (printWithQr,
+ * core/print-links.js).
+ *
+ * `sharing` (Share > Save as PDF, views/recipe-share.js): the paper goes to someone outside, for
+ * whom this server's address leads nowhere, so `print-sharing` on <body> hides the code and address
+ * of "This recipe on Simmer" (recipe.css); the original's stays. The class is set before
+ * window.print() and taken off on `afterprint`, or, where that does not come (some phones return
+ * from window.print() at once and never send it), at the next tap or key on the page, a plain
+ * Print, or leaving the page.
+ */
+function printRecipe({ sharing = false } = {}) {
+  return printWithQr({ before: () => {
+    endSharingPrint();
+    if (sharing) {
+      document.body.classList.add(SHARING_CLASS);
+      for (const ev of SHARING_ENDS) window.addEventListener(ev, endSharingPrint, { capture: true });
+    }
+  } });
+}
+
+const SHARING_CLASS = 'print-sharing';
+/** What ends printing for sharing: the print dialog closed, or the visitor is back on the page. */
+const SHARING_ENDS = ['afterprint', 'pointerdown', 'keydown'];
+
+/** Back to the ordinary printed page (see printRecipe). */
+function endSharingPrint() {
+  document.body.classList.remove(SHARING_CLASS);
+  for (const ev of SHARING_ENDS) window.removeEventListener(ev, endSharingPrint, { capture: true });
+}
+
+/**
+ * The delete flow: confirm, send the revision as If-Match with an
+ * idempotency key that stays the same across retries of this attempt, and handle every outcome:
+ * deleted (go home), conflict (changed or already deleted: reload), remote busy / not saved
+ * (retry is safe), outcome unknown (ask GET /api/operations/{key}, then retry), other errors.
+ * One flow per page; the status banners go into `status`.
+ */
+const flows = new WeakMap();
+function deleteFlow(r, status) {
+  if (flows.has(status)) return flows.get(status);
+  const attempts = saveAttempts();
+  let busy = false;
+  const rid = encodeURIComponent(r.id);
+  const show = (...kids) => { setKids(status, ...kids); status.scrollIntoView?.({ block: 'nearest' }); };
+  const retryBtn = (label) => button({ label, size: 'sm', onClick: () => run(true) });
+  async function run(retry) {
+    if (busy) return;
+    if (!retry && !(await confirmDialog({
+      title: `Delete “${r.title}”?`, message: 'It is removed for everyone who uses this collection.', confirmLabel: 'Delete', danger: true,
+    }))) return;
+    if (!status.isConnected) return;
+    busy = true;
+    show(busyLine('Deleting…'));
+    const revision = WriteContract.revisionOf(r);
+    const key = attempts.keyFor('delete:' + r.id + ':' + revision);
+    const deleted = () => {
+      attempts.done();
+      setKids(status);
+      toast(`“${r.title}” was deleted.`);
+      state.dataChanged();
+      navigate(link.home());
+    };
+    try {
+      await api('/api/recipes/' + rid, WriteContract.request({ method: 'DELETE', revision, key }));
+      deleted();
+    } catch (e) {
+      const kind = WriteContract.classify(e);
+      if (kind === 'revision_mismatch' || kind === 'deleted') {
+        attempts.done();
+        const now = WriteContract.currentRevision(e);
+        show(banner({ kind: 'error',
+          title: kind === 'deleted' ? 'Already deleted' : 'Not deleted',
+          message: kind === 'deleted' ? 'This recipe was already deleted by someone else.'
+            : `This recipe was changed by someone else since you opened it${now ? ` (it is now at version ${shortSha(now)})` : ''}. It was not deleted. Reload to see the current version first.`,
+          actions: [button({ label: 'Reload', icon: 'refresh', size: 'sm', onClick: () => reload() })] }));
+      } else if (kind === 'remote_busy' || kind === 'not_saved') {
+        show(banner({ kind: 'error', title: 'Not deleted', message: 'Not deleted: ' + e.message + ' Retrying is safe.', actions: [retryBtn('Retry delete')] }));
+      } else if (kind === 'outcome_unknown' || kind === 'unconfirmed') {
+        show(busyLine('The server did not confirm the delete. Checking whether it happened…'));
+        const st = await WriteContract.resolve(key, () => status.isConnected);
+        if (!status.isConnected) { busy = false; return; }
+        if (st.status === 'saved') { busy = false; deleted(); return; }
+        show(banner({ kind: 'error',
+          title: st.status === 'not_saved' ? 'Not deleted' : 'Not known yet',
+          message: st.status === 'not_saved' ? 'The delete did not happen. Retrying is safe.'
+            : 'It is not known yet whether the recipe was deleted (the repository cannot be reached). Retrying is safe: it cannot delete twice.',
+          actions: [retryBtn(st.status === 'not_saved' ? 'Retry delete' : 'Check again / retry')] }));
+      } else {
+        attempts.done();
+        show(errorBanner(e));
+      }
+    } finally {
+      busy = false;
+    }
+  }
+  const flow = { run };
+  flows.set(status, flow);
+  return flow;
+}

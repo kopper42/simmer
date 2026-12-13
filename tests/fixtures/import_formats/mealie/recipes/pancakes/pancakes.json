@@ -1,0 +1,27 @@
+{
+  "id": "6a8b3c1e-0000-4000-8000-000000000001",
+  "name": "Pancakes",
+  "slug": "pancakes",
+  "description": "Thin pancakes.",
+  "image": "Zx4p",
+  "recipeYield": "6 pancakes",
+  "totalTime": "40 Minutes",
+  "prepTime": "10 Minutes",
+  "performTime": "1 hour 15 minutes",
+  "recipeCategory": [{"id": "c1", "name": "Breakfast", "slug": "breakfast"}],
+  "tags": [{"id": "t1", "name": "Sweet", "slug": "sweet"}],
+  "tools": [],
+  "rating": null,
+  "orgURL": "https://example.org/pancakes",
+  "recipeIngredient": [
+    {"title": "Batter", "note": "", "unit": {"name": "g"}, "food": {"name": "flour"}, "disableAmount": false, "quantity": 250, "display": "", "originalText": null},
+    {"title": null, "note": "", "unit": {"name": "ml"}, "food": {"name": "milk"}, "quantity": 500, "display": "500 ml milk", "originalText": null},
+    {"title": null, "note": "beaten", "unit": null, "food": {"name": "eggs"}, "quantity": 2, "display": "", "originalText": null}
+  ],
+  "recipeInstructions": [
+    {"id": "i1", "title": "Batter", "text": "Whisk the flour, milk and eggs."},
+    {"id": "i2", "title": "", "text": "Fry thin pancakes in a hot pan."}
+  ],
+  "nutrition": {"calories": "220", "fatContent": null},
+  "notes": [{"title": "Freezing", "text": "They freeze well."}]
+}

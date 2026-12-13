@@ -1,0 +1,272 @@
+/* home view (views/home.js): filter row, result count, recipe card grid. Shared components
+ * (pill, card, tag, empty state, skeleton) keep their own look; this file only lays them out. */
+
+/* the collection needs no visible "Recipes" heading: the filters and the cards say it. The <h1>
+ * stays for screen readers and as the focus target after navigation. */
+.home .page-head { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* Cards layout: wide screens get a wider column, for four and then five cards in a row. The token
+ * is set at the root so that everything measured by it (the page, the top bar, the banners, the
+ * footer) widens together and keeps one left and right edge. views/home.js keeps data-layout on
+ * the page. The List layout takes the wide column only from 1680px, where two columns of rows fit
+ * (further down); below that, and on every other screen, the column stays 1080px. */
+:root:has(.home[data-layout="grid"]) { --content: var(--content-wide); }
+@media (min-width: 1680px) { :root:has(.home[data-layout="list"]) { --content: var(--content-wide); } }
+/* explicit counts, not auto-fill: the skeleton below and the cards' sizes hint (views/home.js)
+ * depend on these breakpoints. :not(.is-list) because this selector outranks .recipe-grid.is-list. */
+@media (min-width: 1340px) { .home[data-layout="grid"] .grid-cards:not(.is-list) { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (min-width: 1680px) { .home[data-layout="grid"] .grid-cards:not(.is-list) { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+
+/* no tag groups: one horizontally scrollable row: All | categories | tags */
+.home-filters { margin-inline: calc(-1 * var(--gutter)); }
+.home-filters[hidden] { display: none; }
+.filter-row {
+  display: flex; align-items: center; gap: var(--s2); overflow-x: auto; overscroll-behavior-x: contain;
+  padding: 4px var(--gutter); scrollbar-width: none; scroll-padding-inline: var(--gutter);
+}
+.filter-row::-webkit-scrollbar { display: none; }
+/* the row fades out at the right edge so a cut-off pill reads as "scroll for more" */
+.filter-nav:not(.is-open) .filter-row { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent); }
+/* the row scrolls; "More tags" stays visible at its end. Open, everything wraps. */
+.filter-nav { display: flex; align-items: center; gap: var(--s2); }
+.filter-nav > .filter-row { flex: 1 1 auto; min-width: 0; }
+.filter-nav > .pill-more { margin-right: var(--gutter); }
+.filter-nav.is-open { flex-wrap: wrap; }
+.filter-nav.is-open > .filter-row { flex-wrap: wrap; overflow: visible; -webkit-mask-image: none; mask-image: none; }
+.filter-nav.is-open > .filter-row { align-items: flex-start; }
+.filter-nav.is-open .filter-group { flex-wrap: wrap; flex: 1 1 0; min-width: 0; }
+.filter-nav.is-open .filter-group[aria-label="Tags"] { flex-basis: 100%; padding-left: 0; border-left: 0; margin-left: 0; }
+.filter-nav.is-open > .pill-more { margin-left: var(--gutter); }
+.pill-more { color: var(--ink-2); }
+.filter-group { display: flex; align-items: center; gap: var(--s2); flex: none; padding-left: var(--s2); border-left: 1px solid var(--line); margin-left: var(--s1); }
+
+/* tag groups defined: a row of menus (Category | one per group) that wraps instead of scrolling,
+ * so an open menu is never clipped. A menu's button is a pill; with a choice it turns into the
+ * active pill joined to its remove control. */
+.filter-menu-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); padding: 4px var(--gutter); }
+.filter-sep { flex: none; align-self: stretch; width: 1px; margin: 6px var(--s1); background: var(--line); }
+/* on a phone the row wraps after almost every menu and the divider would end a line on its own */
+@media (max-width: 599px) { .filter-sep { display: none; } }
+.filter-menu { display: inline-flex; flex: none; max-width: 100%; }
+.filter-menu > .menu-wrap { min-width: 0; }
+.filter-menu-btn { max-width: 100%; }
+.filter-menu-btn > span { overflow: hidden; text-overflow: ellipsis; }
+.filter-menu-btn .icon { color: var(--ink-2); }
+.filter-menu-btn.is-active, .filter-menu-remove {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600;
+}
+.filter-menu-btn.is-active .icon { color: var(--accent); }
+.filter-menu.is-active .filter-menu-btn { border-radius: var(--r-pill) 0 0 var(--r-pill); border-right: 0; padding-right: var(--s2); }
+.filter-menu-remove { justify-content: center; min-width: 36px; padding: 0 var(--s2) 0 6px; border-radius: 0 var(--r-pill) var(--r-pill) 0; border-left: 0; }
+.filter-menu-remove:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+@media (pointer: coarse), (max-width: 599px) { .filter-menu-remove { min-width: var(--tap); } }
+
+/* "Variations: All | Only | Hide" (views/home.js variationSwitch), at the end of either row: one
+ * track that starts with the variation icon (the control's name is its tooltip and its accessible
+ * name, not written out), then three equal segments and a thumb on the chosen one. The radios
+ * cover their segments (the browser's own radio keys work). data-value on the switch is the
+ * route's choice: the thumb slides to it, and with Only or Hide it takes the active-filter look of
+ * a pill (the same for both); All is a plain thumb, as an unfiltered control. */
+.vswitch { display: inline-flex; flex: none; align-items: center; }
+.filter-nav.is-open .filter-group.filter-group-variation { flex: none; }
+.vswitch-track {
+  display: inline-flex; align-items: center; padding: 2px;
+  border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--surface-2);
+}
+.vswitch-icon { display: inline-flex; flex: none; align-items: center; padding: 0 6px 0 10px; color: var(--ink-2); }
+.vswitch-icon .icon { width: 16px; height: 16px; }
+.vswitch:is([data-value="true"], [data-value="false"]) .vswitch-icon { color: var(--accent); }
+.vswitch-segs { position: relative; display: inline-grid; grid-template-columns: repeat(3, 1fr); }
+.vswitch-thumb {
+  position: absolute; top: 0; bottom: 0; left: 0; width: calc(100% / 3);
+  border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--surface); box-shadow: var(--lift);
+  transition: transform var(--fast) var(--ease), background-color var(--fast) var(--ease), border-color var(--fast) var(--ease);
+}
+.vswitch[data-value="true"] .vswitch-thumb { transform: translateX(100%); }
+.vswitch[data-value="false"] .vswitch-thumb { transform: translateX(200%); }
+.vswitch[data-value="true"] .vswitch-thumb, .vswitch[data-value="false"] .vswitch-thumb { background: var(--accent-soft); border-color: var(--accent); }
+.vswitch-opt {
+  position: relative; display: inline-flex; align-items: center; justify-content: center; min-height: 30px; padding: 0 var(--s3);
+  border-radius: var(--r-pill); color: var(--ink-2); font-size: var(--fs-sm); font-weight: 500; white-space: nowrap; cursor: pointer;
+  transition: color var(--fast) var(--ease);
+}
+.vswitch-opt:hover { color: var(--ink); }
+.vswitch-opt > input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+/* the chosen word: bold, on the thumb; the accent of an active filter with Only or Hide */
+.vswitch-opt:has(input:checked) { color: var(--ink); font-weight: 600; }
+.vswitch:is([data-value="true"], [data-value="false"]) .vswitch-opt:has(input:checked) { color: var(--accent); }
+.vswitch-opt:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (pointer: coarse), (max-width: 599px) { .vswitch-opt { min-height: var(--tap); min-width: var(--tap); padding: 0 var(--s2); } }
+@media (prefers-reduced-motion: reduce) { .vswitch-thumb { transition: none; } }
+/* forced colours drop the thumb's background: an outline marks the chosen segment */
+@media (forced-colors: active) {
+  .vswitch-opt:has(input:checked) { outline: 2px solid Highlight; outline-offset: -2px; }
+  .vswitch-opt:has(input:focus-visible) { outline: 2px solid CanvasText; outline-offset: 2px; }
+}
+/* a group can hold many tags: the list scrolls inside itself, on a phone's bottom sheet too */
+.filter-menu .menu { max-height: min(60vh, 26rem); overflow-y: auto; overscroll-behavior: contain; }
+
+.result-count { margin: var(--s4) 0 var(--s3); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.result-count[hidden] { display: none; }
+
+/* the count on the left, Ask and "Cards | List" on the right; a long count wraps inside itself first.
+ * The toggle takes the count's block margins, so the two stay centred on one line. */
+.home-toolbar { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--s3); }
+.home-toolbar > .result-count { flex: 1 1 5rem; min-width: 0; }
+.view-toggle {
+  display: inline-flex; flex: none; margin: var(--s4) 0 var(--s3) auto; padding: 2px; gap: 2px;
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--surface-2);
+}
+.view-toggle[hidden] { display: none; }
+/* Ask (the general panel) sits left of the toggle and has the same block margins; it stays when
+ * the toggle is hidden (no recipes on screen) */
+.home-ask { flex: none; margin: var(--s4) 0 var(--s3); }
+.view-toggle button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 36px; min-width: 40px; padding: 0 var(--s3); border: 0; border-radius: calc(var(--r) - 3px);
+  background: transparent; color: var(--ink-2); font-size: var(--fs-sm); font-weight: 600;
+  transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+.view-toggle button .icon { width: 18px; height: 18px; }
+.view-toggle button:hover { color: var(--ink); }
+.view-toggle button[aria-pressed="true"] { background: var(--surface); color: var(--accent); box-shadow: var(--lift), 0 0 0 1px var(--line); }
+.view-toggle button:focus-visible { outline-offset: 0; }
+/* forced colours drop the background and shadow that mark the chosen layout (as .segmented does) */
+@media (forced-colors: active) { .view-toggle button[aria-pressed="true"] { outline: 2px solid Highlight; outline-offset: -2px; } }
+/* phones: icons only (aria-label keeps the name) and a full tap target */
+@media (pointer: coarse), (max-width: 599px) {
+  .view-toggle button { min-height: 40px; min-width: var(--tap); padding: 0 var(--s2); }
+}
+@media (max-width: 599px) {
+  .view-toggle-label { display: none; }
+  /* the count, Ask and the toggle stay on one line down to 320px */
+  .home-ask { padding-inline: var(--s3); }
+}
+
+.home-results { transition: opacity var(--fast) var(--ease); }
+.home-results.is-updating { opacity: 0.55; }
+.home-skeleton { margin-top: var(--s4); }
+/* the Cards skeleton has ten placeholders: six on narrower screens, two full rows of four or five
+ * on wide ones. The ranges do not overlap, so no display value has to be restored. */
+@media (max-width: 1339.98px) { .home-skeleton.grid-cards > :nth-child(n+7) { display: none; } }
+@media (min-width: 1340px) and (max-width: 1679.98px) { .home-skeleton.grid-cards > :nth-child(n+9) { display: none; } }
+.home-skeleton-list { display: flex; flex-direction: column; gap: var(--s2); }
+@media (min-width: 1680px) { .home-skeleton-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--s4); } }
+.skeleton-row { display: flex; align-items: center; gap: var(--s3); padding: var(--s2); }
+.recipe-skeleton-thumb { flex: none; width: 88px; aspect-ratio: 1 / 1; border-radius: var(--r-sm); }
+.skeleton-row-text { flex: 1 1 auto; min-width: 0; }
+.skeleton-row-text .skeleton-title { width: 45%; margin-bottom: var(--s2); }
+@media (min-width: 600px) { .recipe-skeleton-thumb { width: 104px; } }
+
+/* cards: picture-led index cards in three parts: the main picture (3:2, cropped to fill; the
+ * placeholder in the same space when there is none), the head (title and description, together)
+ * and the foot (time, servings, labels). Each card spans three rows of the grid as a subgrid, so
+ * the heads and feet of one row start at the same height however long the titles are. */
+.recipe-grid { list-style: none; margin: 0; padding: 0; }
+.recipe-grid > li { display: grid; grid-template-rows: subgrid; grid-row: span 3; row-gap: 0; min-width: 0; }
+.recipe-card { display: grid; grid-template-rows: subgrid; grid-row: span 3; row-gap: var(--s3); min-width: 0; padding: 0 0 var(--s4); overflow: hidden; }
+.recipe-card-media { margin-bottom: var(--s1); min-width: 0; }
+.recipe-card-media .pic { border-radius: 0; }
+.recipe-card-media .pic::after { display: none; }
+.recipe-card .recipe-card-head, .recipe-card .recipe-card-foot { padding-inline: var(--s5); }
+.recipe-card:hover .pic.is-loaded > img { opacity: 0.94; }
+.recipe-skeleton-pic { display: block; aspect-ratio: 3 / 2; margin: calc(-1 * var(--s4)) calc(-1 * var(--s4)) var(--s2); border-radius: var(--r) var(--r) 0 0; }
+.recipe-card-head { display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
+/* a long title stops after two lines, with an ellipsis; views/home.js gives it a tooltip then */
+.recipe-card .card-title { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.recipe-card:hover .card-title { color: var(--accent); }
+.recipe-card-foot { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.recipe-card-foot:empty { display: none; }
+.recipe-card .tags { min-width: 0; align-items: center; }
+.recipe-card .tag { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+/* Cards layout: the labels keep to one line. views/home.js (fitLabels) hides the ones that do not
+ * fit and counts them in "+N"; until it has run, the line is cut at the card's edge. Where only
+ * the first label is left (.is-tight) it may shrink, so one long category leaves "+N" its room. */
+.recipe-grid:not(.is-list) .recipe-card .tags { flex-wrap: nowrap; overflow: hidden; }
+.recipe-grid:not(.is-list) .recipe-card .tags > .tag, .recipe-card .tag-more { flex: none; }
+.recipe-grid:not(.is-list) .recipe-card .tags.is-tight > .tag:first-child:not(.tag-variation) { display: block; flex-shrink: 1; min-width: 0; line-height: 24px; }
+.tag-more { color: var(--ink-2); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; padding-inline: 2px; }
+
+.home .empty-state { padding-top: var(--s6); }
+
+/* list layout: one column of rows; each card is the square picture, then the title and the
+ * description (one line), then the foot. The grid's subgrid is undone: rows align on their own.
+ * On phones the foot sits under the head in the text column; from 720px it moves to the right.
+ * From 1680px the wide column (top of this file) holds two columns of rows, read across and then
+ * down, each still wider than 720px so a row keeps its shape. */
+.recipe-grid.is-list { grid-template-columns: minmax(0, 1fr); gap: var(--s2); }
+@media (min-width: 1680px) { .recipe-grid.is-list { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--s4); } }
+.recipe-grid.is-list > li { display: block; grid-row: auto; }
+.recipe-grid.is-list .recipe-card {
+  grid-row: auto; grid-template-columns: 88px minmax(0, 1fr); grid-template-rows: auto 1fr;
+  grid-template-areas: "media head" "media foot";
+  column-gap: var(--s3); row-gap: var(--s2); align-items: start; padding: var(--s2);
+}
+/* a row off screen is not laid out or painted until it comes near (100 rows on a page). Only in
+ * the list: content-visibility always brings layout containment, which turns the cards' subgrid
+ * off, so in the Cards layout the heads and feet of a row would no longer line up. `auto` keeps the
+ * height a row had once it was drawn, so scrolling back does not move the scroll bar; before that a
+ * row counts as 120px (122px from 600px), what rows measure (106-120px on phones, 122px wider). The card's own focus ring is
+ * outside what the containment clips. */
+.recipe-grid.is-list .recipe-card { content-visibility: auto; contain-intrinsic-block-size: auto 120px; }
+.recipe-grid.is-list .recipe-card-media { grid-area: media; margin: 0; }
+.recipe-grid.is-list .recipe-card-media .pic { border-radius: var(--r-sm); }
+.recipe-grid.is-list .recipe-card-media .pic::after { display: block; }
+.recipe-grid.is-list .recipe-card-head { grid-area: head; padding: 0; padding-top: 2px; gap: 2px; }
+.recipe-grid.is-list .recipe-card-foot { grid-area: foot; padding: 0; flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); }
+.recipe-grid.is-list .card-title { font-size: var(--fs-lg); line-height: var(--lh-tight); }
+.recipe-grid.is-list .card-text { -webkit-line-clamp: 1; font-size: var(--fs-sm); }
+.recipe-grid.is-list .recipe-card .tags { gap: 4px; }
+@media (min-width: 600px) {
+  .recipe-grid.is-list .recipe-card { grid-template-columns: 104px minmax(0, 1fr); column-gap: var(--s4); contain-intrinsic-block-size: auto 122px; }
+}
+@media (min-width: 720px) {
+  .recipe-grid.is-list .recipe-card {
+    grid-template-columns: 104px minmax(0, 1fr) minmax(0, 17rem); grid-template-rows: auto;
+    grid-template-areas: "media head foot"; align-items: center;
+  }
+  .recipe-grid.is-list .recipe-card-foot { flex-direction: column; align-items: flex-end; text-align: right; }
+  .recipe-grid.is-list .recipe-card-foot .meta, .recipe-grid.is-list .recipe-card-foot .tags { justify-content: flex-end; }
+}
+
+/* ---- select mode (views/home.js "Select") ---------------------------------------------------- */
+/* Select sits beside Ask and has the same block margins */
+.home-select { flex: none; margin: var(--s4) 0 var(--s3); }
+@media (max-width: 599px) { .home-select { padding-inline: var(--s3); } }
+/* the bar stays under the top bar while the list scrolls; it comes before the cards, so Tab
+ * reaches its buttons before the 100 checkboxes */
+.select-bar {
+  position: sticky; top: calc(var(--topbar-h) + var(--s2)); z-index: 20;
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3);
+  margin: var(--s2) 0 var(--s4); padding: var(--s2) var(--s2) var(--s2) var(--s4);
+  border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); box-shadow: var(--float);
+}
+.select-bar[hidden] { display: none; }
+.select-count { flex: 1 1 8rem; margin: 0; font-weight: 600; }
+.select-actions { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.select-msg { flex: 1 1 100%; }
+.select-msg:empty { display: none; }
+/* the cards: a checkbox at the top left; the card is not a link while selecting */
+.recipe-grid > li { position: relative; }
+.recipe-grid.is-selecting .recipe-card { cursor: pointer; }
+.recipe-pick {
+  position: absolute; z-index: 2; top: var(--s2); left: var(--s2);
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: var(--tap); min-height: var(--tap); border-radius: var(--r-sm);
+  background: var(--surface); box-shadow: var(--lift), 0 0 0 1px var(--line); cursor: pointer;
+}
+.recipe-pick input { width: 22px; height: 22px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.recipe-pick:has(input:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.recipe-grid > li.is-selected .recipe-card { box-shadow: 0 0 0 3px var(--accent); }
+/* in the list layout the box sits over the small picture */
+.recipe-grid.is-list .recipe-pick { top: var(--s1); left: var(--s1); }
+@media (forced-colors: active) { .recipe-grid > li.is-selected .recipe-card { outline: 3px solid Highlight; } }
+
+/* the Remove dialog (views/home-select.js) */
+.remove-list { margin: 0; padding: 0; list-style: none; max-height: 16rem; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--r-sm); }
+.remove-list li { padding: var(--s2) var(--s3); border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.remove-list li:first-child { border-top: 0; }
+.remove-title { font-weight: 600; }
+.remove-warnings, .remove-missing, .remove-changes { margin: var(--s1) 0 var(--s2); padding-left: var(--s5); overflow-wrap: anywhere; }
+.remove-keep p { margin: 0 0 var(--s2); }
+.remove-msg:empty { display: none; }

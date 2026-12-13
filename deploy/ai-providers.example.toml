@@ -1,0 +1,67 @@
+# Provider presets for hosted AI models: an example of <data directory>/ai-providers.toml.
+#
+# The AI settings offer a "Provider" list that fills in the address of a hosted model and
+# says where to get a key. The list is built into Simmer (Anthropic, Google Gemini, Mistral,
+# OpenAI, OpenRouter, xAI). This file changes it. Copy it to the data directory as
+# ai-providers.toml and keep the entries you need. Without the file the built-in list is used.
+#
+# A preset only fills in fields: the saved settings stay a plain address, key and model.
+#
+# Rules:
+# - an entry with the id of a built-in replaces that preset completely, in its place;
+# - hidden = true removes the preset with that id (only id is needed);
+# - any other id is added at the end, in the order of this file.
+# An unknown field, an id used twice, more than 100 entries or a file over 256 KiB makes the
+# whole file invalid. Then the server logs why, uses the built-in list, and the settings
+# screen shows the reason. The settings screens read this file on every visit; the AI client
+# reads it at start and when a setting of the text model changes.
+#
+# docs/MCP.md, "Provider presets", has the details.
+
+# Every field, on a preset of your own.
+[[provider]]
+# Lowercase letters, digits, - and _. Required.
+id = "office-proxy"
+# The name in the Provider list. Required.
+name = "Office AI proxy"
+# The OpenAI-compatible address, usually ending in /v1. http:// or https://, without a user
+# name, password, query or fragment. Required.
+base_url = "https://ai.example.org/v1"
+# Whether the provider needs an API key. Default: true.
+needs_key = true
+# Where an administrator gets a key. Optional.
+key_url = "https://ai.example.org/keys"
+# Model names to suggest for text and for drafts from pictures. Optional.
+model = "example-text-model"
+vision_model = "example-vision-model"
+# Whether the same address also makes pictures (pictures made by AI). Default: false.
+pictures = true
+# Model name to suggest for pictures. Optional.
+picture_model = "example-picture-model"
+# Where pictures are made and where the picture models are listed, below the address, for a
+# provider that does not use the OpenAI paths. Optional. Defaults: images/generations, models.
+picture_path = "images/generations"
+picture_models_path = "models"
+# A path below the address that answers 2xx only with a valid key, such as OpenRouter's "key".
+# The Test buttons of the AI settings ask it, so that a provider that lists its models
+# without a key cannot pass a test with a wrong key. Optional. Default: none, and then the
+# key is not checked on its own.
+key_check_path = "auth/key"
+# Quirks: request fields this provider refuses. The AI client leaves them out of every
+# request to this address. Default: false.
+no_temperature = false
+no_response_format = false
+
+# Replace a built-in preset: same id, every field you want (the rest take their defaults,
+# not the built-in values).
+[[provider]]
+id = "openrouter"
+name = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+key_url = "https://openrouter.ai/keys"
+model = "example/model-name"
+
+# Remove a built-in preset from the list.
+[[provider]]
+id = "xai"
+hidden = true

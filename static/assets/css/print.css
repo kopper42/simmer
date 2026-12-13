@@ -1,0 +1,51 @@
+/* Print: a recipe prints as a clean page (title, meta, ingredients, method), no chrome.
+ * Views mark anything else that should not print with `.no-print`. The recipe page's own print
+ * layout is at the end of recipe.css. Type: the display serif for the title and section titles,
+ * the UI sans for everything else; black on white, hairlines in grey. */
+@media print {
+  /* outranks every palette's root rules (themes.css), in either mode */
+  :root, :root[data-theme], :root[data-palette], :root[data-palette][data-theme], :root:not([data-theme="light"])[data-palette] {
+    --paper: #fff; --surface: #fff; --surface-2: #fff; --ink: #000; --ink-2: #444; --line: #c8c8c8;
+    --accent: #000; --ing: #fff; --ing-ink: #000; --cw: #fff; --cw-ink: #000; --timer: #fff; --timer-ink: #000;
+    color-scheme: light;
+  }
+  @page { margin: 18mm 16mm 20mm; }
+  html { font-size: 11pt; }
+  body { background: #fff; color: #000; font-size: 11pt; line-height: 1.4; display: block; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .topbar, .footer, .timer-dock, .toasts, .skip-link, .global-banners, .back-link,
+  .btn, .btn-row, .menu, .menu-backdrop, dialog, .no-print, .segmented, .skeleton { display: none !important; }
+  #main { padding: 0 !important; }
+  .page, .container { max-width: none; padding: 0; }
+  a { color: #000; text-decoration: none; }
+  p, li { orphans: 3; widows: 3; }
+  .chip, .chip-timer { background: none !important; color: #000 !important; padding: 0; border: 0; animation: none; border-radius: 0; }
+  .chip-timer .icon { display: none; }
+  .card { border: 0; box-shadow: none; padding: 0; }
+  .split { display: block; }
+  .ingredients.checklist input { display: none; }
+  .ingredients.checklist label { min-height: 0; padding: 0; }
+  .ingredient { border-bottom: 0; padding: 0; break-inside: avoid; }
+  .steps > li, .note { break-inside: avoid; }
+  h1, h2, h3, h4 { break-after: avoid; }
+  .title-xl { font-size: 24pt; }
+
+  /* Printing while "Open on phone" is open (views/share.js) gives just a small label: the code,
+   * 30mm wide, and its name under it, wrapped inside that width. Nothing of the page under the
+   * dialog prints, a recipe with its own layout and codes included. The printer's selected stock
+   * determines the page size; recipe printing keeps its margins. */
+  @page qr-label { size: auto; margin: 0; }
+  body:has(.share-dialog[open]) { page: qr-label; margin: 0; padding: 0; }
+  body:has(.share-dialog[open]) > :not(.share-dialog) { display: none !important; }
+  dialog.share-dialog[open] {
+    display: block !important; position: static; inset: auto; margin: 0; padding: 0;
+    width: 30mm; max-width: 100%; max-height: none; overflow: visible;
+    border: 0; border-radius: 0; box-shadow: none; animation: none;
+  }
+  .share-dialog::backdrop { display: none; }
+  .share-dialog .dialog-head, .share-dialog .dialog-foot,
+  .share-dialog .dialog-body > :not(.share-label) { display: none !important; }
+  .share-dialog .dialog-body { display: block; padding: 0; overflow: visible; }
+  .share-label { display: block; width: 30mm; max-width: 100%; text-align: center; break-inside: avoid; }
+  .share-label .share-qr { width: 30mm; max-width: 100%; }
+  .share-label .share-name { display: block; font: 600 10pt/1.2 sans-serif; color: #000; padding: 0 1.5mm 1mm; overflow-wrap: anywhere; }
+}

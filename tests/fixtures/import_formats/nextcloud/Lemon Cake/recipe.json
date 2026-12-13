@@ -1,0 +1,20 @@
+{
+  "@context": "http://schema.org",
+  "@type": "Recipe",
+  "id": "1234",
+  "name": "Lemon Cake",
+  "description": "",
+  "url": "https://example.org/lemon-cake",
+  "image": "https://example.org/lemon-cake.jpg",
+  "prepTime": "PT0H20M0S",
+  "cookTime": "PT0H40M0S",
+  "totalTime": null,
+  "recipeCategory": "Baking",
+  "keywords": "cake,lemon",
+  "recipeYield": 8,
+  "tool": ["loaf tin"],
+  "recipeIngredient": ["200 g flour", "150 g sugar", "3 eggs", "1 lemon"],
+  "recipeInstructions": ["Beat the sugar and eggs.", "Fold in the flour and the zest of the lemon.", "Bake for 40 minutes."],
+  "nutrition": {"@type": "NutritionInformation", "calories": "350 kcal"},
+  "dateCreated": "2024-03-01T10:00:00+0000"
+}

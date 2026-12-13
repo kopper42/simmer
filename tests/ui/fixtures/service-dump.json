@@ -1,0 +1,1387 @@
+{
+  "detail_pasta": {
+    "id": "4380bdd6-9afa-53d0-b469-947a22366a98",
+    "path": "garlic-pasta.cook",
+    "slug": "garlic-pasta",
+    "title": "Garlic Pasta",
+    "description": "Quick weeknight pasta.",
+    "servings": 4,
+    "prep_minutes": 10,
+    "cook_minutes": 15,
+    "total_minutes": 25,
+    "source": "Grandma",
+    "tags": [
+      "quick",
+      "vegetarian"
+    ],
+    "categories": [
+      "Dinner"
+    ],
+    "blob_sha": "a7e35e30a9a3f66662a4c8bafb8b95968cfcb078",
+    "commit_sha": "c4a259b7f1027f1b51afc5bf17695ce14bf3438b",
+    "updated_at": "2026-12-05T19:46:49.015675Z",
+    "stale": false,
+    "diagnostic": null,
+    "servings_text": "4-6 people",
+    "created_at": "2026-12-05T19:46:49.015675Z",
+    "metadata": {
+      "tags": [
+        "quick",
+        "vegetarian"
+      ],
+      "title": "Garlic Pasta",
+      "source": "Grandma",
+      "category": [
+        "Dinner"
+      ],
+      "servings": "4-6 people",
+      "x-origin": "family notebook",
+      "cook time": "15 minutes",
+      "prep time": "10 minutes",
+      "description": "Quick weeknight pasta."
+    },
+    "sections": [
+      {
+        "name": "Sauce",
+        "items": [
+          {
+            "type": "step",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Heat "
+              },
+              {
+                "type": "ingredient",
+                "index": 0,
+                "name": "olive oil",
+                "quantity": "2",
+                "quantity_value": 2.0,
+                "unit": "tbsp",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": " in a "
+              },
+              {
+                "type": "cookware",
+                "index": 0,
+                "name": "large pan",
+                "quantity": null
+              },
+              {
+                "type": "text",
+                "text": ".\nAdd "
+              },
+              {
+                "type": "ingredient",
+                "index": 1,
+                "name": "garlic",
+                "quantity": "3",
+                "quantity_value": 3.0,
+                "unit": "cloves",
+                "note": "minced"
+              },
+              {
+                "type": "text",
+                "text": " and stir for "
+              },
+              {
+                "type": "timer",
+                "index": 0,
+                "name": null,
+                "quantity": "2",
+                "unit": "minutes",
+                "seconds": 120
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ]
+          },
+          {
+            "type": "note",
+            "text": "Don't burn the garlic."
+          }
+        ]
+      },
+      {
+        "name": "Pasta",
+        "items": [
+          {
+            "type": "step",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Boil "
+              },
+              {
+                "type": "ingredient",
+                "index": 2,
+                "name": "spaghetti",
+                "quantity": "200",
+                "quantity_value": 200.0,
+                "unit": "g",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": " in "
+              },
+              {
+                "type": "cookware",
+                "index": 1,
+                "name": "pot",
+                "quantity": null
+              },
+              {
+                "type": "text",
+                "text": " for "
+              },
+              {
+                "type": "timer",
+                "index": 1,
+                "name": "boil",
+                "quantity": "10",
+                "unit": "minutes",
+                "seconds": 600
+              },
+              {
+                "type": "text",
+                "text": ", then add "
+              },
+              {
+                "type": "ingredient",
+                "index": 3,
+                "name": "salt",
+                "quantity": "=1",
+                "quantity_value": 1.0,
+                "unit": "tsp",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "steps": [
+      {
+        "position": 0,
+        "section": "Sauce",
+        "text": "Heat 2 tbsp olive oil in a large pan. Add 3 cloves garlic and stir for 2 minutes.",
+        "segments": [
+          {
+            "type": "text",
+            "text": "Heat "
+          },
+          {
+            "type": "ingredient",
+            "index": 0,
+            "name": "olive oil",
+            "quantity": "2",
+            "quantity_value": 2.0,
+            "unit": "tbsp",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": " in a "
+          },
+          {
+            "type": "cookware",
+            "index": 0,
+            "name": "large pan",
+            "quantity": null
+          },
+          {
+            "type": "text",
+            "text": ".\nAdd "
+          },
+          {
+            "type": "ingredient",
+            "index": 1,
+            "name": "garlic",
+            "quantity": "3",
+            "quantity_value": 3.0,
+            "unit": "cloves",
+            "note": "minced"
+          },
+          {
+            "type": "text",
+            "text": " and stir for "
+          },
+          {
+            "type": "timer",
+            "index": 0,
+            "name": null,
+            "quantity": "2",
+            "unit": "minutes",
+            "seconds": 120
+          },
+          {
+            "type": "text",
+            "text": "."
+          }
+        ],
+        "timer_seconds": 120
+      },
+      {
+        "position": 1,
+        "section": "Pasta",
+        "text": "Boil 200 g spaghetti in pot for 10 minutes, then add =1 tsp salt.",
+        "segments": [
+          {
+            "type": "text",
+            "text": "Boil "
+          },
+          {
+            "type": "ingredient",
+            "index": 2,
+            "name": "spaghetti",
+            "quantity": "200",
+            "quantity_value": 200.0,
+            "unit": "g",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": " in "
+          },
+          {
+            "type": "cookware",
+            "index": 1,
+            "name": "pot",
+            "quantity": null
+          },
+          {
+            "type": "text",
+            "text": " for "
+          },
+          {
+            "type": "timer",
+            "index": 1,
+            "name": "boil",
+            "quantity": "10",
+            "unit": "minutes",
+            "seconds": 600
+          },
+          {
+            "type": "text",
+            "text": ", then add "
+          },
+          {
+            "type": "ingredient",
+            "index": 3,
+            "name": "salt",
+            "quantity": "=1",
+            "quantity_value": 1.0,
+            "unit": "tsp",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": "."
+          }
+        ],
+        "timer_seconds": 600
+      }
+    ],
+    "ingredients": [
+      {
+        "index": 0,
+        "step": 0,
+        "name": "olive oil",
+        "quantity": "2",
+        "quantity_value": 2.0,
+        "unit": "tbsp",
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      },
+      {
+        "index": 1,
+        "step": 0,
+        "name": "garlic",
+        "quantity": "3",
+        "quantity_value": 3.0,
+        "unit": "cloves",
+        "note": "minced",
+        "modifiers": "",
+        "fixed": false
+      },
+      {
+        "index": 2,
+        "step": 1,
+        "name": "spaghetti",
+        "quantity": "200",
+        "quantity_value": 200.0,
+        "unit": "g",
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      },
+      {
+        "index": 3,
+        "step": 1,
+        "name": "salt",
+        "quantity": "=1",
+        "quantity_value": 1.0,
+        "unit": "tsp",
+        "note": null,
+        "modifiers": "",
+        "fixed": true
+      }
+    ],
+    "cookware": [
+      {
+        "index": 0,
+        "step": 0,
+        "name": "large pan",
+        "quantity": null
+      },
+      {
+        "index": 1,
+        "step": 1,
+        "name": "pot",
+        "quantity": null
+      }
+    ],
+    "timers": [
+      {
+        "index": 0,
+        "step": 0,
+        "name": null,
+        "quantity": "2",
+        "unit": "minutes",
+        "seconds": 120
+      },
+      {
+        "index": 1,
+        "step": 1,
+        "name": "boil",
+        "quantity": "10",
+        "unit": "minutes",
+        "seconds": 600
+      }
+    ],
+    "cook_source": "---\ntitle: Garlic Pasta\ndescription: Quick weeknight pasta.\nservings: 4-6 people\ntags: [quick, vegetarian]\ncategory: Dinner\nprep time: 10 minutes\ncook time: 15 minutes\nsource: Grandma\nx-origin: family notebook\n---\n\n== Sauce ==\n\nHeat @olive oil{2%tbsp} in a #large pan{}.\nAdd @garlic{3%cloves}(minced) and stir for ~{2%minutes}.\n\n> Don't burn the garlic.\n\n== Pasta ==\n\nBoil @spaghetti{200%g} in #pot for ~boil{10%minutes}, then add @salt{=1%tsp}.\n"
+  },
+  "detail_bread": {
+    "id": "0e2a9b71-8c6d-5cd5-9b75-116c4a2a1fe8",
+    "path": "bread.cook",
+    "slug": "bread",
+    "title": "Bread",
+    "description": null,
+    "servings": 2,
+    "prep_minutes": null,
+    "cook_minutes": null,
+    "total_minutes": null,
+    "source": null,
+    "tags": [
+      "baking"
+    ],
+    "categories": [],
+    "blob_sha": "ff8633930fb65f6fdc31765f34f2dfa1e3571083",
+    "commit_sha": "c4a259b7f1027f1b51afc5bf17695ce14bf3438b",
+    "updated_at": "2026-12-05T19:46:49.015675Z",
+    "stale": false,
+    "diagnostic": null,
+    "servings_text": "2",
+    "created_at": "2026-12-05T19:46:49.015675Z",
+    "metadata": {
+      "tags": [
+        "baking"
+      ],
+      "title": "Bread",
+      "servings": "2"
+    },
+    "sections": [
+      {
+        "name": null,
+        "items": [
+          {
+            "type": "step",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Mix "
+              },
+              {
+                "type": "ingredient",
+                "index": 0,
+                "name": "flour",
+                "quantity": "500",
+                "quantity_value": 500.0,
+                "unit": "g",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": ", "
+              },
+              {
+                "type": "ingredient",
+                "index": 1,
+                "name": "water",
+                "quantity": "350",
+                "quantity_value": 350.0,
+                "unit": "ml",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": ", "
+              },
+              {
+                "type": "ingredient",
+                "index": 2,
+                "name": "yeast",
+                "quantity": "7",
+                "quantity_value": 7.0,
+                "unit": "g",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": " and "
+              },
+              {
+                "type": "ingredient",
+                "index": 3,
+                "name": "salt",
+                "quantity": "10",
+                "quantity_value": 10.0,
+                "unit": "g",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ]
+          },
+          {
+            "type": "step",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Dust the counter with "
+              },
+              {
+                "type": "ingredient",
+                "index": 4,
+                "name": "flour",
+                "quantity": "20",
+                "quantity_value": 20.0,
+                "unit": "g",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": " and knead for "
+              },
+              {
+                "type": "timer",
+                "index": 0,
+                "name": null,
+                "quantity": "10",
+                "unit": "minutes",
+                "seconds": 600
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "steps": [
+      {
+        "position": 0,
+        "section": null,
+        "text": "Mix 500 g flour, 350 ml water, 7 g yeast and 10 g salt.",
+        "segments": [
+          {
+            "type": "text",
+            "text": "Mix "
+          },
+          {
+            "type": "ingredient",
+            "index": 0,
+            "name": "flour",
+            "quantity": "500",
+            "quantity_value": 500.0,
+            "unit": "g",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": ", "
+          },
+          {
+            "type": "ingredient",
+            "index": 1,
+            "name": "water",
+            "quantity": "350",
+            "quantity_value": 350.0,
+            "unit": "ml",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": ", "
+          },
+          {
+            "type": "ingredient",
+            "index": 2,
+            "name": "yeast",
+            "quantity": "7",
+            "quantity_value": 7.0,
+            "unit": "g",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": " and "
+          },
+          {
+            "type": "ingredient",
+            "index": 3,
+            "name": "salt",
+            "quantity": "10",
+            "quantity_value": 10.0,
+            "unit": "g",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": "."
+          }
+        ],
+        "timer_seconds": null
+      },
+      {
+        "position": 1,
+        "section": null,
+        "text": "Dust the counter with 20 g flour and knead for 10 minutes.",
+        "segments": [
+          {
+            "type": "text",
+            "text": "Dust the counter with "
+          },
+          {
+            "type": "ingredient",
+            "index": 4,
+            "name": "flour",
+            "quantity": "20",
+            "quantity_value": 20.0,
+            "unit": "g",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": " and knead for "
+          },
+          {
+            "type": "timer",
+            "index": 0,
+            "name": null,
+            "quantity": "10",
+            "unit": "minutes",
+            "seconds": 600
+          },
+          {
+            "type": "text",
+            "text": "."
+          }
+        ],
+        "timer_seconds": 600
+      }
+    ],
+    "ingredients": [
+      {
+        "index": 0,
+        "step": 0,
+        "name": "flour",
+        "quantity": "500",
+        "quantity_value": 500.0,
+        "unit": "g",
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      },
+      {
+        "index": 1,
+        "step": 0,
+        "name": "water",
+        "quantity": "350",
+        "quantity_value": 350.0,
+        "unit": "ml",
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      },
+      {
+        "index": 2,
+        "step": 0,
+        "name": "yeast",
+        "quantity": "7",
+        "quantity_value": 7.0,
+        "unit": "g",
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      },
+      {
+        "index": 3,
+        "step": 0,
+        "name": "salt",
+        "quantity": "10",
+        "quantity_value": 10.0,
+        "unit": "g",
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      },
+      {
+        "index": 4,
+        "step": 1,
+        "name": "flour",
+        "quantity": "20",
+        "quantity_value": 20.0,
+        "unit": "g",
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      }
+    ],
+    "cookware": [],
+    "timers": [
+      {
+        "index": 0,
+        "step": 1,
+        "name": null,
+        "quantity": "10",
+        "unit": "minutes",
+        "seconds": 600
+      }
+    ],
+    "cook_source": ">> title: Bread\n>> servings: 2\n>> tags: baking\n\nMix @flour{500%g}, @water{350%ml}, @yeast{7%g} and @salt{10%g}.\n\nDust the counter with @flour{20%g} and knead for ~{10%minutes}.\n"
+  },
+  "detail_stale": {
+    "id": "855de33a-5133-54b2-ba9b-cb10a878bf9b",
+    "path": "old-soup.cook",
+    "slug": "old-soup",
+    "title": "Old Soup",
+    "description": null,
+    "servings": null,
+    "prep_minutes": null,
+    "cook_minutes": null,
+    "total_minutes": null,
+    "source": null,
+    "tags": [],
+    "categories": [],
+    "blob_sha": "e7aa0f7ef65128ad18dcd82ed2d3442bd3c611a3",
+    "commit_sha": "c4a259b7f1027f1b51afc5bf17695ce14bf3438b",
+    "updated_at": "2026-12-05T19:46:49.015675Z",
+    "stale": true,
+    "diagnostic": {
+      "path": "old-soup.cook",
+      "blob_sha": "9ab5f07e59b9fb9fb902401d1ea7f95e1173a3d1",
+      "commit_sha": "d4133c3825dc62a258bfaa01148e88bb835fb96e",
+      "message": "file contains a NUL byte, which the index cannot store",
+      "recorded_at": "2026-12-05T19:46:49.104526Z",
+      "has_stale_row": true
+    },
+    "servings_text": null,
+    "created_at": "2026-12-05T19:46:49.015675Z",
+    "metadata": {
+      "title": "Old Soup"
+    },
+    "sections": [
+      {
+        "name": null,
+        "items": [
+          {
+            "type": "step",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Simmer "
+              },
+              {
+                "type": "ingredient",
+                "index": 0,
+                "name": "leeks",
+                "quantity": "2",
+                "quantity_value": 2.0,
+                "unit": null,
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": " for "
+              },
+              {
+                "type": "timer",
+                "index": 0,
+                "name": null,
+                "quantity": "20",
+                "unit": "minutes",
+                "seconds": 1200
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "steps": [
+      {
+        "position": 0,
+        "section": null,
+        "text": "Simmer 2 leeks for 20 minutes.",
+        "segments": [
+          {
+            "type": "text",
+            "text": "Simmer "
+          },
+          {
+            "type": "ingredient",
+            "index": 0,
+            "name": "leeks",
+            "quantity": "2",
+            "quantity_value": 2.0,
+            "unit": null,
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": " for "
+          },
+          {
+            "type": "timer",
+            "index": 0,
+            "name": null,
+            "quantity": "20",
+            "unit": "minutes",
+            "seconds": 1200
+          },
+          {
+            "type": "text",
+            "text": "."
+          }
+        ],
+        "timer_seconds": 1200
+      }
+    ],
+    "ingredients": [
+      {
+        "index": 0,
+        "step": 0,
+        "name": "leeks",
+        "quantity": "2",
+        "quantity_value": 2.0,
+        "unit": null,
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      }
+    ],
+    "cookware": [],
+    "timers": [
+      {
+        "index": 0,
+        "step": 0,
+        "name": null,
+        "quantity": "20",
+        "unit": "minutes",
+        "seconds": 1200
+      }
+    ],
+    "cook_source": ">> title: Old Soup v2\n\nSimmer @leeks{3}� for ~{25%minutes}.\n"
+  },
+  "sync_status": {
+    "repo": "alex/recipes",
+    "branch": "main",
+    "indexed_head": "d4133c3825dc62a258bfaa01148e88bb835fb96e",
+    "local_head": "d4133c3825dc62a258bfaa01148e88bb835fb96e",
+    "remote_head": "d4133c3825dc62a258bfaa01148e88bb835fb96e",
+    "remote_head_known": "d4133c3825dc62a258bfaa01148e88bb835fb96e",
+    "in_sync": true,
+    "indexing_pending": false,
+    "index_format_version": 2,
+    "stored_index_format_version": "2",
+    "recipes": 3,
+    "stale_recipes": 1,
+    "diagnostics": [
+      {
+        "path": "old-soup.cook",
+        "blob_sha": "9ab5f07e59b9fb9fb902401d1ea7f95e1173a3d1",
+        "commit_sha": "d4133c3825dc62a258bfaa01148e88bb835fb96e",
+        "message": "file contains a NUL byte, which the index cannot store",
+        "recorded_at": "2026-12-05T19:46:49.104526Z",
+        "has_stale_row": true
+      }
+    ],
+    "poll_interval_secs": 300,
+    "last_successful_sync_at": "2026-12-05T19:46:49.112737197+00:00",
+    "last_indexed_at": "2026-12-05T19:46:49.106129914+00:00",
+    "last_sync_at": "2026-12-05T19:46:49.119252667Z",
+    "last_sync_ok": true,
+    "last_sync_error": null,
+    "last_sync_trigger": "api",
+    "last_sync_report": {
+      "full": false,
+      "old_head": "c4a259b7f1027f1b51afc5bf17695ce14bf3438b",
+      "new_head": "d4133c3825dc62a258bfaa01148e88bb835fb96e",
+      "added": 0,
+      "updated": 0,
+      "deleted": 0,
+      "unchanged": 0,
+      "failed": 1,
+      "full_reason": null,
+      "errors": [
+        "old-soup.cook: file contains a NUL byte, which the index cannot store (last-known-good version kept and marked stale)"
+      ]
+    }
+  },
+  "version": {
+    "name": "simmer",
+    "version": "0.1.0",
+    "commit": "43dc693191f11aa2f009f36c24f4c31367d6f647",
+    "commit_short": "43dc693191f1",
+    "dirty": "true",
+    "build_time": "2026-12-05T19:46:19Z",
+    "repo": "alex/recipes",
+    "branch": "main",
+    "recipes_dir": "/"
+  },
+  "health": {
+    "status": "ok",
+    "version": "0.1.0",
+    "commit": "43dc693191f11aa2f009f36c24f4c31367d6f647"
+  },
+  "ready": {
+    "ready": true,
+    "version": "0.1.0",
+    "checks": {
+      "database": {
+        "ok": true
+      },
+      "clone": {
+        "ok": true,
+        "head": "d4133c3825dc62a258bfaa01148e88bb835fb96e",
+        "remote_head": "d4133c3825dc62a258bfaa01148e88bb835fb96e"
+      },
+      "index": {
+        "ok": true,
+        "indexed_head": "d4133c3825dc62a258bfaa01148e88bb835fb96e",
+        "caught_up": true,
+        "format_version": 2,
+        "stored_format_version": "2"
+      }
+    }
+  },
+  "preview_body_lint": {
+    "ok": false,
+    "source": "---\ntitle: Toast\nservings: 2\ntags: quick\n---\nToast @bread{2%slices} for ~{3%minutes}.\n\nServe @butter{10%g in a #plate{}.\n",
+    "path": "toast.cook",
+    "slug": "toast",
+    "exists": false,
+    "body_line_offset": 5,
+    "title": "Toast",
+    "servings": 2,
+    "servings_text": "2",
+    "prep_minutes": null,
+    "cook_minutes": null,
+    "total_minutes": null,
+    "source_name": null,
+    "tags": [
+      "quick"
+    ],
+    "categories": [],
+    "sections": [
+      {
+        "name": null,
+        "items": [
+          {
+            "type": "step",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Toast "
+              },
+              {
+                "type": "ingredient",
+                "index": 0,
+                "name": "bread",
+                "quantity": "2",
+                "quantity_value": 2.0,
+                "unit": "slices",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": " for "
+              },
+              {
+                "type": "timer",
+                "index": 0,
+                "name": null,
+                "quantity": "3",
+                "unit": "minutes",
+                "seconds": 180
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ]
+          },
+          {
+            "type": "step",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Serve "
+              },
+              {
+                "type": "ingredient",
+                "index": 1,
+                "name": "butter",
+                "quantity": "10",
+                "quantity_value": 10.0,
+                "unit": "g in a #plate{",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "steps": [
+      {
+        "position": 0,
+        "section": null,
+        "text": "Toast 2 slices bread for 3 minutes.",
+        "segments": [
+          {
+            "type": "text",
+            "text": "Toast "
+          },
+          {
+            "type": "ingredient",
+            "index": 0,
+            "name": "bread",
+            "quantity": "2",
+            "quantity_value": 2.0,
+            "unit": "slices",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": " for "
+          },
+          {
+            "type": "timer",
+            "index": 0,
+            "name": null,
+            "quantity": "3",
+            "unit": "minutes",
+            "seconds": 180
+          },
+          {
+            "type": "text",
+            "text": "."
+          }
+        ],
+        "timer_seconds": 180
+      },
+      {
+        "position": 1,
+        "section": null,
+        "text": "Serve 10 g in a #plate{ butter.",
+        "segments": [
+          {
+            "type": "text",
+            "text": "Serve "
+          },
+          {
+            "type": "ingredient",
+            "index": 1,
+            "name": "butter",
+            "quantity": "10",
+            "quantity_value": 10.0,
+            "unit": "g in a #plate{",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": "."
+          }
+        ],
+        "timer_seconds": null
+      }
+    ],
+    "ingredients": [
+      {
+        "index": 0,
+        "step": 0,
+        "name": "bread",
+        "quantity": "2",
+        "quantity_value": 2.0,
+        "unit": "slices",
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      },
+      {
+        "index": 1,
+        "step": 1,
+        "name": "butter",
+        "quantity": "10",
+        "quantity_value": 10.0,
+        "unit": "g in a #plate{",
+        "note": null,
+        "modifiers": "",
+        "fixed": false
+      }
+    ],
+    "cookware": [],
+    "timers": [
+      {
+        "index": 0,
+        "step": 0,
+        "name": null,
+        "quantity": "3",
+        "unit": "minutes",
+        "seconds": 180
+      }
+    ],
+    "errors": [
+      {
+        "line": 8,
+        "column": 7,
+        "message": "unclosed {ingredient} quantity: `{` is closed by a later `}` on this line; add the missing `}`"
+      }
+    ]
+  },
+  "scale_ambiguous_error": {
+    "error": {
+      "code": "bad_request",
+      "message": "\"flour\" appears 2 times with a quantity; choose one with `occurrence`: occurrence 0 (flour 500 g, step 1); occurrence 4 (flour 20 g, step 2)"
+    }
+  },
+  "scale_rules_bread_base": {
+    "mode": "rules",
+    "factor": 2.0,
+    "anchor": "flour",
+    "anchor_occurrence": 0,
+    "anchor_quantity": "500",
+    "anchor_unit": "g",
+    "have": "1000 g",
+    "have_unit": "g",
+    "ingredients": [
+      {
+        "index": 0,
+        "name": "flour",
+        "original_quantity": "500",
+        "original_unit": "g",
+        "scaled_quantity": "1000",
+        "scaled_unit": "g",
+        "fixed": false,
+        "factor": 2.0,
+        "source": "rule",
+        "heuristic": true,
+        "fallback": false,
+        "note": null
+      },
+      {
+        "index": 1,
+        "name": "water",
+        "original_quantity": "350",
+        "original_unit": "ml",
+        "scaled_quantity": "700",
+        "scaled_unit": "ml",
+        "fixed": false,
+        "factor": 2.0,
+        "source": "rule",
+        "heuristic": true,
+        "fallback": false,
+        "note": null
+      },
+      {
+        "index": 2,
+        "name": "yeast",
+        "original_quantity": "7",
+        "original_unit": "g",
+        "scaled_quantity": "12 1/4",
+        "scaled_unit": "g",
+        "fixed": false,
+        "factor": 1.75,
+        "source": "rule",
+        "heuristic": true,
+        "fallback": false,
+        "note": "heuristic leavener rule: 75% of the linear change (factor 1.750)"
+      },
+      {
+        "index": 3,
+        "name": "salt",
+        "original_quantity": "10",
+        "original_unit": "g",
+        "scaled_quantity": "16 1/2",
+        "scaled_unit": "g",
+        "fixed": false,
+        "factor": 1.65,
+        "source": "rule",
+        "heuristic": true,
+        "fallback": false,
+        "note": "heuristic salt/spice rule: 65% of the linear change (factor 1.650)"
+      },
+      {
+        "index": 4,
+        "name": "flour",
+        "original_quantity": "20",
+        "original_unit": "g",
+        "scaled_quantity": "40",
+        "scaled_unit": "g",
+        "fixed": false,
+        "factor": 2.0,
+        "source": "rule",
+        "heuristic": true,
+        "fallback": false,
+        "note": null
+      }
+    ],
+    "sections": [
+      {
+        "name": null,
+        "items": [
+          {
+            "type": "step",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Mix "
+              },
+              {
+                "type": "ingredient",
+                "index": 0,
+                "name": "flour",
+                "quantity": "1000",
+                "quantity_value": 1000.0,
+                "unit": "g",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": ", "
+              },
+              {
+                "type": "ingredient",
+                "index": 1,
+                "name": "water",
+                "quantity": "700",
+                "quantity_value": 700.0,
+                "unit": "ml",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": ", "
+              },
+              {
+                "type": "ingredient",
+                "index": 2,
+                "name": "yeast",
+                "quantity": "12 1/4",
+                "quantity_value": 12.25,
+                "unit": "g",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": " and "
+              },
+              {
+                "type": "ingredient",
+                "index": 3,
+                "name": "salt",
+                "quantity": "16 1/2",
+                "quantity_value": 16.5,
+                "unit": "g",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ]
+          },
+          {
+            "type": "step",
+            "segments": [
+              {
+                "type": "text",
+                "text": "Dust the counter with "
+              },
+              {
+                "type": "ingredient",
+                "index": 4,
+                "name": "flour",
+                "quantity": "40",
+                "quantity_value": 40.0,
+                "unit": "g",
+                "note": null
+              },
+              {
+                "type": "text",
+                "text": " and knead for "
+              },
+              {
+                "type": "timer",
+                "index": 0,
+                "name": null,
+                "quantity": "10",
+                "unit": "minutes",
+                "seconds": 600
+              },
+              {
+                "type": "text",
+                "text": "."
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "steps": [
+      {
+        "position": 0,
+        "section": null,
+        "text": "Mix 1000 g flour, 700 ml water, 12 1/4 g yeast and 16 1/2 g salt.",
+        "segments": [
+          {
+            "type": "text",
+            "text": "Mix "
+          },
+          {
+            "type": "ingredient",
+            "index": 0,
+            "name": "flour",
+            "quantity": "1000",
+            "quantity_value": 1000.0,
+            "unit": "g",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": ", "
+          },
+          {
+            "type": "ingredient",
+            "index": 1,
+            "name": "water",
+            "quantity": "700",
+            "quantity_value": 700.0,
+            "unit": "ml",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": ", "
+          },
+          {
+            "type": "ingredient",
+            "index": 2,
+            "name": "yeast",
+            "quantity": "12 1/4",
+            "quantity_value": 12.25,
+            "unit": "g",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": " and "
+          },
+          {
+            "type": "ingredient",
+            "index": 3,
+            "name": "salt",
+            "quantity": "16 1/2",
+            "quantity_value": 16.5,
+            "unit": "g",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": "."
+          }
+        ],
+        "timer_seconds": null
+      },
+      {
+        "position": 1,
+        "section": null,
+        "text": "Dust the counter with 40 g flour and knead for 10 minutes.",
+        "segments": [
+          {
+            "type": "text",
+            "text": "Dust the counter with "
+          },
+          {
+            "type": "ingredient",
+            "index": 4,
+            "name": "flour",
+            "quantity": "40",
+            "quantity_value": 40.0,
+            "unit": "g",
+            "note": null
+          },
+          {
+            "type": "text",
+            "text": " and knead for "
+          },
+          {
+            "type": "timer",
+            "index": 0,
+            "name": null,
+            "quantity": "10",
+            "unit": "minutes",
+            "seconds": 600
+          },
+          {
+            "type": "text",
+            "text": "."
+          }
+        ],
+        "timer_seconds": 600
+      }
+    ],
+    "cook": "---\ntitle: Bread\nservings: 2\ntags: baking\n---\n\nMix @flour{1000%g}, @water{700%ml}, @yeast{12 1/4%g} and @salt{16 1/2%g}.\n\nDust the counter with @flour{40%g} and knead for ~{10%minutes}.\n",
+    "notes": {
+      "2": "heuristic leavener rule: 75% of the linear change (factor 1.750)",
+      "3": "heuristic salt/spice rule: 65% of the linear change (factor 1.650)"
+    },
+    "fallbacks": [],
+    "fallback_occurrences": [],
+    "disclaimer": "Rule-based factors are rules of thumb (heuristics) and model adjustments are suggestions checked only against numeric bounds; neither is a guarantee of culinary correctness. Taste and adjust.",
+    "title": "Bread"
+  }
+}

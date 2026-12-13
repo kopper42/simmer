@@ -1,0 +1,120 @@
+# Publishes the image of a release tag, and drafts its GitHub release (GitHub only).
+# docs/RELEASING.md describes the whole procedure.
+#
+# The only publisher of images. For a tag vX.Y.Z (or vX.Y.Z-pre) it:
+#   1. checks that the tag, Cargo.toml, Cargo.lock, the compose files and the guides name the
+#      same version (scripts/release-version.sh) and that CHANGELOG.md has its entry;
+#   2. refuses when ghcr.io/<owner>/simmer:X.Y.Z exists already: an exact tag never changes;
+#   3. builds the image once, tests that very image (scripts/image-test.sh and the compose
+#      drills), pushes it under the exact version only, pulls it back and checks that the
+#      registry holds the image that was tested (same image id);
+#   4. drafts the GitHub release with the compose files, the image digest and SHA256SUMS.
+# It never moves X.Y or latest: that is promote.yml, run by hand once the release is checked.
+# Publishing the drafted release is done by hand too.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write    # the draft release and its files
+  packages: write    # the image on ghcr.io
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out the tag
+        env:
+          CI_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          auth="$(printf 'x-access-token:%s' "$CI_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=Authorization: Basic $auth" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q -f --detach FETCH_HEAD
+          git log -1 --format='checked out %H %s'
+
+      - name: One version everywhere
+        run: |
+          set -eu
+          scripts/release-version.sh --check "$GITHUB_REF_NAME"
+          v="${GITHUB_REF_NAME#v}"
+          base="${v%%-*}"
+          grep -qE "^## \[($v|$base)\]" CHANGELOG.md \
+            || { echo "CHANGELOG.md has no entry '## [$v]' (or '## [$base]' for a prerelease)"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Refuse an exact tag that exists
+        run: |
+          if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+            echo "$IMAGE:$VERSION exists already. An exact tag is never replaced; release a new version."
+            exit 1
+          fi
+
+      - name: Build once
+        run: scripts/build-image.sh -t simmer:release
+
+      - name: Test the image that will be published
+        run: |
+          set -eu
+          scripts/image-test.sh simmer:release
+          python3 scripts/compose-drill.py --image simmer:release --backend sqlite --scenario backup
+          python3 scripts/compose-drill.py --image simmer:release --backend postgres --scenario backup
+          python3 scripts/compose-drill.py --image simmer:release --backend sqlite --scenario project
+          SIMMER_IMAGE=simmer:release bash tests/ui/run-journey.sh
+          bash scripts/ci/audit.sh image simmer:release
+          echo "TESTED_ID=$(docker image inspect -f '{{.Id}}' simmer:release)" >> "$GITHUB_ENV"
+
+      - name: Push the exact version and check what the registry holds
+        run: |
+          set -eu
+          docker tag simmer:release "$IMAGE:$VERSION"
+          docker push "$IMAGE:$VERSION"
+          docker image rm "$IMAGE:$VERSION" simmer:release >/dev/null
+          docker pull -q "$IMAGE:$VERSION"
+          got="$(docker image inspect -f '{{.Id}}' "$IMAGE:$VERSION")"
+          [ "$got" = "$TESTED_ID" ] || { echo "the registry holds $got, the tested image was $TESTED_ID"; exit 1; }
+          digest="$(docker image inspect -f '{{index .RepoDigests 0}}' "$IMAGE:$VERSION")"
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+          { echo "### $IMAGE:$VERSION"; echo; echo "- image id (tested): \`$TESTED_ID\`"; echo "- pushed as: \`$digest\`"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Draft the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The checkout above adds no git remote, so gh is told the repository.
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          mkdir -p dist
+          cp deploy/compose/single/compose.yaml dist/compose-single.yaml
+          cp deploy/compose/postgres/compose.yaml dist/compose-postgres.yaml
+          cp deploy/compose/https-proxy/compose.yaml dist/compose-https-proxy.yaml
+          cp deploy/compose/https-proxy/Caddyfile dist/https-proxy-Caddyfile
+          cp deploy/compose/https-proxy/.env.example dist/https-proxy.env.example
+          printf '%s\n' "$DIGEST" > dist/image-digest.txt
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          base="${VERSION%%-*}"
+          awk -v a="## [$VERSION]" -v b="## [$base]" '
+            index($0, a) == 1 || index($0, b) == 1 { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }' CHANGELOG.md > notes.md
+          { echo; echo "Image: \`$IMAGE:$VERSION\` (\`${DIGEST#*@}\`). Install: docs/INSTALL.md of this tag."; } >> notes.md
+          pre=""
+          case "$VERSION" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag $pre \
+            --title "Simmer $VERSION" --notes-file notes.md dist/*

@@ -1,0 +1,62 @@
+# Status and limits
+
+Simmer is at version 0.x: it works and is tested, and settings or behaviour may still change
+between minor versions. The [change log](../CHANGELOG.md) says what to do before an upgrade.
+
+Limits by design:
+
+- Running the program directly needs Linux. On Windows and macOS, run the container.
+- The data directory must be on a local disk, never on a network share (NFS, SMB): SQLite and
+  git can lose data there.
+- The server does not speak HTTPS itself; a proxy does that.
+- Nothing updates itself, and the server never asks the internet whether a newer version exists.
+- One collection per server, and one server process per collection.
+- All MCP clients share one access token.
+- An archive from "Export backup" holds the recipes as they are now, not their history. The
+  git repository holds the history.
+- A recipe file without an `id:` line has an id made from its path. Moving it outside Simmer
+  (for example in the git server's web editor) changes the id and breaks links to it. The
+  Library page lists such files; `simmer assign-ids` gives every such file a fixed id.
+- A recipe whose id is shared with another file (a copied file) is listed on the Library page
+  and repaired over the API or MCP (`POST /api/recipes/{id}/new-id`), not in the web UI.
+- An update over MCP or the API that sends a recipe's fields replaces its tags and categories
+  with the ones sent: leaving them out removes them ([MCP.md](MCP.md)). This may change before
+  1.0.
+- Security limits that are known and not fixed yet are listed in
+  [SECURITY.md](../SECURITY.md#known-limitations).
+
+Not yet tried with this version on real hardware or against real services. An earlier version
+of the server ran for a long time with a git server over ssh, an LDAP directory, MCP clients
+and video links; much has changed since, and for this version the automated tests cover the
+following with stand-ins only:
+
+- **arm64.** Only an amd64 image is published. The `Dockerfile` can build arm64 too; that has
+  not been built or tested.
+- **NAS systems.** None has been tried; they are expected to work with the standard image.
+- **LDAP login.** Tested against a stand-in directory inside the tests, not against a real
+  LDAP server.
+- **MCP clients.** The endpoint is tested by the project's own tests, not with a real
+  assistant since the access rules and the token changed.
+- **Recipes on a git server over ssh.** The server-side code is tested with local
+  repositories; the setup screen's connection test has not been run against a real ssh server.
+- **A hosted git service** (GitHub, GitLab and the like) as the recipe store. It needs ssh
+  with a key; an address with a password or token in it is refused. Not tried.
+- **Video links.** `yt-dlp` is in the image and starts; reading a real video has not been
+  tried from the image.
+- **Hosted AI models.** The AI features have run against a local model only. A hosted
+  (frontier) model behind an OpenAI-compatible endpoint is expected to work and has not been
+  tried. The AI settings offer presets for six hosted providers
+  ([MCP.md](MCP.md#provider-presets)); their addresses come from the providers' documents and
+  none has been tried. The presets name no quirks (request fields a provider refuses) yet;
+  they get them once a provider has been tested. Until then, `ai-providers.toml` can set them.
+- **Pictures made by AI.** Tested against a stand-in only, never against a real picture model.
+  Four provider presets are offered for pictures (Google Gemini, OpenAI, OpenRouter, xAI);
+  none has been tried. Their paths come from the providers' documents. A request that is
+  refused with 400 or 422 is sent once more without `size`, because some of them take none.
+- **Backup archives near the size limits**, and the password prompt of
+  `simmer set-admin-password` on a terminal.
+- **The test workflow** in `.forgejo/workflows/` has never run on a Forgejo or GitHub runner.
+  Its jobs can be run on a developer machine (`scripts/ci/run-local.sh`).
+- **The release scripts for a systemd host** (`scripts/install-release.sh` and its
+  companions) are tested with stand-ins for systemd; the scripts that talk to a live server
+  (`scripts/e2e_live.py`, `scripts/mcp_live.py`) have not been run against this version.

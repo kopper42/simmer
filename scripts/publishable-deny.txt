@@ -1,0 +1,6 @@
+# Extra patterns for scripts/check-publishable.sh: one extended regular expression per line,
+# matched without regard to case. Empty lines and lines starting with # are ignored.
+#
+# This file holds no patterns on purpose. Names of one particular site (hosts, people,
+# addresses) do not belong in the repository, not even as patterns: keep them in a file of your
+# own and run  scripts/check-publishable.sh --deny-file <that file>.

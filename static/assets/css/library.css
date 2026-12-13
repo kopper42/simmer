@@ -1,0 +1,67 @@
+/* library view (views/library.js): sync state, files that could not be indexed, download,
+ * admin session controls. Shared components keep their look; this file lays them out. */
+
+.library { display: flex; flex-direction: column; gap: var(--s5); }
+.library .page-head { margin-bottom: 0; }
+.library .lead { max-width: var(--reading); }
+.lib-section { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; scroll-margin-top: calc(var(--topbar-h) + var(--s4)); }
+.lib-section > h2 { scroll-margin-top: calc(var(--topbar-h) + var(--s4)); }
+.lib-section p { max-width: var(--reading); }
+
+/* sync headline: a round status badge, the state in large type, one line below */
+.sync-state { display: flex; gap: var(--s4); align-items: flex-start; }
+.sync-badge { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border-radius: 50%; }
+.sync-badge .icon { width: 22px; height: 22px; stroke-width: 2; }
+.sync-state.is-ok .sync-badge { background: var(--ok-soft); color: var(--ok); }
+.sync-state.is-pending .sync-badge { background: var(--warn-soft); color: var(--warn); }
+.sync-state.is-bad .sync-badge { background: var(--bad-soft); color: var(--bad); }
+.sync-headline { font-family: var(--font-display); font-size: var(--fs-xl); font-weight: 600; line-height: var(--lh-tight); padding-top: 2px; }
+.lib-error-text { font-family: var(--font-mono); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+
+.lib-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--s4) var(--s5); margin: 0; padding-top: var(--s4); border-top: 1px solid var(--line); }
+.lib-facts > div { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.lib-facts dt { font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ink-2); }
+.lib-facts dd { margin: 0; overflow-wrap: anywhere; }
+
+/* files that could not be indexed */
+.lib-all-good { display: flex; gap: var(--s2); align-items: center; color: var(--ok); font-weight: 500; }
+.diag-wrap { margin-inline: calc(-1 * var(--s3)); }
+.diag th:nth-child(3), .diag td:nth-child(3) { white-space: nowrap; }
+.diag td:nth-child(4) { white-space: nowrap; color: var(--ink-2); }
+.diag-file { font-weight: 600; overflow-wrap: anywhere; }
+.diag tbody tr:last-child td { border-bottom: 0; }
+@media (max-width: 719px) {
+  /* each file becomes a small block: label above value */
+  .diag-wrap { margin-inline: 0; }
+  .diag thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .diag, .diag tbody, .diag tr, .diag td { display: block; width: 100%; }
+  .diag tr { padding: var(--s3) 0; border-bottom: 1px solid var(--line); }
+  .diag tbody tr:last-child { border-bottom: 0; }
+  .diag td, .diag tbody tr:last-child td { border: 0; padding: var(--s1) 0; }
+  .diag td:nth-child(n+2)::before { content: attr(data-label); display: block; font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ink-2); }
+  .diag td:nth-child(4) { white-space: normal; }
+}
+
+/* recipe id problems */
+.id-diags { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.id-diag { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s4) 0; border-top: 1px solid var(--line); min-width: 0; }
+.id-diag:first-child { border-top: 0; padding-top: 0; }
+.id-diag:last-child { padding-bottom: 0; }
+.id-diag-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.id-diag-kind { font-weight: 600; }
+.id-diag-sev.is-error { background: var(--bad-soft); color: var(--bad); }
+.id-diag-sev.is-warning { background: var(--warn-soft); color: var(--warn); }
+.id-diag-sev.is-info { background: var(--info-soft); color: var(--info); }
+.id-diag-files { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); }
+.id-diag-msg { overflow-wrap: anywhere; }
+
+/* sessions */
+.lib-revoke-row { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: flex-start; }
+.lib-revoke-row .field { flex: 1 1 260px; max-width: 420px; }
+.lib-revoke-row > .btn { margin-top: calc(var(--fs-sm) * 1.45 + 6px); min-height: var(--tap); }
+.lib-inline-error:empty { display: none; }
+.lib-revoke-all { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: center; justify-content: space-between; padding-top: var(--s4); border-top: 1px solid var(--line); }
+.lib-revoke-all h3 { font-size: var(--fs-md); }
+/* an outlined quiet danger button: its edge lines up with the text above when it wraps (phones) */
+.lib-revoke-all > .btn.btn-quiet { --btn-line: var(--line); }
+@media (max-width: 599px) { .lib-revoke-row > .btn { margin-top: 0; } }

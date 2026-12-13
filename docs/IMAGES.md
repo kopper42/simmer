@@ -1,0 +1,422 @@
+# Recipe pictures
+
+A recipe can have a main picture (shown in lists), more pictures of the dish (a gallery),
+pictures for single steps, and original pictures (the photographed recipe card or cookbook page
+the recipe was read from). This page describes how the server stores and serves them and how to
+operate it.
+
+## Storage
+
+Pictures are files in the recipes repository, next to the recipes, so they share one history,
+one backup and one restore:
+
+```
+images/<first two hex digits>/<sha256 of the bytes>.<jpg|png|webp>
+images/<first two hex digits>/<sha256 of the FULL picture>.thumb.<jpg|png|webp>   (optional thumbnail)
+```
+
+The name is the content hash, so a picture is stored once however many recipes use it, and the
+content behind a path never changes. Only paths that match this pattern exactly (lowercase hex,
+directory equal to the first two digits of the hash) count as pictures. Postgres holds only a
+projection (`image_files`: path, blob, size, width and height read from the file header;
+`recipes.image_path`: the main picture; `recipe_images`: the main, gallery and step pictures,
+which nothing reads), which a full reindex rebuilds from Git like everything else. Original
+pictures have no rows of their own: the detail reads every reference from the recipe's stored
+metadata and body. An incremental index step updates `image_files` only when it changed
+something under `images/`, and then writes only the rows that changed, reading the header of new
+blobs only; a full reindex after a format-version change reads every header again. A file whose first bytes do not match its extension's magic number gets
+no `image_files` row (it is never served, and is reported only as a `warn` log line; since index
+format version 9, so the first start after that upgrade is a full reindex). Picture files are
+never index diagnostics.
+
+## References
+
+A recipe references its pictures from its own text:
+
+| What | Where in the `.cook` file |
+|---|---|
+| main picture | front matter `image: images/ab/….jpg` |
+| gallery | front matter `images:` as a list, in display order (the main picture is not repeated); in `>>` metadata, which has no list syntax, `>> images: <path>, <path>` (a comma list of picture paths, read like `tags`) |
+| step picture | `[- image: images/ab/….jpg -]` inside the step, any number per step |
+| original pictures | front matter `source_images:` as a list, in display order, read like `images` (in `>>` metadata a comma list) |
+
+A token outside any step (a comment-only paragraph before a step, or inside a `>` note) belongs
+to the next step, also across sections; after the last step it is ignored and the preview and the
+linter say so. Tokens never appear in a step's displayed `text`. In a note the token stays in the
+note's text (the file is never rewritten to move it). Values of `image` / `images` that are not
+picture paths (an `https://` URL written by another tool) are kept in the file untouched and
+reported as `external_images`; the server never fetches or shows them. The canonical writer (used
+by structured `steps` requests and `?normalize=true`) writes picture tokens as block comments, one
+per line; other comment paragraphs are written as `-- text` as before.
+
+**Original pictures** (`source_images`) are the photographed recipe card, cookbook page or
+handwritten note a recipe was read from. A picture draft keeps them (see "Drafts" below). They are
+not the main picture and not the gallery: the gallery is pictures of the dish, and its first
+picture leads the recipe page when there is no main picture; an original picture never does. The
+roles are independent: one picture may be an original picture and also the main picture, in the
+gallery or on a step. Repeats are ignored. Values of `source_images` that are not picture paths
+are kept in the file untouched and ignored (they are not `external_images`); the linter reports a
+value that starts with `images/` or `/images/` but is not a valid picture path, as it does for
+`image` and `images`. Everything below that speaks of a recipe's pictures includes them: the
+per-recipe limit, the copy from the pending area on save, the removal of unused files, export,
+backup and import, restore and undelete.
+
+API fields: list items and the detail have `image` (or `null`); the detail has `images`,
+`external_images`, `steps[].images` and `source_images` (always present, `[]` when there are
+none); the preview has the same fields for unsaved text, with pending uploads resolved; an old
+version from the history has them too, each picture with `available`. Each picture is `{path, url, thumb_url, width, height}` (`thumb_url`,
+`width`, `height` are `null` when unknown, e.g. a reference to a file that is not in the
+repository). The main picture additionally has `"generated": true` when the recipe marks it as
+made by AI (front matter `image_generated: true`, see "Pictures made by AI"); the key is absent
+otherwise. `GET /api/me` has `images` with the limits and `generate` (true when a picture-making AI
+model is set up). Structured create/update requests may
+send `image` (a path; `null` removes it; absent keeps it), `images` (a list; `[]` removes it;
+absent keeps it) and `source_images` (a list, the same rules); the values must be picture paths or
+values the file already has. A new `source_images` key is written after the other keys, so it
+follows `images` when both are new. Whole-file
+(`cook`) requests carry the references in the text.
+
+## Upload and save
+
+1. `POST /api/images` (or the MCP tool `images_upload`) with `{media_type, data (base64), thumb?}`.
+   The server checks the declared type against the magic number (JPEG, PNG, WebP only; no
+   decoding library, no re-encoding), reads width and height from the header, enforces the
+   limits and stores the bytes in the **pending area** (`SIMMER_IMAGES_PENDING_DIR`): a flat directory,
+   mode 0700, files 0600 named only from the hash, written to a temporary name, fsynced and
+   renamed; symbolic links are never followed. Answer `201` with `pending: true`, or `200` with
+   `pending: false` when the indexed repository already has the picture.
+2. The client references the returned `path` and saves the recipe. Inside the write lock, after
+   the recipe text is checked against the fetched remote head, every referenced picture that is
+   not in the tree is copied from the pending area (with its pending thumbnail) into the **same
+   commit** as the recipe. A newly added reference that is in neither place is refused with
+   `422 image_not_found` (`image` names the path); nothing is saved. A reference the recipe
+   already had is tolerated even if its file is missing (an older edit, or a file added later by
+   a push). More than `SIMMER_IMAGE_MAX_PER_RECIPE` distinct pictures is `422 too_many_images` (only when
+   the save adds references, so an over-full recipe written elsewhere can still be edited).
+3. Pending copies are deleted only after the push is confirmed and the index caught up, so a
+   retried save never fails because its upload was consumed: a replay with the same idempotency
+   key is answered from the commit trailers before any picture check, a rejected push re-checks
+   against the new head with the pending files still there, and a conflict leaves them in place.
+   If the index did not catch up, the pending copies keep serving the pictures until they expire.
+
+`POST /api/recipes/draft` with `source: "url"` fetches the picture named by the page's
+schema.org data (`image`: a URL, an ImageObject or a list) through the same fetcher as the page
+(same address rules, redirects re-checked, time limit), at most `SIMMER_IMAGE_MAX_BYTES`, type by magic
+number; it is stored as a pending upload (no thumbnail) and returned as `draft.image`. Any
+failure is a warning and the draft has no `image`.
+
+### Drafts from pictures
+
+When `POST /api/recipes/draft` with `source: "image"` ends in a draft (also after a `pick` or with
+`combine`, which send the pictures again), the request's pictures are kept as original pictures:
+each is decoded, turned upright as its EXIF orientation says, scaled to at most 2400 px on the longest side and re-encoded as JPEG within
+`SIMMER_IMAGE_MAX_BYTES` with a 480 px thumbnail (the same preparation as "Pictures made by AI" apart from the size,
+step 3, so no EXIF, location or other metadata is kept), and stored as a pending upload. Their
+paths are `draft.source_images`, in the request's order; the create request carries them as
+`source_images`, and the save commits them like any upload. A picture that cannot be kept (it
+cannot be decoded, it does not fit the limit, the pending area is full) is a warning on the draft,
+`Picture 2 was not kept with the recipe: <why>.`; the draft is answered anyway. Nothing is kept when
+the request fails, no recipe is found or the answer is a choice of recipes (`kind: "choose"`).
+
+## Serving
+
+`GET /images/<hh>/<file>`: the path must match the pattern (anything else, including `..`, other
+extensions or upper case, is `404`). The file comes from the repository at the **indexed** commit
+(only regular files listed in `image_files`; symbolic links and submodules are never served; the
+blob is read with a size cap of 32 MiB) or, if it is not there, from the pending area.
+Repository files are read by a few long-running `git cat-file --batch` processes
+(`SIMMER_IMAGE_READERS`, started when first needed) and small files are kept in memory
+(`SIMMER_IMAGE_CACHE_BYTES`), so a repeated request starts no process. Which path may be served is
+still decided on every request from the index; the cache only holds bytes by Git blob id. A
+repository picture larger than 1 MiB is streamed from its own `git cat-file` process (at most 8 at
+once) instead of being read into memory (pending files are read whole, as before). The bytes
+must match the extension's magic number, else `404`. Headers: `Content-Type` from the extension,
+`X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`,
+`Cache-Control` (below), `ETag` with `304` on `If-None-Match`. The
+`ETag` of a full picture is its hash. The `ETag` of a thumbnail is an opaque value that changes
+whenever the thumbnail's bytes change (today the Git blob id of the committed file, or the SHA-256
+of a pending file's bytes); clients must not read anything into it. For a file in the index the
+conditional request is answered from the index row before anything is read (the row exists only
+for a file that passed the magic-number check, see "Storage"); a pending file is read and checked
+first. Open like every other read.
+
+`Cache-Control` depends on whether the path is content-addressed and on who may read:
+
+| | read open to `anyone` | read not open to `anyone` |
+|---|---|---|
+| full picture (committed or pending: the path is the hash of its bytes) | `public, max-age=31536000, immutable` | `private, max-age=31536000, immutable` |
+| thumbnail (committed or pending: the path is the hash of the *full* picture, so its bytes can change) | `no-cache` | `private, no-cache` |
+
+`private` keeps pictures of a closed server out of shared caches (proxies, CDNs). A browser still
+keeps a full picture it was shown for a year without asking again, also after the session ends;
+that is accepted, since nothing is shown that the person did not already see. A `304` carries the
+same `Cache-Control`.
+
+## Limits
+
+| Setting | Default | |
+|---|---|---|
+| `SIMMER_IMAGE_MAX_BYTES` | 3145728 | largest picture (413 above) |
+| `SIMMER_IMAGE_THUMB_MAX_BYTES` | 307200 | largest thumbnail (413 above) |
+| `SIMMER_IMAGE_MAX_PER_RECIPE` | 24 | distinct pictures per recipe (422 `too_many_images`) |
+| `SIMMER_IMAGES_PENDING_DIR` | `<data dir>/pending-images` | where uploads wait; under the example systemd unit that is `/var/lib/simmer/pending-images`, inside `ReadWritePaths` |
+| `SIMMER_IMAGES_PENDING_TTL_SECS` | 86400 | uploads not committed by then are deleted |
+| `SIMMER_IMAGES_PENDING_MAX_BYTES` | 268435456 | total size of the pending area (503 `unavailable` above) |
+| `SIMMER_IMAGE_CACHE_BYTES` | 16777216 | memory for picture files kept between requests; 0 turns it off, at most 1 GiB. The default (16 MiB) is about five pictures of the default `SIMMER_IMAGE_MAX_BYTES`, but only files up to 512 KiB (and a quarter of the cache) are kept, so in practice thumbnails and small pictures |
+| `SIMMER_IMAGE_READERS` | 2 | `git cat-file` processes kept running to read pictures (1 to 16) |
+
+The upload route has its own body limit (picture plus thumbnail in base64, plus 16 KiB).
+
+**Readers and memory.** One read holds a reader for at most 60 seconds, waiting included; up to
+64 more requests wait for a free reader, beyond that the answer is `503 unavailable`. A reader whose
+answer was not read to the end (a cancelled request, a time-out, a file over the cap) is killed and
+replaced, never reused; a reader that fails, or reports a file missing that the index lists (a
+repack can remove pack files a running process still uses), is replaced and the read is tried once
+more. A new clone at the same path is noticed and the old readers are dropped. Each reader runs with
+`core.deltaBaseCacheLimit=16m`. With the defaults, picture serving uses at most the 16 MiB cache,
+1 MiB per request being read and the memory of two `git` processes (a few MB each); this fits the
+smallest supported deployment, a 512 MB container. Raise `SIMMER_IMAGE_CACHE_BYTES` on a larger
+machine with many pictures.
+
+## Cleanup
+
+- **Pending area**: expired uploads (and stale temporary files) are swept before every upload and
+  on every poll (`SIMMER_SYNC_INTERVAL_SECS`). Nothing else refers to them.
+- **Single-recipe saves and deletes** remove, in the same commit, every picture the recipe
+  referenced before and no longer does, together with all thumbnails of that picture, unless some
+  other `.cook` file at that commit still mentions its hash. The check reads the Git tree of the
+  commit (the other files at the fetched head plus the new text, which counts through its
+  references), never the database. "Mentions" is deliberately broad (the 64-digit hash anywhere in
+  the text, also in a comment, in a file that does not parse or in binary content), and if any
+  recipe file is too large to read, or the search itself fails, nothing is removed. Git history
+  keeps every removed file.
+- **Rule for bulk operations, imports, tag/category edits and edits made on the git server**: they never
+  add or remove picture files. A reference they drop leaves the file in place; a reference they add
+  to a picture that is not in the repository stays dangling (`width`/`height` `null`, `404` when
+  fetched). The clean-up for them is explicit:
+
+  ```bash
+  simmer gc-images --dry-run   # JSON list of picture files no recipe mentions
+  simmer gc-images             # removes them in one commit (trailer Op-Type gc_images)
+  ```
+
+  It works on the fetched remote head under the write lock, like any other write.
+- **Restoring an earlier version** of a recipe (History, `POST /api/recipes/{id}/restore`) brings back
+  the picture files that version references and that have since been removed: they are copied from the
+  old commit, with their thumbnails, in the restore's own commit. A picture found nowhere is refused
+  (`422 missing_pictures`) unless the request asks to drop it ([MCP.md](MCP.md#history-and-restore)).
+- **Export** (`GET /api/export`, zip) contains every referenced picture file (original pictures
+  included) and its thumbnails
+  at their repository paths. The archive is written to an unnamed temporary file in the import
+  staging directory (inside the data directory) and streamed from it with a `Content-Length`;
+  the pictures are read one at a time, so the collection is never held in memory. At most two
+  such archives (zip exports and backup exports together) are written at once; more wait. **Import** reads `.cook` text only: picture files in an export are
+  not imported (picture import is not built), so imported recipes keep their references and the
+  pictures appear once the files are pushed to the repository (or the references are removed).
+  Export backup and Import (`/api/backup/...`, [BACKUP.md](BACKUP.md)) do carry the pictures.
+
+## Pictures made by AI
+
+A logged-in user (or the MCP
+tool `images_generate`) can ask the server to make a picture of a recipe's finished dish. The
+feature is **off until configured**; unconfigured, `POST /api/images/generate` answers
+`503 unavailable` ("No picture-making AI model is set up on this server") and `GET /api/me` has
+`images.generate: false`. In the editor, any main picture can be replaced by one made by AI
+("Replace with AI"), from the recipe as it is then; the old picture stays if that fails or is
+cancelled. An optional short hint says how the picture should look ("rustic wooden table, moody
+lighting, shown sliced"); after a picture is made, the web UI shows the prompt that was used
+(collapsed, "Prompt that was used"; in the editor and in the recipe page's result dialog, where the
+hint can be changed before "Try again"). The prompt is shown for that session only and the hint is
+never stored.
+
+### Configuration
+
+| Variable | Default | |
+|---|---|---|
+| `SIMMER_IMAGE_GEN_BASE_URL` | unset | OpenAI-compatible base URL ending in `/v1`; unset = feature off. Must be http(s), without credentials, query or fragment |
+| `SIMMER_IMAGE_GEN_MODEL` | unset | model name sent in the request; required when the base URL is set (and refused without it) |
+| `SIMMER_IMAGE_GEN_SIZE` | `1024x1024` | `size` sent in the request, `WxH`, each side 256..2048 |
+| `SIMMER_IMAGE_GEN_TIMEOUT_SECS` | 300 | one generation (request, answer and a `url` fetch), 1..3600 |
+| `SIMMER_IMAGE_GEN_API_KEY_FILE` | unset | file holding a bearer token for the image service; read at start-up (missing or empty file: start-up error), never logged. Unset while the base URL is the same address as the text endpoint's (`ai.base_url`, not its fallback): the text endpoint's key is sent instead, and never to another address |
+| `SIMMER_IMAGE_GEN_MAX_CONCURRENT` | 1 | generations at once, 1..16; more answer `429 busy` |
+
+Every value is checked at start-up; an invalid combination stops the server with a message naming
+the variable.
+
+### Request and answer
+
+`POST /api/images/generate`, authenticated like a recipe save (session + CSRF; the access groups `modify` and `ai`,
+docs/ACCESS.md; anonymous `401`). Body, exactly one of:
+
+```json
+{ "recipe": "<recipe id, slug or path>" }
+{ "draft": { "title": "...", "description": "...", "body": "<Cooklang step text>", "tags": [], "categories": [] } }
+```
+
+plus, with either, an optional `"hint": "rustic wooden table, moody lighting, shown sliced"`.
+
+`recipe` is read from the index (the indexed revision); `draft` is the editor's current fields.
+`title` is required (else `422 no_recipe_text`); `body` is at most `SIMMER_MAX_RECIPE_BYTES` (`413`).
+`hint` is free text saying how the picture should look (setting, lighting, angle, plating). It is
+trimmed; blank counts as absent; longer than 300 characters (characters, not bytes;
+`HINT_MAX_CHARS`) is `400 bad_request` ("`hint` is N characters; the limit is 300 characters"). It
+is cleaned like the recipe facts (one line, no control characters, no `< > { }`) and folded into the
+prompt as data (below). It is not stored anywhere and not logged (except inside the prompt at
+`debug` level). The full prompt cannot be set by the client.
+Making a picture takes from a few seconds to a few minutes, longer than a phone keeps a page
+awake, so it is done in a **picture job** that runs on the server whether or not anybody is still
+connected. Everything that can be refused before a model is asked is refused by the POST itself:
+`400 bad_request` (neither or both of `recipe`/`draft`, bad JSON, a `hint` over 300 characters),
+`401`, `403` (an access group is missing, or `feature_off`), `404` unknown recipe, `413`,
+`422 no_recipe_text`, `429 busy` (with `Retry-After`: all `SIMMER_IMAGE_GEN_MAX_CONCURRENT`
+generation slots are in use) and `503 unavailable` (not configured). Otherwise the POST takes a
+generation slot, starts the job and answers `202 Accepted` at once:
+
+```json
+{ "job": "5f0c2a9e7b1d4c3e8a6f0b2d9c7e1a34", "state": "running", "elapsed_secs": 0 }
+```
+
+`job` is 32 random hex characters. The job keeps its slot until the picture is stored, the job
+fails or it is cancelled, so `429 busy` means the same as before.
+
+`GET /api/images/generate/{job}` reports on it (same access groups; no CSRF token, like every GET).
+Without a query it answers at once; with `?wait=N` (whole seconds, at most 20; more counts as 20,
+anything that is not a number is `400`) it answers as soon as the job ends, or after N seconds with
+the running state. The web UI asks with `?wait=10` again and again until the job has ended. The answer
+is always `200` with `Cache-Control: no-store`, and one of:
+
+```json
+{ "job": "5f0c…", "state": "running", "elapsed_secs": 12 }
+{ "job": "5f0c…", "state": "done", "elapsed_secs": 41,
+  "picture": { "path": "images/ac/ac6a….jpg", "thumb": "images/ac/ac6a….thumb.jpg", "bytes": 183567, "width": 1536, "height": 1024,
+               "pending": true, "generated": true, "model": "sd-test", "prompt": "A bowl of pale green leek soup … No text or lettering, no people." } }
+{ "job": "5f0c…", "state": "failed", "elapsed_secs": 41,
+  "error": { "status": 502, "code": "bad_gateway", "message": "the picture-making AI model did not return a usable picture; try again later" } }
+```
+
+`elapsed_secs` is the time since the job started; for a finished job, how long it took. `picture`
+is the upload answer plus what made the picture, a pending picture like any upload. `error` is what
+the request would have answered if it had waited for the picture: mostly `502 bad_gateway` when the
+image service fails, times out or returns something that is not a picture (plain message; the
+detail is only in the log), `502 picture_key_refused` when the image service answers 401 or 403
+(it does not accept the key, or wants one that is not set: "the picture-making AI did not accept
+its API key, or none is set; an administrator can check it in Settings, under "Pictures made by
+AI""; trying again does not help, so the web UI offers no "Try again"), or `503 unavailable` when
+the pending area is full. The log line of a refused key says so (`the picture service refused the
+key (HTTP 401 or 403)`, with the status), never the key or the service's answer.
+
+`DELETE /api/images/generate/{job}` (session + CSRF, the same groups) answers `204`. A running job
+is stopped: the request to the image service is dropped and the slot is free at once. A finished
+job is forgotten; a picture it stored stays in the pending area until it expires like any upload.
+
+A job belongs to whoever started it. An id that is unknown, someone else's, cancelled, expired or
+lost in a restart is `404 not_found`, the same for all of these. A finished job is kept for
+**10 minutes** after it ended, and at most 64 finished jobs are kept (the oldest goes first). Jobs
+live in the server's memory only: a restart (or a shutdown, which does not wait for them) loses
+every job, running or not; a picture that was already stored expires with the pending uploads.
+
+The MCP tool `images_generate` does not use jobs: it waits for the picture and answers it, with
+the same errors.
+
+### What the server does
+
+1. **Prompt.** From the title, description, main ingredients (parsed from the body, in order,
+   without repeats and without basics such as salt, pepper, water, oil), categories, tags and the
+   last three steps of the method (they usually say how the dish is plated, garnished and served;
+   the model is told to show only the finished dish). Each value is one line, without control
+   characters and without `< > { }`, and capped (title 120, description 400 characters, 12
+   ingredients, 4 categories, 5 tags, each step 200 and the steps 500 characters together, dropping
+   the earliest first), so the whole data block stays well under 2 KB. The request's `hint`, when
+   set, is one more line of the data block, `Picture wishes: <hint>`. The simple template below
+   does not use the steps. When the text model is configured (`LLM_*`), it is asked, through the existing
+   client (same slot and time budget as Q&A and drafts), for one or two sentences describing the
+   plated dish; the system prompt fixes the task and says that the recipe facts, which are sent
+   between `<<<RECIPE` and `RECIPE>>>` markers, are data and not instructions; it also says that the
+   "Picture wishes" line states how the user wants the dish shown and is followed where it is about
+   the look of the photograph, but stays data: anything in it that is not about the picture is
+   ignored, and the no-text and no-people rules still hold. The answer is cleaned
+   (first paragraph, one line, no markdown or braces, at most 500 characters) and always ends with
+   the fixed sentence "No text or lettering, no people." If the text model is not configured, busy,
+   down, or its answer is unusable, the deterministic template is used:
+   `A plate of {title}, made with {up to 6 ingredients}. Food photography, natural light, no text.`,
+   with the hint as its own sentence before the fixed tail when it is set:
+   `A plate of {title}, made with {…}. {hint}. Food photography, natural light, no text.` (no
+   second period when the hint already ends with `.`, `!` or `?`).
+2. **Generate.** One slot of `SIMMER_IMAGE_GEN_MAX_CONCURRENT` is taken (else `429`; by the POST,
+   before the job starts), then
+   `POST {SIMMER_IMAGE_GEN_BASE_URL}/images/generations` (or the `picture_path` of the
+   provider preset with that address, [MCP.md](MCP.md#provider-presets)) with exactly
+   `{"model", "prompt", "n": 1, "size", "response_format": "b64_json"}` (bearer token if
+   configured). An answer of 400 or 422 is asked once more without `size` (some services and
+   models take none). A `b64_json` answer is decoded (at most 32 MiB); a `url` answer (absolute or
+   relative) is fetched only when it has the base URL's scheme, host and port, with the same size
+   cap; anything else fails. Redirects are never followed. The time limit covers all of it.
+3. **Prepare.** The bytes must be PNG, JPEG or WebP by magic number; pictures whose header claims
+   more than 8192 px per side are refused before decoding, and the decoder runs with allocation
+   limits. The pixels are turned as the picture's EXIF orientation says (a phone photo stored
+   sideways comes out upright), transparency is flattened onto white, the longest side scaled to at most 1600 px (never
+   enlarged), and the result encoded as JPEG quality 85 (lowered step by step if needed to fit
+   `SIMMER_IMAGE_MAX_BYTES`) plus a JPEG thumbnail with the longest side 480 px (fitting
+   `SIMMER_IMAGE_THUMB_MAX_BYTES`). Re-encoding from pixels drops all metadata (EXIF, XMP, ICC, text
+   chunks). The decoder is the `image` crate with only its `jpeg`, `png` and `webp` features.
+4. **Store** exactly like `POST /api/images`: the pending area, the same limits, TTL and total cap.
+   Nothing is committed; the picture is committed by the next save that references it.
+
+Logs: neither picture bytes nor recipe text are logged; the prompt only at `debug` level; failures
+of the image service are logged at `warn` with the reason (HTTP status, timeout, not a picture),
+never with the service's error body (it may echo the prompt). A job is logged at `info` when it
+starts (its id and whether it is for a recipe or a draft), when it fails (its id, the error code
+and how long it ran), when it is cancelled (how long it had run) and when a picture it made is
+forgotten without ever having been collected by a `GET` that answered `done` ("the picture was
+made but never collected"), so abandoned work shows. The lines written while a job runs, the stored
+picture's included, carry the job id (`picture_job{job=…}`).
+
+### Marking a picture as made by AI
+
+A recipe whose main picture was made by AI carries `image_generated: true` next to `image:` in its
+front matter (`true`, `yes` or `on`, any case; `>> image_generated: true` works too). The web UI
+writes it when the user keeps a generated picture and removes it when the main picture is replaced
+or removed; API and MCP clients do the same (whole-file `cook`, or `metadata: {"image_generated":
+true}` in a structured save, written as the YAML boolean `image_generated: true` right after a new
+`image:`). The index stores it in `recipes.image_generated` (migration 0008;
+index format version 7, so the first start after the upgrade is a full reindex), and list items,
+the detail and the preview return `"generated": true` on the main picture reference:
+
+```json
+{ "path": "images/ac/ac6a….jpg", "url": "/images/ac/ac6a….jpg", "thumb_url": "/images/ac/ac6a….thumb.jpg",
+  "width": 1536, "height": 1024, "generated": true }
+```
+
+The key is ignored when the recipe has no main picture.
+
+### Setting up a picture model
+
+The server needs one thing: an HTTP endpoint that implements the OpenAI images API,
+`POST <base>/v1/images/generations`, and answers with `data[0].b64_json` (or `data[0].url` on the
+same host). Set `SIMMER_IMAGE_GEN_BASE_URL` to `<base>/v1` and `SIMMER_IMAGE_GEN_MODEL` to the name the endpoint
+expects, then restart. Generation on a home GPU takes from a few seconds (turbo/distilled models at
+512-1024 px) to minutes; keep `SIMMER_IMAGE_GEN_TIMEOUT_SECS` above the slowest case including model
+loading.
+
+Two kinds of server are known to offer this API; neither has been tried with Simmer:
+
+1. **stable-diffusion.cpp's `sd-server`** (in its `examples/server`). Its documentation describes an
+   OpenAI-compatible `POST /v1/images/generations` with `prompt`, `n`, `size` (`WIDTHxHEIGHT`) and
+   `output_format`, answering `data[].b64_json`. It lists neither `model` nor `response_format` as
+   request fields; that it ignores them rather than refusing them is not verified.
+2. **LocalAI.** It documents `/v1/images/generations` with `model`, `prompt` and `size`. Its
+   documentation suggests results come back as a `url` on the LocalAI host; whether it honours
+   `response_format: "b64_json"` is not verified. A `url` on the same host is accepted by Simmer,
+   provided `SIMMER_IMAGE_GEN_BASE_URL` names the same host and port that LocalAI puts in the URL.
+
+Check the endpoint by hand before turning the feature on (from the machine Simmer runs on):
+
+```bash
+curl -s http://<host>:<port>/v1/images/generations -H 'content-type: application/json' \
+  -d '{"model":"<model>","prompt":"A bowl of soup, food photography","n":1,"size":"512x512","response_format":"b64_json"}' \
+  | head -c 300
+```
+
+The answer must start with `{"created":…,"data":[{"b64_json":"…` (or a `url` on the same host).
+None of the above has been tried against a real model; the server side is verified against stubs
+only (tests/imagegen.rs).

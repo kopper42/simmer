@@ -1,0 +1,81 @@
+# Example Caddy configuration for a reverse proxy on the same host as Simmer, with a
+# certificate obtained through the ACME DNS-01 challenge. docs/HTTPS_ROLLOUT.md has the
+# steps around it; deploy/compose/https-proxy/ is the same idea for containers.
+#
+# Placeholders (none is a real hostname or credential). Caddy reads the first three from its
+# environment, for example from an EnvironmentFile of its systemd unit with mode 600:
+#   RECIPES_HOST      the name people type, for example recipes.example.org. The default
+#                     below cannot be resolved, so an unconfigured copy serves nothing.
+#   ACME_EMAIL        contact address for the certificate authority
+#   DNS_API_TOKEN     API token of your DNS provider, limited to the one zone. Keep it out
+#                     of this file.
+#   <provider>        in the `tls` block below: the name of the Caddy module for your DNS
+#                     provider
+#
+# When DNS-01 is needed: when the name has no public address record, or ports 80 and 443
+# cannot be reached from the internet, as for a server that is only used at home or over a
+# VPN. The certificate authority then checks a TXT record that Caddy creates through the
+# provider's API, and the name can keep resolving on your own network only. Keeping it
+# private matters when recipes can be read without login. DNS-01 needs a Caddy build that
+# includes the provider's module (caddy-dns/<provider>, built for example with
+# `xcaddy build --with github.com/caddy-dns/<provider>`).
+# With a public name and ports 80 and 443 reachable, remove the `tls` block: Caddy then
+# gets a certificate without it.
+#
+# What Simmer needs set behind this proxy (docs/HTTPS_ROLLOUT.md, section 2):
+#   SIMMER_BIND=127.0.0.1:8080            listen for the proxy only
+#   SIMMER_PUBLIC_ORIGIN=https://<name>   the address people type, no path
+#   SIMMER_COOKIE_SECURE=true
+#   SIMMER_TRUSTED_PROXIES=127.0.0.1,::1  the address Simmer sees Caddy coming from
+#   SIMMER_REQUIRE_HTTPS_LOGIN=true
+# Caddy's reverse_proxy sets X-Forwarded-For, X-Forwarded-Proto and X-Forwarded-Host itself
+# and, because no `trusted_proxies` is configured here, ignores such headers when a client
+# sends them. SIMMER_TRUSTED_PROXIES makes Simmer believe them from Caddy, and only from Caddy.
+
+{
+	email {$ACME_EMAIL:admin@example.invalid}
+	# Optional: listen only on some addresses of this host (your home network, a VPN).
+	# default_bind <address> <address>
+}
+
+{$RECIPES_HOST:recipes.example.invalid} {
+	tls {
+		dns <provider> {env.DNS_API_TOKEN}
+		# Ask public resolvers whether the TXT record is visible yet: a resolver on your
+		# own network may answer differently for the zone.
+		resolvers 1.1.1.1 9.9.9.9
+	}
+
+	# Simmer compresses its own answers; Caddy passes those through unchanged (they carry
+	# Content-Encoding) and compresses only the rest (docs/HTTPS_ROLLOUT.md, section 1b).
+	encode zstd gzip
+
+	# Turn this on only after HTTPS has been verified end to end (docs/HTTPS_ROLLOUT.md):
+	# browsers remember it for max-age seconds and will refuse plain HTTP to this name.
+	# header Strict-Transport-Security "max-age=31536000"
+
+	# compression off: forward the browser's Accept-Encoding as it is. Otherwise Caddy asks
+	# Simmer for gzip when a client asks for nothing, unpacks it, and passes the plain body on
+	# under the ETag of the gzip copy.
+	reverse_proxy 127.0.0.1:8080 {
+		transport http {
+			compression off
+		}
+	}
+}
+
+# Plain HTTP on the same name. Never proxied to the app.
+# API calls (including POST /api/login) get a hard error instead of a redirect: a redirect
+# would arrive after the password had already crossed the network in clear text, and the
+# client would simply repeat it. Pages are redirected to HTTPS.
+http://{$RECIPES_HOST:recipes.example.invalid} {
+	@api path /api/* /mcp /mcp/*
+	handle @api {
+		respond "HTTPS required: use https://{host}{uri}" 403 {
+			close
+		}
+	}
+	handle {
+		redir https://{host}{uri} 308
+	}
+}

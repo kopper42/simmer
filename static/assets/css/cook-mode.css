@@ -1,0 +1,171 @@
+/* Cook mode (views/cook-mode.js): full screen, one step at a time, read at arm's length.
+ * The route hides the top bar and footer (html[data-chrome="none"]). The screen is one column
+ * of: top bar (Exit, title, Ingredients), progress, the step (scrolls when long), Previous/Next.
+ * Previous/Next sit above the timer dock (--dock-h) and the phone's gesture bar (safe area). */
+
+.cook {
+  --cook-pad: var(--gutter);
+  display: flex; flex-direction: column;
+  height: 100vh; height: 100dvh;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  background: var(--paper);
+}
+@media (min-width: 768px) { .cook { --cook-pad: var(--s6); } }
+
+/* ---- top bar ---- */
+.cook-top {
+  display: flex; align-items: center; gap: var(--s2);
+  padding: var(--s2) var(--cook-pad) 0; min-height: 56px;
+}
+.cook-exit { flex: none; margin-left: calc(-1 * var(--s2)); color: var(--ink-2); }
+.cook-recipe {
+  flex: 1 1 auto; min-width: 0; font-size: var(--fs-md); font-weight: 600; color: var(--ink-2);
+  overflow-wrap: anywhere; text-align: center; /* wraps instead of cutting the title off (WCAG 1.4.10) */
+}
+.cook-recipe:focus { outline: none; }
+.cook-top-end { flex: none; display: flex; justify-content: flex-end; min-width: 64px; }
+.cook-ings-btn { border-radius: var(--r-pill); }
+
+/* ---- progress ---- */
+.cook-progress { padding: var(--s3) var(--cook-pad) 0; display: flex; flex-direction: column; gap: var(--s2); }
+.cook-where { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s3); min-height: 1.5em; }
+.cook-where-text { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s3); min-width: 0; }
+.cook-section { font-weight: 650; color: var(--accent); font-size: var(--fs-md); }
+.cook-count { font-size: var(--fs-sm); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.cook-awake { display: inline-flex; align-items: center; gap: var(--s1); flex: none; font-size: var(--fs-xs); color: var(--ink-2); white-space: nowrap; }
+.cook-awake[hidden] { display: none; }
+.cook-awake .icon { width: 16px; height: 16px; color: var(--ok); }
+.cook-progress-track { height: 6px; border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; box-shadow: inset 0 0 0 1px var(--line); }
+.cook-progress-fill {
+  height: 100%; width: 100%; border-radius: inherit; background: var(--accent);
+  transform-origin: left center; transform: scaleX(var(--cook-progress, 0));
+  transition: transform var(--slow) var(--ease);
+}
+@media (forced-colors: active) {
+  .cook-progress-track { border: 1px solid CanvasText; }
+  .cook-progress-fill { forced-color-adjust: none; background: Highlight; }
+}
+
+/* ---- the step ---- */
+.cook-stage {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  touch-action: pan-y; display: flex; flex-direction: column;
+  padding: var(--s5) var(--cook-pad);
+}
+.cook-step { display: flex; flex-direction: column; gap: var(--s6); width: 100%; max-width: 46rem; margin: auto; }
+.cook-step-main { display: flex; flex-direction: column; gap: var(--s4); }
+.cook-text {
+  margin: 0; white-space: pre-line; overflow-wrap: break-word;
+  font-size: clamp(1.5rem, 1rem + 1.4vw + 0.9vh, 2.25rem); line-height: 1.38; font-weight: 450; color: var(--ink);
+  letter-spacing: -0.005em;
+}
+/* In the large step text an ingredient or cookware mention is ink with a soft marker stroke under
+ * it, not a pill: it wraps like words ("2 tbsp" stays together), with no pill fragments. */
+.cook-text .chip-ing, .cook-text .chip-cw {
+  padding: 0; border-radius: 0; font-weight: 650;
+  background: linear-gradient(to top, var(--ing) 0.42em, transparent 0.42em);
+  color: var(--ing-ink);
+}
+.cook-text .chip-cw { background: linear-gradient(to top, var(--cw) 0.42em, transparent 0.42em); color: var(--cw-ink); }
+.cook-text .chip-timer { padding: 0.04em 0.5em 0.04em 0.4em; font-size: 0.88em; cursor: pointer; }
+.cook-nowrap { white-space: nowrap; }
+.cook-note { font-size: var(--fs-lg); line-height: var(--lh-read); }
+
+.cook-step-ings { border-top: 1px solid var(--line); padding-top: var(--s4); }
+.cook-ings-title { font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2); margin-bottom: var(--s2); }
+/* "by weight" beside the heading when the amounts follow the recipe page's By weight: quiet, same line */
+.cook-ings-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 var(--s2); margin-bottom: var(--s2); }
+.cook-ings-head .cook-ings-title { margin-bottom: 0; }
+.cook-ings-by { font-family: var(--font-ui); font-size: var(--fs-xs); color: var(--ink-2); }
+.cook-step-ings .ingredients { font-size: var(--fs-xl); }
+.cook-step-ings .ingredient { padding: var(--s2) 0; gap: var(--s3); }
+
+.cook-step.is-enter-next { animation: cook-in-next var(--slow) var(--ease); }
+.cook-step.is-enter-prev, .cook-done.is-enter-prev { animation: cook-in-prev var(--slow) var(--ease); }
+.cook-done.is-enter-next { animation: cook-in-next var(--slow) var(--ease); }
+@keyframes cook-in-next { from { opacity: 0; transform: translateX(32px); } }
+@keyframes cook-in-prev { from { opacity: 0; transform: translateX(-32px); } }
+@media (prefers-reduced-motion: reduce) {
+  .cook-step, .cook-done { animation: none !important; }
+  .cook-progress-fill { transition: none; }
+}
+
+/* ---- Done ---- */
+.cook-done { margin: auto; display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s3); max-width: 32rem; }
+.cook-done-icon { display: grid; place-items: center; width: 88px; height: 88px; border-radius: 50%; background: var(--ok-soft); color: var(--ok); margin-bottom: var(--s2); }
+.cook-done-icon .icon { width: 44px; height: 44px; }
+.cook-done-title { font-size: var(--fs-3xl); }
+.cook-done-title:focus { outline: none; }
+.cook-done-text { color: var(--ink-2); font-size: var(--fs-lg); }
+.cook-done-actions { justify-content: center; margin-top: var(--s4); }
+
+/* ---- Previous / Next ---- */
+.cook-nav {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: var(--s3);
+  padding: var(--s3) var(--cook-pad) calc(var(--s4) + max(var(--dock-h), env(safe-area-inset-bottom, 0px)));
+  border-top: 1px solid var(--line); background: var(--paper);
+}
+.cook-nav .btn { min-height: 64px; font-size: var(--fs-lg); border-radius: 14px; }
+.cook-nav .btn .icon { width: 24px; height: 24px; }
+.cook-next[hidden] { display: none; }
+.cook.is-done .cook-nav { grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 768px) {
+  .cook-nav { padding-inline: max(var(--cook-pad), calc((100% - 52rem) / 2)); }
+  .cook.is-done .cook-nav { padding-inline: max(var(--cook-pad), calc((100% - 24rem) / 2)); }
+}
+/* the floating dock (768px and up) needs a little air above it */
+@media (min-width: 768px) { .cook-nav { padding-bottom: calc(var(--s4) + var(--dock-h) + min(var(--dock-h), var(--s3)) + env(safe-area-inset-bottom, 0px)); } }
+
+/* ---- the ingredient sheet ---- */
+.cook-sheet .ingredients { font-size: var(--fs-lg); }
+.cook-sheet .ingredients.checklist input { width: 24px; height: 24px; margin-top: 3px; }
+/* the conversion by weight failed: one quiet line under the progress bar, gone at the next step */
+.cook-weight-note { margin: var(--s2) var(--cook-pad) 0; font-size: var(--fs-sm); color: var(--ink-2); }
+.cook-sheet-by { margin-bottom: var(--s3); }
+.cook-sheet-sub { font-size: var(--fs-lg); margin: var(--s5) 0 var(--s3); }
+
+/* ---- no steps, errors ---- */
+.cook-body { flex: 1 1 auto; overflow-y: auto; padding: var(--s5) var(--cook-pad); }
+.cook-message { display: flex; flex-direction: column; justify-content: center; }
+.cook-message .banner { max-width: 40rem; margin: 0 auto; width: 100%; }
+
+/* ---- wide landscape: the step on the left, its ingredients on the right ---- */
+@media (orientation: landscape) and (min-width: 700px), (min-width: 1200px) {
+  .cook-step.has-ings {
+    max-width: 72rem; display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(15rem, 1fr);
+    gap: var(--s7); align-items: start;
+  }
+  .cook-step.has-ings .cook-step-ings { border-top: 0; border-left: 1px solid var(--line); padding: var(--s1) 0 var(--s1) var(--s6); }
+}
+
+/* ---- step pictures: under the text on phones (never taller than about a quarter of the
+ * screen, so the text stays in view), beside the text with the ingredients on wide landscape ---- */
+.cook-step-side { display: flex; flex-direction: column; gap: var(--s5); min-width: 0; }
+.cook-step-pics { display: flex; gap: var(--s2); overflow-x: auto; scrollbar-width: thin; padding: 2px; margin: -2px; }
+.cook-pic { flex: none; height: min(26vh, 220px); height: min(26dvh, 220px); }
+.cook-pic .pic { height: 100%; width: auto; }
+.cook-step-pics.is-many .cook-pic { height: min(20vh, 160px); height: min(20dvh, 160px); }
+@media (orientation: landscape) and (min-width: 700px), (min-width: 1200px) {
+  .cook-step.has-pics { max-width: 72rem; display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(16rem, 1fr); gap: var(--s7); align-items: start; }
+  .cook-step.has-pics .cook-step-ings { border-top: 1px solid var(--line); border-left: 0; padding: var(--s4) 0 0; }
+  .cook-step-pics { flex-wrap: wrap; overflow: visible; }
+  .cook-pic, .cook-step-pics.is-many .cook-pic { height: auto; width: 100%; }
+  .cook-pic .pic { width: 100%; height: auto; max-height: 45vh; max-height: 45dvh; }
+  .cook-step-pics.is-many .cook-pic { width: calc(50% - var(--s1)); }
+}
+
+/* ---- short screens (phones in landscape): tighter frame, the step keeps the room ---- */
+@media (max-height: 500px) {
+  .cook-top { min-height: 48px; padding-top: var(--s1); }
+  .cook-progress { padding-top: var(--s1); gap: var(--s1); }
+  .cook-stage { padding-block: var(--s3); }
+  .cook-text { font-size: 1.5rem; }
+  .cook-step.has-ings { gap: var(--s5); }
+  .cook-step-ings .ingredients { font-size: var(--fs-lg); }
+  .cook-nav { padding-top: var(--s2); padding-bottom: calc(var(--s2) + max(var(--dock-h), env(safe-area-inset-bottom, 0px))); }
+  .cook-nav .btn { min-height: 56px; }
+}
+
+@media print { .cook-nav, .cook-top-end, .cook-exit { display: none; } .cook { height: auto; } }

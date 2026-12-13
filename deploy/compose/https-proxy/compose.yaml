@@ -1,0 +1,94 @@
+# Simmer behind an HTTPS proxy (Caddy), for a server that is reached by name.
+#
+# Caddy answers on ports 80 and 443, obtains and renews the certificate by itself and passes
+# the requests on to Simmer, which is not reachable in any other way.
+#
+# Before the first start, in an empty directory that keeps this file (run every command
+# there; see ../single/compose.yaml for why):
+#   0. Download this file, Caddyfile and .env.example from the same release.
+#   1. Copy .env.example to .env and put your server's name in it (SIMMER_HOST).
+#   2. Make the name resolve to this machine. For a certificate from Let's Encrypt the name
+#      must be public and ports 80 and 443 reachable from the internet. For a name that only
+#      exists at home, see the Caddyfile: one line switches to Caddy's own certificates.
+#   3. docker compose up -d       then open https://<the name>
+#
+# ALREADY RUNNING A PROXY (nginx, Traefik, a NAS's built-in one, another Caddy)? Then you do
+# not need the caddy service: use ../single/, keep it on 127.0.0.1 (or on the network
+# the proxy shares with it), point the proxy at port 8080 and give Simmer these four settings:
+#     SIMMER_PUBLIC_ORIGIN       https://<the name people type>, no path
+#     SIMMER_COOKIE_SECURE       true
+#     SIMMER_TRUSTED_PROXIES     the address Simmer sees the proxy coming from (an address or
+#                                a range such as 172.18.0.0/16; the log line of a request
+#                                shows it). For a proxy on the same host outside of
+#                                containers reaching a published port, that is the gateway
+#                                address of the container network.
+#     SIMMER_REQUIRE_HTTPS_LOGIN true
+#   The proxy must set X-Forwarded-For and X-Forwarded-Proto and must not pass on such
+#   headers when a client sends them (the usual defaults). `simmer check-config` shows what
+#   the server understood.
+services:
+  simmer:
+    image: ${SIMMER_IMAGE:-ghcr.io/kopper42/simmer:0.1.0-rc.7}
+    restart: unless-stopped
+    # The image carries this check already; it is repeated here because Podman forgets
+    # the check of an image stored in OCI format. `docker compose ps` shows "healthy".
+    healthcheck:
+      test: ["CMD", "simmer", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    # No ports: only Caddy reaches it, over the network below.
+    environment:
+      # The address people type. Requests for another name are refused, and logged-in
+      # changes must come from pages of this address.
+      SIMMER_PUBLIC_ORIGIN: "https://${SIMMER_HOST:?put SIMMER_HOST in .env (see .env.example)}${SIMMER_PUBLIC_PORT_SUFFIX:-}"
+      # The login cookie is only ever sent over HTTPS.
+      SIMMER_COOKIE_SECURE: "true"
+      # Believe "this request came in over HTTPS from address X" from Caddy only: the fixed
+      # address Caddy has on the network below.
+      SIMMER_TRUSTED_PROXIES: "172.31.250.2"
+      # Refuse a password that did not arrive through the proxy over HTTPS.
+      SIMMER_REQUIRE_HTTPS_LOGIN: "true"
+      # At each start the log will carry one CONFIGURATION WARNING that the server listens
+      # for plain HTTP on every address. Inside this compose file that is as intended: the
+      # only address is the private network below, and no port is published.
+    volumes:
+      # Everything the server writes. Local disk only, never a network share.
+      - simmer-data:/data
+    networks:
+      proxy:
+        ipv4_address: 172.31.250.3
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - simmer
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    environment:
+      SIMMER_HOST: ${SIMMER_HOST}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Caddy's certificates and keys. Keep this volume: losing it means new certificates,
+      # and Let's Encrypt limits how many a name may get per week.
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      proxy:
+        ipv4_address: 172.31.250.2
+
+networks:
+  # A network of its own with fixed addresses, so that "the proxy" is one known address.
+  # If this range is in use on your machine, change it here and in the three addresses above.
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+
+volumes:
+  simmer-data:
+  caddy-data:
+  caddy-config:

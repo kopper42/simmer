@@ -1,0 +1,41 @@
+{
+  "version": 2,
+  "tags": [
+    "sample",
+    "italian",
+    "indian",
+    "mexican",
+    "breakfast",
+    "brunch",
+    "dessert",
+    "soup",
+    "bread",
+    "component",
+    "roast",
+    "vegetarian",
+    "vegan",
+    "gluten-free",
+    "baking",
+    "cookies",
+    "comfort",
+    "make-ahead",
+    "one-pan",
+    "quick",
+    "spicy",
+    "sunday",
+    "weeknight"
+  ],
+  "categories": [
+    "Breakfast",
+    "Main Dishes",
+    "Soups",
+    "Breads",
+    "Desserts",
+    "Sauces & Condiments"
+  ],
+  "tag_groups": [
+    {"name": "Cuisine", "tags": ["italian", "indian", "mexican"]},
+    {"name": "Course", "tags": ["breakfast", "brunch", "soup", "roast", "bread", "component", "dessert"]},
+    {"name": "Diet", "tags": ["vegetarian", "vegan", "gluten-free"]}
+  ]
+}

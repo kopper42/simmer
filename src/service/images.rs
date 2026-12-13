@@ -1,0 +1,832 @@
+//! Recipe pictures (docs/IMAGES.md): upload into the pending area, serving, the picture part
+//! of a recipe save (pending pictures committed with the recipe, unreferenced files removed in
+//! the same commit), the `image_files` projection, and the `gc-images` clean-up.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::blobs::{BlobPool, BlobStream};
+use super::{read_blobs, AppService};
+use crate::db::{self, ImageFileRow};
+use crate::error::{AppError, AppResult};
+use crate::git::{LockedRepo, OpTrailers, TreeEntry};
+use crate::images::{self, MediaType, PendingStore, PictureInfo, PicturePath};
+use crate::models::RecipePreview;
+
+/// `POST /api/images` request.
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct ImageUpload {
+    /// `image/jpeg`, `image/png` or `image/webp`.
+    pub media_type: String,
+    /// The picture, base64 (standard alphabet; a `data:` URL prefix is accepted).
+    pub data: String,
+    /// Optional thumbnail (any of the three types).
+    pub thumb: Option<ThumbUpload>,
+}
+
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct ThumbUpload {
+    pub media_type: String,
+    pub data: String,
+}
+
+/// `POST /api/images` answer.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ImageUploaded {
+    /// Repository path to reference from a recipe (`image:`, `images:`, `[- image: … -]`).
+    pub path: String,
+    /// Repository path of the thumbnail, if there is one.
+    pub thumb: Option<String>,
+    pub bytes: usize,
+    pub width: u32,
+    pub height: u32,
+    /// True: waiting in the pending area for a recipe save. False: already in the repository.
+    pub pending: bool,
+}
+
+/// The answer to `GET /images/<hh>/<file>`.
+pub struct ServedImage {
+    pub media_type: MediaType,
+    pub etag: String,
+    /// `Cache-Control` (see [`cache_control`]).
+    pub cache_control: &'static str,
+    pub body: ImageBody,
+}
+
+/// `Cache-Control` of a picture. A full picture's path is its content hash, so a browser may
+/// keep it for a year without asking again; a thumbnail's path is the full picture's hash, so
+/// its bytes can change under the same path and it is always revalidated. `public` (shared
+/// caches may keep it) only when anyone may read the recipes; otherwise `private`.
+pub fn cache_control(thumb: bool, open_to_anyone: bool) -> &'static str {
+    match (thumb, open_to_anyone) {
+        (false, true) => "public, max-age=31536000, immutable",
+        (false, false) => "private, max-age=31536000, immutable",
+        (true, true) => "no-cache",
+        (true, false) => "private, no-cache",
+    }
+}
+
+/// What `GET /images/...` sends after the headers.
+pub enum ImageBody {
+    /// `If-None-Match` matched: `304`, nothing read.
+    NotModified,
+    Bytes(axum::body::Bytes),
+    /// A large picture from the repository: its first bytes (already checked) and the rest.
+    Stream(BlobStream),
+}
+
+/// What `gc-images` found (and removed unless it was a dry run).
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct GcReport {
+    pub dry_run: bool,
+    /// Picture files no recipe references at the remote head.
+    pub unreferenced: Vec<String>,
+    /// The commit that removed them (not on a dry run, or when nothing was unreferenced).
+    pub commit: Option<String>,
+    /// Why nothing was removed although files looked unreferenced, if so.
+    pub skipped_reason: Option<String>,
+}
+
+/// Picture paths whose file the work tree now holds or no longer holds (part of a save).
+#[derive(Debug, Clone, Default)]
+pub(super) struct StagedPictures {
+    /// Pending pictures (and thumbnails) copied into the work tree; removed from the pending
+    /// area once the save is published and indexed.
+    pub consumed: Vec<PicturePath>,
+    /// Picture files removed from the work tree because nothing references them any more.
+    pub removed: Vec<String>,
+}
+
+/// An upload that passed the checks, with the SHA-256 of the picture (its name).
+struct CheckedUpload {
+    full: images::CheckedPicture,
+    thumb: Option<images::CheckedPicture>,
+    hash: String,
+}
+
+impl CheckedUpload {
+    fn new(full: images::CheckedPicture, thumb: Option<images::CheckedPicture>) -> Self {
+        let hash = images::content_hash(&full.bytes);
+        CheckedUpload { full, thumb, hash }
+    }
+}
+
+/// Pictures larger than this are streamed from their own `git cat-file` process instead of
+/// being read into memory (and are never cached).
+pub const STREAM_ABOVE: u64 = 1024 * 1024;
+
+/// The picture files at `rev` (regular files under `images/` matching the pattern), with the
+/// width and height read from each new blob's header. Rows in `known` with the same blob are
+/// reused, so only new files are read (at most [`images::HEADER_BYTES`] each). Blobs larger
+/// than [`images::MAX_PICTURE_BLOB_BYTES`] are left out (never read, never served), and so are
+/// files whose first bytes do not match the media type of their extension: a row in
+/// `image_files` means the file passed that check, so `GET /images/...` may answer a
+/// conditional request from the row alone.
+///
+/// The new headers are read through the pool, at most `readers` at a time (the pool's worker
+/// count, so the indexer never fills the pool's queue).
+pub(super) async fn picture_rows(
+    blobs: &Arc<BlobPool>,
+    entries: &HashMap<String, TreeEntry>,
+    known: &HashMap<String, ImageFileRow>,
+    readers: usize,
+) -> AppResult<Vec<ImageFileRow>> {
+    let mut rows = vec![];
+    let mut to_read: Vec<(String, String, PicturePath, u64)> = vec![];
+    for (path, e) in entries {
+        let Some(pp) = PicturePath::parse(path) else { continue };
+        if !e.is_regular_file() {
+            continue;
+        }
+        let size = e.size.unwrap_or(u64::MAX);
+        if size > images::MAX_PICTURE_BLOB_BYTES {
+            tracing::warn!(path = %path, size, "picture file larger than the cap; not served");
+            continue;
+        }
+        if let Some(k) = known.get(path).filter(|k| k.blob_sha == e.sha) {
+            rows.push(k.clone());
+            continue;
+        }
+        to_read.push((path.clone(), e.sha.clone(), pp, size));
+    }
+    // dropping the set (an error) aborts the reads still running
+    let mut running = tokio::task::JoinSet::new();
+    let mut read: Vec<Option<ImageFileRow>> = Vec::with_capacity(to_read.len());
+    let finish = |r: Result<AppResult<Option<ImageFileRow>>, tokio::task::JoinError>| r.map_err(|e| AppError::Internal(format!("picture header read: {e}")))?;
+    for (path, sha, pp, size) in to_read {
+        if running.len() >= readers.max(1) {
+            if let Some(r) = running.join_next().await {
+                read.push(finish(r)?);
+            }
+        }
+        let blobs = blobs.clone();
+        running.spawn(async move {
+            let head = blobs.read_prefix(&sha, images::HEADER_BYTES).await?.unwrap_or_default();
+            if images::sniff(&head) != Some(pp.media_type) {
+                // never served (the bytes are not what the name says), so not a picture file
+                tracing::warn!(path = %path, "picture content does not match its extension; not indexed or served");
+                return Ok(None);
+            }
+            let dims = images::dimensions(&head);
+            Ok(Some(ImageFileRow {
+                hash: pp.hash.clone(),
+                is_thumb: pp.thumb,
+                path,
+                blob_sha: sha,
+                bytes: size as i64,
+                width: dims.map(|d| d.0 as i32),
+                height: dims.map(|d| d.1 as i32),
+            }))
+        });
+    }
+    while let Some(r) = running.join_next().await {
+        read.push(finish(r)?);
+    }
+    rows.extend(read.into_iter().flatten());
+    rows.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(rows)
+}
+
+impl AppService {
+    /// The pending picture area.
+    pub fn pending_images(&self) -> PendingStore {
+        let c = &self.cfg.images;
+        PendingStore::new(self.cfg.pending_dir(), Duration::from_secs(c.pending_ttl_secs), c.pending_max_bytes)
+    }
+
+    /// Delete expired pending pictures (run by the poller and before each upload).
+    pub fn sweep_pending_images(&self) -> usize {
+        let n = self.pending_images().sweep();
+        if n > 0 {
+            tracing::info!(removed = n, "expired pending pictures deleted");
+        }
+        n
+    }
+
+    /// `POST /api/images`: check the picture (and thumbnail) and keep it in the pending area,
+    /// or report that the repository already has it. Returns (created, answer): `created` is
+    /// false when the picture was already in the repository (200 instead of 201).
+    ///
+    /// The base64 decoding, the checks and the SHA-256 run on the blocking pool under a permit
+    /// of [`crate::blocking::PICTURE`]; no lock is held. See [`Self::keep_checked`] for the rest.
+    pub async fn upload_image(&self, req: ImageUpload) -> AppResult<(bool, ImageUploaded)> {
+        let (max, max_thumb) = (self.cfg.images.max_bytes, self.cfg.images.max_thumb_bytes);
+        let checked = crate::blocking::run(&crate::blocking::PICTURE, move || -> AppResult<CheckedUpload> {
+            let full = images::check_upload(&req.media_type, &req.data, max, "picture")?;
+            let thumb = match &req.thumb {
+                Some(t) => Some(images::check_upload(&t.media_type, &t.data, max_thumb, "thumbnail")?),
+                None => None,
+            };
+            Ok(CheckedUpload::new(full, thumb))
+        })
+        .await??;
+        self.keep_checked(checked).await
+    }
+
+    /// [`Self::upload_image`] for picture bytes the server already holds (a picture made by AI,
+    /// a picture fetched for a draft), without encoding them to base64 and decoding them again.
+    /// Exactly the same checks run, in the same order, with the same refusals ([`images::check_raw`]
+    /// shares them with the upload's [`images::check_upload`]), and the picture is kept the same
+    /// way. Not reachable over HTTP or MCP.
+    pub async fn upload_image_raw(&self, bytes: Vec<u8>, media_type: &str, thumb: Option<(Vec<u8>, &str)>) -> AppResult<(bool, ImageUploaded)> {
+        let (max, max_thumb) = (self.cfg.images.max_bytes, self.cfg.images.max_thumb_bytes);
+        let media_type = media_type.to_string();
+        let thumb = thumb.map(|(b, mt)| (b, mt.to_string()));
+        let checked = crate::blocking::run(&crate::blocking::PICTURE, move || -> AppResult<CheckedUpload> {
+            let full = images::check_raw(&media_type, bytes, max, "picture")?;
+            let thumb = match thumb {
+                Some((b, mt)) => Some(images::check_raw(&mt, b, max_thumb, "thumbnail")?),
+                None => None,
+            };
+            Ok(CheckedUpload::new(full, thumb))
+        })
+        .await??;
+        self.keep_checked(checked).await
+    }
+
+    /// The part of an upload after the checks: is the picture already in the repository (at
+    /// the indexed commit)? If not, keep it in the pending area; keep the thumbnail unless the
+    /// picture has one already (in the repository, or pending).
+    ///
+    /// The file work (one sweep of the pending area that also yields its total size, the
+    /// stores with their fsync and rename) runs in one call on the blocking pool under a
+    /// permit of [`crate::blocking::PICTURE`]; no lock is held. A dropped request does not
+    /// stop a store that has started; the file is complete or absent either way (temporary
+    /// file, fsync, rename), and an unused pending file expires.
+    async fn keep_checked(&self, checked: CheckedUpload) -> AppResult<(bool, ImageUploaded)> {
+        let CheckedUpload { full, thumb, hash } = checked;
+        let path = PicturePath::full(&hash, full.media_type);
+        let in_repo = db::image_file(&self.pool, &path.repo_path()).await?.is_some();
+        let repo_thumb: Option<String> = if in_repo { db::picture_info(&self.pool, &[path.repo_path()]).await?.remove(&path.repo_path()).and_then(|i| i.thumb) } else { None };
+        let (bytes, width, height) = (full.bytes.len(), full.width, full.height);
+        let store = self.pending_images();
+        let p2 = path.clone();
+        let thumb_path = crate::blocking::run_or(&crate::blocking::PICTURE, move || -> AppResult<Option<String>> {
+            // one walk of the directory: expired files go, and the total of what stays is
+            // the starting point of the size cap for both stores below
+            let (_, total) = store.sweep_total();
+            let mut total = Some(total);
+            if !in_repo {
+                store.store_counted(&p2, &full.bytes, &mut total)?;
+            }
+            drop(full);
+            if repo_thumb.is_some() {
+                return Ok(repo_thumb);
+            }
+            match thumb {
+                Some(t) => {
+                    // one thumbnail per picture: keep a pending one that is already there
+                    if let Some(existing) = store.thumb_of(&p2.hash) {
+                        store.store_counted(&existing, &[], &mut total)?; // refresh its time (it exists)
+                        return Ok(Some(existing.repo_path()));
+                    }
+                    let tp = PicturePath::thumbnail(&p2.hash, t.media_type);
+                    store.store_counted(&tp, &t.bytes, &mut total)?;
+                    Ok(Some(tp.repo_path()))
+                }
+                None => Ok(store.thumb_of(&p2.hash).map(|t| t.repo_path())),
+            }
+        }, |e| AppError::Internal(e.to_string()))
+        .await??;
+        Ok((!in_repo, ImageUploaded { path: path.repo_path(), thumb: thumb_path, bytes, width, height, pending: !in_repo }))
+    }
+
+    /// `GET /images/<hh>/<file>`: the picture from the repository at the indexed commit, else
+    /// from the pending area. `None` for anything else (wrong pattern, unknown, too large,
+    /// content that does not match the extension).
+    ///
+    /// `if_none_match` is the request's header. For a file in the index it is answered from
+    /// the `image_files` row before anything is read: the row exists only for a regular file at
+    /// the indexed commit whose first bytes passed the magic-number check when it was indexed.
+    /// A pending file is read and checked first. The `ETag` of a full picture is its hash (in
+    /// the path); of a thumbnail an opaque value that changes with its bytes (the blob sha in
+    /// the repository, the SHA-256 of the bytes in the pending area).
+    pub async fn serve_image(&self, hh: &str, file: &str, if_none_match: Option<&str>) -> AppResult<Option<ServedImage>> {
+        let rel = format!("{}/{hh}/{file}", images::IMAGES_DIR);
+        let Some(pp) = PicturePath::parse(&rel) else { return Ok(None) };
+        let matches = |etag: &str| if_none_match.is_some_and(|v| crate::assets::none_match(v, etag));
+        let open = self.cfg.access.level(crate::access::Group::Read) == crate::access::Level::Anyone;
+        let cache_control = cache_control(pp.thumb, open);
+        let served = |etag: String, body: ImageBody| ServedImage { media_type: pp.media_type, etag, cache_control, body };
+        let not_served = || {
+            tracing::warn!(path = %rel, "picture content does not match its extension; not served");
+            Ok(None)
+        };
+        let cap = images::MAX_PICTURE_BLOB_BYTES as usize;
+        if let Some((sha, size)) = db::image_file(&self.pool, &rel).await?
+            && (size as u64) <= images::MAX_PICTURE_BLOB_BYTES
+        {
+            let size = size as u64;
+            let etag = if pp.thumb { format!("\"{sha}\"") } else { format!("\"{}\"", pp.hash) };
+            if matches(&etag) {
+                return Ok(Some(served(etag, ImageBody::NotModified)));
+            }
+            if size > STREAM_ABOVE {
+                if let Some(st) = self.blobs.stream(&sha, size).await? {
+                    if images::sniff(&st.head) != Some(pp.media_type) {
+                        return not_served();
+                    }
+                    return Ok(Some(served(etag, ImageBody::Stream(st))));
+                }
+            } else if let Some(bytes) = self.blobs.read(&sha, STREAM_ABOVE, true).await? {
+                if images::sniff(&bytes) != Some(pp.media_type) {
+                    return not_served();
+                }
+                return Ok(Some(served(etag, ImageBody::Bytes(bytes))));
+            }
+        }
+        let store = self.pending_images();
+        let p2 = pp.clone();
+        let bytes = tokio::task::spawn_blocking(move || store.read(&p2, cap as u64)).await.map_err(|e| AppError::Internal(e.to_string()))?;
+        let Some(bytes) = bytes else { return Ok(None) };
+        if images::sniff(&bytes) != Some(pp.media_type) {
+            return not_served();
+        }
+        let etag = if pp.thumb { format!("\"{}\"", images::content_hash(&bytes)) } else { format!("\"{}\"", pp.hash) };
+        let body = if matches(&etag) { ImageBody::NotModified } else { ImageBody::Bytes(bytes.into()) };
+        Ok(Some(served(etag, body)))
+    }
+
+    /// Width, height and thumbnail of each path: from the index, else from the pending area.
+    pub(super) async fn picture_info_with_pending(&self, paths: &[String]) -> AppResult<HashMap<String, PictureInfo>> {
+        let mut info = db::picture_info(&self.pool, paths).await?;
+        let missing: Vec<PicturePath> = paths.iter().filter(|p| !info.contains_key(*p)).filter_map(|p| PicturePath::parse(p)).collect();
+        if !missing.is_empty() {
+            let store = self.pending_images();
+            let found = tokio::task::spawn_blocking(move || missing.into_iter().filter_map(|p| store.info(&p).map(|i| (p.repo_path(), i))).collect::<Vec<_>>())
+                .await
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            info.extend(found);
+        }
+        Ok(info)
+    }
+
+    /// The picture fields of a preview: references resolved against the index and the
+    /// pending area; a reference found in neither is reported as an error (the save would
+    /// answer `image_not_found` unless the recipe already referenced it).
+    /// `recipe` is the preview's own parse of `preview.source` (`None`: it did not parse).
+    pub(super) async fn preview_pictures(&self, preview: &mut RecipePreview, recipe: Option<&crate::cooklang::Recipe>) -> AppResult<()> {
+        let Some(recipe) = recipe else { return Ok(()) };
+        let pics = images::pictures_of(recipe);
+        let all = pics.all();
+        let info = self.picture_info_with_pending(&all).await?;
+        preview.image = pics.main.as_deref().map(|m| {
+            let mut r = images::resolve_one(m, &info);
+            r.generated = pics.main_generated;
+            r
+        });
+        preview.images = images::resolve_list(&pics.gallery, &info);
+        preview.external_images = pics.external.clone();
+        preview.source_images = images::resolve_list(&pics.sources, &info);
+        images::resolve_steps(&mut preview.steps, &info);
+        for p in all.iter().filter(|p| !info.contains_key(*p)) {
+            preview.errors.push(crate::models::PreviewError {
+                line: None,
+                column: None,
+                message: format!("picture {p} is neither in the repository nor uploaded (pending); upload it with POST /api/images"),
+            });
+        }
+        Ok(())
+    }
+
+    /// The picture part of a save, run inside the write lock after the recipe file was
+    /// written to (or removed from) the work tree. `old` is the recipe's text at `base`,
+    /// `new` the text being saved (`None` for a delete).
+    ///
+    /// * More distinct pictures than `IMAGE_MAX_PER_RECIPE`: 422 `too_many_images` (only
+    ///   when the save adds references; an existing over-full recipe can still be edited).
+    /// * A referenced picture missing from the tree at `base` is copied from the pending area
+    ///   (with its pending thumbnail); a NEW reference found in neither place is 422
+    ///   `image_not_found`. A reference the recipe already had is tolerated even if dangling.
+    /// * A pending thumbnail is added for a picture already in the tree that has none.
+    /// * Pictures the recipe referenced before and no longer does are removed (with every
+    ///   thumbnail of the same picture) unless another `.cook` file at `base` mentions their
+    ///   hash. Any other file that cannot be read keeps every candidate.
+    pub(super) async fn stage_pictures(&self, repo: &LockedRepo<'_>, base: &str, recipe_path: &str, old: Option<&str>, new: Option<&str>) -> AppResult<StagedPictures> {
+        self.stage_pictures_with(repo, base, recipe_path, old, new, &HashSet::new()).await
+    }
+
+    /// [`Self::stage_pictures`], where `restored` names pictures the caller has already
+    /// written to the work tree (a restore brings them back from an older commit, with their
+    /// thumbnails): they count as present and are neither looked up in the pending area nor
+    /// refused.
+    pub(super) async fn stage_pictures_with(
+        &self,
+        repo: &LockedRepo<'_>,
+        base: &str,
+        recipe_path: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        restored: &HashSet<String>,
+    ) -> AppResult<StagedPictures> {
+        let old_p = old.map(images::pictures_of_text).unwrap_or_default();
+        let new_p = new.map(images::pictures_of_text).unwrap_or_default();
+        let (old_refs, new_refs) = (old_p.all(), new_p.all());
+        let mut staged = StagedPictures::default();
+        if old_refs.is_empty() && new_refs.is_empty() {
+            return Ok(staged);
+        }
+        let max = self.cfg.images.max_per_recipe;
+        if new_refs.len() > max && new_refs.len() > old_refs.len() {
+            return Err(AppError::ImageRefused {
+                code: "too_many_images",
+                message: format!("the recipe references {} pictures; the limit is {max} (IMAGE_MAX_PER_RECIPE). Nothing was saved", new_refs.len()),
+                image: None,
+            });
+        }
+        let tree = repo.ls_tree_pictures(base).await?;
+        let in_tree = |p: &str| tree.get(p).is_some_and(|e| e.is_regular_file());
+        let thumb_in_tree = |hash: &str| MediaType::ALL.iter().any(|mt| in_tree(&PicturePath::thumbnail(hash, *mt).repo_path()));
+        let store = self.pending_images();
+        let old_set: HashSet<&String> = old_refs.iter().collect();
+        // The pending files are read, hashed and sniffed on the blocking pool, one call per
+        // reference ([`crate::blocking::unbounded`]: the caller holds the repository lock, which
+        // already keeps this to one save at a time per repository, and the lock stays held
+        // around each call as it was around the same work before). A dropped request leaves
+        // at most one read of the pending area running; it changes nothing.
+        let pending_thumb = |store: &PendingStore, hash: &str| store.thumb_of(hash).and_then(|t| store.read(&t, images::MAX_PICTURE_BLOB_BYTES).map(|b| (t, b)));
+        for r in &new_refs {
+            let Some(pp) = PicturePath::parse(r) else { continue };
+            if in_tree(r) {
+                if !thumb_in_tree(&pp.hash) {
+                    let (store, hash) = (store.clone(), pp.hash.clone());
+                    if let Some((t, b)) = crate::blocking::unbounded(move || pending_thumb(&store, &hash)).await? {
+                        repo.write_picture(&t.repo_path(), &b).await?;
+                        staged.consumed.push(t);
+                    }
+                }
+                continue;
+            }
+            if restored.contains(r) {
+                continue;
+            }
+            if tree.contains_key(r) {
+                // a symbolic link or submodule at a picture path: never written over
+                return Err(AppError::BadRequest(format!("{r} exists in the repository but is not a regular file; refusing to use it")));
+            }
+            let want_thumb = !thumb_in_tree(&pp.hash);
+            let (store2, pp2) = (store.clone(), pp.clone());
+            // the pending picture when it is intact (its hash and type match its name), and
+            // then its pending thumbnail when the tree has none
+            let pending = crate::blocking::unbounded(move || {
+                let b = store2.read(&pp2, images::MAX_PICTURE_BLOB_BYTES).filter(|b| images::content_hash(b) == pp2.hash && images::sniff(b) == Some(pp2.media_type))?;
+                let t = if want_thumb { pending_thumb(&store2, &pp2.hash) } else { None };
+                Some((b, t))
+            })
+            .await?;
+            match pending {
+                Some((b, thumb)) => {
+                    repo.write_picture(r, &b).await?;
+                    staged.consumed.push(pp.clone());
+                    if let Some((t, tb)) = thumb {
+                        repo.write_picture(&t.repo_path(), &tb).await?;
+                        staged.consumed.push(t);
+                    }
+                }
+                _ if old_set.contains(r) => {
+                    tracing::warn!(recipe = %recipe_path, picture = %r, "recipe keeps a reference to a picture that is not in the repository");
+                }
+                _ => {
+                    return Err(AppError::ImageRefused {
+                        code: "image_not_found",
+                        message: format!("picture {r} is neither in the repository nor uploaded (pending; uploads expire after IMAGES_PENDING_TTL_SECS); upload it with POST /api/images and save again. Nothing was saved"),
+                        image: Some(r.clone()),
+                    });
+                }
+            }
+        }
+        // removal candidates: pictures this recipe let go of, present in the tree
+        let new_set: HashSet<&String> = new_refs.iter().collect();
+        let candidates: Vec<PicturePath> = old_refs.iter().filter(|r| !new_set.contains(r) && in_tree(r)).filter_map(|r| PicturePath::parse(r)).collect();
+        if candidates.is_empty() {
+            return Ok(staged);
+        }
+        let others: Vec<(String, TreeEntry)> = repo.ls_tree_entries(base).await?.into_iter().filter(|(p, _)| p != recipe_path).collect();
+        let Ok(mentioned) = self.hashes_mentioned(repo, base, &others, Some(recipe_path), candidates.iter().map(|c| c.hash.clone()).collect()).await? else {
+            return Ok(staged);
+        };
+        for c in candidates {
+            if mentioned.contains(&c.hash) {
+                continue;
+            }
+            for (p, e) in &tree {
+                if PicturePath::parse(p).is_some_and(|q| q.hash == c.hash) && e.is_regular_file() {
+                    repo.remove_picture(p).await?;
+                    staged.removed.push(p.clone());
+                }
+            }
+        }
+        staged.removed.sort();
+        Ok(staged)
+    }
+
+    /// Which of `hashes` appear anywhere in the content at `rev` of the given `.cook` files
+    /// (path, tree entry at `rev`; `exclude` is the one `.cook` path left out of `files`).
+    /// `Err(reason)` declines: some regular file is too large to read (checked first, from
+    /// the tree entries alone), or the search failed. Callers then remove nothing.
+    ///
+    /// Entries that are not regular files are never read, as before. The search is one
+    /// `git grep` over the blobs at `rev` (the same content the earlier read of every blob
+    /// saw; the work tree is not looked at): fixed strings (`-F`), binary files included
+    /// (`-a`), patterns on standard input (`-f -`, any number of them), `.cook` pathspecs
+    /// with the excluded path as a literal pathspec, listing the files that mention any
+    /// hash (`-l -z`). Only those files are then read, and which hash each mentions is
+    /// decided by the same comparison as before (on the text with invalid UTF-8 replaced,
+    /// which leaves ASCII hashes intact). Files outside `files` that the pathspec reaches
+    /// are ignored. Exit status 1 is "nothing found"; any other failure declines.
+    pub(super) async fn hashes_mentioned(
+        &self,
+        repo: &LockedRepo<'_>,
+        rev: &str,
+        files: &[(String, TreeEntry)],
+        exclude: Option<&str>,
+        hashes: HashSet<String>,
+    ) -> AppResult<Result<HashSet<String>, &'static str>> {
+        const TOO_LARGE: &str = "a recipe file is too large to check for picture references";
+        const FAILED: &str = "the check for picture references failed";
+        let max = self.cfg.security.index_max_file_bytes;
+        let mut readable: HashMap<&str, &str> = HashMap::new();
+        for (path, e) in files {
+            if !e.is_regular_file() {
+                continue; // never read; not a recipe the server shows
+            }
+            match e.size {
+                Some(n) if n <= max => {
+                    readable.insert(path.as_str(), e.sha.as_str());
+                }
+                _ => {
+                    tracing::warn!(path = %path, "a recipe file is too large to check for picture references; no picture is removed");
+                    return Ok(Err(TOO_LARGE));
+                }
+            }
+        }
+        let mut found = HashSet::new();
+        if readable.is_empty() || hashes.is_empty() {
+            return Ok(Ok(found));
+        }
+        // an empty pattern would match every file; no picture hash is empty, but keep the
+        // earlier answer for it (every text contains "")
+        let patterns: Vec<&str> = hashes.iter().map(String::as_str).filter(|h| !h.is_empty()).collect();
+        if patterns.len() < hashes.len() {
+            found.insert(String::new());
+        }
+        if patterns.is_empty() {
+            return Ok(Ok(found));
+        }
+        let listed = match grep_files(repo.dir(), rev, &patterns, exclude).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "searching the recipe files for picture references failed; no picture is removed");
+                return Ok(Err(FAILED));
+            }
+        };
+        let mut shas: Vec<String> = listed.iter().filter_map(|p| readable.get(p.as_str())).map(|s| s.to_string()).collect();
+        shas.sort();
+        shas.dedup();
+        let blobs = match read_blobs(repo.dir(), &shas).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the recipe files that mention a picture failed; no picture is removed");
+                return Ok(Err(FAILED));
+            }
+        };
+        for b in blobs.values() {
+            let text = String::from_utf8_lossy(b);
+            for h in &patterns {
+                if !found.contains(*h) && text.contains(h) {
+                    found.insert(h.to_string());
+                }
+            }
+            if found.len() == hashes.len() {
+                break;
+            }
+        }
+        Ok(Ok(found))
+    }
+
+    /// Remove consumed pending pictures after a published, indexed save. The removals run on
+    /// the blocking pool (no lock is held; the caller released the repository lock); a
+    /// dropped request does not stop them.
+    pub(super) async fn release_pending(&self, consumed: Vec<PicturePath>) {
+        if consumed.is_empty() {
+            return;
+        }
+        let store = self.pending_images();
+        let removed = crate::blocking::unbounded(move || {
+            for p in &consumed {
+                store.remove(p);
+            }
+        })
+        .await;
+        if let Err(e) = removed {
+            tracing::warn!(error = %e, "removing used pending pictures failed; they expire later");
+        }
+    }
+
+    /// Remove picture files that no `.cook` file at the remote head mentions (by hash), in one
+    /// commit. Bulk operations, imports and edits made outside this server (Forgejo) do no
+    /// picture clean-up; this is the clean-up for them. With `dry_run` nothing is changed.
+    pub async fn gc_images(&self, dry_run: bool) -> AppResult<GcReport> {
+        let op_id = format!("op-{}", uuid::Uuid::new_v4());
+        let repo = self.git.lock().await?;
+        self.prepare_clone(&repo, Some(&op_id)).await?;
+        let base = repo.remote_head().await?;
+        let tree = repo.ls_tree_pictures(&base).await?;
+        let pictures: Vec<(String, PicturePath)> =
+            tree.iter().filter(|(_, e)| e.is_regular_file()).filter_map(|(p, _)| PicturePath::parse(p).map(|pp| (p.clone(), pp))).collect();
+        let mut report = GcReport { dry_run, ..Default::default() };
+        if pictures.is_empty() {
+            return Ok(report);
+        }
+        let hashes: HashSet<String> = pictures.iter().map(|(_, p)| p.hash.clone()).collect();
+        let cooks: Vec<(String, TreeEntry)> = repo.ls_tree_entries(&base).await?.into_iter().collect();
+        let mentioned = match self.hashes_mentioned(&repo, &base, &cooks, None, hashes).await? {
+            Ok(m) => m,
+            Err(reason) => {
+                report.skipped_reason = Some(reason.into());
+                return Ok(report);
+            }
+        };
+        report.unreferenced = pictures.iter().filter(|(_, p)| !mentioned.contains(&p.hash)).map(|(path, _)| path.clone()).collect();
+        report.unreferenced.sort();
+        if dry_run || report.unreferenced.is_empty() {
+            return Ok(report);
+        }
+        for p in &report.unreferenced {
+            repo.remove_picture(p).await?;
+        }
+        let caller = self.caller.clone();
+        let trailers = OpTrailers { op_id: op_id.clone(), caller: caller.principal.clone(), op_type: "gc_images".into(), request_hash: String::new() };
+        let message = format!("Remove {} unreferenced picture file(s)", report.unreferenced.len());
+        let Some(local) = repo.commit(&message, caller.uid.as_deref(), Some(&trailers)).await? else {
+            return Ok(report);
+        };
+        match self.bulk_push(&repo, &local, &op_id).await? {
+            Some(c) => {
+                report.commit = Some(c);
+                let _ = self.index_after_push(&repo).await;
+            }
+            None => {
+                return Err(AppError::stale(
+                    "the recipe repository changed while removing unreferenced pictures; nothing was removed, run it again",
+                    crate::error::ConflictDetails { reason: "remote_busy".into(), operation_id: Some(op_id), ..Default::default() },
+                ));
+            }
+        }
+        Ok(report)
+    }
+
+    /// Picture files to include in an export: every picture in `refs` (the references of the
+    /// exported texts) present at the indexed commit, and every thumbnail of the same hashes,
+    /// as (repository path, blob sha), in path order.
+    pub(super) async fn export_picture_files(&self, refs: &HashSet<String>) -> AppResult<Vec<(String, String)>> {
+        if refs.is_empty() {
+            return Ok(vec![]);
+        }
+        let hashes: HashSet<String> = refs.iter().filter_map(|r| PicturePath::parse(r).map(|p| p.hash)).collect();
+        let mut conn = db::acquire(&self.pool).await?;
+        let files = db::image_files(&mut conn).await?;
+        drop(conn);
+        let mut wanted: Vec<(String, String)> =
+            files.into_values().filter(|f| hashes.contains(&f.hash) && (f.is_thumb || refs.contains(&f.path))).map(|f| (f.path, f.blob_sha)).collect();
+        wanted.sort();
+        Ok(wanted)
+    }
+
+    /// Every referenced picture (and its thumbnails) present at the indexed commit, as
+    /// (repository path, bytes): the reading of the export before plan 5.1, for
+    /// [`AppService::export_zip_reference`].
+    #[cfg(feature = "testing")]
+    pub(super) async fn export_pictures(&self, texts: &[&str]) -> AppResult<Vec<(String, Vec<u8>)>> {
+        let mut refs: HashSet<String> = HashSet::new();
+        for t in texts {
+            refs.extend(images::pictures_of_text(t).all());
+        }
+        if refs.is_empty() {
+            return Ok(vec![]);
+        }
+        let hashes: HashSet<String> = refs.iter().filter_map(|r| PicturePath::parse(r).map(|p| p.hash)).collect();
+        let mut conn = db::acquire(&self.pool).await?;
+        let files = db::image_files(&mut conn).await?;
+        drop(conn);
+        let mut out = vec![];
+        let mut wanted: Vec<&ImageFileRow> = files.values().filter(|f| hashes.contains(&f.hash) && (f.is_thumb || refs.contains(&f.path))).collect();
+        wanted.sort_by(|a, b| a.path.cmp(&b.path));
+        for f in wanted {
+            if let Some(b) = self.blobs.read(&f.blob_sha, images::MAX_PICTURE_BLOB_BYTES, false).await? {
+                out.push((f.path.clone(), b.to_vec()));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The `.cook` files at `rev` (not `exclude`) whose content contains any of `patterns` as a
+/// fixed string, binary files included: `git grep -a -F -l -z -f - <rev> -- <pathspecs>`.
+/// `Err` for anything but exit status 0 (matches) or 1 (no match).
+async fn grep_files(dir: &std::path::Path, rev: &str, patterns: &[&str], exclude: Option<&str>) -> Result<Vec<String>, String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    crate::git::note_git_spawn(dir, "grep");
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args(["grep", "-a", "-F", "-l", "-z", "--no-color", "--no-recurse-submodules", "-f", "-", rev, "--", ":(glob)**/*.cook"]);
+    if let Some(p) = exclude {
+        cmd.arg(format!(":(exclude,literal){p}"));
+    }
+    // pathspec magic is spelled out above: settings from the environment must not change it
+    for v in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+        cmd.env_remove(v);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let work = async {
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or("no stdin for git grep")?;
+        let input: Vec<u8> = patterns.iter().flat_map(|p| format!("{p}\n").into_bytes()).collect();
+        let writer = tokio::spawn(async move {
+            let r = stdin.write_all(&input).await;
+            drop(stdin);
+            r
+        });
+        let out = child.wait_with_output().await.map_err(|e| format!("git grep: {e}"))?;
+        let written = writer.await.map_err(|e| format!("git grep: {e}"))?;
+        // before the status is believed: a search that did not get every pattern proves nothing,
+        // not even "no match"
+        written.map_err(|e| format!("git grep: writing the patterns: {e}"))?;
+        match out.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(vec![]),
+            _ => return Err(format!("git grep: {} {}", out.status, String::from_utf8_lossy(&out.stderr).trim())),
+        }
+        let prefix = format!("{rev}:");
+        Ok(out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|n| !n.is_empty())
+            .map(String::from_utf8_lossy) // as `ls-tree` paths are read, so names compare equal
+            .filter_map(|n| n.strip_prefix(&prefix).map(str::to_string))
+            .collect())
+    };
+    tokio::time::timeout(Duration::from_secs(90), work).await.map_err(|_| "git grep timed out".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::grep_files;
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The search behind `hashes_mentioned`: binary content, names with spaces and glob
+    /// characters, the excluded path taken literally, the commit and not the work tree, and
+    /// more patterns than a command line holds comfortably.
+    #[tokio::test]
+    async fn grep_lists_the_cook_files_at_the_commit_that_mention_a_pattern() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        let hash = |i: usize| format!("{:064x}", i * 7919 + 1);
+        let files: &[(&str, Vec<u8>)] = &[
+            ("plain.cook", format!("image: images/aa/{}.jpg\n", hash(1)).into_bytes()),
+            ("bin [1]*?.cook", [b"\0\xff\xfe binary ".as_slice(), hash(2).as_bytes(), b"\0".as_slice()].concat()),
+            ("dir with space/self [x].cook", hash(3).into_bytes()),
+            ("dir with space/other.cook", hash(3).into_bytes()),
+            ("notes.txt", hash(4).into_bytes()),
+            ("nothing.cook", b"no picture here\n".to_vec()),
+        ];
+        for (p, b) in files {
+            let full = dir.join(p);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, b).unwrap();
+        }
+        git(dir, &["add", "-A"]);
+        git(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]);
+        let rev = git(dir, &["rev-parse", "HEAD"]).trim().to_string();
+        // the work tree changes after the commit: not looked at
+        std::fs::write(dir.join("nothing.cook"), hash(5)).unwrap();
+
+        let mut patterns: Vec<String> = (100..6100).map(hash).collect();
+        patterns.extend([1, 2, 3, 4, 5].map(hash));
+        let pats: Vec<&str> = patterns.iter().map(String::as_str).collect();
+        let mut got = grep_files(dir, &rev, &pats, Some("dir with space/self [x].cook")).await.unwrap();
+        got.sort();
+        assert_eq!(got, vec!["bin [1]*?.cook", "dir with space/other.cook", "plain.cook"]);
+
+        // a glob-looking exclusion is literal: it leaves out nothing else
+        let mut got = grep_files(dir, &rev, &[&hash(2), &hash(3)], Some("*.cook")).await.unwrap();
+        got.sort();
+        assert_eq!(got, vec!["bin [1]*?.cook", "dir with space/other.cook", "dir with space/self [x].cook"]);
+
+        // no match (exit status 1) is an empty list, an unknown commit is an error
+        assert!(grep_files(dir, &rev, &[&hash(9)], None).await.unwrap().is_empty());
+        assert!(grep_files(dir, &"0".repeat(40), &[&hash(1)], None).await.is_err());
+    }
+}

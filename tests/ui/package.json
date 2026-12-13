@@ -1,0 +1,7 @@
+{
+  "name": "simmer-ui-tests",
+  "private": true,
+  "description": "Browser tests for static/index.html against a stub API",
+  "scripts": { "test": "./run.sh" },
+  "devDependencies": { "playwright": "1.65.1" }
+}

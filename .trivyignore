@@ -1,0 +1,3 @@
+# Accepted findings of the image scan (scripts/ci/audit.sh image). One CVE id per line, each
+# with a comment above it: the reason and the date it was accepted. Only findings that have a
+# fix are reported (--ignore-unfixed). docs/CI.md, "Vulnerability checks".

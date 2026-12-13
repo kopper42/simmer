@@ -1,0 +1,463 @@
+# Changelog
+
+All notable changes to Simmer are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version numbers follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). How a release is made, and how
+the image tags follow from the version, is in [docs/RELEASING.md](docs/RELEASING.md).
+
+Each release has an **Upgrading** note when there is something to do or to know before
+running it on existing data. Read the notes of every release you pass.
+
+## [Unreleased]
+
+## [0.1.0] - not released yet (release candidate 0.1.0-rc.7)
+
+The first public release. This entry summarises what exists.
+
+### Added
+
+- **A published image and release files.** Each release is published as
+  `ghcr.io/kopper42/simmer:<version>` (amd64), with its compose files attached to the GitHub
+  release. The quick start downloads one compose file and starts it: no clone and no build
+  ([docs/INSTALL.md](docs/INSTALL.md#1-compose)). `THIRD_PARTY_NOTICES.txt` lists what the
+  image contains, also inside it in `/usr/share/doc/simmer/`.
+- **Backing up and restoring a whole installation.** INSTALL.md section 4 says what there is to
+  keep, the three ways to back up, and the commands for a full backup and restore with SQLite
+  and with PostgreSQL, history, settings and secrets included.
+- **Ask about the app.** The Ask button on Home now also answers questions about using Simmer
+  ("how do I scale a recipe?", "where are deleted recipes?"). The model gets a short guide to the
+  web UI with each question, covering only the features this server offers.
+- **Share a recipe.** "More > Share" on a recipe sends a copy of it to someone outside the
+  home network, where a link to Simmer leads nowhere: as plain text (with the main picture, where
+  the phone can share files) through the phone's share sheet, as text copied to the clipboard,
+  or as a PDF of the printed page without the code and address of this server. The text is
+  what the page shows, by weight when the page shows weights. Shared with the picture, the
+  text is also copied, to paste where an app sends the picture alone. Nothing changes on the server
+  ([docs/UI_HANDBOOK.md](docs/UI_HANDBOOK.md#share-recipe-page)).
+- **"Open on phone" follows the page you are on.** The menu item that was "QR code" now says
+  what it is for. Opened on a recipe it shows a code of that recipe, opened on a shopping list
+  a code of that list, each with a switch to the home page; anywhere else it shows the home
+  page as before. The name is shown under the code, and "Print label" prints the code, 30 mm
+  wide, with that name under it: a label for the freezer container or the jar a recipe belongs
+  to.
+- **A printed shopping list leads back to the list.** The paper ends, right under the last
+  line, with a small QR code of the list's address on this server, the address written out,
+  and when it was printed ("Printed 12 December at 17:49"). A phone that scans it opens the
+  list as it is now. Nothing changes on screen
+  ([docs/SHOPPING_LISTS.md](docs/SHOPPING_LISTS.md#36-sending-a-list-and-in-the-store)).
+- **The picture key is checked, shared and named when it is refused.** "Test the AI
+  endpoint" and "Test the picture endpoint" now check the key where the provider can tell:
+  OpenRouter lists its models without a key, so its key is asked about at `GET /key` (a new
+  preset field, `key_check_path`). Where the key cannot be checked, the picture test says so
+  instead of passing as if it had been. A picture endpoint with no key of its own at the same
+  address as the AI endpoint (`ai.base_url`) now uses that endpoint's key, also after a change
+  in Settings; the key is never sent to another address, and Settings says when this applies.
+  When the picture service refuses the key (401 or 403), the picture fails with the code
+  `picture_key_refused` (still 502) and the page says "The picture service refused the key",
+  without "Try again" ([docs/IMAGES.md](docs/IMAGES.md), [docs/SETUP_API.md](docs/SETUP_API.md#ai)).
+- **Shopping lists.** A list for the household, off until an administrator switches it on
+  (Settings, Shopping lists, or the setup screen). "Add to list" on a recipe shows what would
+  be added at the servings chosen and adds it; the same food from several recipes is one line
+  with the amounts added up (cups with cups, grams with grams, and volume with weight through
+  the density table of weight conversion); what cannot be added without a guess is asked
+  once and remembered. Lines are sorted by the aisles of the store, which can be reordered;
+  staples (salt, oil) are left out and suggested, and a food can be marked as a staple where
+  it is seen: on a line of "Add to list", or on a line of the list; a ticked line stays bought
+  when a recipe changes. Lists can be typed into, pasted into, copied as text and printed. Two new access
+  groups, `shopping_read` and `shopping_write`, say who sees and changes them. The lists are
+  in the database, not in Git, and are part of the backup
+  ([docs/SHOPPING_LISTS.md](docs/SHOPPING_LISTS.md), [docs/SHOPPING_API.md](docs/SHOPPING_API.md)).
+- **The shopping list where the server cannot be reached.** A new setting, `[shopping]
+  offline` (Settings, Shopping lists, "Use without a connection"), off by default. With it on,
+  a phone that has opened Simmer keeps the page and a copy of the shopping lists, and shows
+  them in a shop where the server at home cannot be reached, with the time of the copy above
+  the lines. Lines can be ticked and unticked there; the ticks are kept on the phone and sent
+  when the server is reached again (the last tick to arrive wins). Nothing else can be changed
+  without the server. It needs https with a certificate the phone
+  trusts. A copy is deleted after 7 days without the server, at logout, and when another user
+  logs in; switching the setting off cleans every phone the next time it reaches the server.
+  Recipes are not kept. A new address, `GET /sw.js`, serves the service worker
+  ([docs/SHOPPING_LISTS.md](docs/SHOPPING_LISTS.md), section 8a, with what a phone needs).
+- **Shopping lists in other apps.** An administrator can keep each list in sync with a to-do
+  list of Home Assistant, with a task list on a CalDAV server (Nextcloud, Radicale; phones
+  then show it in their reminder or task app), or send it to a webhook after every change.
+  Ticks, new items and changes made there come back
+  ([docs/SHOPPING_DESTINATIONS.md](docs/SHOPPING_DESTINATIONS.md)).
+- **Shopping lists over MCP.** 22 tools (`shopping_lists_*`, `staples_*`, `aisles_*`) read
+  and change the lists; they are listed only while shopping lists are on
+  ([docs/MCP.md](docs/MCP.md#shopping-lists)).
+- **Settings, Logs.** Administrators can read the server's recent log lines in Settings:
+  filter them by level, search them, follow new lines as they come, and copy or download
+  them. The server keeps its last 2000 lines (about 1 MiB at most) in memory for this; they
+  are lost at a restart, and the journal or `docker logs` stays the full record. Log lines
+  no longer name the address of an AI endpoint with its query or user name, nor the whole
+  address in the text of a failed request (`GET /api/settings/logs`,
+  [docs/SETUP_API.md](docs/SETUP_API.md#logs), [docs/OPERATIONS.md](docs/OPERATIONS.md#14-logs)).
+- **More even recipe cards.** On Home, a long title stops after two lines (hover shows all of
+  it), a card's labels keep to one line with "+N" for the rest, and a recipe without a
+  description shows its first ingredients instead. A recipe summary carries them as
+  `ingredient_names` ([docs/MCP.md](docs/MCP.md)).
+- **Test the picture endpoint.** The picture part of the AI settings has its own Test button.
+  It checks the address, the key and that the picture model is listed, without making a
+  picture, and fills the model chooser with the models it found.
+- **The AI settings list the models an endpoint offers.** Each model field (text, pictures
+  and video, and the picture model) has a "Choose…" button. It opens a dialog with the
+  endpoint's models, a box to narrow the list, and the model in use marked. The list is read
+  by itself when the AI settings are opened, when the address or key was changed and when a
+  provider is picked, without sending anything to a model. A name can still be typed.
+  `POST /api/settings/test/ai` and `POST /api/setup/test/ai` take `list_only` and
+  `kind: "pictures"` for this, and pass on up to 2000 model names instead of 200
+  ([docs/SETUP_API.md](docs/SETUP_API.md)).
+- **More picture providers.** "Picture provider" now also offers Google Gemini and OpenRouter,
+  beside OpenAI and xAI. A preset can say where its provider makes pictures and lists its
+  picture models (`picture_path`, `picture_models_path` in `ai-providers.toml`); OpenRouter's
+  are `images` and `images/models`. A picture request that is refused with 400 or 422 is sent
+  once more without `size`. None of the four has been tried against the real provider.
+- **Provider presets for hosted AI models.** The AI settings have a Provider list (Anthropic,
+  Google Gemini, Mistral, OpenAI, OpenRouter, xAI) that fills in the address and says where
+  to get a key. Only the fields are filled in: the saved settings are the plain address, key
+  and model as before, so nothing needs migrating. `ai-providers.toml` in the data directory
+  adds, replaces or hides presets; a file that is not valid is logged and shown on the
+  settings screen, and the built-in list is used. A preset can name request fields its
+  provider refuses (`no_temperature`, `no_response_format`), which the AI client then leaves
+  out for that address; the built-in presets name none yet. `GET /api/settings` and
+  `GET /api/setup/state` carry the list as `ai_providers`
+  ([docs/MCP.md](docs/MCP.md#provider-presets),
+  [deploy/ai-providers.example.toml](deploy/ai-providers.example.toml)).
+- **A variation for one use, and replacing the original.** The Variation sheet has a second
+  button, "Use once": the AI variation opens as a temporary, read-only recipe with cook mode,
+  timers and print, kept only in the browser it was made in, for 7 days or until it is
+  discarded. Nothing is saved on the server. The original's page lists it under Variations,
+  marked as temporary. The notice above the temporary recipe folds up to its title line and
+  stays folded. From the temporary recipe it can still be saved as a new recipe, and
+  someone in the Modify access group can replace the original with it: a confirmation shows
+  the change line by line, with "Keep the original title" and "Keep the source and author"
+  (both ticked), and is refused when the original was changed after the variation was made.
+  The original keeps its id, tags, categories, pictures and notes; pictures placed in steps
+  are removed, and the confirmation says how many. The replaced version stays in the recipe's
+  history. API: the optional `variation_instruction` of `PUT /api/recipes/{id}` and
+  `recipes_update` names such a save in the history
+  ([docs/DRAFTS.md](docs/DRAFTS.md#variations-of-a-saved-recipe)).
+- **Recipes by weight.** A recipe with cups, spoons, ounces or pounds has a small "By weight"
+  toggle beside its Ingredients heading. By weight shows the ingredient list and the
+  steps in grams, in place; nothing is saved, and every conversion starts from the amounts as
+  written. The choice is kept in the browser for every recipe, and cook mode, printing and the
+  Scale sheet follow it. Cups and spoons of ingredients the server knows become grams, marked
+  "≈" as estimates with the original amount beside them; oz and lb become grams exactly; from
+  1000 g an amount is shown in kilograms to two decimals ("1.81 kg", not "1814 g"), and a
+  liquid from 1000 ml in litres;
+  liquids stay in ml unless "Weigh liquids too" is chosen under the list; counts, fixed amounts and less than a
+  tablespoon stay as written. The figures come from a built-in table of about 200 ingredients;
+  the server does the arithmetic. Ingredients the table does not know can be looked up with AI
+  on request (one call; the model only names a table entry or a density, which the server
+  checks) and the answers are kept for everyone. "Keep these weights" writes the grams into
+  the recipe after a confirmation that shows what changes; the earlier version stays in the
+  recipe's history; nothing else in the file changes. "Save as a copy" makes a new recipe instead, which is not a variation. The
+  Cooklang text keeps the replaced volume in the note, `@flour{250%g}(2 cups)`. API: `weighable`
+  of `GET /api/recipes/{id}`, `weights` and `lookup` of `POST /api/recipes/{id}/scale` and
+  `recipes_scale` (without a target the answer has `cook_as_written`, the stored file with only
+  the converted amounts changed), the optional `converted_to_weights` of `PUT /api/recipes/{id}` and
+  `recipes_update`, which names such a save in the history; administrators manage the kept
+  answers with `GET`/`PUT`/`DELETE /api/admin/densities` ([docs/MCP.md](docs/MCP.md#weights)).
+- **Original pictures.** A recipe added from pictures (a photo of a recipe card or a cookbook
+  page) keeps those pictures, as a new kind of picture: front matter `source_images`, a list of
+  picture paths. They are not the main picture and not the gallery. The picture draft re-encodes
+  each picture as JPEG without EXIF or location data, turned upright, with a thumbnail, keeps it
+  as a pending upload and returns the paths as `draft.source_images`; a picture that cannot be
+  kept is a warning on the draft. The recipe detail, the preview and an old version have
+  `source_images`; structured create and update take it (absent keeps, `[]` removes), also over
+  MCP. Original pictures count wherever a recipe's pictures do: the per-recipe limit, backup,
+  selection download and import, history restore, undelete and the removal of unused files.
+  Variations never take them over ([docs/IMAGES.md](docs/IMAGES.md#references),
+  [docs/DRAFTS.md](docs/DRAFTS.md)).
+- **Conditional reads of the index endpoints.** `GET /api/tags`, `/api/categories`,
+  `/api/facets`, `/api/recipes` and `/api/recipes/{id}` send a weak `ETag` and answer a
+  matching `If-None-Match` with `304 Not Modified` without querying the recipes, after the
+  access check; `Cache-Control: no-cache` (`private` unless reading is open to anyone)
+  ([docs/MCP.md](docs/MCP.md#conditional-reads-etag-and-304)).
+- **Recipes in Cooklang, kept in git.** Every recipe is a `.cook` file in a git repository,
+  which is the source of truth; every change is a commit. The repository is a local one in
+  the data directory by default, or one on a git server (ssh or https).
+- **Web UI**, built into the program: browse and search, tags and categories with
+  definitions and groups, a cooking view, scaling, notes, recipe pictures, colour themes,
+  and an editor that warns about problems in a recipe and about likely duplicates.
+- **Keep screen on**, in a recipe's More menu where the browser supports it: the screen stays
+  awake while a recipe is open, as it already does in the cooking view. On by default; turning
+  it off is kept in the browser.
+- **Select several recipes on Home.** Select puts checkboxes on the cards; the bar counts
+  them and has Select all (every recipe the search and filters match), Clear, Export, Remove
+  and Done. **Export** downloads a backup archive with only those recipes and their pictures
+  (`POST /api/backup/export` with `{recipes}`; no definitions, never accounts; it goes back in
+  through Import). **Remove** shows the server's preview (the recipes, how many pictures go
+  with them, warnings about recipes that stay and use one of them as an ingredient or are a
+  variation of one, "Download these first") and removes them in one commit, with the pictures
+  no other recipe uses. API: `POST /api/remove` (group `remove`, preview and token like the
+  other multi-file operations); MCP: `recipes_delete_many`, and `recipes_export` takes an optional
+  `recipes` list ([docs/MCP.md](docs/MCP.md#removing-several-recipes),
+  [docs/BACKUP.md](docs/BACKUP.md#export-chosen-recipes)).
+- **Remove the sample recipes**, a link on the Import page for those who may remove: Home with
+  the samples chosen, ready for Remove.
+- **Recipe history and restore.** A recipe's More menu has History: every saved version,
+  newest first (renames followed), each shown as a recipe with the changes it made. "Restore
+  this version" (for those who may modify recipes) saves the old text as a new version; Git
+  history is never rewritten, the recipe keeps its id, and pictures removed since are brought
+  back. API: `GET /api/recipes/{id}/history`, `GET /api/recipes/{id}/history/{commit}`
+  (`?diff=true`), `POST /api/recipes/{id}/restore`; MCP: `recipes_history`,
+  `recipes_history_get`, `recipes_restore`.
+- **Recently deleted recipes**, for administrators, in Settings: the recipes that were deleted
+  and are still gone, newest first (also deletions made by hand or several at once), each with
+  Preview and Restore. Read from the Git history, so nothing new is stored and there is no
+  migration. Restoring saves the recipe as a new change (op type `undelete`; history is never
+  rewritten), keeps its old id unless another recipe has it, brings its pictures back, and asks
+  for a new file name when the old one is taken. A deletion made only in a merge's conflict
+  resolution is not listed, and entries never expire. API: `GET /api/admin/deleted`,
+  `GET /api/admin/deleted/preview`, `POST /api/admin/deleted/restore`; MCP: `recipes_deleted`
+  (read-only), `recipes_undelete`.
+- **JSON API** for everything the UI does, with a write contract (revisions, idempotency
+  keys) that refuses edits based on an outdated copy.
+- **MCP endpoint** (`/mcp`, and over stdio) so that AI assistants can read and edit the
+  collection with an access token. Off until switched on.
+- **Search index** in SQLite (the default, a file in the data directory) or PostgreSQL. It
+  is rebuilt from the recipes whenever needed.
+- **Search keeps its results while a word is typed.** A partly typed word also matches the
+  whole words of the collection that start with it, so `roasti` finds "roasting" and
+  `runni` "running", the same on SQLite and PostgreSQL
+  ([docs/MCP.md](docs/MCP.md#search)). When no word of the collection starts with it, the
+  started ending is finished (`roasti` to "roasting"), so a collection that only says
+  "roasted" is found too. The list of words is kept with the index; the first
+  start of this version rebuilds the index by itself to fill it.
+- **A word of the collection is matched as a whole word.** `pie` finds "pie" and "pies" but
+  no longer "piece" or "pierce", `egg` no longer "eggplant", `corn` no longer "cornstarch".
+  A word that no recipe has (nor its plural or singular with -s or -es) still matches as the
+  start of a word, so `tom` still finds "tomato" and `garl` "garlic". The new form `word*`
+  matches every word that starts with it, as every word did before: `pie*` finds "piece"
+  too. The same for a left-out word: `-nut` leaves out "nut" and "nuts", `-nut*` also
+  "nutmeg" ([docs/MCP.md](docs/MCP.md#search)).
+- **Login and access.** Local accounts with a fallback administrator, optionally LDAP.
+  Who may read, add, change, remove and administer is set per group, with three presets
+  (`kiosk`, `shared`, `private`).
+- **Export backup and Import.** One archive with recipes, pictures and tag definitions, and
+  optionally accounts. Import previews first, finds recipes that match
+  existing ones and never replaces one unless told to. Also as commands.
+- **Import from a git repository or a folder on the server**: another Simmer's recipe
+  repository (or any repository of `.cook` files), by https, http, ssh or a path, with a
+  branch, a folder in it and a user name and token, or a folder inside `import.roots`. It goes
+  through the same preview and choices as an uploaded backup. In the web UI and as
+  `simmer import --git`; settings `import.git_timeout_secs` and `import.git_allow_private`.
+- **Import of other apps' exports**: Paprika (`.paprikarecipes`), Mealie, Tandoor and
+  Nextcloud Cookbook exports and schema.org Recipe JSON files are converted to Cooklang
+  without AI while the upload is read, pictures included, and then go through the same
+  preview and choices. Each converted recipe lists what was guessed or left out. By upload,
+  from a git repository or folder, and with `simmer import FILE`.
+- **Import from web addresses**: a list of recipe page addresses (typed, pasted in any text,
+  or taken from a browser's bookmarks file) is read on the server one page after another,
+  the way the Add page reads one address (the page's recipe data without AI, else the AI
+  model), while the Import page shows the progress; the recipes then go through the same
+  preview and choices, with failed addresses listed. `POST /api/backup/import/urls` and
+  `GET /api/backup/import/{id}/progress`; `simmer import --urls FILE`; setting
+  `import.urls_max` (50).
+- **Sample recipes**: twelve CC0 / public domain recipes with tag definitions, tag groups and
+  a picture for each, built into the program. Offered by a tick box on the setup screen and a
+  button on the Import page (`POST /api/import/samples`); they go through the ordinary
+  Import, never replace or double a recipe, and a second run adds nothing.
+- **AI features, off by default**, against any OpenAI-compatible endpoint you name: smart
+  scaling, questions about a recipe, drafting a recipe from pasted text, a web page, a
+  photo or a video link (YouTube, Facebook, Instagram, TikTok, Vimeo or Dailymotion; public
+  videos only), and pictures made by AI. Each can be switched on its own.
+- **Scaling by servings, by a factor or to an ingredient amount.** The Scale sheet starts on
+  the recipe's servings (with − and + buttons), offers common factors (×½ to ×3) or any factor
+  from 0.05 to 20, and still scales to the amount you have of one ingredient. The result
+  follows the input as you type. Where smart scaling is on, "Refine with AI" asks the model
+  for the same target and marks the amounts it changed. Scaled amounts can be corrected in the
+  table before "Save as new recipe". The API and `recipes_scale` take `factor` or `servings`
+  as the target, and ranges such as `2-3` now scale at both ends.
+- **Smart scaling gives advice and listens to the cook.** "Refine with AI" takes a note such as
+  "I have 3 eggs and one 9x13 pan": an amount of an ingredient you have lowers the factor (and
+  the result says so); the rest is context for the model. The AI result can suggest changed
+  bake times, pan sizes or batches beside the steps, practical measures for awkward amounts
+  ("1 large egg plus 1 yolk"; large spoon amounts also get their cup equivalent) and a scaled
+  wording of a worded yield. Advice is shown as suggestions and never saved into the recipe.
+- **Variations of a recipe**, where Ask and AI drafts are on: "Variation" on a recipe page (or
+  "Make this a variation" under an Ask answer) asks the AI for a changed version in your words,
+  for example easier on heartburn, vegetarian or with less sugar. It opens in the editor as a
+  new recipe with a list of what changed; the original is never changed. The saved recipe
+  says which recipe it was adapted from (front matter `adapted_from`) and links to it.
+- **Variations are easy to find and to undo**, with or without the AI features: a recipe
+  saved as a variation has a "Variation" badge in the recipe list, the list can show only
+  variations or hide them, the original's page lists its variations, and the editor shows "Variation of
+  <title>" with Remove. A recipe adapted by hand can be linked the same way: "Mark as a
+  variation of…" under Advanced in the editor. API: `variation` on every recipe summary, `adapted_from_id` on the
+  detail, and the list filters `variation=true|false` and `adapted_from=<recipe>`
+  (`recipes_search`, `GET /api/facets`) ([docs/DRAFTS.md](docs/DRAFTS.md#variations-of-a-saved-recipe)).
+- **Show or hide variations on Home.** The "Variations" filter is a three-position switch,
+  All, Only and Hide: Hide lists only recipes that are not variations (`variation=false` in
+  the address, so it can be bookmarked), and the count says "variations hidden".
+- **An honest wait while the AI works.** Ask, smart scaling, drafts and pictures made by AI
+  say how long the request usually takes ("Usually about 20 seconds, sometimes up to 1½
+  minutes."), learned from the last successful calls of the same kind and model, and say so
+  when the model has been idle and the first answer will be slower (`ai.idle_cold_secs`,
+  300 seconds by default) or when another request runs first. Nothing is asked of the AI
+  host, so it works with any endpoint; the history is kept in memory only.
+  `GET /api/ai/status` answers the estimate.
+- **Substitute an ingredient** from its row on a recipe page, where Ask is on: a small swap
+  button opens Ask with "What can I use instead of 240 ml buttermilk here?" filled in and
+  chips such as "Dairy free" or "Use what I have" to refine it. Nothing is sent until you
+  press Ask.
+- **yt-dlp updates from Settings.** Settings, Video import tools shows the yt-dlp version that
+  reads video links, checks for the latest stable release with its notes, installs it ("Update
+  now") and goes back ("Restore previous version"), without waiting for a new image. A release
+  is checked against its published checksum and tried before it is used; a failed update keeps
+  the version in use. Installed copies live in `<data directory>/tools/yt-dlp`; the bundled
+  program is never changed. `drafts.video_ytdlp_updates = "external"` leaves yt-dlp to its
+  administrator ([docs/VIDEO_TOOLS.md](docs/VIDEO_TOOLS.md)). yt-dlp runs with a short list of
+  environment variables and never sees the server's settings. `simmer mcp-stdio` uses an
+  update from its next video on, without a restart, and a copy it is running is never removed
+  under it (the lock file `tools/yt-dlp/.lock`). An update that stops without an outcome (a
+  bug, a shutdown) says so in Settings and no longer blocks the next one until a restart.
+- **An automatic check for a new yt-dlp**, off by default. `drafts.video_ytdlp_check` (`off`,
+  `daily`, `weekly`), chosen in Settings, Video import tools and applied without a restart,
+  lets the server ask GitHub for the latest release by itself; it never installs anything.
+  Only the server checks (not `simmer mcp-stdio` or other commands), only while video links are
+  on, and the next check is due one interval after the last one, so a restart causes none. A
+  scheduled check that fails is shown in "Last checked" only. When a newer release is known,
+  administrators see a marker on the menu, on Settings and on Video import tools, and a video
+  that cannot be read says that a newer yt-dlp is available
+  ([docs/VIDEO_TOOLS.md](docs/VIDEO_TOOLS.md#the-automatic-check-draftsvideo_ytdlp_check)).
+- **Settings** in one optional file (`config.toml` in the data directory), as variables
+  (`SIMMER_<NAME>`), or both; secrets can be given as files. `simmer check-config` prints
+  every setting with its value and where it came from. The server starts with nothing
+  configured.
+- **First-run setup in the browser.** A new server shows one page that asks for the
+  administrator's password, the database and where the recipes are kept, behind a one-time
+  code from the server's log; the defaults need no typing but the password. "More options"
+  opens everything else as steps. What a variable sets is not asked: a server that gets its
+  database and its recipe store from variables asks for the password only, and only while
+  it has no administrator.
+- **Unattended installs.** `SIMMER_ADMIN_PASSWORD_FILE` names a file with the
+  administrator's first password: the server makes the account `admin` from it at its first
+  start and never changes the account again. `SIMMER_SETUP=skip` starts without the setup
+  screen.
+- **Container image** for amd64 and arm64: runs as an ordinary user and under any user id,
+  keeps everything in `/data`, has a health check, stops cleanly, and works with Docker and
+  Podman. Compose examples: one container, with PostgreSQL, behind an HTTPS proxy.
+- **Bare metal on Linux:** one binary from `cargo build --release`, data in the user's own
+  data folder, no root needed; an example systemd unit.
+- **Upgrades:** database changes apply themselves at start. A SQLite database is copied
+  into `backups/` in the data directory before a change touches it (the newest 5 copies are
+  kept); if the copy cannot be made, nothing is changed.
+- **Compression without a proxy.** The web UI's files are built into the program gzip- and
+  Brotli-compressed, and API answers are compressed on the fly (zstd, Brotli or gzip), so a
+  server without a proxy in front sends about a sixth of the bytes. Pictures and downloads
+  are sent as they are; a proxy's own compression keeps working
+  ([docs/HTTPS_ROLLOUT.md](docs/HTTPS_ROLLOUT.md#1b-compression)).
+- **Faster page loads.** The web UI links its scripts and styles at addresses that carry the
+  build's asset version (`/assets/v/<version>/...`), which browsers keep without asking again
+  (`immutable`); the page itself is revalidated on every load (`ETag`, `304`). Its stylesheets
+  arrive as one file, the start-up modules are preloaded, and dialogs, sheets and the QR code
+  encoder are loaded when first used. A page left open across an upgrade keeps working; a
+  part of it that was not loaded yet says so and offers to reload the page
+  ([docs/HTTPS_ROLLOUT.md](docs/HTTPS_ROLLOUT.md#1b-compression)).
+
+### Changed
+
+- **The compose examples run the published image of their release** (`ghcr.io/kopper42/simmer:<version>`)
+  instead of `simmer:latest`, and keep your choices in `.env` and `compose.override.yaml` so
+  that an upgrade replaces `compose.yaml` with the next release's copy. Opening the server to
+  the home network is now `SIMMER_LISTEN_ADDRESS=0.0.0.0` in `.env` instead of an edit of the
+  ports line.
+- **Fewer MCP tools, written for an assistant.** The MCP server offers 57 tools instead of 75,
+  and their descriptions are about half as long: each says what the tool is for, which
+  neighbour to use instead, and what to do with the answer. The rules every tool shares
+  (recipe ids, revisions, retries, the preview of multi-file operations) are now said once,
+  in the server's instructions. **This breaks MCP clients that call the old names**; the REST
+  API does not change, and a removed tool's route stays. The old names and what replaces them
+  ([docs/MCP.md](docs/MCP.md#tools)):
+  - `tags_list`, `tags_create`, `tags_rename`, `tags_merge`, `tags_delete`, `tags_assign`,
+    `tags_unassign` and the seven `categories_*` tools → `labels_list`, `labels_create`,
+    `labels_rename`, `labels_merge`, `labels_delete`, `labels_assign`, `labels_unassign`,
+    each with a required `kind`: `tag` or `category`.
+  - `recipes_remove` → `recipes_delete_many` (same arguments).
+  - `recipes_draft` with `source: "variation"` → `recipes_draft_variation` (`recipe`,
+    `instruction`, `context`, `copy_image`). `recipes_draft` still accepts the old form.
+  - `shopping_lists_rename`, `shopping_lists_set_default` and `shopping_lists_archive` →
+    `shopping_lists_update`.
+  - `recipes_get_cook` → `recipes_get` (the stored text is `cook_source`), or
+    `recipes_export` with `recipes`.
+  - `ingredients_find_recipes` → `recipes_search` with `ingredient`.
+  - `server_health` → `server_version` (an answer shows the server is up) and
+    `repo_sync_status`.
+  - `recipes_facets` → no tool (`GET /api/facets`; `recipes_search` for the recipes).
+  - `recipes_ask` → no tool: the MCP client is the assistant (`POST /api/recipes/{id}/ask`
+    stays).
+  - `recipes_import_dir` → `recipes_import` with the files' content, or `simmer import-dir`
+    on the server (`POST /api/import/dir` stays).
+  - `recipes_normalize_id`, `recipes_assign_new_id`, `repo_assign_ids` and `taxonomy_export`
+    → no tool: administration through their REST routes and `simmer assign-ids` /
+    `simmer export-taxonomy`.
+  - `labels_assign`, `labels_unassign` and `recipes_add_note` take the recipe as `id`, like
+    every `recipes_*` tool; the old name `recipe` still works.
+  - `recipes_export` no longer has the unused `format` argument.
+- **`recipes_scale` with `lookup: true` is refused while MCP is read-only.** The lookup keeps
+  the model's answers in the density cache, which is a write; the call answers
+  `mcp_read_only` and says to call again without `lookup`. Without `lookup` the tool works as
+  before in every mode.
+- **MCP annotations.** The tools that only add (`recipes_create`, the two draft tools,
+  `images_upload`, `images_generate`, `recipes_import`, `recipes_add_note`,
+  `recipes_undelete`, `labels_create`, `labels_assign`, `repo_sync`) now say
+  `destructiveHint: false`, so a client need not treat them as destructive;
+  `images_generate` says `openWorldHint: true`. The same holds for the shopping tools that
+  only add or change (`shopping_lists_create`, `_update`, `_add_recipes`, `_add_items`,
+  `_check`, `_restore_item`, `_refresh_recipe`, `_rescale_recipe`, `_answer_item`).
+- **`staples_update`'s `action` is listed in the tool's schema** (`set`, `remove`, `dismiss`,
+  `skip_staples`). A call with another value, or a call that leaves out a required argument
+  such as the `list` of `shopping_lists_update`, is refused before the tool runs.
+
+### Upgrading
+
+- Nothing to do for a new installation.
+- MCP clients and scripts that call MCP tools by name must use the new names (see
+  **Changed**, "Fewer MCP tools"). A client that keeps a cached tool list should fetch it
+  again. The commit trailers keep their operation types (`recipes_remove`, `taxonomy_export`),
+  so history and replays are not affected.
+- A server that gets its database and its recipe store from variables, has no config file
+  and has no administrator (no local administrator account, no password file, no
+  administrators from the directory) now starts at the setup screen and serves nothing else
+  until the administrator's password is chosen there. Set `SIMMER_SETUP=skip` to start it
+  as before ([docs/SETUP_API.md](docs/SETUP_API.md#1-when-a-server-needs-setup)).
+- The first start after an upgrade reindexes every recipe once (index format 12, for the
+  variation column `recipes.adapted_from`, migration 0014 / SQLite 0005). Until it is done
+  the recipe list marks no variations and its variation filters find nothing.
+- The colour theme is now a choice of each browser and is no longer saved with the account:
+  `PUT /api/me/preferences` and `preferences` in `GET /api/me` are gone, and the table that
+  held the saved themes is dropped (migration 0015 / SQLite 0006). A browser that already
+  showed a theme keeps it; on another device the theme is picked again. Because of the new
+  migration, an older version does not start on the upgraded database without the dump or
+  copy taken before the upgrade. `export-user-state` writes version 3 (accounts only); older
+  files still import, and their saved themes are ignored.
+- Weight conversion adds a table for the densities the AI model or an administrator gave
+  (`user_state.density_cache`, migration 0016 / SQLite 0007). It is user state, kept by an
+  index rebuild, and not part of a backup. As with every new migration, an older version does
+  not start on the upgraded database.
+- Shopping lists add their tables (`user_state.shopping_*`, migrations 0017 and 0018 / SQLite
+  0008 and 0009). They are made at the first start after the upgrade whether or not shopping
+  lists are switched on, and stay empty while they are off. They are user state: kept by an
+  index rebuild and part of a backup; `export-user-state` writes version 4 and the backup
+  archive version 2, and older files still import. Nothing to do on the data, and no reindex.
+  As with every new migration, an older version does not start on the upgraded database
+  without the dump or copy taken before the upgrade. Shopping lists stay off until an
+  administrator switches them on (`[shopping] enabled`).
+- Search results change: a typed word that is a word of the collection now matches only
+  that word (and its forms), not the longer words that start with it (`pie` no longer finds
+  "pieces"). Write `pie*` for the old result. Nothing to do on the data: no migration and no
+  reindex.
+- Simmer does not update itself and does not check the internet for new versions.
+- With PostgreSQL, take a dump before every upgrade; the server makes no copy of a
+  PostgreSQL database.
+- Going back to an older version is described in
+  [docs/INSTALL.md](docs/INSTALL.md#going-back-a-version). With PostgreSQL the dump goes back
+  into an empty database (drop and create it first): `pg_restore --clean` cannot remove the
+  tables a newer release added.
+- Compose installations that ran an image built from a checkout (`simmer:latest`) keep
+  running it only with `SIMMER_IMAGE=simmer:latest` in `.env`; without it the compose file now
+  names the published image. An edited ports line moves to `.env` as `SIMMER_LISTEN_ADDRESS`
+  and `SIMMER_PORT`. The volume is the same as long as the directory is the same.

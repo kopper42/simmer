@@ -1,0 +1,81 @@
+//! Regenerates tests/ui/fixtures/service-dump.json from the real service (real parser, real
+//! Postgres index, throwaway bare repository). Kept as .rs.txt so cargo does not build it.
+//! To regenerate after an API change:
+//!   cp tests/ui/fixtures/generate_fixtures.rs.txt tests/zz_ui_fixture_dump.rs
+//!   DEV_DB=<db> dev/cargo.sh test --test zz_ui_fixture_dump
+//!   rm tests/zz_ui_fixture_dump.rs
+//! It TRUNCATEs the recipe tables of that database.
+use std::path::Path;
+use std::process::Command;
+
+use simmer::config::Config;
+use simmer::db;
+use simmer::models::*;
+use simmer::service::AppService;
+use serde_json::{json, Value};
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git").arg("-C").arg(dir).args(args)
+        .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@e.invalid")
+        .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@e.invalid")
+        .output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+const PASTA: &str = "---\ntitle: Garlic Pasta\ndescription: Quick weeknight pasta.\nservings: 4-6 people\ntags: [quick, vegetarian]\ncategory: Dinner\nprep time: 10 minutes\ncook time: 15 minutes\nsource: Grandma\nx-origin: family notebook\n---\n\n== Sauce ==\n\nHeat @olive oil{2%tbsp} in a #large pan{}.\nAdd @garlic{3%cloves}(minced) and stir for ~{2%minutes}.\n\n> Don't burn the garlic.\n\n== Pasta ==\n\nBoil @spaghetti{200%g} in #pot for ~boil{10%minutes}, then add @salt{=1%tsp}.\n";
+const BREAD: &str = ">> title: Bread\n>> servings: 2\n>> tags: baking\n\nMix @flour{500%g}, @water{350%ml}, @yeast{7%g} and @salt{10%g}.\n\nDust the counter with @flour{20%g} and knead for ~{10%minutes}.\n";
+const STALE_OK: &str = ">> title: Old Soup\n\nSimmer @leeks{2} for ~{20%minutes}.\n";
+const STALE_BAD: &[u8] = b">> title: Old Soup v2\n\nSimmer @leeks{3}\0 for ~{25%minutes}.\n";
+
+#[tokio::test]
+async fn dump_ui_fixtures() {
+    let Some(url) = std::env::var("TEST_DATABASE_URL").ok().filter(|s| !s.is_empty()) else { return };
+    let out_dir = std::path::PathBuf::from(std::env::var("UI_FIXTURE_OUT").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/fixtures").to_string()));
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let pool = db::connect(&url).await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    sqlx::query("TRUNCATE recipes, tags, repo_state, index_diagnostics CASCADE").execute(&pool).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = tmp.path().join("remote.git");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&remote).unwrap();
+    git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    git(tmp.path(), &["clone", "-q", remote.to_str().unwrap(), work.to_str().unwrap()]);
+    git(&work, &["checkout", "-q", "-B", "main"]);
+    std::fs::write(work.join("garlic-pasta.cook"), PASTA).unwrap();
+    std::fs::write(work.join("bread.cook"), BREAD).unwrap();
+    std::fs::write(work.join("old-soup.cook"), STALE_OK).unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "initial"]);
+    git(&work, &["push", "-q", "origin", "HEAD:main"]);
+    let mut cfg = Config::for_tests(&url);
+    cfg.repo_url = remote.to_string_lossy().to_string();
+    cfg.repo_dir = tmp.path().join("clone");
+    let svc = AppService::from_parts(pool.clone(), cfg);
+    svc.init_repo().await.unwrap();
+    // make old-soup stale
+    std::fs::write(work.join("old-soup.cook"), STALE_BAD).unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "break soup"]);
+    git(&work, &["push", "-q", "origin", "HEAD:main"]);
+    svc.sync(SyncRequest { full: false }).await.unwrap();
+
+    let mut all = serde_json::Map::new();
+    let put = |all: &mut serde_json::Map<String, Value>, k: &str, v: Value| { all.insert(k.into(), v); };
+    put(&mut all, "detail_pasta", serde_json::to_value(svc.get_recipe("garlic-pasta").await.unwrap()).unwrap());
+    put(&mut all, "detail_bread", serde_json::to_value(svc.get_recipe("bread").await.unwrap()).unwrap());
+    put(&mut all, "detail_stale", serde_json::to_value(svc.get_recipe("old-soup").await.unwrap()).unwrap());
+    put(&mut all, "sync_status", svc.sync_status().await.unwrap());
+    put(&mut all, "version", svc.version());
+    put(&mut all, "health", svc.health().await);
+    put(&mut all, "ready", svc.readiness().await.1);
+    let pv: PreviewRequest = serde_json::from_value(json!({
+        "title": "Toast", "servings": 2, "tags": ["quick"], "categories": [], "body": "Toast @bread{2%slices} for ~{3%minutes}.\n\nServe @butter{10%g in a #plate{}."
+    })).unwrap();
+    put(&mut all, "preview_body_lint", serde_json::to_value(svc.preview_recipe(pv).await.unwrap()).unwrap());
+    let sc_err: ScaleRequest = serde_json::from_value(json!({ "mode": "linear", "ingredient": "flour", "quantity": "1000 g" })).unwrap();
+    put(&mut all, "scale_ambiguous_error", svc.scale_recipe("bread", sc_err, false).await.err().unwrap().to_json());
+    let sc_ai = simmer::scale::scale_linear(BREAD, &serde_json::from_value(json!({ "mode": "ai", "occurrence": 0, "quantity": "1000 g" })).unwrap(), true).unwrap();
+    put(&mut all, "scale_rules_bread_base", serde_json::to_value(sc_ai).unwrap());
+    std::fs::write(out_dir.join("service-dump.json"), serde_json::to_string_pretty(&Value::Object(all)).unwrap()).unwrap();
+}
