@@ -239,17 +239,18 @@ Both need the AI features only in their "smart" forms; linear scaling needs noth
   quantity keeps its unit. The answer has `step_notes` (keyed by step number), `practical` (keyed by
   occurrence id) and `yield_text`; they are empty or null in linear mode.
 - **By weight.** The same request with `weights: "dry" | "all"` converts the scaled amounts to grams
-  (`src/density.rs`): volumes of known ingredients with a density from a built-in table of about 200
+  (`src/density.rs`): volumes of known ingredients with a density from a built-in table of about 220
   ingredients (grams per US cup from reference charts), oz/lb exactly; from 1000 g the amount is in kg
   to two decimals (a kept liquid from 1000 ml in litres), and kg as written follows the same line; counts, unknown units, fixed
-  quantities and volumes below one tablespoon stay as written; liquids stay in ml in `dry`. The rule is
+  quantities and volumes below one tablespoon stay as written (with `small_amounts: true` only pinches and
+  dashes do, and grams below 10 are shown to two significant figures); liquids stay in ml in `dry`. The rule is
   the one of smart scaling: the server does the arithmetic and checks everything. `lookup: true` asks the
   model, in one call, only to identify the ingredients the table and the cache do not know (a table key, a
   density from 0.1 to 1.6 g/ml with a liquid flag, or "not weighed"); valid answers go into the cache
   (`user_state.density_cache`), which every reader gets afterwards, and the table always wins over it. Each
   row says what happened in `weight`; [MCP.md](MCP.md#weights) has the details and the administrators'
-  endpoints. The recipe detail's `weighable` (`density::weighable`, computed when the detail is read) says
-  whether this could change any amount. Without a target the result also carries `cook_as_written`
+  endpoints. The recipe detail's `weighable` and `weighable_small` (`density::weighable`, computed when the
+  detail is read) say whether this could change any amount, without and with `small_amounts`. Without a target the result also carries `cook_as_written`
   (`density::cook_as_written`): the stored file with only the converted ingredient tokens rewritten in
   place, found by the parser's own byte spans and checked by parsing the edited text again (null when a
   check fails). Saving that text is an ordinary update with `converted_to_weights: true`, which only names

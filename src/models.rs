@@ -242,6 +242,9 @@ pub struct RecipeDetail {
     /// recipe. Worked out from the ingredients as written; the density table and cache are not
     /// consulted, so an ingredient no density is known for counts. Not stored.
     pub weighable: bool,
+    /// The same with `small_amounts: true`: also a volume below one tablespoon (not a pinch or
+    /// a dash) or a mass below 1 g. Always true when `weighable` is. Not stored.
+    pub weighable_small: bool,
 }
 
 // ----- writes: caller, options, outcomes ----------------------------------------------------
@@ -1379,6 +1382,12 @@ pub struct ScaleRequest {
     /// are left as written and `weights.lookup_count` says how many could be looked up.
     #[serde(default)]
     pub lookup: bool,
+    /// With `weights` `dry` or `all`: weigh small amounts too. Volumes below one tablespoon
+    /// (teaspoons, 1/8 and 1/16 tsp) become grams, except a pinch or a dash and, in `dry` mode,
+    /// a liquid (it stays a spoon); masses below 1 g are converted too; grams below 10 are
+    /// shown to two significant figures (0.36 g, 1.5 g, 9.2 g) instead of whole grams.
+    #[serde(default)]
+    pub small_amounts: bool,
 }
 
 /// `weights` of a scale request.
@@ -1429,6 +1438,19 @@ pub enum WeightReason {
     /// A liquid in `dry` mode: kept as a volume, shown in ml (to 5 ml), or in litres from 1000 ml
     /// (two decimals); ml and litres as written.
     LiquidKept,
+    /// The weight of a cup depends on the brand (plain "kosher salt": Diamond Crystal weighs
+    /// about 60% of Morton): kept as written, with the weight in each brand in `by_brand`.
+    DependsOnBrand,
+}
+
+/// The weight of a row in one brand (`by_brand` of [`WeightInfo`]), as an estimate would show it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BrandWeight {
+    /// "Diamond Crystal", "Morton".
+    pub brand: String,
+    pub quantity: String,
+    /// `g` (or `kg` from 1000 g).
+    pub unit: String,
 }
 
 /// What weight conversion did with one row of a scale result.
@@ -1448,12 +1470,17 @@ pub struct WeightInfo {
     /// (grams, or ml for a liquid kept as a volume).
     pub from_quantity: Option<String>,
     pub from_unit: Option<String>,
+    /// With reason `depends_on_brand`: the amount as written weighed in each brand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_brand: Option<Vec<BrandWeight>>,
 }
 
 /// The weight conversion of a whole scale result (`weights` other than `off`).
 #[derive(Debug, Clone, Serialize)]
 pub struct WeightSummary {
     pub mode: WeightMode,
+    /// The request's `small_amounts`: amounts below a tablespoon were weighed too.
+    pub small_amounts: bool,
     /// Rows now in grams (estimates and exact conversions).
     pub converted: usize,
     /// Of those, the estimates.

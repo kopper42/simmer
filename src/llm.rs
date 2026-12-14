@@ -388,6 +388,26 @@ impl LlmClient {
         }
     }
 
+    /// One request in the form the drafts and smart scaling send ([`Self::chat_json_repair`]:
+    /// a JSON object asked for, the retry without `response_format`, the endpoints' quirks),
+    /// without repair rounds, for the settings Test ([`crate::setup::probe`]). `user` is a
+    /// string or a list of content parts, as there.
+    pub async fn probe_json(&self, model: &str, system: &str, user: Value) -> AppResult<ProbeAnswer> {
+        let body = json!({
+            "model": model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+        });
+        let v = self.post_chat(body).await?;
+        let raw = message_content(&v).unwrap_or_default();
+        let said = strip_think(&raw);
+        let message = &v["choices"][0]["message"];
+        let reasoned = raw.contains("<think>")
+            || ["reasoning_content", "reasoning"].iter().any(|k| message[*k].as_str().is_some_and(|s| !s.trim().is_empty()));
+        Ok(ProbeAnswer { json: extract_json(&v), thought_only: said.is_empty() && reasoned, said })
+    }
+
     /// Plain-text chat. `messages` must already be validated (see [`ask_messages`]).
     pub async fn chat_text(&self, system: &str, messages: &[(String, String)]) -> AppResult<String> {
         let mut msgs = vec![json!({"role": "system", "content": system})];
@@ -409,6 +429,17 @@ impl LlmClient {
         }
         Ok(answer)
     }
+}
+
+/// What a model answered to one test request ([`LlmClient::probe_json`]).
+#[derive(Debug)]
+pub struct ProbeAnswer {
+    /// The answer read as JSON, or why it could not be.
+    pub json: Result<Value, String>,
+    /// The visible answer, without a think block.
+    pub said: String,
+    /// The model thought (a think block or a reasoning field) but gave no visible answer.
+    pub thought_only: bool,
 }
 
 /// Fields taken out of a request body: name, place and value, in the order they were taken.

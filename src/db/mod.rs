@@ -1431,7 +1431,8 @@ pub async fn get_detail(pool: &Pool, path: &str) -> AppResult<RecipeDetail> {
         tracing::warn!(path, error = %e, "recipe references could not be resolved");
     }
     let adapted_from_id = summary.adapted_from_id;
-    let weighable = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient));
+    let weighable = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient), false);
+    let weighable_small = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient), true);
     Ok(RecipeDetail {
         images: crate::images::resolve_list(&pics.gallery, &info),
         external_images: pics.external.clone(),
@@ -1450,6 +1451,7 @@ pub async fn get_detail(pool: &Pool, path: &str) -> AppResult<RecipeDetail> {
         adapted_from: None,
         adapted_from_id,
         weighable,
+        weighable_small,
     })
 }
 

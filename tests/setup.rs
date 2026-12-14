@@ -848,8 +848,19 @@ async fn the_store_test_reaches_the_repository_checks_the_branch_and_the_right_t
     }
 }
 
+/// The answer of a model `small` to the settings Test's text task (src/setup/probe.rs); other
+/// names are not served.
+fn small_answers(b: &Value) -> (StatusCode, axum::Json<Value>) {
+    if b["model"] == "small" {
+        (StatusCode::OK, axum::Json(json!({ "choices": [{ "message": { "role": "assistant", "content": "{\"eggs\": 1, \"flour_g\": 100}" } }] })))
+    } else {
+        (StatusCode::NOT_FOUND, axum::Json(json!({ "error": "no such model" })))
+    }
+}
+
 /// An endpoint that speaks just enough of the OpenAI API: `/v1/models` wants the key
-/// `good-key`; `/bare/v1` has no model list and answers a chat request for `small`.
+/// `good-key`, and its chat answers for `small`; `/bare/v1` has no model list and answers a
+/// chat request for `small`.
 async fn fake_ai() -> String {
     use axum::routing::{get, post};
     let app = Router::new()
@@ -863,16 +874,8 @@ async fn fake_ai() -> String {
                 }
             }),
         )
-        .route(
-            "/bare/v1/chat/completions",
-            post(|axum::Json(b): axum::Json<Value>| async move {
-                if b["model"] == "small" {
-                    (StatusCode::OK, axum::Json(json!({ "choices": [{ "message": { "role": "assistant", "content": "ok" } }] })))
-                } else {
-                    (StatusCode::NOT_FOUND, axum::Json(json!({ "error": "no such model" })))
-                }
-            }),
-        );
+        .route("/v1/chat/completions", post(|axum::Json(b): axum::Json<Value>| async move { small_answers(&b) }))
+        .route("/bare/v1/chat/completions", post(|axum::Json(b): axum::Json<Value>| async move { small_answers(&b) }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

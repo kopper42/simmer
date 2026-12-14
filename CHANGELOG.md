@@ -10,6 +10,61 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+### Added
+
+- **By weight can weigh small spoon amounts too.** A checkbox under the ingredient list,
+  "Small spoon amounts too (teaspoons)", off by default and remembered in the browser, also
+  turns teaspoons into grams, down to 1/16 tsp. Grams below 10 are then shown to two significant
+  figures (0.38 g, 1.5 g), as precise as the weight table is; pinches and dashes stay as written.
+  The Scale sheet and cook mode follow it, and with it a recipe of only teaspoons gets the "By
+  weight" toggle too.
+- **More ingredients can be weighed.** The weight table now knows ground mustard, cayenne, red
+  pepper flakes, ground cloves, allspice, coriander and cardamom, dried thyme, basil, rosemary,
+  sage, dill and parsley, Italian seasoning, celery, garlic and onion salt, and liquid smoke (a
+  liquid). Fresh herbs are not matched by the dried entries.
+- **Plain kosher salt shows its weight by brand.** Diamond Crystal and Morton kosher salt differ
+  by a factor of 1.7, so "kosher salt" stays in spoons with a line under it: "by brand: Diamond
+  Crystal ≈ 5.6 g · Morton ≈ 9.6 g". A recipe that names the brand converts as before.
+
+### Changed
+
+- **The AI settings Test now proves the setup.** It used to check only that the endpoint
+  answers and lists the model's name, and some servers (llama-swap behind a proxy) list names
+  they do not serve. "Test the AI endpoint" now gives the text model a small task with a known
+  answer and the model for pictures a test picture to read, in the form Simmer uses later. It
+  also tries the second address, and ends with what is ready and what will not work, by
+  feature. A failure shows the server's own words. The model chooser shows the models that fit
+  each field, says what each is for, and tries a text or vision model as soon as it is picked.
+  The picture endpoint has a "Make a test picture" button that makes one small picture and
+  shows it. A line says when the models were changed and not tested since.
+- **A model listed with a prefix that the server only serves without it now works from the
+  chooser.** Some servers list `org/model` but answer only to `model`. The Test now tries the
+  name without the prefix; the chooser then puts that name in the field and checks it again,
+  and "Test the AI endpoint" offers a button to use it.
+- **Each AI model has its own Test, and picking a model tests it.** The one Test for the whole
+  group is replaced by a "Test" button beside the model for text, the model for pictures and
+  video, the second address and the picture model, with the answer under that field. Picking a
+  model in the chooser closes it and tests the model under its field. A line at the end of the
+  AI section says which features are ready, which will not work, and which are not tested yet,
+  and a changed field says "Not tested since the change". Whether the endpoint answered with
+  its list of models is shown as a check under the model fields. The model fields lost their
+  dropdown arrow, which offered the same names as "Choose…" with nothing to tell them apart.
+- **The AI tests run one at a time and show how long they have waited.** Testing the text
+  model and then the vision model, or picking twice in a row, used to ask a server that holds
+  one model at a time for two models at once, and a llama-swap server could get stuck swapping
+  them. A test now waits for the one before it and says so, a newer pick replaces a waiting
+  one, and a running test shows its seconds so far and the time limit.
+
+### Fixed
+
+- **Recipes written with "c", "T" and "t" scale and convert to weights.** "1/4 c" is read as a
+  cup, a capital "T" as a tablespoon and a small "t" as a teaspoon. Before, such recipes had no
+  "By weight" toggle and these amounts did not convert between units.
+- **Units with an abbreviation point are read** ("1/2 c.", "1 tbsp.", "4 oz.", "2 fl. oz."):
+  they scale and convert to weights like the same unit without the point.
+- **An eighth and a sixteenth of a spoon are shown as fractions** (1/8 tsp, 1/16 tsp), not as
+  0.13 and 0.06.
+
 ## [0.1.0] - not released yet (release candidate 0.1.0-rc.7)
 
 The first public release. This entry summarises what exists.

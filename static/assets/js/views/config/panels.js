@@ -11,12 +11,13 @@
 // shown under "More settings" with the server's own description.
 
 import { el, setKids, uid } from '../../core/dom.js';
-import { banner, select } from '../../core/ui.js';
+import { banner, button, select } from '../../core/ui.js';
 import { icon } from '../../core/icons.js';
 import { LEVELS, PRESETS, levelLabel, labelOf, mergeChanges } from './model.js';
 import { settingField, fixedField, more, choice, testBlock, openAround } from './controls.js';
 import { providersOf, providerPicker, providerFileProblem, sameAddress } from './providers.js';
 import { modelList } from './models.js';
+import { fieldTest, testQueue } from './fieldtest.js';
 
 /**
  * @typedef {Object} PanelCtx
@@ -329,11 +330,22 @@ export function storePanel(ctx) {
 
 // ---- the AI features -------------------------------------------------------------------------
 
-/** The line of a test answer that names the models the endpoint offers; they also go to the chooser. */
-function offered(r, list) {
-  const names = Array.isArray(r.models) ? r.models : [];
-  if (names.length) list.fill(names);
-  return names.length ? [`The endpoint offers: ${names.slice(0, 12).join(', ')}${names.length > 12 ? `, and ${names.length - 12} more` : ''}.`] : [];
+// What each model of the text endpoint is used for, by feature switch (docs/SETTINGS.md).
+const TEXT_USES = [['ai.features.ask', 'Ask'], ['ai.features.smart_scale', 'smart scaling'], ['ai.features.drafts', 'drafts from text and web pages'], ['ai.features.shopping', 'shopping list suggestions']];
+const VISION_USES = [['ai.features.drafts', 'drafts from pictures and video']];
+const sentence = (words) => (words.length ? words.join(', ') + '.' : '');
+
+/**
+ * The name the endpoint serves where it lists another (`better` of a test answer: the name
+ * without its prefix): a button that puts it in the field and tests it.
+ */
+function betterName(r, model, key, field, test) {
+  const better = r && r.better && typeof r.better === 'object' ? r.better[field] : null;
+  if (typeof better !== 'string' || !model.canEdit(key)) return [];
+  return [el('span', { class: 'cfg-better' }, button({ label: `Use ${better} for ${labelOf(key)}`, size: 'sm', class: 'cfg-use-better', onClick: () => {
+    model.set(key, better);
+    test.run();
+  } }))];
 }
 
 /** @param {PanelCtx} ctx */
@@ -346,21 +358,113 @@ export function aiPanel(ctx) {
   const main = ['ai.base_url', 'ai.api_key', 'ai.model', 'ai.vision_model'];
   const others = rest(model, 'ai', [E, ...main, ...features, ...pictures]);
   const on = () => model.get(E) === true;
-  // the models each endpoint offers: suggestions for the model fields, and a chooser under them
-  const listId = uid('models'), picListId = uid('models');
-  const textModels = modelList(ctx, { kind: 'text', url: 'ai.base_url', key: 'ai.api_key', fields: ['ai.model', 'ai.vision_model'], active: on });
-  const picModels = modelList(ctx, { kind: 'pictures', url: 'ai.picture_gen.base_url', key: 'ai.picture_gen.api_key', fields: ['ai.picture_gen.model'], active: on });
-  textModels.datalist.id = listId;
-  picModels.datalist.id = picListId;
+  const has = (k) => !!model.field(k);
+  const text = (k) => String(model.get(k) ?? '').trim();
+  const providers = providersOf(info);
+  const saveWord = phase === 'setup' ? 'finish setup' : 'save';
+
+  // ---- one Test per model field (`part` of POST .../test/ai), and one for the second address.
+  // A model picked with "Choose…" is tested at once; where the endpoint serves the name only
+  // without its prefix (`better` of the answer), that name goes in the field and is tested
+  // again, so the answer shown is about what will be saved.
+  const tests = {};
+  // one test at a time (config/fieldtest.js): one model server may hold one model at a time
+  const queue = testQueue();
+  // the time a model may take, as the server applies it: the saved value (a setting changed in
+  // the config file only, so it is among `other` of GET /api/settings, not a field here)
+  const timeoutOf = () => {
+    const o = info && info.other && info.other['ai.timeout_secs'];
+    if (o && typeof o === 'object' && Number(o.value) > 0) return Number(o.value);
+    return model.field('ai.timeout_secs') ? Number(model.initial('ai.timeout_secs')) || 0 : 0;
+  };
+  const textLimit = () => timeoutOf();
+  const textKey = () => model.secret('ai.api_key').trim();
+  const modelTest = (key, part, field) => async (how) => {
+    if (!model.filled('ai.base_url')) { model.setError('ai.base_url', 'Enter the address of the AI endpoint first.'); return null; }
+    const name = text(key);
+    if (!name) { model.setError(key, 'Enter the name of the model first, or pick one with "Choose…".'); return null; }
+    const ask = (n) => ctx.test('ai', filled({ base_url: model.get('ai.base_url'), api_key: textKey(), part, [field]: n }));
+    const r = await ask(name);
+    const better = r && r.better && typeof r.better[field] === 'string' ? r.better[field] : '';
+    if (!how.picked || !better || text(key) !== name) return r;
+    model.set(key, better);
+    return { ...(await ask(better)), switched: { from: name, to: better } };
+  };
+  const summaryLine = el('div', { class: 'cfg-ai-summary' });
+  // called by the tests from the start on; `paintReady` is defined below
+  const paintSummary = () => paintReady();
+  const WAIT = 'Loading a model can take a minute the first time.';
+  tests['ai.model'] = fieldTest(model, { key: 'ai.model', watch: ['ai.base_url', 'ai.api_key', 'ai.model'], waiting: WAIT, onState: paintSummary, queue, limit: textLimit,
+    run: modelTest('ai.model', 'text', 'model'), extra: (r) => betterName(r, model, 'ai.model', 'model', tests['ai.model']) });
+  tests['ai.vision_model'] = fieldTest(model, { key: 'ai.vision_model', watch: ['ai.base_url', 'ai.api_key', 'ai.vision_model'], waiting: 'A test picture is shown to the model. ' + WAIT, onState: paintSummary, queue, limit: textLimit,
+    run: modelTest('ai.vision_model', 'vision', 'vision_model'), extra: (r) => betterName(r, model, 'ai.vision_model', 'vision_model', tests['ai.vision_model']) });
+  if (has('ai.base_url_fallback')) tests['ai.base_url_fallback'] = fieldTest(model, { key: 'ai.base_url_fallback', watch: ['ai.base_url', 'ai.api_key', 'ai.base_url_fallback', 'ai.model'], waiting: 'The model for text is asked a small task there. ' + WAIT, onState: paintSummary, queue, limit: textLimit,
+    run: async () => {
+      if (!model.filled('ai.base_url_fallback')) { model.setError('ai.base_url_fallback', 'Enter the second address first.'); return null; }
+      if (!model.filled('ai.base_url')) { model.setError('ai.base_url', 'Enter the address of the AI endpoint first.'); return null; }
+      if (!text('ai.model')) { model.setError('ai.model', 'Enter the name of the model first: the second address is tested with it.'); return null; }
+      return ctx.test('ai', filled({ base_url: model.get('ai.base_url'), base_url_fallback: model.get('ai.base_url_fallback'), api_key: textKey(), part: 'fallback', model: text('ai.model') }));
+    } });
+  const picBody = (extra) => filled({ kind: 'pictures', base_url: model.get('ai.picture_gen.base_url'), model: text('ai.picture_gen.model'), api_key: model.secret('ai.picture_gen.api_key').trim(), ...extra });
+  const picReady = () => {
+    if (!model.filled('ai.picture_gen.base_url')) { model.setError('ai.picture_gen.base_url', 'Enter the address of the picture endpoint first.'); return false; }
+    if (!text('ai.picture_gen.model')) { model.setError('ai.picture_gen.model', 'Enter the name of the picture model first, or pick one with "Choose…".'); return false; }
+    return true;
+  };
+  const PIC_WATCH = ['ai.picture_gen.base_url', 'ai.picture_gen.api_key', 'ai.picture_gen.model', 'ai.api_key'];
+  // the name check asks without a model too: the address and the key are then still checked
+  if (has('ai.picture_gen.model')) tests['ai.picture_gen.model'] = fieldTest(model, { key: 'ai.picture_gen.model', watch: PIC_WATCH, onState: paintSummary, queue,
+    run: async () => {
+      if (!model.filled('ai.picture_gen.base_url')) { model.setError('ai.picture_gen.base_url', 'Enter the address of the picture endpoint first.'); return null; }
+      return ctx.test('ai', picBody());
+    },
+    // said with the answer, where a passed test could be read as "pictures work"; the key is
+    // named only where the server checked it (a provider with a key check)
+    extra: (r) => [((Array.isArray(r.checks) && r.checks.some((c) => c.id === 'key'))
+      ? 'This checks the address, the key and the model name. To be sure, make a test picture.'
+      : 'This checks the address and the model name. To be sure, make a test picture.')] });
+  // the test picture: kept with the values it was made with, for the summary
+  let made = null;   // { values, ok }
+  const madeState = () => (!made || !tests['ai.picture_gen.model'] || made.values !== tests['ai.picture_gen.model'].values() ? 'untested' : made.ok ? 'ok' : 'failed');
+
+  const textModels = modelList(ctx, { kind: 'text', url: 'ai.base_url', key: 'ai.api_key', fields: ['ai.model', 'ai.vision_model'], active: on,
+    wants: { 'ai.model': 'text', 'ai.vision_model': 'vision' }, onPick: (key, name) => tests[key] && tests[key].run({ picked: name }) });
+  const picModels = modelList(ctx, { kind: 'pictures', url: 'ai.picture_gen.base_url', key: 'ai.picture_gen.api_key', fields: ['ai.picture_gen.model'], active: on,
+    wants: { 'ai.picture_gen.model': 'pictures' }, onPick: (key, name) => tests[key] && tests[key].run({ picked: name }) });
+
+  // ---- the summary at the end of the section: what the field tests say about the features
+  // switched on, in three groups
+  const paintReady = () => {
+    const works = [], broken = [], untested = [];
+    const sort = (s, words) => (s === 'ok' ? works : s === 'failed' ? broken : untested).push(...words);
+    const uses = (list) => list.filter(([k]) => !model.field(k) || model.get(k) === true).map(([, w]) => w);
+    if (on() && model.filled('ai.base_url')) {
+      if (text('ai.model')) sort(tests['ai.model'].state(), uses(TEXT_USES));
+      if (text('ai.vision_model')) sort(tests['ai.vision_model'].state(), uses(VISION_USES));
+      if (tests['ai.base_url_fallback'] && model.filled('ai.base_url_fallback')) sort(tests['ai.base_url_fallback'].state(), ['the second endpoint']);
+    }
+    if (on() && tests['ai.picture_gen.model'] && model.filled('ai.picture_gen.base_url') && text('ai.picture_gen.model')) {
+      const name = tests['ai.picture_gen.model'].state(), pic = madeState();
+      // only a picture made proves the picture endpoint; a passed name check alone leaves it "not tried"
+      if (pic === 'ok') works.push('pictures made by AI');
+      else if (pic === 'failed' || name === 'failed') broken.push('pictures made by AI');
+      else untested.push(name === 'ok' ? 'pictures made by AI (make a test picture to be sure)' : 'pictures made by AI');
+    }
+    const checking = Object.values(tests).some((t) => t.state() === 'checking');
+    setKids(summaryLine,
+      works.length ? el('p', { class: 'cfg-ready' }, el('strong', {}, 'Ready: '), sentence(works)) : null,
+      broken.length ? el('p', { class: 'cfg-not-ready' }, el('strong', {}, 'Will not work until this is fixed: '), sentence(broken)) : null,
+      untested.length ? el('p', { class: 'cfg-not-tested' }, el('strong', {}, checking ? 'Being tested or not tested yet: ' : 'Not tested yet: '), sentence(untested),
+        ' Press "Test" beside a model to check it.') : null);
+  };
+
   const need = () => {
     if (!on()) return true;
-    for (const [k, what] of [['ai.base_url', 'Enter the address of the AI endpoint, or switch the AI features off.'], ['ai.model', 'Enter the name of the model, or switch the AI features off. The models the endpoint offers are listed under the field.']]) {
+    for (const [k, what] of [['ai.base_url', 'Enter the address of the AI endpoint, or switch the AI features off.'], ['ai.model', 'Enter the name of the model, or switch the AI features off. Pick one with "Choose…" from the models the endpoint offers.']]) {
       if (model.field(k) && !model.filled(k)) { model.setError(k, what); return false; }
     }
     return true;
   };
-  const providers = providersOf(info);
-  const saveWord = phase === 'setup' ? 'finish setup' : 'save';
   const pick = providers && providerPicker(model, {
     presets: providers.list, label: 'Provider', url: 'ai.base_url', key: 'ai.api_key', saveWord,
     models: { 'ai.model': 'model', 'ai.vision_model': 'vision_model' },
@@ -383,50 +487,68 @@ export function aiPanel(ctx) {
     keyHint: (model.field('ai.picture_gen.api_key') || {}).help || null,
   });
   const fileProblem = phase === 'settings' ? providerFileProblem(providers) : null;
+  // said above "Make a test picture": it is real work, and a hosted provider charges for it
+  const picCost = el('p', { class: 'cfg-note muted cfg-picture-cost' });
+  const paintCost = () => {
+    const url = model.get('ai.picture_gen.base_url');
+    const p = providers && url ? providers.list.find((x) => x.pictures && sameAddress(x.base_url, url)) : null;
+    setKids(picCost, 'Makes one small picture with these settings and shows it. ', p ? `${p.name} charges for each picture it makes.` : 'A paid service charges for it as for any picture.');
+  };
+  model.onChange((k) => { if (k === 'ai.picture_gen.base_url') paintCost(); });
+  paintCost();
+  const makePicture = has('ai.picture_gen.model') ? testBlock({
+    label: 'Make a test picture',
+    icon: 'image',
+    class: 'cfg-picture-make',
+    busyLabel: 'Making a picture…',
+    waiting: 'Making one small picture, once any test still running has finished. This can take a minute.',
+    before: picCost,
+    run: async () => {
+      if (!picReady()) return null;
+      const values = tests['ai.picture_gen.model'].values();
+      let r;
+      // in the same queue: the picture model may be on the same machine as the others
+      try { r = await queue.run('make-picture', 'the test picture', () => ctx.test('ai', picBody({ make_picture: true }))); }
+      catch (e) { made = { values, ok: false }; paintReady(); throw e; }
+      made = { values, ok: !!(r && r.ok && typeof r.picture === 'string' && r.picture.startsWith('data:image/')) };
+      paintReady();
+      return r;
+    },
+    onResult: (r) => [typeof r.picture === 'string' && r.picture.startsWith('data:image/')
+      ? el('img', { class: 'cfg-test-picture', src: r.picture, alt: 'The test picture: a bowl of tomato soup, if the model followed the prompt' }) : null],
+  }) : null;
   const inner = el('div', { class: 'cfg-sub', hidden: !on() },
     pick ? pick.el : null,
     el('div', { class: 'cfg-fields' },
       settingField(model, 'ai.base_url', { hint: pick ? pick.urlHint : 'Any endpoint that speaks the OpenAI API, usually ending in /v1. It can be a model you run yourself.' }),
       settingField(model, 'ai.api_key', { hint: pick ? pick.keyHint : 'Only if the endpoint asks for one.' }),
-      settingField(model, 'ai.model', { hint: 'The name of the model for text.', list: listId }),
-      settingField(model, 'ai.vision_model', { hint: 'A model that reads pictures, on the same endpoint. Empty: no drafts from pictures.', list: listId })),
-    textModels.datalist, textModels.status,
-    testBlock({
-      label: 'Test the AI endpoint',
-      run: async () => {
-        if (!model.filled('ai.base_url')) { model.setError('ai.base_url', 'Enter the address of the AI endpoint first.'); return null; }
-        return ctx.test('ai', filled({ base_url: model.get('ai.base_url'), model: model.get('ai.model'), api_key: model.secret('ai.api_key').trim() }));
-      },
-      onResult: (r) => offered(r, textModels),
-    }),
+      settingField(model, 'ai.model', { hint: 'The name of the model for text. "Test" asks it a small task.' }),
+      settingField(model, 'ai.vision_model', { hint: 'A model that reads pictures, on the same endpoint. Empty: no drafts from pictures. "Test" shows it a test picture.' }),
+      // below the model fields, not between them and the address: the line changes as the list
+      // is read when the address or key is left, and must not move "Choose…" under the pointer
+      textModels.status),
     features.length ? el('fieldset', { class: 'cfg-choice cfg-features' }, el('legend', { class: 'label' }, 'What the AI is used for'),
       features.map((k) => settingField(model, k))) : null,
     more(model, pictures, {
       summary: 'Pictures made by AI: their own endpoint', lead: 'Pictures are made by a different kind of model. Leave this empty and no pictures are made by AI; uploading pictures always works.', open: pictures.some((k) => model.filled(k) && !model.field(k).secret),
       before: picPick ? picPick.el : null,
-      after: [picModels.datalist, picModels.status, testBlock({
-        label: 'Test the picture endpoint',
-        run: async () => {
-          if (!model.filled('ai.picture_gen.base_url')) { model.setError('ai.picture_gen.base_url', 'Enter the address of the picture endpoint first.'); return null; }
-          return ctx.test('ai', filled({ kind: 'pictures', base_url: model.get('ai.picture_gen.base_url'), model: model.get('ai.picture_gen.model'), api_key: model.secret('ai.picture_gen.api_key').trim() }));
-        },
-        // said with the answer, where a passed test could be read as "pictures work"; the key is
-        // named only where the server checked it (a provider with a key check)
-        onResult: (r) => [...offered(r, picModels), (Array.isArray(r.checks) && r.checks.some((c) => c.id === 'key'))
-          ? 'This checks the address, the key and the model name. It does not make a picture.'
-          : 'This checks the address and the model name. It does not make a picture.'],
-      })],
+      after: [picModels.status, makePicture],
       fieldOpts: {
         ...(picPick ? { 'ai.picture_gen.base_url': { hint: picPick.urlHint } } : {}),
         'ai.picture_gen.api_key': { hint: [picPick ? picPick.keyHint : ((model.field('ai.picture_gen.api_key') || {}).help || null), ' ', sharedKey] },
-        'ai.picture_gen.model': { list: picListId },
       },
     }),
-    more(model, others, { summary: 'More settings' }));
-  const sync = () => { inner.hidden = !on(); };
+    more(model, others, { summary: 'More settings' }),
+    summaryLine);
+  const sync = () => { inner.hidden = !on(); paintReady(); };
   model.onChange((k) => { if (k === E) sync(); });
   textModels.attach(inner);
   picModels.attach(inner);
+  // the Test buttons go beside their fields, after "Choose…"
+  for (const [k, t] of Object.entries(tests)) t.place(inner.querySelector(`[data-setting="${k}"]`));
+  // a field filled or emptied, or a feature switched, changes what the summary names
+  model.onChange((k) => { if (k.startsWith('ai.')) paintReady(); });
+  paintReady();
   const now = (info.state && info.state.ai) || null;
   const box = el('div', { class: 'cfg-panel cfg-ai' },
     fileProblem ? banner({ kind: 'warn', role: null, title: 'The provider file was not used', message: fileProblem }) : null,

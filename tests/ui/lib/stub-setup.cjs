@@ -611,25 +611,147 @@ function sameAddress(a, b) {
  * answers 500 there), else a picture endpoint says its key was not checked; a picture endpoint
  * that uses the AI endpoint's key says so. `res` is the answer so far; `key` the key sent.
  */
-function keyEnd(stub, res, { base, key, pictures, shared }) {
+/** The key check of a provider preset with a key check address (src/setup/probe.rs check_key): a check, a note, or nothing. */
+function keyCheck(stub, base, key) {
+  const p = (providersOf(stub) || { list: [] }).list.find((x) => x.key_check_path && sameAddress(x.base_url, base));
+  if (!p) return null;
+  if (!key) return { check: { id: 'key', ok: false, message: `no key is set for this endpoint, and ${p.name} needs one` } };
+  if (/flaky/.test(base)) return { note: `the key was not checked: ${p.name} answered 500 when asked about it` };
+  if (/wrong/.test(key)) return { check: { id: 'key', ok: false, message: `${p.name} answered 401: it does not accept this key` } };
+  return { check: { id: 'key', ok: true, message: `${p.name} accepts the key` } };
+}
+
+function keyEnd(stub, res, { base, key, pictures, shared, making }) {
   const b = res.body;
   if (!b || !Array.isArray(b.checks)) return res;
   const notes = [];
-  const p = (providersOf(stub) || { list: [] }).list.find((x) => x.key_check_path && sameAddress(x.base_url, base));
-  if (p) {
-    if (!key) b.checks.push({ id: 'key', ok: false, message: `no key is set for this endpoint, and ${p.name} needs one` });
-    else if (/flaky/.test(base)) notes.push(`the key was not checked: ${p.name} answered 500 when asked about it`);
-    else if (/wrong/.test(key)) b.checks.push({ id: 'key', ok: false, message: `${p.name} answered 401: it does not accept this key` });
-    else b.checks.push({ id: 'key', ok: true, message: `${p.name} accepts the key` });
-  } else if (pictures) {
-    notes.push('the key was not checked for certain: a provider can list its models without a key, and this test does not make a picture');
-  }
+  const k = keyCheck(stub, base, key);
+  if (k && k.check) b.checks.push(k.check);
+  else if (k && k.note) notes.push(k.note);
+  else if (!k && pictures && !making) notes.push('the key was not checked for certain: a provider can list its models without a key, and this test does not make a picture');
   if (shared) notes.push('no key is set for the picture endpoint, so the key of the AI endpoint above is used: the address is the same');
   const failed = b.checks.find((c) => !c.ok);
   b.ok = !failed;
   b.summary = (failed || b.checks[b.checks.length - 1]).message;
   if (notes.length) b.notes = notes;
   return res;
+}
+
+// what the stub's models are for (src/setup/probe.rs kinds_said)
+const KINDS_SAID = { pictures: 'making pictures', audio: 'speech or sound', embeddings: 'embeddings (search)', vision: 'reading pictures' };
+const kindsSaid = (kinds) => kinds.map((k) => KINDS_SAID[k] || k).join(' and ');
+// a tiny JPEG, as the answer of "Make a test picture" carries one
+const TEST_PICTURE = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==';
+
+/**
+ * The Test of an AI endpoint, as src/setup/probe.rs test_ai answers it, in the words recorded in
+ * the fixture. The stub's endpoint lists `stub.opts.aiModels` (else the recorded list) with
+ * `stub.opts.aiModelInfo` (else the recorded kinds); the models in `stub.opts.aiServes` (else every
+ * listed one) answer the text task, those in `stub.opts.aiSees` (else the ones said to read
+ * pictures) read the test picture. `stub.opts.aiPictureFails` makes "Make a test picture" fail.
+ */
+function aiAnswer(stub, body, { base, key, pictures, shared, get }) {
+  const text = (v) => (typeof v === 'string' ? v.trim() : '');
+  const offered = Array.isArray(stub.opts.aiModels) ? stub.opts.aiModels : AI_MODELS;
+  const about = Array.isArray(stub.opts.aiModelInfo) ? stub.opts.aiModelInfo : Array.isArray(stub.opts.aiModels) ? [] : SR.test.ai_ok.body.model_info;
+  const kinds = (n) => ((about.find((m) => m.id === n) || {}).kinds || []);
+  const serves = stub.opts.aiServes || offered;
+  const sees = stub.opts.aiSees || about.filter((m) => (m.kinds || []).includes('vision')).map((m) => m.id);
+  const checks = [{ id: 'endpoint', ok: true, message: `the endpoint answers and lists ${offered.length} models` }];
+  const details = { models: offered, ...(about.length ? { model_info: about } : {}) };
+  if (body.list_only) return report(checks, details);
+  const savedBase = text(get(pictures ? 'ai.picture_gen.base_url' : 'ai.base_url'));
+  const same = sameAddress(base, savedBase);
+  const named = text(body.model) || text(body.vision_model);
+  const model = text(body.model) || (same ? text(get(pictures ? 'ai.picture_gen.model' : 'ai.model')) : '');
+
+  if (pictures) {
+    const making = !!body.make_picture;
+    if (model && offered.includes(model)) {
+      const k = kinds(model);
+      checks.push(k.length && !k.includes('pictures')
+        ? { id: 'model', ok: false, message: `the endpoint lists ${model} as a model for ${kindsSaid(k)}, not for making pictures` }
+        : { id: 'model', ok: true, message: `the model ${model} is offered` });
+    } else if (model && !making) {
+      checks.push({ id: 'model', ok: false, message: `the endpoint does not list a model named ${model}` });
+    }
+    const res = keyEnd(stub, { status: 200, body: { ...details, checks } }, { base, key, pictures, shared, making });
+    if (making && res.body.ok) {
+      if (stub.opts.aiPictureFails) res.body.checks.push({ id: 'picture', ok: false, message: 'no picture was made: the endpoint answered 500 Internal Server Error: the model crashed' });
+      else { res.body.checks.push({ id: 'picture', ok: true, message: `the model ${model} made a test picture in 1.2 s` }); res.body.picture = TEST_PICTURE; }
+      const failed = res.body.checks.find((c) => !c.ok);
+      res.body.ok = !failed;
+      res.body.summary = (failed || res.body.checks[res.body.checks.length - 1]).message;
+    }
+    return res;
+  }
+
+  const part = text(body.part);
+  if (part && part !== 'text' && part !== 'vision' && part !== 'fallback') return { status: 400, body: { error: { code: 'bad_request', message: `part is "text", "vision" or "fallback", not ${JSON.stringify(part)}` } } };
+  // the second address, tested with the text model as the main one (src/setup/probe.rs ai_target
+  // swaps them); "unreachable" in it makes it not answer
+  if (part === 'fallback') {
+    const fb = text(body.base_url_fallback) || (!text(body.base_url) ? text(get('ai.base_url_fallback')) : '');
+    if (!fb) return { status: 400, body: { error: { code: 'bad_request', message: 'base_url_fallback is required for part "fallback": no second address is given or saved' } } };
+    if (fb.replace(/\/+$/, '') === String(base).replace(/\/+$/, '')) return { status: 400, body: { error: { code: 'bad_request', message: 'base_url_fallback is the same address as base_url: a second address only helps when it is another one' } } };
+    if (!model) return { status: 400, body: { error: { code: 'bad_request', message: 'model is required for part "fallback": the second address is tested with the text model' } } };
+    if (/unreachable/.test(fb)) return report([{ id: 'endpoint', ok: false, message: 'the endpoint did not answer: cannot reach the AI service' }], {});
+    const c = serves.includes(model) ? { id: 'model', ok: true, message: `the model ${model} answered a test task correctly in 1.2 s` } : { id: 'model', ok: false, message: `the model ${model} did not answer: The AI service returned 404 Not Found: {"error":"no router for requested model"}. The endpoint does not serve a model by this name, even if it lists it; try another name from the list (some servers want it without a prefix such as "org/")` };
+    const r = report([...checks, c], { ...details, ready: { text: c.ok } });
+    const host = (u) => { try { return new URL(u).hostname; } catch { return u; } };
+    if (host(fb) === host(base)) r.body.notes = ['The fallback address is the same machine as the main address, so it does not help when that machine is down.'];
+    return r;
+  }
+  const vision = text(body.vision_model) || (same && !named ? text(get('ai.vision_model')) : '');
+  const notes = [];
+  const k = keyCheck(stub, base, key);
+  if (k && k.check) checks.push(k.check);
+  if (k && k.note) notes.push(k.note);
+  const ready = {};
+  const done = () => {
+    const r = report(checks, { ...details, ready, ...(Object.keys(better).length ? { better } : {}) });
+    if (notes.length) r.body.notes = notes;
+    return r;
+  };
+  if (k && k.check && !k.check.ok) return report(checks, details);
+  // a name not served, whose name without the prefix is: said, and named in `better`
+  const better = {};
+  const bareOf = (m) => { const b = m.split('/').pop().trim(); return b && b !== m ? b : ''; };
+  const viaBare = (id, field, m, answers) => {
+    const b = bareOf(m);
+    if (!b || !answers(b)) return null;
+    better[field] = b;
+    return { id, ok: false, message: `the endpoint lists ${m}, but does not serve that name; it answers to ${b} (correctly, in 1.2 s). Use ${b} instead.` };
+  };
+  const routed = (m) => `the model ${m} did not answer: The AI service returned 404 Not Found: {"error":"no router for requested model"}. The endpoint does not serve a model by this name, even if it lists it; try another name from the list (some servers want it without a prefix such as "org/")`;
+  if (part !== 'vision') {
+    if (model) {
+      const kk = kinds(model);
+      const c = kk.length && !kk.includes('text') ? { id: 'model', ok: false, message: `the endpoint lists ${model} as a model for ${kindsSaid(kk)}, not for text` }
+        : serves.includes(model) ? { id: 'model', ok: true, message: `the model ${model} answered a test task correctly in 1.2 s${offered.includes(model) ? '' : ' (the endpoint does not list it, but it answers)'}` }
+          : viaBare('model', 'model', model, (b) => serves.includes(b)) || { id: 'model', ok: false, message: routed(model) };
+      checks.push(c);
+      ready.text = c.ok;
+    } else notes.push('No text model is set, so Ask, smart scaling and drafts cannot work.');
+  }
+  if (part !== 'text') {
+    if (vision) {
+      const kk = kinds(vision);
+      const c = kk.length && !kk.includes('vision') ? { id: 'vision', ok: false, message: `the endpoint lists ${vision} as a model for ${kindsSaid(kk)}: it does not read pictures` }
+        : sees.includes(vision) ? { id: 'vision', ok: true, message: `the model ${vision} read a test picture correctly in 1.2 s` }
+          : serves.includes(vision) ? { id: 'vision', ok: false, message: `the model ${vision} answered, but did not see the test picture of three coloured stripes (it said \u201c{"colours":[]}\u201d): it does not seem to read pictures` }
+            : viaBare('vision', 'vision_model', vision, (b) => sees.includes(b)) || { id: 'vision', ok: false, message: routed(vision).replace(' did not answer: ', ' could not take the test picture: ') };
+      checks.push(c);
+      ready.vision = c.ok;
+    } else if (!part) notes.push('No model for pictures is set, so drafts from pictures and video are off.');
+  }
+  const fallback = text(body.base_url_fallback) || (!text(body.base_url) ? text(get('ai.base_url_fallback')) : '');
+  if (!part && fallback && fallback !== base && model) {
+    checks.push(/unreachable/.test(fallback)
+      ? { id: 'fallback', ok: false, message: `the fallback address: the model ${model} did not answer: cannot reach the AI service` }
+      : { id: 'fallback', ok: true, message: `the fallback address answers too: ${model} answered the test task in 1.2 s` });
+  }
+  return done();
 }
 
 function testAnswer(stub, name, body, phase) {
@@ -675,13 +797,12 @@ function testAnswer(stub, name, body, phase) {
     // `kind: "pictures"` tries the picture endpoint; `list_only` reads the list of models and
     // checks no model (src/setup/probe.rs ai_target, test_ai)
     const pictures = body.kind === 'pictures';
+    if (body.make_picture && !pictures) return { status: 400, body: { error: { code: 'bad_request', message: 'make_picture is for the picture endpoint only (kind "pictures")' } } };
     const base = text(body.base_url) || text(get(pictures ? 'ai.picture_gen.base_url' : 'ai.base_url'));
     if (!base) return clone(T.ai_no_endpoint);
     if (!/^https?:\/\/[^/]+/i.test(base)) return clone(T.ai_bad_endpoint);   // the server's URL parser takes HTTPS:// too
     if (/unreachable/.test(base)) return clone(T.ai_unreachable);
     if (/locked/.test(base) && !text(body.api_key)) return clone(T.ai_wants_key);
-    const offered = Array.isArray(stub.opts.aiModels) ? stub.opts.aiModels : null;   // a test's own list
-    const model = body.list_only ? '' : text(body.model);
     // the key sent: the one typed, the saved one of the saved address, or for a picture endpoint
     // without a key of its own at the AI endpoint's address the AI endpoint's (a saved key is
     // "saved-key" here; the stub keeps no secret values)
@@ -689,14 +810,7 @@ function testAnswer(stub, name, body, phase) {
     const savedKey = stub.conf.secrets.has(pictures ? 'ai.picture_gen.api_key' : 'ai.api_key') && sameAddress(base, savedBase) ? 'saved-key' : '';
     const shared = pictures && !text(body.api_key) && !stub.conf.secrets.has('ai.picture_gen.api_key') && stub.conf.secrets.has('ai.api_key') && sameAddress(base, text(get('ai.base_url')));
     const key = text(body.api_key) || savedKey || (shared ? 'saved-key' : '');
-    const end = (res) => (body.list_only ? res : keyEnd(stub, res, { base, key, pictures, shared }));
-    if (!model) {
-      const r = clone(T.ai_ok_no_model);
-      if (offered) { r.body.models = offered; r.body.summary = r.body.checks[0].message = `the endpoint answers and lists ${offered.length} models`; }
-      return end(r);
-    }
-    if (!AI_MODELS.includes(model)) return end(JSON.parse(JSON.stringify(T.ai_model_missing).split('another-model').join(model)));
-    return end(JSON.parse(JSON.stringify(T.ai_ok).split('my-model"').join(model + '"').split('my-model is').join(model + ' is').replace(`"models":["${model}"`, `"models":["${AI_MODELS[0]}"`)));
+    return aiAnswer(stub, body, { base, key, pictures, shared, get });
   }
 
   // ldap

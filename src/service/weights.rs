@@ -27,11 +27,11 @@ impl AppService {
     /// Convert a finished scale result to weights (`mode` other than off), with the cache and,
     /// when `lookup` is set, one model call for the names nothing is known about. The caller has
     /// checked that a lookup is allowed.
-    pub(crate) async fn convert_weights(&self, result: &mut ScaleResult, mode: WeightMode, lookup: bool) -> AppResult<()> {
+    pub(crate) async fn convert_weights(&self, result: &mut ScaleResult, mode: WeightMode, small: bool, lookup: bool) -> AppResult<()> {
         if mode == WeightMode::Off {
             return Ok(());
         }
-        let unknown = density::unknown_names(result);
+        let unknown = density::unknown_names(result, small);
         let keys: Vec<String> = unknown.iter().map(|(k, _)| k.clone()).collect();
         let mut cache = verdicts(db::densities::get_many(&self.pool, &keys).await?);
         let (mut asked, mut model) = (0, None);
@@ -67,7 +67,7 @@ impl AppService {
             }
         }
         let known = |n: &str| density::resolve(n, cache.get(&density::name_key(n)));
-        density::apply_weights(result, mode, &known)?;
+        density::apply_weights_small(result, mode, small, &known)?;
         if let Some(w) = result.weights.as_mut() {
             w.looked_up = asked;
             w.model = model;

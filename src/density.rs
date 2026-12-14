@@ -6,7 +6,7 @@
 //!
 //! # The table
 //!
-//! [`TABLE`] holds about 200 common ingredients with their weight per US cup (236.588 ml), the
+//! [`TABLE`] holds about 220 common ingredients with their weight per US cup (236.588 ml), the
 //! form the published reference charts use, so a figure can be checked against them; the
 //! density in g/ml is that divided by [`CUP_ML`]. Each entry has aliases and says whether it is
 //! a liquid. Figures are rounded reference values (King Arthur's ingredient weight chart, USDA
@@ -59,7 +59,7 @@ use serde_json::{json, Value};
 
 use crate::cooklang::{self, parse_quantity, Item, Segment};
 use crate::error::AppResult;
-use crate::models::{DensitySource, ScaleResult, WeightInfo, WeightMode, WeightReason, WeightSummary};
+use crate::models::{BrandWeight, DensitySource, ScaleResult, WeightInfo, WeightMode, WeightReason, WeightSummary};
 use crate::scale::{parse_range, unit_info};
 
 /// Millilitres in one US cup (the cup of `unit_info`).
@@ -193,6 +193,7 @@ pub const TABLE: &[Entry] = &[
     e("lime juice", 244.0, true, &["fresh lime juice"]),
     e("orange juice", 249.0, true, &["fresh orange juice"]),
     e("apple juice", 248.0, true, &["apple cider"]),
+    e("liquid smoke", 240.0, true, &["hickory liquid smoke", "mesquite liquid smoke"]),
     e("vinegar", 239.0, true, &["white vinegar", "distilled white vinegar", "apple cider vinegar", "cider vinegar", "white wine vinegar", "red wine vinegar", "rice vinegar", "rice wine vinegar", "sherry vinegar", "malt vinegar"]),
     e("balsamic vinegar", 250.0, true, &[]),
     e("soy sauce", 255.0, true, &["light soy sauce", "dark soy sauce", "tamari", "shoyu", "low sodium soy sauce"]),
@@ -289,6 +290,24 @@ pub const TABLE: &[Entry] = &[
     e("curry powder", 100.0, false, &[]),
     e("ground nutmeg", 110.0, false, &["nutmeg"]),
     e("dried oregano", 48.0, false, &["oregano"]),
+    // USDA household measures per teaspoon, times 48 teaspoons to the cup
+    e("ground mustard", 96.0, false, &["dry mustard", "mustard powder", "dried mustard", "ground mustard seed", "english mustard powder"]),
+    e("cayenne pepper", 86.0, false, &["cayenne", "ground cayenne", "ground cayenne pepper", "ground red pepper"]),
+    e("red pepper flakes", 72.0, false, &["crushed red pepper", "crushed red pepper flake", "red chili flake", "red chilli flake", "chili flake", "chilli flake", "red pepper flake"]),
+    e("ground cloves", 101.0, false, &["ground clove", "clove"]),
+    e("ground allspice", 91.0, false, &["allspice"]),
+    e("ground coriander", 86.0, false, &["coriander powder", "ground coriander seed"]),
+    e("ground cardamom", 96.0, false, &["cardamom", "cardamom powder"]),
+    e("dried thyme", 48.0, false, &["dried thyme leaf", "dried thyme leave"]),
+    e("dried basil", 34.0, false, &["dried basil leaf", "dried basil leave"]),
+    e("dried rosemary", 58.0, false, &["dried rosemary leaf"]),
+    e("rubbed sage", 34.0, false, &["dried sage", "ground sage"]),
+    e("dried dill", 48.0, false, &["dill weed", "dried dill weed"]),
+    e("dried parsley", 24.0, false, &["parsley flake", "dried parsley flake"]),
+    e("italian seasoning", 48.0, false, &["italian herb", "dried italian herb", "italian herb seasoning"]),
+    e("celery salt", 220.0, false, &[]),
+    e("garlic salt", 220.0, false, &[]),
+    e("onion salt", 220.0, false, &[]),
     // ----- chopped vegetables, fruit and fresh herbs (USDA cup figures)
     e("chopped onion", 160.0, false, &["onion", "diced onion", "yellow onion", "white onion", "red onion", "brown onion", "chopped yellow onion"]),
     e("chopped shallot", 160.0, false, &["shallot", "minced shallot"]),
@@ -545,12 +564,35 @@ pub enum Known {
     Density { density: f64, liquid: bool, source: DensitySource, entry: Option<String> },
     NotWeighed,
     Unknown,
+    /// A name whose weight depends on the brand ([`BRANDS`]): `(brand, table key)` of each.
+    ByBrand(&'static [(&'static str, &'static str)]),
 }
 
-/// What the table says about a name, else what the cache verdict (if any) says.
+/// Names that mean different weights in different brands, with the table entry of each brand.
+/// Plain "kosher salt": Diamond Crystal (135 g a cup) and Morton (230 g) differ by a factor of
+/// 1.7, too much to pick one; a name with the brand matches that brand's entry first.
+pub const BRANDS: &[(&str, &[(&str, &str)])] =
+    &[("kosher salt", &[("Diamond Crystal", "diamond crystal kosher salt"), ("Morton", "morton kosher salt")])];
+
+/// The brands of a name in [`BRANDS`] (preparation and quality words around it ignored), when the
+/// table has no entry for the name itself.
+pub fn brands(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
+    if lookup(name).is_some() {
+        return None;
+    }
+    let kept: Vec<String> = words(name).into_iter().filter(|w| !is_ignorable(w)).collect();
+    let kept = kept.join(" ");
+    BRANDS.iter().find(|(n, _)| *n == kept).map(|(_, b)| *b)
+}
+
+/// What the table says about a name, else whether it depends on the brand, else what the cache
+/// verdict (if any) says.
 pub fn resolve(name: &str, cached: Option<&Verdict>) -> Known {
     if let Some(e) = lookup(name) {
         return Known::Density { density: e.density(), liquid: e.liquid, source: DensitySource::Table, entry: Some(e.key.to_string()) };
+    }
+    if let Some(b) = brands(name) {
+        return Known::ByBrand(b);
     }
     match cached {
         Some(Verdict::SameAs(k)) => match entry(k) {
@@ -570,6 +612,28 @@ pub fn round_estimate(x: f64) -> f64 {
     } else {
         (x / 5.0).round() * 5.0
     }
+}
+
+/// An estimate when small amounts are weighed too (`small_amounts`): two significant figures
+/// below 10 g (0.36 g, 1.5 g, 9.2 g), which is as much as the densities know, and
+/// [`round_estimate`] from 10 g.
+pub fn round_small(x: f64) -> f64 {
+    if !(x > 0.0) || x >= 10.0 {
+        return round_estimate(x);
+    }
+    let decimals = 1 - x.log10().floor() as i32;
+    let p = 10f64.powi(decimals);
+    (x * p).round() / p
+}
+
+/// The number of an amount as shown: whole from 10, else up to three decimals without trailing
+/// zeros (only small amounts weighed with `small_amounts` have any).
+fn number_text(x: f64) -> String {
+    if x >= 10.0 {
+        return format!("{}", x.round() as i64);
+    }
+    let t = format!("{x:.3}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Millilitres of a liquid kept as a volume, as a measuring jug shows them: to 5 ml
@@ -608,7 +672,7 @@ impl Amount {
         }
     }
     fn text(&self) -> String {
-        let n = |x: f64| format!("{}", x.round() as i64);
+        let n = number_text;
         match self {
             Amount::One(v) => n(*v),
             Amount::Range(lo, s, hi) => format!("{}{s}{}", n(*lo), n(*hi)),
@@ -655,15 +719,27 @@ pub fn is_reference(name: &str) -> bool {
     name.starts_with("./") || name.starts_with("../")
 }
 
-/// True when a row's scaled amount would need a density: a volume of at least one tablespoon,
-/// not fixed. `resolve` is not consulted, so this is what a lookup may ask about.
-fn needs_density(fixed: bool, quantity: Option<&str>, unit: Option<&str>) -> bool {
+/// True for a pinch or a dash: no defined amount, never weighed, also with `small_amounts`.
+fn is_pinch(unit: Option<&str>) -> bool {
+    matches!(unit.unwrap_or("").trim().to_ascii_lowercase().as_str(), "pinch" | "pinchs" | "pinches" | "dash" | "dashs" | "dashes")
+}
+
+/// True when a volume is large enough to weigh: at least one tablespoon, or with `small` any
+/// amount except a pinch or a dash.
+fn big_enough(ml: f64, unit: Option<&str>, small: bool) -> bool {
+    if small { ml > 0.0 && !is_pinch(unit) } else { ml >= SMALL_ML }
+}
+
+/// True when a row's scaled amount would need a density: a volume of at least one tablespoon
+/// (with `small` any volume but a pinch or a dash), not fixed. `resolve` is not consulted, so
+/// this is what a lookup may ask about.
+fn needs_density(fixed: bool, quantity: Option<&str>, unit: Option<&str>, small: bool) -> bool {
     if fixed {
         return false;
     }
     let Some(amount) = quantity.and_then(Amount::of) else { return false };
     match unit_info(unit) {
-        Ok(("volume", f)) => amount.low() * f >= SMALL_ML,
+        Ok(("volume", f)) => big_enough(amount.low() * f, unit, small),
         _ => false,
     }
 }
@@ -673,7 +749,8 @@ fn needs_density(fixed: bool, quantity: Option<&str>, unit: Option<&str>) -> boo
 /// grams that rounds to at least 1 g, or a volume of at least one tablespoon that is not a
 /// reference to another recipe. An ingredient no density is known for counts (a lookup may
 /// find one). This is [`decide`] in `all` mode with every name known, so the two cannot disagree.
-pub fn weighable_row(name: &str, fixed: bool, quantity: Option<&str>, unit: Option<&str>) -> bool {
+/// With `small` (`small_amounts`) volumes below a tablespoon and masses below a gram count too.
+pub fn weighable_row(name: &str, fixed: bool, quantity: Option<&str>, unit: Option<&str>, small: bool) -> bool {
     if fixed {
         return false;
     }
@@ -681,21 +758,28 @@ pub fn weighable_row(name: &str, fixed: bool, quantity: Option<&str>, unit: Opti
     match unit_info(unit) {
         // grams stay as written, and so do kilograms from 1 kg (they are shown in kg anyway)
         Ok(("mass", factor)) => {
-            let grams = amount.map(|v| (v * factor).round()).low();
-            factor != 1.0 && grams >= 1.0 && !(factor == BIG && grams >= BIG)
+            let grams = amount.map(|v| exact_grams(v * factor, small)).low();
+            factor != 1.0 && grams > 0.0 && (small || grams >= 1.0) && !(factor == BIG && grams >= BIG)
         }
-        Ok(("volume", _)) => !is_reference(name) && needs_density(fixed, quantity, unit),
+        Ok(("volume", _)) => !is_reference(name) && needs_density(fixed, quantity, unit, small),
         _ => false,
     }
 }
 
-/// `weighable` of the recipe detail: some ingredient occurrence, as written, is
-/// [`weighable_row`]. Neither the table nor the cache is consulted.
-pub fn weighable<'a>(ingredients: impl IntoIterator<Item = &'a crate::cooklang::IngredientRef>) -> bool {
-    ingredients.into_iter().any(|i| weighable_row(&i.name, i.fixed, i.quantity.as_deref(), i.unit.as_deref()))
+/// `weighable` (`small` false) or `weighable_small` (`small` true) of the recipe detail: some
+/// ingredient occurrence, as written, is [`weighable_row`]. Neither the table nor the cache is
+/// consulted.
+pub fn weighable<'a>(ingredients: impl IntoIterator<Item = &'a crate::cooklang::IngredientRef>, small: bool) -> bool {
+    ingredients.into_iter().any(|i| weighable_row(&i.name, i.fixed, i.quantity.as_deref(), i.unit.as_deref(), small))
 }
 
-fn decide(name: &str, fixed: bool, quantity: Option<&str>, unit: Option<&str>, mode: WeightMode, known: &dyn Fn(&str) -> Known) -> Decision {
+/// Grams of an exact conversion (oz, lb, kg): to the gram, or with `small` to two significant
+/// figures below 10 g.
+fn exact_grams(g: f64, small: bool) -> f64 {
+    if small && g < 10.0 { round_small(g) } else { g.round() }
+}
+
+fn decide(name: &str, fixed: bool, quantity: Option<&str>, unit: Option<&str>, mode: WeightMode, small: bool, known: &dyn Fn(&str) -> Known) -> Decision {
     if fixed {
         return kept(WeightReason::Fixed);
     }
@@ -709,8 +793,8 @@ fn decide(name: &str, fixed: bool, quantity: Option<&str>, unit: Option<&str>, m
             if factor == 1.0 {
                 return kept(WeightReason::Grams);
             }
-            let grams = amount.map(|v| (v * factor).round());
-            if grams.low() < 1.0 {
+            let grams = amount.map(|v| exact_grams(v * factor, small));
+            if grams.low() <= 0.0 || (!small && grams.low() < 1.0) {
                 return kept(WeightReason::SmallAmount);
             }
             // kilograms from 1 kg are already what is shown
@@ -723,7 +807,7 @@ fn decide(name: &str, fixed: bool, quantity: Option<&str>, unit: Option<&str>, m
         }
         "volume" => {
             let ml = amount.map(|v| v * factor);
-            if ml.low() < SMALL_ML {
+            if !big_enough(ml.low(), unit, small) {
                 return kept(WeightReason::SmallAmount);
             }
             if is_reference(name) {
@@ -733,18 +817,34 @@ fn decide(name: &str, fixed: bool, quantity: Option<&str>, unit: Option<&str>, m
                 Known::Density { liquid: true, entry, .. } if mode == WeightMode::Dry => {
                     let mut d = kept(WeightReason::LiquidKept);
                     d.info.entry = entry;
-                    // ml and litres are already what a measuring jug shows
-                    if factor != 1.0 && factor != 1000.0 {
+                    // ml and litres are already what a measuring jug shows; a spoon of a liquid
+                    // below a tablespoon (only with `small`) stays a spoon: no jug measures it
+                    if factor != 1.0 && factor != 1000.0 && ml.low() >= SMALL_ML {
                         let (q, u) = shown_amount(&ml.map(round_ml), "ml", "l");
                         d.change = Some((q, u, false));
                     }
                     d
                 }
                 Known::Density { density, source, entry, .. } => {
-                    let grams = ml.map(|v| round_estimate(v * density));
+                    let grams = ml.map(|v| if small { round_small(v * density) } else { round_estimate(v * density) });
                     let info = WeightInfo { source: Some(source), estimate: true, density: Some((density * 1000.0).round() / 1000.0), entry, ..WeightInfo::default() };
                     let (q, u) = shown_amount(&grams, "g", "kg");
                     Decision { info, change: Some((q, u, true)) }
+                }
+                Known::ByBrand(list) => {
+                    let mut d = kept(WeightReason::DependsOnBrand);
+                    d.info.estimate = true;
+                    d.info.by_brand = Some(
+                        list.iter()
+                            .filter_map(|(brand, key)| entry(key).map(|e| (brand, e.density())))
+                            .map(|(brand, density)| {
+                                let grams = ml.map(|v| if small { round_small(v * density) } else { round_estimate(v * density) });
+                                let (quantity, unit) = shown_amount(&grams, "g", "kg");
+                                BrandWeight { brand: brand.to_string(), quantity, unit }
+                            })
+                            .collect(),
+                    );
+                    d
                 }
                 Known::NotWeighed => kept(WeightReason::NotWeighed),
                 Known::Unknown => kept(WeightReason::UnknownIngredient),
@@ -766,11 +866,11 @@ pub fn merge_note(volume: &str, existing: Option<&str>) -> String {
 }
 
 /// Distinct names whose rows need a density and that the table does not know, keyed by
-/// [`name_key`], in recipe order: `(key, first name as written)`.
-pub fn unknown_names(result: &ScaleResult) -> Vec<(String, String)> {
+/// [`name_key`], in recipe order: `(key, first name as written)`. `small` as in [`apply_weights`].
+pub fn unknown_names(result: &ScaleResult, small: bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
     for row in &result.ingredients {
-        if is_reference(&row.name) || !needs_density(row.fixed, row.scaled_quantity.as_deref(), row.scaled_unit.as_deref()) || lookup(&row.name).is_some() {
+        if is_reference(&row.name) || !needs_density(row.fixed, row.scaled_quantity.as_deref(), row.scaled_unit.as_deref(), small) || lookup(&row.name).is_some() || brands(&row.name).is_some() {
             continue;
         }
         let key = name_key(&row.name);
@@ -787,6 +887,13 @@ pub fn unknown_names(result: &ScaleResult) -> Vec<(String, String)> {
 /// a lookup could ask about. `practical` text of a row that became grams is dropped (it measured
 /// the volume).
 pub fn apply_weights(result: &mut ScaleResult, mode: WeightMode, known: &dyn Fn(&str) -> Known) -> AppResult<()> {
+    apply_weights_small(result, mode, false, known)
+}
+
+/// [`apply_weights`], with `small` (`small_amounts` of the request): volumes below a tablespoon
+/// are weighed too (not a pinch or a dash; a liquid in `dry` mode stays a spoon), masses below
+/// a gram too, and grams below 10 are shown to two significant figures ([`round_small`]).
+pub fn apply_weights_small(result: &mut ScaleResult, mode: WeightMode, small: bool, known: &dyn Fn(&str) -> Known) -> AppResult<()> {
     if mode == WeightMode::Off {
         return Ok(());
     }
@@ -802,7 +909,7 @@ pub fn apply_weights(result: &mut ScaleResult, mode: WeightMode, known: &dyn Fn(
             row.weight = Some(WeightInfo { reason: Some(WeightReason::NoQuantity), ..WeightInfo::default() });
             continue;
         };
-        let d = decide(&row.name, row.fixed, row.scaled_quantity.as_deref(), row.scaled_unit.as_deref(), mode, known);
+        let d = decide(&row.name, row.fixed, row.scaled_quantity.as_deref(), row.scaled_unit.as_deref(), mode, small, known);
         let mut info = d.info;
         if info.reason == Some(WeightReason::UnknownIngredient) {
             let key = name_key(&row.name);
@@ -851,6 +958,7 @@ pub fn apply_weights(result: &mut ScaleResult, mode: WeightMode, known: &dyn Fn(
     let lookup_count = unknown.iter().filter(|(_, n)| prompt_name(n).is_some()).count().min(MAX_LOOKUP_NAMES);
     result.weights = Some(WeightSummary {
         mode,
+        small_amounts: small,
         converted,
         estimated,
         unknown: unknown.into_iter().map(|(_, n)| n).collect(),
@@ -1030,7 +1138,7 @@ mod tests {
 
     #[test]
     fn table_is_well_formed() {
-        assert!((150..=200).contains(&TABLE.len()), "{} entries", TABLE.len());
+        assert!((150..=250).contains(&TABLE.len()), "{} entries", TABLE.len());
         let mut keys = HashSet::new();
         let mut aliases: HashMap<String, &str> = HashMap::new();
         for e in TABLE {
@@ -1111,7 +1219,7 @@ mod tests {
         // and names the table does not have must not fall back to the generic word
         for name in [
             "chestnut flour", "hemp milk", "maple sugar", "cashew butter", "cocoa butter", "salt and pepper", "apple butter",
-            "ice cream", "whipped cream", "kosher salt", "sea salt", "dry mustard", "cooking spray", "chickpeas", "black beans",
+            "ice cream", "whipped cream", "kosher salt", "sea salt", "mustard greens", "cooking spray", "chickpeas", "black beans",
             "rice noodles", "sugar snap peas", "corn tortillas", "flour tortillas", "milk chocolate", "onion soup mix",
         ] {
             assert_eq!(key(name), None, "{name:?} must not match");
@@ -1336,7 +1444,7 @@ mod tests {
         let dry = |_: &str| Known::Density { density: 0.5, liquid: false, source: DensitySource::Table, entry: None };
         let liquid = |_: &str| Known::Density { density: 1.0, liquid: true, source: DensitySource::Table, entry: None };
         let change = |q: &str, u: &str, mode: WeightMode, known: &dyn Fn(&str) -> Known| {
-            decide("x", false, Some(q), Some(u), mode, known).change.map(|(q, u, _)| format!("{q} {u}"))
+            decide("x", false, Some(q), Some(u), mode, false, known).change.map(|(q, u, _)| format!("{q} {u}"))
         };
         let all = WeightMode::All;
         // exact conversions: 4 lb is 1814 g, shown to two decimals; trailing zeros go
@@ -1350,7 +1458,7 @@ mod tests {
         assert_eq!(change("0.45", "kg", all, &dry).as_deref(), Some("450 g"));
         assert_eq!(change("1", "kg", all, &dry), None);
         assert_eq!(change("2.5", "kg", all, &dry), None);
-        assert_eq!(decide("x", false, Some("2.5"), Some("kg"), all, &dry).info.reason, Some(WeightReason::Grams));
+        assert_eq!(decide("x", false, Some("2.5"), Some("kg"), all, false, &dry).info.reason, Some(WeightReason::Grams));
         // grams as written are never touched
         assert_eq!(change("1814", "g", all, &dry), None);
         // estimates: 12 cups at 0.5 g/ml are 1419.5 g, to 5 g then to 10 g
@@ -1387,7 +1495,7 @@ mod tests {
     #[test]
     fn unknown_names_lists_only_what_a_lookup_could_convert() {
         let r = scaled("Mix @spelt flakes{1/2%cup}, @Spelt flakes{1%cup}, @smoked salt{1%tsp}, @mystery{2} and @flour{1%cup}.\n", 1.0);
-        assert_eq!(unknown_names(&r), vec![("spelt flake".to_string(), "spelt flakes".to_string())]);
+        assert_eq!(unknown_names(&r, false), vec![("spelt flake".to_string(), "spelt flakes".to_string())]);
     }
 
     #[test]
@@ -1403,7 +1511,7 @@ mod tests {
         let src = "---\ntitle: T\n---\n\nMix @./sauce{1/2%cup}, @olive oil{3%Tbsp}, @water{1.5%l}, @milk{250%ml} and @honey{2%Tbsp}.\n";
         let req = ScaleRequest { weights: WeightMode::Dry, ..Default::default() };
         let mut r = crate::scale::scale_linear(src, &req, false).unwrap();
-        assert!(unknown_names(&r).is_empty(), "a recipe reference is never looked up");
+        assert!(unknown_names(&r, false).is_empty(), "a recipe reference is never looked up");
         apply_weights(&mut r, WeightMode::Dry, &|n| resolve(n, None)).unwrap();
         let row = |n: &str| r.ingredients.iter().find(|i| i.name == n).unwrap();
         assert_eq!(row("./sauce").weight.as_ref().unwrap().reason, Some(WeightReason::NotWeighed));
@@ -1420,7 +1528,7 @@ mod tests {
     fn weighable_text(source: &str) -> bool {
         let mut r = cooklang::parse(source);
         r.finalize();
-        weighable(&r.ingredients())
+        weighable(&r.ingredients(), false)
     }
 
     #[test]
@@ -1438,6 +1546,11 @@ mod tests {
         // something to convert
         assert!(weighable_text("Add @tiger nuts{1%cup}."), "an ingredient no table knows still counts");
         assert!(weighable_text("Add @butter{4%oz}."), "oz");
+        // the short forms of old recipe cards: c for a cup, T for a tablespoon, t for a teaspoon
+        assert!(weighable_text("Add @brown sugar{1/4%c}."), "c is a cup");
+        assert!(weighable_text("Add @flour{2%T}."), "T is a tablespoon");
+        assert!(weighable_text("Add @flour{1/2%c.}."), "c. with its abbreviation point");
+        assert!(!weighable_text("Add @salt{1/4%t}."), "t is a teaspoon, below a tablespoon");
         assert!(weighable_text("Add @potatoes{1%lb}."), "lb");
         assert!(weighable_text("Add @flour{0.45%kg}."), "less than 1 kg becomes grams");
         assert!(!weighable_text("Add @flour{1%kg} and @potatoes{2.5%kg}."), "from 1 kg, kilograms stay as written");
@@ -1478,10 +1591,105 @@ mod tests {
             ("salt", false, Some("1/2-1"), Some("tsp")),
             ("salt", false, Some("1"), Some("pinch")),
         ];
-        for (name, fixed, q, u) in rows {
-            let changes = decide(name, *fixed, *q, *u, WeightMode::All, &known).change.is_some();
-            assert_eq!(weighable_row(name, *fixed, *q, *u), changes, "{name} {fixed} {q:?} {u:?}");
+        for small in [false, true] {
+            for (name, fixed, q, u) in rows.iter().chain([("salt", false, Some("1/16"), Some("tsp")), ("salt", false, Some("1"), Some("dash")), ("saffron", false, Some("0.5"), Some("mg"))].iter()) {
+                let changes = decide(name, *fixed, *q, *u, WeightMode::All, small, &known).change.is_some();
+                assert_eq!(weighable_row(name, *fixed, *q, *u, small), changes, "{name} {fixed} {q:?} {u:?} small={small}");
+            }
         }
+    }
+
+    #[test]
+    fn plain_kosher_salt_stays_as_written_with_the_weight_in_each_brand() {
+        let src = "Rub with @kosher salt{2%tsp}, @Diamond Crystal kosher salt{1%tbsp}, @ground mustard{1%tsp}, @cayenne pepper{1/4%tsp} and @liquid smoke{1%tsp}.";
+        let convert = |mode: WeightMode, small: bool, factor: Option<f64>| {
+            let req = ScaleRequest { mode: ScaleMode::Linear, factor, weights: mode, small_amounts: small, ..Default::default() };
+            let mut r = crate::scale::scale_linear(src, &req, false).unwrap();
+            apply_weights_small(&mut r, mode, small, &|n| resolve(n, None)).unwrap();
+            r
+        };
+        let row = |r: &ScaleResult, name: &str| r.ingredients.iter().find(|i| i.name == name).unwrap().clone();
+        let brands = |r: &ScaleResult| {
+            let w = row(r, "kosher salt").weight.unwrap();
+            assert_eq!(w.reason, Some(WeightReason::DependsOnBrand));
+            w.by_brand.unwrap().into_iter().map(|b| format!("{} {} {}", b.brand, b.quantity, b.unit)).collect::<Vec<_>>()
+        };
+        let small = convert(WeightMode::Dry, true, None);
+        assert_eq!(row(&small, "kosher salt").scaled_quantity.as_deref(), Some("2"), "as written");
+        assert_eq!(brands(&small), vec!["Diamond Crystal 5.6 g", "Morton 9.6 g"]);
+        assert!(!small.weights.as_ref().unwrap().unknown.contains(&"kosher salt".to_string()), "not offered for a lookup");
+        assert!(unknown_names(&small, true).is_empty());
+        // a named brand converts
+        assert_eq!(row(&small, "Diamond Crystal kosher salt").scaled_unit.as_deref(), Some("g"));
+        // the new spices
+        assert_eq!(row(&small, "ground mustard").scaled_quantity.as_deref(), Some("2"), "1 tsp ground mustard is 2.0 g");
+        assert_eq!(row(&small, "cayenne pepper").scaled_quantity.as_deref(), Some("0.45"));
+        // liquid smoke is a liquid: a spoon in dry mode, weighed with liquids
+        assert_eq!(row(&small, "liquid smoke").weight.unwrap().reason, Some(WeightReason::LiquidKept));
+        assert_eq!(row(&convert(WeightMode::All, true, None), "liquid smoke").scaled_unit.as_deref(), Some("g"));
+        // the brands follow scaling and the normal rounding without small amounts
+        assert_eq!(brands(&convert(WeightMode::Dry, true, Some(2.0))), vec!["Diamond Crystal 11 g", "Morton 19 g"]);
+        assert_eq!(brands(&convert(WeightMode::Dry, false, Some(2.0))), vec!["Diamond Crystal 11 g", "Morton 19 g"]);
+        // too small without small amounts: no brands either
+        assert_eq!(row(&convert(WeightMode::Dry, false, None), "kosher salt").weight.unwrap().reason, Some(WeightReason::SmallAmount));
+        // the cook text and the file are untouched for it
+        assert!(small.cook.contains("@kosher salt{2%tsp}"), "{}", small.cook);
+        assert_eq!(brands_of("coarse kosher salt"), None, "another word: not this rule");
+        assert_eq!(brands_of("kosher salt, divided").map(|b| b.len()), Some(2));
+    }
+
+    fn brands_of(name: &str) -> Option<&'static [(&'static str, &'static str)]> {
+        brands(name)
+    }
+
+    #[test]
+    fn small_amounts_are_rounded_to_two_significant_figures() {
+        assert_eq!(round_small(0.3597), 0.36);
+        assert_eq!(round_small(0.0394), 0.039);
+        assert_eq!(round_small(1.479), 1.5);
+        assert_eq!(round_small(1.96), 2.0);
+        assert_eq!(round_small(9.2), 9.2);
+        assert_eq!(round_small(12.5), 13.0, "from 10 g as before");
+        assert_eq!(round_small(52.0), 50.0);
+        assert_eq!(number_text(0.36), "0.36");
+        assert_eq!(number_text(2.0), "2");
+        assert_eq!(number_text(0.039), "0.039");
+        assert_eq!(number_text(13.0), "13");
+    }
+
+    #[test]
+    fn small_amounts_weigh_teaspoons_but_not_pinches_or_spoons_of_liquid_in_dry_mode() {
+        let src = "Mix @salt{1/16%tsp}, @ground cinnamon{3/4%tsp}, @granulated sugar{1%T}, @nutmeg{1%pinch}, @vanilla extract{1/2%tsp}, @milk{1/4%cup} and @yeast{1%tsp}.";
+        let convert = |mode: WeightMode, small: bool| {
+            let req = ScaleRequest { mode: ScaleMode::Linear, weights: mode, small_amounts: small, ..Default::default() };
+            let mut r = crate::scale::scale_linear(src, &req, false).unwrap();
+            apply_weights_small(&mut r, mode, small, &|n| resolve(n, None)).unwrap();
+            r
+        };
+        let shown = |r: &ScaleResult, name: &str| {
+            let row = r.ingredients.iter().find(|i| i.name == name).unwrap();
+            format!("{} {}", row.scaled_quantity.as_deref().unwrap_or(""), row.scaled_unit.as_deref().unwrap_or(""))
+        };
+        // without small amounts: only the tablespoon and the cup
+        let off = convert(WeightMode::Dry, false);
+        assert_eq!(shown(&off, "salt"), "1/16 tsp");
+        assert_eq!(shown(&off, "granulated sugar"), "13 g");
+        assert!(!off.weights.as_ref().unwrap().small_amounts);
+        // with them: teaspoons and 1/16 tsp become grams to two significant figures
+        let on = convert(WeightMode::Dry, true);
+        assert!(on.weights.as_ref().unwrap().small_amounts);
+        assert_eq!(shown(&on, "salt"), "0.38 g", "1/16 tsp");
+        assert_eq!(shown(&on, "yeast"), "3.1 g", "1 tsp");
+        assert_eq!(shown(&on, "granulated sugar"), "13 g", "from 10 g as before");
+        assert_eq!(shown(&on, "nutmeg"), "1 pinch", "a pinch is never weighed");
+        assert_eq!(shown(&on, "vanilla extract"), "1/2 tsp", "a spoon of a liquid stays a spoon in dry mode");
+        assert_eq!(shown(&on, "milk"), "60 ml", "a liquid from a tablespoon is still shown in ml");
+        assert_eq!(shown(&on, "ground cinnamon"), "2 g", "3/4 tsp is 1.95 g, 2.0 to two figures");
+        // in all mode the vanilla is weighed too
+        let all = convert(WeightMode::All, true);
+        assert!(shown(&all, "vanilla extract").ends_with(" g"), "{}", shown(&all, "vanilla extract"));
+        // the cook text carries the decimals and still parses
+        assert!(on.cook.contains("@salt{0.38%g}(1/16 tsp)"), "{}", on.cook);
     }
 
     // ----- converting without a target leaves the file alone (the UI's "Keep these weights") ---

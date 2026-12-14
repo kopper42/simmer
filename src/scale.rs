@@ -200,7 +200,18 @@ pub fn rule_factor(name: &str, linear: f64, fixed: bool) -> f64 {
 }
 
 pub(crate) fn unit_info(unit: Option<&str>) -> AppResult<(&'static str, f64)> {
-    let raw = unit.unwrap_or("").trim().to_ascii_lowercase();
+    // abbreviation points are not part of the unit: "c.", "tbsp.", "oz.", "fl. oz." read as
+    // "c", "tbsp", "oz", "fl oz"
+    let written = unit.unwrap_or("").replace('.', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let written = written.as_str();
+    // Old recipe cards write a capital T for a tablespoon and a small t for a teaspoon: only
+    // these two spellings depend on case, so they are read before the case is dropped.
+    match written {
+        "T" | "Ts" => return Ok(("volume", 14.7868)),
+        "t" | "ts" => return Ok(("volume", 4.92892)),
+        _ => {}
+    }
+    let raw = written.to_ascii_lowercase();
     let u = raw.trim_end_matches('s');
     let (dim, factor) = match u {
         "" | "count" | "each" | "ea" | "pc" | "piece" | "x" => ("count", 1.0),
@@ -213,7 +224,7 @@ pub(crate) fn unit_info(unit: Option<&str>) -> AppResult<(&'static str, f64)> {
         "l" | "litre" | "liter" => ("volume", 1000.0),
         "tsp" | "teaspoon" | "teaspoonful" => ("volume", 4.92892),
         "tbsp" | "tablespoon" | "tablespoonful" | "tb" => ("volume", 14.7868),
-        "cup" => ("volume", 236.588),
+        "cup" | "c" => ("volume", 236.588),
         "fl oz" | "floz" | "fluid ounce" => ("volume", 29.5735),
         "pint" | "pt" => ("volume", 473.176),
         "quart" | "qt" => ("volume", 946.353),
@@ -263,9 +274,18 @@ pub fn format_qty(value: f64) -> String {
     }
     let whole = value.floor();
     let frac = value - whole;
-    const FRACS: &[(f64, &str)] = &[(0.25, "1/4"), (1.0 / 3.0, "1/3"), (0.5, "1/2"), (2.0 / 3.0, "2/3"), (0.75, "3/4")];
-    for (f, label) in FRACS {
-        if (frac - f).abs() < 0.04 {
+    // the eighth and sixteenth of spoon measures sit close together: a tighter tolerance
+    const FRACS: &[(f64, &str, f64)] = &[
+        (0.0625, "1/16", 0.005),
+        (0.125, "1/8", 0.01),
+        (0.25, "1/4", 0.04),
+        (1.0 / 3.0, "1/3", 0.04),
+        (0.5, "1/2", 0.04),
+        (2.0 / 3.0, "2/3", 0.04),
+        (0.75, "3/4", 0.04),
+    ];
+    for (f, label, tolerance) in FRACS {
+        if (frac - f).abs() < *tolerance {
             return if whole < 0.05 { (*label).to_string() } else { format!("{:.0} {label}", whole) };
         }
     }
@@ -662,7 +682,9 @@ fn constraint_tokens(text: &str) -> Vec<String> {
     let mut out = vec![];
     for raw in text.split_whitespace() {
         let t = raw.trim_matches(|c: char| !(c.is_alphanumeric() || c == '/' || c == '.' || c == ','));
-        let t = t.trim_end_matches(['.', ',']).to_lowercase();
+        let t = t.trim_end_matches(['.', ',']);
+        // a capital T is a tablespoon, a small t a teaspoon (see `unit_info`)
+        let t = if t == "T" { t.to_string() } else { t.to_lowercase() };
         if t.is_empty() {
             continue;
         }
@@ -1134,6 +1156,39 @@ pub const LLM_SYSTEM: &str = "You are a careful recipe scaling assistant. You on
 mod tests {
 
     #[test]
+    fn quantities_show_kitchen_fractions_down_to_a_sixteenth() {
+        assert_eq!(format_qty(0.0625), "1/16");
+        assert_eq!(format_qty(0.125), "1/8");
+        assert_eq!(format_qty(2.125), "2 1/8");
+        assert_eq!(format_qty(0.25), "1/4");
+        assert_eq!(format_qty(0.1), "0.1", "between the fractions: decimals");
+        assert_eq!(format_qty(0.375), "0.38");
+        assert_eq!(format_qty(1.5), "1 1/2");
+    }
+
+    #[test]
+        fn short_units_of_recipe_cards_are_read_and_t_depends_on_case() {
+        let ml = |u: &str| unit_info(Some(u)).map(|(d, f)| (d, (f * 100.0).round() / 100.0)).unwrap();
+        assert_eq!(ml("c"), ("volume", 236.59));
+        assert_eq!(ml("C"), ("volume", 236.59));
+        assert_eq!(ml("T"), ("volume", 14.79));
+        assert_eq!(ml("T."), ("volume", 14.79));
+        assert_eq!(ml("Ts"), ("volume", 14.79));
+        assert_eq!(ml("t"), ("volume", 4.93));
+        assert_eq!(ml("ts"), ("volume", 4.93));
+        assert_eq!(ml("Tbsp"), ("volume", 14.79), "other spellings still ignore case");
+        // abbreviation points
+        assert_eq!(ml("c."), ("volume", 236.59));
+        assert_eq!(ml("t."), ("volume", 4.93));
+        assert_eq!(ml("tbsp."), ("volume", 14.79));
+        assert_eq!(ml("fl. oz."), ("volume", 29.57));
+        assert_eq!(unit_info(Some("oz.")).unwrap(), ("mass", 28.3495));
+        assert_eq!(unit_info(Some("lbs.")).unwrap(), ("mass", 453.592));
+        assert!((convert(2.0, Some("T"), Some("tsp")).unwrap() - 6.0).abs() < 1e-3);
+    }
+
+
+    #[test]
     fn the_same_unit_converts_to_itself_even_when_the_table_does_not_know_it() {
         assert_eq!(convert(2.0, Some("batch"), Some("batch")).unwrap(), 2.0);
         assert_eq!(convert(3.0, Some("can"), Some("can")).unwrap(), 3.0);
@@ -1463,6 +1518,10 @@ Dust the bench with @flour{20%g} and sprinkle @salt{=1%pinch}.
         assert_eq!(got, vec![("sugar", 1.5), ("flour", 1.25), ("eggs", 1.5)]);
         // a unit that does not convert, an unknown ingredient and a bare number are context only
         assert!(parse_constraints(&ings, "2 cups of sugar? no: 2 l sugar, 5 apples, 9x13").is_empty());
+        // a capital T is a tablespoon in the cook's text too, a small t a teaspoon
+        let cups = parse_recipe("Mix @sugar{1%cup} and @salt{1%tsp}.").unwrap().ingredients();
+        let got: Vec<_> = parse_constraints(&cups, "8 T sugar, 2 t salt").iter().map(|h| (h.name.clone(), (h.factor * 1000.0).round() / 1000.0)).collect();
+        assert_eq!(got, vec![("sugar".to_string(), 0.5), ("salt".to_string(), 2.0)]);
         // a name used twice is ambiguous: context only
         let bread = parse_recipe(BREAD).unwrap().ingredients();
         assert!(parse_constraints(&bread, "300 g flour").is_empty());

@@ -534,45 +534,85 @@ fn dir_writable(dir: &Path) -> bool {
 
 // ----- AI endpoint ------------------------------------------------------------------------------
 
-/// `{"base_url", "model"?, "api_key"?, "kind"?, "list_only"?}`. A field that is left out is
-/// taken from the saved settings; the saved key is only ever sent to the saved endpoint. A
-/// picture endpoint without a key of its own (none sent, none saved) at the address of the
-/// saved text endpoint is sent the text endpoint's key, as the picture client does
-/// ([`Config::text_key_for_pictures`]).
+/// `{"base_url", "model"?, "vision_model"?, "base_url_fallback"?, "api_key"?, "kind"?,
+/// "part"?, "list_only"?, "make_picture"?}`. A field that is left out is taken from the saved
+/// settings; the saved key is only ever sent to the saved endpoints. A picture endpoint without
+/// a key of its own (none sent, none saved) at the address of the saved text endpoint is sent
+/// the text endpoint's key, as the picture client does ([`Config::text_key_for_pictures`]).
 ///
-/// `kind` is `"text"` (the default: `ai.base_url`, its key and model) or `"pictures"`
-/// (`ai.picture_gen.base_url`, its key and model). `list_only` asks for the endpoint's list of
-/// models and nothing else: no model is checked and no request is sent to a model, so the
-/// settings screen can ask whenever the address changes.
+/// `kind` is `"text"` (the default: `ai.base_url`, its key, its fallback, the text model and
+/// the vision model) or `"pictures"` (`ai.picture_gen.base_url`, its key and model). The
+/// saved vision model is used only when the request names neither model, so a form whose
+/// vision field was emptied is tested without one. `part` is `"text"` or `"vision"`: only that
+/// model is tested (the model chooser checks the model just picked). `list_only` asks for the
+/// endpoint's list of models and nothing else: no model is checked and no request is sent to
+/// a model, so the settings screen can ask whenever the address changes. `make_picture` (picture
+/// endpoint only) makes one small picture and answers it as `picture`, a data URL.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AiTest {
     pub base_url: Option<String>,
     pub model: Option<String>,
+    pub vision_model: Option<String>,
+    pub base_url_fallback: Option<String>,
     pub api_key: Option<String>,
     pub kind: Option<String>,
+    pub part: Option<String>,
     #[serde(default)]
     pub list_only: bool,
+    #[serde(default)]
+    pub make_picture: bool,
 }
+
+/// Which models of the text endpoint a test asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiPart {
+    /// The text model, the vision model and the fallback address.
+    All,
+    Text,
+    Vision,
+}
+
+/// The `part` that tests the second address alone: the text model there, as a test of the
+/// text model whose address is the fallback ([`ai_target`] swaps them).
+const PART_FALLBACK: &str = "fallback";
 
 /// An endpoint to test.
 #[derive(Clone)]
 pub struct AiTarget {
     pub base_url: String,
     pub model: Option<String>,
+    /// The model for drafts from pictures (text endpoint only).
+    pub vision_model: Option<String>,
+    /// The second address of the text endpoint, and the key sent to it.
+    pub fallback_url: Option<String>,
+    pub fallback_key: Option<String>,
+    /// With `part: "fallback"`: the main address, while `base_url` is the fallback.
+    pub main_url: Option<String>,
     pub api_key: Option<String>,
     /// The picture endpoint: a model that is not listed is never sent a chat request.
     pub pictures: bool,
+    pub part: AiPart,
     /// Where the models are listed, below the address: `models`, or for a picture endpoint
     /// the path of the provider preset with this address.
     pub models_path: String,
     /// Only the list of models is asked for: no model and no key is checked.
     pub list_only: bool,
+    /// Make one picture (picture endpoint only).
+    pub make_picture: bool,
     /// The name of the provider preset with this address and the path below the address that
     /// answers 2xx only with a valid key ([`crate::providers::key_check_for`]).
     pub key_check: Option<(String, String)>,
     /// `api_key` is the text endpoint's key, used by the picture endpoint at the same address.
     pub key_shared: bool,
+    /// The provider presets, for the quirks of the requests to a model.
+    pub presets: Vec<crate::providers::Provider>,
+    /// The time a real request may take (`ai.timeout_secs`), and one picture
+    /// (`ai.picture_gen.timeout_secs`).
+    pub budget: Duration,
+    pub picture_timeout_secs: u64,
+    /// `drafts.max_text_chars`: the longest text a draft sends, for the context check.
+    pub max_text_chars: usize,
 }
 
 fn check_base_url(base: &str) -> Result<(), String> {
@@ -593,6 +633,17 @@ pub fn ai_target(req: &AiTest, cfg: &Config) -> Result<AiTarget, ApiError> {
         Some("pictures") => true,
         Some(other) => return Err(bad_request(format!("kind is \"text\" or \"pictures\", not {other:?}"))),
     };
+    let part = match req.part.as_deref().map(str::trim) {
+        None | Some("") => AiPart::All,
+        Some("text") if !pictures => AiPart::Text,
+        Some("vision") if !pictures => AiPart::Vision,
+        Some(PART_FALLBACK) if !pictures => AiPart::Text,
+        Some(other) if pictures => return Err(bad_request(format!("part is for the text endpoint only, not for pictures ({other:?})"))),
+        Some(other) => return Err(bad_request(format!("part is \"text\", \"vision\" or \"fallback\", not {other:?}"))),
+    };
+    if req.make_picture && !pictures {
+        return Err(bad_request("make_picture is for the picture endpoint only (kind \"pictures\")"));
+    }
     // what is saved for this kind of endpoint: its address, key and model
     let (saved, saved_key, saved_model) = if pictures {
         (cfg.image_gen.base_url.clone().unwrap_or_default(), cfg.image_gen.api_key.clone(), cfg.image_gen.model.clone().unwrap_or_default())
@@ -606,21 +657,84 @@ pub fn ai_target(req: &AiTest, cfg: &Config) -> Result<AiTarget, ApiError> {
     }
     check_base_url(&base_url).map_err(bad_request)?;
     let same_endpoint = !saved.is_empty() && base_url == saved;
-    let mut api_key = text(&req.api_key).or_else(|| saved_key.filter(|_| same_endpoint));
+    let typed_key = text(&req.api_key);
+    let mut api_key = typed_key.clone().or_else(|| saved_key.clone().filter(|_| same_endpoint));
     // the picture endpoint without a key of its own: the text key where the rule allows it
     let mut key_shared = false;
-    if pictures && api_key.is_none() && text(&req.api_key).is_none() {
+    if pictures && api_key.is_none() && typed_key.is_none() {
         api_key = cfg.text_key_for_pictures(&base_url).map(str::to_string);
         key_shared = api_key.is_some();
     }
+    let names_a_model = text(&req.model).is_some() || text(&req.vision_model).is_some();
     let model = if req.list_only { None } else { text(&req.model).or_else(|| Some(saved_model.trim().to_string()).filter(|m| same_endpoint && !m.is_empty())) };
+    let vision_model = if req.list_only || pictures {
+        None
+    } else {
+        text(&req.vision_model).or_else(|| cfg.llm_vision_model.as_deref().map(str::trim).filter(|m| same_endpoint && !names_a_model && !m.is_empty()).map(str::to_string))
+    };
+    // the fallback: the one sent, or with the saved address the saved one; the key goes with it
+    // where it is typed, or where both addresses are the saved ones
+    let saved_fallback = cfg.llm_base_url_fallback.trim().trim_end_matches('/').to_string();
+    let fallback_url = if pictures || req.list_only {
+        None
+    } else {
+        match text(&req.base_url_fallback) {
+            Some(u) => Some(u.trim_end_matches('/').to_string()),
+            None if text(&req.base_url).is_none() => Some(saved_fallback.clone()).filter(|u| !u.is_empty()),
+            None => None,
+        }
+        .filter(|u| *u != base_url)
+    };
+    let fallback_given_same = fallback_url.is_none() && text(&req.base_url_fallback).is_some_and(|u| u.trim_end_matches('/') == base_url);
+    if let Some(u) = &fallback_url {
+        check_base_url(u).map_err(|e| bad_request(format!("base_url_fallback: {e}")))?;
+    }
+    let fallback_key = match &fallback_url {
+        Some(u) => typed_key.clone().or_else(|| saved_key.clone().filter(|_| same_endpoint && *u == saved_fallback)),
+        None => None,
+    };
+    // the second address alone: it becomes the address tested, with its key and the text model;
+    // the main address is kept to tell whether both are one machine
+    let (base_url, api_key, fallback_url, fallback_key, main_url) = if req.part.as_deref().map(str::trim) == Some(PART_FALLBACK) {
+        let Some(fb) = fallback_url else {
+            if fallback_given_same {
+                return Err(bad_request("base_url_fallback is the same address as base_url: a second address only helps when it is another one"));
+            }
+            return Err(bad_request("base_url_fallback is required for part \"fallback\": no second address is given or saved"));
+        };
+        if model.is_none() {
+            return Err(bad_request("model is required for part \"fallback\": the second address is tested with the text model"));
+        }
+        (fb, fallback_key, None, None, Some(base_url))
+    } else {
+        (base_url, api_key, fallback_url, fallback_key, None)
+    };
     let presets = crate::providers::load(&cfg.data_dir).list;
     let models_path = if pictures { crate::providers::picture_paths_for(&presets, &base_url).1 } else { crate::providers::MODELS_PATH.to_string() };
     let key_check = crate::providers::key_check_for(&presets, &base_url);
-    Ok(AiTarget { base_url, model, api_key, pictures, models_path, list_only: req.list_only, key_check, key_shared })
+    Ok(AiTarget {
+        base_url,
+        model,
+        vision_model,
+        fallback_url,
+        fallback_key,
+        main_url,
+        api_key,
+        pictures,
+        part,
+        models_path,
+        list_only: req.list_only,
+        make_picture: req.make_picture,
+        key_check,
+        key_shared,
+        presets,
+        budget: Duration::from_secs(cfg.llm_timeout_secs.max(1)),
+        picture_timeout_secs: cfg.image_gen.timeout_secs.max(1),
+        max_text_chars: cfg.drafts.max_text_chars,
+    })
 }
 
-/// How long the endpoint may take to answer a test.
+/// How long the endpoint may take to answer for its list of models and its key.
 const AI_TIMEOUT: Duration = Duration::from_secs(8);
 /// The most of an answer that is read.
 const AI_MAX_BYTES: usize = 1024 * 1024;
@@ -649,11 +763,276 @@ fn http_failure(e: &reqwest::Error) -> String {
     }
 }
 
+/// What a model list says one model is for, where it says anything: `text` (it writes text),
+/// `vision` (it reads pictures and writes text), `pictures` (it makes pictures), `audio`
+/// (speech in or out), `embeddings`. Read from the fields OpenRouter, llama-swap and the like
+/// add (`architecture.input_modalities` / `output_modalities` / `modality`, `capabilities`),
+/// and for embedding and speech models that say nothing, from well-known parts of their
+/// names. Empty: not known, so the model may be anything.
+pub fn model_kinds(m: &Value) -> Vec<&'static str> {
+    let strings = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_ascii_lowercase).collect()).unwrap_or_default() };
+    let arch = &m["architecture"];
+    let mut inputs = strings(&arch["input_modalities"]);
+    let mut outputs = strings(&arch["output_modalities"]);
+    // "text+image->text"
+    if let Some((i, o)) = arch["modality"].as_str().and_then(|s| s.split_once("->")) {
+        if inputs.is_empty() {
+            inputs = i.split('+').map(|x| x.trim().to_ascii_lowercase()).collect();
+        }
+        if outputs.is_empty() {
+            outputs = o.split('+').map(|x| x.trim().to_ascii_lowercase()).collect();
+        }
+    }
+    let cap = |k: &str| m["capabilities"][k].as_bool() == Some(true);
+    let mut kinds = vec![];
+    let writes_text = outputs.iter().any(|o| o == "text");
+    let hears_only = !inputs.is_empty() && inputs.iter().all(|i| i == "audio");
+    if outputs.iter().any(|o| o == "image") || cap("image_generation") {
+        kinds.push("pictures");
+    }
+    if outputs.iter().any(|o| o == "audio") || cap("audio_speech") || cap("audio_transcriptions") || hears_only {
+        kinds.push("audio");
+    }
+    if (writes_text && !hears_only) || cap("function_calling") || cap("vision") {
+        kinds.push("text");
+    }
+    if cap("vision") || (writes_text && inputs.iter().any(|i| i == "image")) {
+        kinds.push("vision");
+    }
+    if kinds.is_empty() {
+        let id = m["id"].as_str().or_else(|| m.as_str()).unwrap_or_default().to_ascii_lowercase();
+        let base = id.rsplit('/').next().unwrap_or(&id);
+        if id.contains("embed") || base.starts_with("bge-") || id.contains("rerank") {
+            kinds.push("embeddings");
+        } else if base.starts_with("whisper") || base.starts_with("tts-") || base.contains("-tts") {
+            kinds.push("audio");
+        } else if base.starts_with("dall-e") {
+            kinds.push("pictures");
+        }
+    }
+    kinds
+}
+
+/// The words for a model's kinds, for a message: "embeddings", "speech or sound", "making pictures".
+fn kinds_said(kinds: &[&str]) -> String {
+    let words: Vec<&str> = kinds
+        .iter()
+        .map(|k| match *k {
+            "pictures" => "making pictures",
+            "audio" => "speech or sound",
+            "embeddings" => "embeddings (search)",
+            "vision" => "reading pictures",
+            other => other,
+        })
+        .collect();
+    words.join(" and ")
+}
+
+/// One model of the endpoint's list: its name, what it is for and its context length.
+#[derive(Debug, Clone)]
+struct Listed {
+    id: String,
+    kinds: Vec<&'static str>,
+    context: Option<u64>,
+}
+
+fn read_list(v: &Value) -> Option<Vec<Listed>> {
+    let items = v.get("data").and_then(Value::as_array).or_else(|| v.as_array())?;
+    Some(
+        items
+            .iter()
+            .filter_map(|m| {
+                let id = m.get("id").and_then(Value::as_str).or_else(|| m.as_str())?.to_string();
+                let context = m.get("context_length").and_then(Value::as_u64).filter(|n| *n > 0);
+                Some(Listed { kinds: if m.is_object() { model_kinds(m) } else { vec![] }, id, context })
+            })
+            .collect(),
+    )
+}
+
+/// Seconds in words: "0.4 s", "12 s".
+fn secs(d: Duration) -> String {
+    let s = d.as_secs_f64();
+    if s < 10.0 {
+        format!("{s:.1} s")
+    } else {
+        format!("{} s", s.round() as u64)
+    }
+}
+
+/// The test task of the text model, in the form of smart scaling: a JSON object with known
+/// numbers, so a wrong or unreadable answer shows.
+const TEXT_SYSTEM: &str = "You help a cook with recipe amounts. Answer with one JSON object only, no other text.";
+const TEXT_TASK: &str = "A recipe needs 2 eggs and 200 g flour. Halve it. Answer exactly in this form: {\"eggs\": <number>, \"flour_g\": <number>}";
+/// The test task of the vision model: name the colours of three stripes.
+const VISION_SYSTEM: &str = "You read pictures for a cook. Answer with one JSON object only, no other text.";
+const VISION_TASK: &str = "The picture shows three vertical stripes of colour. Name their colours from left to right, one plain English colour word each. Answer exactly in this form: {\"colours\": [\"...\", \"...\", \"...\"]}";
+const STRIPES: [(&str, [u8; 3]); 3] = [("red", [220, 30, 30]), ("green", [30, 160, 50]), ("blue", [30, 60, 220])];
+/// The test picture's prompt.
+const PICTURE_PROMPT: &str = "A bowl of tomato soup with a leaf of fresh basil on a wooden table, soft daylight, food photography.";
+
+/// The test picture of the vision model: three stripes, red, green and blue, as a PNG data URL.
+fn stripes_png() -> String {
+    use base64::Engine as _;
+    let (w, h) = (192u32, 128u32);
+    let img = image::RgbImage::from_fn(w, h, |x, _| image::Rgb(STRIPES[((x * 3 / w) as usize).min(2)].1));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img).write_to(&mut png, image::ImageFormat::Png).expect("a PNG in memory");
+    format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner()))
+}
+
+/// A number in an answer: `1`, `1.0` or `"1"`.
+fn number(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// The start of what a model said, for a message.
+fn quoted(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut t: String = s.chars().take(120).collect();
+    if s.chars().count() > 120 {
+        t.push('…');
+    }
+    format!("\u{201c}{t}\u{201d}")
+}
+
+/// Did the endpoint say it serves no model by this name (404, "no router", "model not found")?
+fn not_served(said: &str) -> bool {
+    let lower = said.to_ascii_lowercase();
+    lower.contains("404") || lower.contains("no router") || lower.contains("model not found") || lower.contains("does not exist")
+}
+
+/// What an error of the AI client says, with a hint where the endpoint does not serve the name.
+fn model_failure(e: &crate::error::AppError) -> String {
+    let said = e.to_string();
+    if not_served(&said) {
+        format!("{said}. The endpoint does not serve a model by this name, even if it lists it; try another name from the list (some servers want it without a prefix such as \"org/\")")
+    } else {
+        said
+    }
+}
+
+/// The name without its prefix (`org/name` → `name`), where there is one: some proxies
+/// (llama-swap behind another) list `org/name` and serve only `name`.
+fn bare_name(model: &str) -> Option<&str> {
+    let bare = model.rsplit('/').next()?.trim();
+    (bare != model && !bare.is_empty()).then_some(bare)
+}
+
+/// After `model` failed because the endpoint does not serve that name, try the name without its
+/// prefix with `ask`. `Some((name, took))` when that one answers right: the failure then says
+/// so, and the answer's `better` names it for the field (`field`), so the screen can use it.
+async fn try_bare<'a, F, Fut>(r: &mut Report, id: &'static str, field: &str, model: &'a str, why: &str, ask: F) -> Option<(&'a str, Duration)>
+where
+    F: FnOnce(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Result<Duration, String>>,
+{
+    let bare = bare_name(model).filter(|_| not_served(why))?;
+    let took = ask(bare).await.ok()?;
+    r.fail(
+        id,
+        format!("the endpoint lists {model}, but does not serve that name; it answers to {bare} (correctly, in {}). Use {bare} instead.", secs(took)),
+    );
+    let mut better = r.details.get("better").cloned().unwrap_or_else(|| json!({}));
+    better[field] = json!(bare);
+    r.detail("better", better);
+    Some((bare, took))
+}
+
+/// The client a real request is sent with: one address, the target's key and time budget.
+fn probe_client(t: &AiTarget, url: &str, key: Option<String>) -> crate::llm::LlmClient {
+    crate::llm::LlmClient::with_settings(crate::llm::LlmSettings {
+        base_url: url.to_string(),
+        fallback_url: String::new(),
+        model: String::new(),
+        api_key: key,
+        budget: t.budget,
+        limits: crate::llm::LlmLimits::default(),
+    })
+    .with_providers(&t.presets)
+}
+
+/// Send the text task to `model`; `Ok` is the time it took, `Err` the reason it failed.
+async fn ask_text(client: &crate::llm::LlmClient, model: &str) -> Result<Duration, String> {
+    let start = std::time::Instant::now();
+    let a = client.probe_json(model, TEXT_SYSTEM, json!(TEXT_TASK)).await.map_err(|e| format!("the model {model} did not answer: {}", model_failure(&e)))?;
+    let took = start.elapsed();
+    if a.thought_only {
+        return Err(format!(
+            "the model {model} spent its whole answer on thinking and gave none; on the AI server, turn its reasoning down or allow longer answers"
+        ));
+    }
+    let v = a.json.map_err(|_| format!("the model {model} answered, but not with the JSON Simmer asks for: it said {}", quoted(&a.said)))?;
+    match (number(&v["eggs"]), number(&v["flour_g"])) {
+        (Some(e), Some(f)) if (e - 1.0).abs() < 0.01 && (f - 100.0).abs() < 0.5 => Ok(took),
+        _ => Err(format!(
+            "the model {model} answered, but got a simple task wrong (half of 2 eggs and 200 g flour; it said {}): it may be too small or not suited for Simmer",
+            quoted(&a.said)
+        )),
+    }
+}
+
+/// Send the test picture to `model`; `Ok` is the time it took.
+async fn ask_vision(client: &crate::llm::LlmClient, model: &str) -> Result<Duration, String> {
+    let start = std::time::Instant::now();
+    let user = json!([{ "type": "text", "text": VISION_TASK }, { "type": "image_url", "image_url": { "url": stripes_png() } }]);
+    let a = client.probe_json(model, VISION_SYSTEM, user).await.map_err(|e| format!("the model {model} could not take the test picture: {}", model_failure(&e)))?;
+    let took = start.elapsed();
+    if a.thought_only {
+        return Err(format!(
+            "the model {model} spent its whole answer on thinking and gave none; on the AI server, turn its reasoning down or allow longer answers"
+        ));
+    }
+    let said = match &a.json {
+        Ok(v) => v["colours"].as_array().or_else(|| v["colors"].as_array()).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    // the plain answer too: a model that sees the picture but writes no JSON is still told apart
+    let heard = format!("{said} {}", a.said).to_ascii_lowercase();
+    if STRIPES.iter().all(|(name, _)| heard.contains(name)) {
+        Ok(took)
+    } else {
+        Err(format!(
+            "the model {model} answered, but did not see the test picture of three coloured stripes (it said {}): it does not seem to read pictures",
+            quoted(&a.said)
+        ))
+    }
+}
+
+/// A note when a request took more than half the time allowed.
+fn slow_note(r: &mut Report, what: &str, took: Duration, budget: Duration) {
+    if took * 2 > budget {
+        r.note(format!(
+            "{what} took {} of the {} allowed (ai.timeout_secs). The first request after a pause loads the model and is slower; if it is often this slow, allow more time.",
+            secs(took),
+            secs(budget)
+        ));
+    }
+}
+
+/// The addresses of a URL's host, for telling whether two URLs are one machine.
+async fn addresses(url: &str) -> Vec<std::net::IpAddr> {
+    let Ok(u) = url::Url::parse(url) else { return vec![] };
+    let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) else { return vec![] };
+    match tokio::time::timeout(AI_TIMEOUT, tokio::net::lookup_host((host.trim_matches(['[', ']']), port))).await {
+        Ok(Ok(a)) => a.map(|s| s.ip()).collect(),
+        _ => vec![],
+    }
+}
+
 /// Ask the endpoint for its models (`GET <base>/models`, or where the provider preset of a
-/// picture endpoint lists its picture models); where it has no such list, send
-/// one tiny chat request to the named model instead. Then, unless only the list is asked for,
-/// check the key where the provider preset has a key check (`GET <base>/<key_check_path>`);
-/// a picture endpoint without one says that its key was not checked. Redirects are not
+/// picture endpoint lists its picture models) and, unless only the list is asked for, check
+/// the key where the provider preset has a key check (`GET <base>/<key_check_path>`).
+///
+/// Then, for the text endpoint, send the models real requests in the form Simmer sends them
+/// (see [`crate::llm::LlmClient::probe_json`]): the text model a small task with a known
+/// answer, the vision model a test picture of three coloured stripes, and the fallback address
+/// the text task again. A listed name is not taken on trust: some servers list names they do
+/// not serve. The answer's `ready` says which part works: `{"text": bool?, "vision": bool?}`
+/// (absent: not tested).
+///
+/// For the picture endpoint the model name is checked against its list; with `make_picture`
+/// one picture is made and answered as `picture` (a small JPEG data URL). Redirects are not
 /// followed.
 pub async fn test_ai(t: &AiTarget) -> Report {
     let mut r = Report::default();
@@ -680,56 +1059,230 @@ pub async fn test_ai(t: &AiTarget) -> Report {
         r.fail("endpoint", format!("the endpoint answered {}: it wants a key, or does not accept this one", status.as_u16()));
         return r;
     }
-    let listed: Option<Vec<String>> = if status.is_success() {
-        limited_body(resp).await.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| {
-            let items = v.get("data").and_then(Value::as_array).or_else(|| v.as_array())?.clone();
-            Some(items.iter().filter_map(|m| m.get("id").and_then(Value::as_str).or_else(|| m.as_str()).map(str::to_string)).collect())
-        })
+    let listed: Option<Vec<Listed>> = if status.is_success() {
+        limited_body(resp).await.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| read_list(&v))
     } else {
         None
     };
-    match (&listed, &t.model) {
-        (Some(models), model) => {
-            r.pass("endpoint", format!("the endpoint answers and lists {} models", models.len()));
-            r.detail("models", json!(models.iter().take(AI_MAX_MODELS).collect::<Vec<_>>()));
-            match model {
-                Some(m) if models.iter().any(|x| x == m) => r.pass("model", format!("the model {m} is offered")),
-                Some(m) => r.fail("model", format!("the endpoint does not list a model named {m}")),
-                None => {}
+    if let Some(models) = &listed {
+        r.pass("endpoint", format!("the endpoint answers and lists {} models", models.len()));
+        r.detail("models", json!(models.iter().take(AI_MAX_MODELS).map(|m| &m.id).collect::<Vec<_>>()));
+        let info: Vec<Value> = models
+            .iter()
+            .take(AI_MAX_MODELS)
+            .filter(|m| !m.kinds.is_empty() || m.context.is_some())
+            .map(|m| {
+                let mut o = json!({ "id": m.id, "kinds": m.kinds });
+                if let Some(c) = m.context {
+                    o["context"] = json!(c);
+                }
+                o
+            })
+            .collect();
+        if !info.is_empty() {
+            r.detail("model_info", Value::Array(info));
+        }
+    }
+    let find = |name: &str| listed.as_ref().and_then(|l| l.iter().find(|m| m.id == name));
+    if t.list_only {
+        if listed.is_none() {
+            r.fail("endpoint", format!("the endpoint answered {} and no list of models; is the address the one of the OpenAI-compatible API (it usually ends in /v1)?", status.as_u16()));
+        }
+        return r;
+    }
+    if t.pictures {
+        return test_pictures(r, t, &http, status, listed.as_deref()).await;
+    }
+
+    // ----- the text endpoint: real requests
+    let wants_text = t.part != AiPart::Vision;
+    let wants_vision = t.part != AiPart::Text;
+    let text_model = t.model.as_deref().filter(|_| wants_text);
+    let vision_model = t.vision_model.as_deref().filter(|_| wants_vision);
+    if listed.is_none() && text_model.is_none() && vision_model.is_none() {
+        r.fail("endpoint", format!("the endpoint answered {} and no list of models; is the address the one of the OpenAI-compatible API (it usually ends in /v1)?", status.as_u16()));
+        return r;
+    }
+    if let Some((provider, path)) = &t.key_check {
+        check_key(&mut r, &http, t, provider, path).await;
+        if !r.ok() {
+            return r;
+        }
+    }
+    let client = probe_client(t, &t.base_url, t.api_key.clone());
+    let mut ready = serde_json::Map::new();
+    let mut answered = false;
+    if let Some(m) = text_model {
+        let known = find(m).map(|l| l.kinds.clone()).unwrap_or_default();
+        let ok = if !known.is_empty() && !known.contains(&"text") {
+            r.fail("model", format!("the endpoint lists {m} as a model for {}, not for text", kinds_said(&known)));
+            false
+        } else {
+            match ask_text(&client, m).await {
+                Ok(took) => {
+                    answered = true;
+                    let listed_note = if listed.is_some() && find(m).is_none() { " (the endpoint does not list it, but it answers)" } else { "" };
+                    r.pass("model", format!("the model {m} answered a test task correctly in {}{listed_note}", secs(took)));
+                    slow_note(&mut r, &format!("The model {m}"), took, t.budget);
+                    if let Some(ctx) = find(m).and_then(|l| l.context) {
+                        // about 3 characters a token, and room for the instructions and the answer
+                        let need = (t.max_text_chars / 3 + 4000) as u64;
+                        if ctx < need {
+                            r.note(format!(
+                                "The model {m} takes {ctx} tokens at a time. A long web page or pasted text (up to {} characters) may not fit; drafts from short pages are fine.",
+                                t.max_text_chars
+                            ));
+                        }
+                    }
+                    true
+                }
+                Err(why) => {
+                    if try_bare(&mut r, "model", "model", m, &why, |b| ask_text(&client, b)).await.is_none() {
+                        r.fail("model", why);
+                    }
+                    false
+                }
+            }
+        };
+        ready.insert("text".into(), json!(ok));
+    } else if wants_text {
+        r.note("No text model is set, so Ask, smart scaling and drafts cannot work.");
+    }
+    if let Some(m) = vision_model {
+        let known = find(m).map(|l| l.kinds.clone()).unwrap_or_default();
+        let ok = if !known.is_empty() && !known.contains(&"vision") {
+            r.fail("vision", format!("the endpoint lists {m} as a model for {}: it does not read pictures", kinds_said(&known)));
+            false
+        } else {
+            match ask_vision(&client, m).await {
+                Ok(took) => {
+                    answered = true;
+                    r.pass("vision", format!("the model {m} read a test picture correctly in {}", secs(took)));
+                    slow_note(&mut r, &format!("The model {m}"), took, t.budget);
+                    true
+                }
+                Err(why) => {
+                    if try_bare(&mut r, "vision", "vision_model", m, &why, |b| ask_vision(&client, b)).await.is_none() {
+                        r.fail("vision", why);
+                    }
+                    false
+                }
+            }
+        };
+        ready.insert("vision".into(), json!(ok));
+    } else if wants_vision && t.part == AiPart::All {
+        r.note("No model for pictures is set, so drafts from pictures and video are off.");
+    }
+    if listed.is_none() && answered {
+        r.checks.insert(0, Check { id: "endpoint", ok: true, message: "the endpoint answers (it has no list of models)".into() });
+    }
+    if t.part == AiPart::All {
+        if let (Some(fb), Some(m)) = (&t.fallback_url, t.model.as_deref()) {
+            match ask_text(&probe_client(t, fb, t.fallback_key.clone()), m).await {
+                Ok(took) => r.pass("fallback", format!("the fallback address answers too: {m} answered the test task in {}", secs(took))),
+                Err(why) => r.fail("fallback", format!("the fallback address: {why}")),
+            }
+            let (a, b) = (addresses(&t.base_url).await, addresses(fb).await);
+            if a.iter().any(|ip| b.contains(ip)) {
+                r.note("The fallback address is the same machine as the main address, so it does not help when that machine is down.");
             }
         }
-        (None, Some(model)) if t.pictures => {
+    }
+    if let Some(main) = &t.main_url {
+        let (a, b) = (addresses(main).await, addresses(&t.base_url).await);
+        if a.iter().any(|ip| b.contains(ip)) {
+            r.note("The fallback address is the same machine as the main address, so it does not help when that machine is down.");
+        }
+    }
+    r.detail("ready", Value::Object(ready));
+    r
+}
+
+/// The picture endpoint: the model name against the list, the key, and with `make_picture`
+/// one picture.
+async fn test_pictures(mut r: Report, t: &AiTarget, http: &reqwest::Client, status: reqwest::StatusCode, listed: Option<&[Listed]>) -> Report {
+    match (listed, &t.model) {
+        (Some(models), Some(m)) => match models.iter().find(|x| &x.id == m) {
+            Some(l) if !l.kinds.is_empty() && !l.kinds.contains(&"pictures") => {
+                r.fail("model", format!("the endpoint lists {m} as a model for {}, not for making pictures", kinds_said(&l.kinds)))
+            }
+            Some(_) => r.pass("model", format!("the model {m} is offered")),
+            // making a picture proves it either way
+            None if t.make_picture => {}
+            None => r.fail("model", format!("the endpoint does not list a model named {m}")),
+        },
+        (Some(_), None) => {}
+        (None, Some(model)) if !t.make_picture => {
             // a picture model takes no chat request, so without a list there is nothing to ask
             r.fail("endpoint", format!("the endpoint answered {} and no list of models, so the model {model} cannot be checked", status.as_u16()));
         }
-        (None, Some(model)) => {
-            // no usable model list: one tiny request to the model itself
-            let body = json!({ "model": model, "messages": [{ "role": "user", "content": "Say OK." }], "max_tokens": 1 });
-            match auth(http.post(format!("{}/chat/completions", t.base_url))).json(&body).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    r.pass("endpoint", "the endpoint answers (it has no list of models)");
-                    r.pass("model", format!("the model {model} answered a test request"));
-                }
-                Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => r.fail("endpoint", format!("the endpoint answered {}: it wants a key, or does not accept this one", resp.status().as_u16())),
-                Ok(resp) => r.fail("endpoint", format!("the endpoint answered {} to a test request for the model {model}", resp.status().as_u16())),
-                Err(e) => r.fail("endpoint", http_failure(&e)),
-            }
-        }
+        (None, Some(_)) => {}
         (None, None) => r.fail("endpoint", format!("the endpoint answered {} and no list of models; is the address the one of the OpenAI-compatible API (it usually ends in /v1)?", status.as_u16())),
     }
-    if t.list_only {
-        return r;
-    }
     match &t.key_check {
-        Some((provider, path)) => check_key(&mut r, &http, t, provider, path).await,
+        Some((provider, path)) => check_key(&mut r, http, t, provider, path).await,
         // a list of picture models can be public: a test that passed says nothing about the key
-        None if t.pictures => r.note("the key was not checked for certain: a provider can list its models without a key, and this test does not make a picture"),
+        None if !t.make_picture => r.note("the key was not checked for certain: a provider can list its models without a key, and this test does not make a picture"),
         None => {}
     }
     if t.key_shared {
         r.note("no key is set for the picture endpoint, so the key of the AI endpoint above is used: the address is the same");
     }
+    if t.make_picture && r.ok() {
+        match &t.model {
+            Some(m) => make_picture(&mut r, t, m).await,
+            None => r.fail("picture", "no picture model is set"),
+        }
+    }
     r
+}
+
+/// Make one small picture and answer it as `picture`, scaled down to a JPEG data URL.
+async fn make_picture(r: &mut Report, t: &AiTarget, model: &str) {
+    use base64::Engine as _;
+    let cfg = crate::config::ImageGenConfig {
+        base_url: Some(t.base_url.clone()),
+        model: Some(model.to_string()),
+        width: 512,
+        height: 512,
+        timeout_secs: t.picture_timeout_secs,
+        api_key: t.api_key.clone(),
+        max_concurrent: 1,
+    };
+    let client = crate::imagegen::ImageGenClient::new(&cfg).with_providers(&t.presets);
+    let start = std::time::Instant::now();
+    let bytes = match client.generate_for_test(PICTURE_PROMPT).await {
+        Ok(b) => b,
+        Err(why) => {
+            r.fail("picture", format!("no picture was made: {why}"));
+            return;
+        }
+    };
+    let took = start.elapsed();
+    // decoding and scaling is CPU work: on the blocking pool, as the other pictures
+    let small = crate::blocking::run(&crate::blocking::PICTURE, move || -> Option<Vec<u8>> {
+        let img = image::load_from_memory(&bytes).ok()?;
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.thumbnail(320, 320).to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
+        Some(out.into_inner())
+    })
+    .await
+    .ok()
+    .flatten();
+    match small {
+        Some(jpeg) => {
+            r.pass("picture", format!("the model {model} made a test picture in {}", secs(took)));
+            r.detail("picture", json!(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg))));
+            if took * 2 > Duration::from_secs(t.picture_timeout_secs) {
+                r.note(format!(
+                    "The picture took {} of the {} s allowed (ai.picture_gen.timeout_secs); if it is often this slow, allow more time.",
+                    secs(took),
+                    t.picture_timeout_secs
+                ));
+            }
+        }
+        None => r.fail("picture", format!("the model {model} answered, but not with a picture Simmer can read")),
+    }
 }
 
 /// `GET <base>/<path>` with the key: the provider answers 2xx only with a valid key. A 401 or
@@ -916,6 +1469,39 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// What a model list says a model is for: entries shaped like those of llama-swap,
+    /// OpenRouter and plain OpenAI-compatible servers.
+    #[test]
+    fn model_kinds_are_read_from_the_list_and_from_well_known_names() {
+        let k = |v: Value| model_kinds(&v);
+        assert_eq!(k(json!({ "id": "a/b-27B", "architecture": { "modality": "text->text" }, "capabilities": { "function_calling": true } })), ["text"]);
+        assert_eq!(k(json!({ "id": "eyes", "architecture": { "input_modalities": ["image"], "modality": "image->text", "output_modalities": ["text"] }, "capabilities": { "vision": true } })), ["text", "vision"]);
+        assert_eq!(k(json!({ "id": "or/gpt", "architecture": { "input_modalities": ["text", "image"], "output_modalities": ["text"] } })), ["text", "vision"]);
+        assert_eq!(k(json!({ "id": "ears", "architecture": { "input_modalities": ["audio"], "modality": "audio->text", "output_modalities": ["text"] }, "capabilities": { "audio_transcriptions": true } })), ["audio"]);
+        assert_eq!(k(json!({ "id": "voice", "architecture": { "modality": "text+audio->audio" } })), ["audio"]);
+        assert_eq!(k(json!({ "id": "talk", "architecture": { "input_modalities": ["audio"], "modality": "audio->audio" } })), ["audio"]);
+        assert_eq!(k(json!({ "id": "paint", "architecture": { "modality": "text->image" }, "capabilities": { "image_generation": true } })), ["pictures"]);
+        assert_eq!(k(json!({ "id": "BAAI/bge-m3", "context_length": 8192 })), ["embeddings"]);
+        assert_eq!(k(json!({ "id": "Qwen3-Embedding-0.6B-f16" })), ["embeddings"]);
+        assert_eq!(k(json!({ "id": "text-embedding-3-small" })), ["embeddings"]);
+        assert_eq!(k(json!({ "id": "whisper-1" })), ["audio"]);
+        assert_eq!(k(json!({ "id": "kokoro-tts" })), ["audio"]);
+        assert_eq!(k(json!({ "id": "dall-e-3" })), ["pictures"]);
+        assert!(k(json!({ "id": "my-model" })).is_empty(), "nothing known");
+        assert!(k(json!({ "id": "peer-model", "meta": { "x": 1 } })).is_empty());
+    }
+
+    /// The vision model's test picture is three stripes, left to right red, green, blue.
+    #[test]
+    fn the_test_picture_has_three_stripes() {
+        use base64::Engine as _;
+        let url = stripes_png();
+        let png = base64::engine::general_purpose::STANDARD.decode(url.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgb8();
+        let at = |x: u32| img.get_pixel(x, img.height() / 2).0;
+        assert_eq!([at(10), at(img.width() / 2), at(img.width() - 10)], [STRIPES[0].1, STRIPES[1].1, STRIPES[2].1]);
     }
 
     fn check<'a>(r: &'a Report, id: &str) -> &'a Check {

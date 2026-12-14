@@ -129,7 +129,7 @@ impl FoodKnowledge {
                 (Some(FoodDensity { grams_per_ml: *density, origin }), false)
             }
             Known::NotWeighed => (None, true),
-            Known::Unknown => (None, false),
+            Known::Unknown | Known::ByBrand(_) => (None, false),
         };
         FoodKnowledge { food_key: food_key.to_string(), density, not_weighed, density_confirmed, conversions }
     }

@@ -456,13 +456,16 @@ such lookup at a time per repository: a second one meanwhile gets `429 busy` wit
 `POST /api/recipes/{id}/scale` and `recipes_scale` can show a recipe by weight (`src/density.rs`). Nothing is
 saved. The request field `weights` is `off` (the default), `dry` or `all`; it combines with every target and both
 modes, and a request with `weights` and no target converts the recipe as it is (factor 1). Conversion runs on the
-scaled amounts, after the factors.
+scaled amounts, after the factors. `small_amounts: true` (only with `weights` dry or all, else 400) weighs small
+amounts too; see [Small amounts](#small-amounts) below.
 
 The recipe detail (`GET /api/recipes/{id}`, `recipes_get`, a version from the history) carries `weighable`: `true`
 when at least one ingredient, as written, is not fixed, has an amount that can be read, and is either a mass in a
 unit other than grams that comes to at least 1 g or a volume of at least one tablespoon that is not a reference to
 another recipe: that is, when `weights: all` could show some amount differently. Neither the table nor the cache is
 consulted, so an ingredient nothing is known about counts. It is worked out when the detail is read, not stored.
+`weighable_small` is the same with `small_amounts: true`: a volume below one tablespoon (not a pinch or a dash) or
+a mass below 1 g counts too. It is true whenever `weighable` is.
 
 To keep the converted amounts, save the result's `cook_as_written` with an ordinary update and
 `converted_to_weights: true` ([Keeping the weights](#writes-revisions-idempotency-outcomes)). A request with
@@ -490,16 +493,26 @@ after a name is dropped), and every scalable amount is rewritten as scaling writ
   `3 cloves`), a unit the server does not know (`unknown_unit`: `1 can`), fixed `=` quantities (`fixed`),
   quantities without a number (`no_quantity`), a volume below one tablespoon after scaling or a mass below one gram
   (`small_amount`), amounts already in grams, or in kg from 1 kg (`grams`), liquids in `dry` (`liquid_kept`, shown in ml), ingredients
-  nothing is known about (`unknown_ingredient`) and ingredients the cache marks as not weighed (`not_weighed`).
+  nothing is known about (`unknown_ingredient`), ingredients the cache marks as not weighed (`not_weighed`), and
+  names whose weight depends on the brand (`depends_on_brand`: plain "kosher salt"; Diamond Crystal weighs about
+  60% of Morton). Such a row keeps its amount and gets `weight.by_brand`: `[{brand, quantity, unit}]`, the amount
+  weighed in each brand with the rounding of an estimate ("Diamond Crystal", "5.6", "g"). It is never offered for a
+  lookup; a name with the brand ("Morton kosher salt") converts as usual.
   A range converts at both ends; its lower end decides whether it is too small.
 * **Rounding.** Estimates below 50 g to the gram, from 50 g to 5 g; ml of a liquid kept as a volume the same way;
   exact conversions to the gram.
+* <a id="small-amounts"></a>**Small amounts** (`small_amounts: true`). Volumes below one tablespoon are weighed
+  too, down to 1/16 tsp; a pinch or a dash never is (`small_amount`), and in `dry` a liquid below a tablespoon
+  stays a spoon (`liquid_kept`, unchanged: no jug measures it). Masses below 1 g convert too. Grams below 10, estimates and exact
+  conversions alike, are shown to two significant figures (`0.38` g for 1/16 tsp salt, `1.5`, `9.2`); from 10 g
+  the rounding above applies. The densities are not more precise than that, so do not present more digits.
+  `weights.small_amounts` echoes the request.
 * **Each row** has `weight`: `{source, estimate, density, entry, reason, from_quantity, from_unit}`. `source` is
-  `table` (the built-in table of about 200 ingredients), `cache` (an earlier lookup or an administrator's entry)
+  `table` (the built-in table of about 220 ingredients), `cache` (an earlier lookup or an administrator's entry)
   or `exact`; `density` is the g/ml used; `entry` the table entry the name matched. A converted row's
   `scaled_quantity`/`scaled_unit` are the new amount and `from_quantity`/`from_unit` the scaled amount it
   replaced.
-* **The whole result** has `weights`: `{mode, converted, estimated, unknown, lookup_count, looked_up, model,
+* **The whole result** has `weights`: `{mode, small_amounts, converted, estimated, unknown, lookup_count, looked_up, model,
   disclaimer}`. `unknown` names the ingredients left as written for want of a density, `lookup_count` how many of
   them a lookup could ask about, `disclaimer` (when any amount is an estimate) says that volume-to-weight figures
   are estimates.

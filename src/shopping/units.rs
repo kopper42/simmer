@@ -2,7 +2,7 @@
 //! within one dimension, the unit a total is shown in, the display text and the shop-unit hint.
 //!
 //! The unit table is the one of scaling ([`crate::scale::unit_info`]); this file only adds the
-//! spellings the free-text parser recognises and `unit_info` does not (`c`, `dl`, `cl`,
+//! spellings the free-text parser recognises and `unit_info` does not (`dl`, `cl`,
 //! `gallon`, the German `EL`/`TL`, ...) by mapping them onto it, and sorts the words it does not
 //! know into package words and other count words.
 
@@ -112,7 +112,6 @@ const PACKAGES: &[&str] = &[
 fn alias(u: &str) -> Option<(&'static str, f64)> {
     let known = |name: &str| unit_info(Some(name)).ok();
     match u {
-        "c" => known("cup"),
         "gr" | "gramme" | "grammes" => known("g"),
         "kilo" | "kilos" => known("kg"),
         "tbs" | "tbl" | "tbls" | "el" => known("tbsp"),
@@ -127,7 +126,12 @@ fn alias(u: &str) -> Option<(&'static str, f64)> {
 
 /// The unit's dimension and factor (to g or ml) when it is a mass or a volume.
 pub(crate) fn measure(unit: &str) -> Option<(&'static str, f64)> {
-    let u = unit.trim().trim_end_matches('.').to_lowercase();
+    let written = unit.trim().trim_end_matches('.');
+    if matches!(written, "T" | "Ts" | "t" | "ts") {
+        // case matters here: T is a tablespoon, t a teaspoon (see `unit_info`)
+        return unit_info(Some(written)).ok();
+    }
+    let u = written.to_lowercase();
     let r = alias(&u).or_else(|| unit_info(Some(&u)).ok());
     r.filter(|(dim, _)| *dim == "mass" || *dim == "volume")
 }
@@ -294,7 +298,7 @@ impl HintSetting {
 fn is_us(unit: &str) -> bool {
     matches!(
         unit_key(unit).as_str(),
-        "oz" | "ounce" | "lb" | "pound" | "tsp" | "teaspoon" | "tbsp" | "tablespoon" | "tb" | "tbs" | "cup" | "c" | "fl oz" | "floz" | "fluid ounce" | "pint" | "pt" | "quart" | "qt" | "gallon" | "gal"
+        "oz" | "ounce" | "lb" | "pound" | "tsp" | "teaspoon" | "t" | "tbsp" | "tablespoon" | "tb" | "tbs" | "cup" | "c" | "fl oz" | "floz" | "fluid ounce" | "pint" | "pt" | "quart" | "qt" | "gallon" | "gal"
     )
 }
 
@@ -384,6 +388,16 @@ mod tests {
         assert_eq!(Amount::parse("1 – 2", None), Some(Amount::range(1.0, 2.0, "")));
         assert_eq!(Amount::parse("some", None), None);
         assert_eq!(Amount::parse("0", Some("g")), None);
+    }
+
+    #[test]
+    fn short_units_of_recipe_cards() {
+        let t = |a: f64, from: &str, to: &str| convert_measure(a, from, to).map(|v| (v * 1000.0).round() / 1000.0);
+        assert_eq!(t(1.0, "c", "tbsp"), Some(16.0));
+        assert_eq!(t(1.0, "T", "tsp"), Some(3.0), "a capital T is a tablespoon");
+        assert_eq!(t(3.0, "t", "tbsp"), Some(1.0), "a small t is a teaspoon");
+        assert_eq!(t(1.0, "T.", "tsp"), Some(3.0));
+        assert_eq!(unit_class("T"), UnitClass::Volume);
     }
 
     #[test]

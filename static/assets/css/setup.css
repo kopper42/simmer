@@ -129,6 +129,7 @@ html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: 
 .cfg-checks { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--s1); }
 .cfg-check-mark { font-weight: 650; }
 .cfg-checks .is-note { color: var(--ink-2); }
+.cfg-checks .cfg-ready, .cfg-checks .cfg-not-ready { color: var(--ink); }
 
 /* the settings page */
 .cfg-form { gap: var(--s4); }
@@ -140,7 +141,8 @@ html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: 
 /* The models an AI endpoint offers: a "Choose…" button beside a model field, and its dialog */
 .cfg-model-row { display: flex; gap: var(--s2); align-items: center; min-width: 0; }
 .cfg-model-row .input { flex: 1 1 auto; min-width: 0; }
-.cfg-model-row .cfg-model-choose { flex: none; min-height: var(--tap); --btn-line: var(--line); }
+.cfg-model-row .cfg-model-choose, .cfg-model-row .cfg-field-test { flex: none; min-height: var(--tap); --btn-line: var(--line); }
+@media (max-width: 599px) { .cfg-model-row { flex-wrap: wrap; } .cfg-model-row .input { flex-basis: 100%; } }
 .cfg-model-dialog { width: min(560px, calc(100% - 2 * var(--gutter))); }
 .cfg-model-from, .cfg-model-said { margin: 0; overflow-wrap: anywhere; }
 .cfg-model-said:empty { display: none; }
@@ -152,3 +154,27 @@ html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: 
 .cfg-model-item.is-current { background: var(--accent-soft); font-weight: 600; }
 .cfg-model-name { overflow-wrap: anywhere; min-width: 0; }
 .cfg-model-mark { flex: none; display: inline-flex; align-items: center; gap: var(--s1); font-size: var(--fs-sm); font-weight: 600; color: var(--ink); }
+.cfg-model-text { display: flex; flex-direction: column; min-width: 0; }
+.cfg-model-kinds { font-weight: 400; }
+.cfg-model-item.is-unfit .cfg-model-name { color: var(--ink-2); }
+.cfg-model-all { align-self: flex-start; }
+.cfg-test-waiting { margin: 0; }
+/* the answer of a field's own Test, under the field */
+.cfg-field-result { margin-top: var(--s2); }
+.cfg-field-result:empty { display: none; }
+/* whether the endpoint answered with its list of models, under the address and the key */
+.cfg-models-status { display: flex; align-items: flex-start; gap: var(--s1); margin: 0; color: var(--ink-2); }
+.cfg-models-status:empty { display: none; }
+.cfg-models-status .icon { flex: none; margin-top: 0.2em; }
+.cfg-models-status[data-state="ready"] .icon { color: var(--ok); }
+.cfg-models-status[data-state="failed"] { color: var(--ink); }
+.cfg-models-status[data-state="failed"] .icon { color: var(--bad); }
+/* what the field tests say about the features, at the end of the AI section */
+.cfg-ai-summary { display: flex; flex-direction: column; gap: var(--s1); padding-top: var(--s3); border-top: 1px solid var(--line); }
+.cfg-ai-summary:empty { display: none; }
+.cfg-ai-summary p { margin: 0; }
+.cfg-test-picture { display: block; width: 100%; max-width: 320px; height: auto; border-radius: var(--r); margin-top: var(--s1); }
+.cfg-untested { margin: 0; color: var(--ink-2); }
+.cfg-model-switched { margin: 0 0 var(--s2); }
+.cfg-checks .cfg-better { color: var(--ink); }
+.cfg-picture-cost { margin: 0 0 var(--s2); }

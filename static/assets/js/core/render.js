@@ -87,6 +87,19 @@ const ESTIMATE_TITLE = 'Estimated from the volume; the real weight depends on ho
 const converted = (i) => !!(i && i.weight && i.weight.from_quantity != null);
 
 /**
+ * The weight of an ingredient in each brand, for a name whose weight depends on the brand (plain
+ * kosher salt; `weight.reason` `depends_on_brand`, `weight.by_brand`): "by brand: Diamond Crystal
+ * ≈ 5.6 g · Morton ≈ 9.6 g"; '' when there is none.
+ * @param {{ weight?: { by_brand?: Array<{ brand: string, quantity: string, unit: string }> } }|null|undefined} i
+ * @returns {string}
+ */
+export function brandText(i) {
+  const list = i && i.weight && Array.isArray(i.weight.by_brand) ? i.weight.by_brand : [];
+  if (!list.length) return '';
+  return 'by brand: ' + list.map((b) => `${b.brand} ≈ ${b.quantity} ${b.unit}`).join(' · ');
+}
+
+/**
  * "≈" before an estimated weight: shown, not read; screen readers hear "about".
  * @returns {Node[]}
  */
@@ -97,7 +110,9 @@ const approx = () => [el('span', { class: 'ing-approx', 'aria-hidden': 'true' },
  * scaled" for fixed ones), name (a link for a reference to another recipe), note in brackets,
  * "– optional". An amount converted to a weight (the ingredient's `weight`, core/weights.js) ends
  * the row with the amount it replaced ("from 2 cups", `.ing-from`); an estimate also gets "≈"
- * before the amount (read as "about"). An ingredient without `weight` is unchanged.
+ * before the amount (read as "about"). One whose weight depends on the brand stays as written and
+ * ends with the weight in each brand (`brandText`, `.ing-from.ing-brands`). An ingredient without
+ * `weight` is unchanged.
  * @param {object} i an ingredient from the API
  * @returns {Node[]}
  */
@@ -111,6 +126,7 @@ export function ingredientText(i) {
     i.note ? el('span', { class: 'ing-note' }, ` (${i.note})`) : null,
     i.modifiers?.includes('?') ? el('span', { class: 'ing-opt' }, ' – optional') : null,
     conv ? el('span', { class: 'ing-from' }, ` from ${qtyText(i.weight.from_quantity, i.weight.from_unit)}`) : null,
+    !conv && brandText(i) ? el('span', { class: 'ing-from ing-brands' }, ` ${brandText(i)}`) : null,
   ].filter(Boolean);
 }
 

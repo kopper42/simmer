@@ -183,7 +183,7 @@ function detailFromSource(base, source, pending) {
   const v = cook.views(recipe);
   return {
     ...base, ...d, servings_text: d.servings_text, metadata: recipe.metadata,
-    sections: recipe.sections, ...v, ...pics, cook_source: source, weighable: weighableOf(v.ingredients),
+    sections: recipe.sections, ...v, ...pics, cook_source: source, weighable: weighableOf(v.ingredients), weighable_small: weighableOf(v.ingredients, true),
     id_source: recipe.metadata && recipe.metadata.id ? 'persistent' : 'path', id_status: 'unique',
     blob_sha: sha(source), stale: false, diagnostic: null, updated_at: new Date().toISOString(),
   };
@@ -315,6 +315,7 @@ class Stub {
       for (const st of d.steps || []) st.images = [];
       d.id_source = d.id_source || 'path'; d.id_status = d.id_status || 'unique';
       d.weighable = weighableOf(d.ingredients);
+      d.weighable_small = weighableOf(d.ingredients, true);
       this.recipes.set(d.id, d);
     }
     if (this.opts.pictures) {
@@ -444,6 +445,18 @@ class Stub {
     let release;
     this.draftHold = new Promise((r) => { release = r; });
     return () => { this.draftHold = null; release(); };
+  }
+
+  /**
+   * Hold every POST .../test/ai answer that asks a model (not `list_only`) until the returned
+   * function is called. `aiHeld` counts the requests that arrived while held.
+   * @returns {() => void} release
+   */
+  holdAiTests() {
+    let release;
+    this.aiHeld = 0;
+    this.aiHold = new Promise((r) => { release = r; });
+    return () => { this.aiHold = null; release(); };
   }
 
   /** Like holdDrafts(), for the answers of POST /api/backup/import and POST /api/backup/import/{id}. */
@@ -712,6 +725,12 @@ class Stub {
         o.times--;
         return send(o.status, typeof o.body === 'function' ? o.body(entry) : o.body);
       }
+    }
+
+    // holdAiTests(): a Test of an AI endpoint that asks a model (not list_only) waits until released
+    if (this.aiHold && req.method === 'POST' && /^\/api\/(settings|setup)\/test\/ai$/.test(u.pathname) && !(body && body.list_only)) {
+      this.aiHeld += 1;
+      await this.aiHold;
     }
 
     // --- setup mode (src/setup/mod.rs): only the setup API answers; afterwards it is gone ---
@@ -2400,7 +2419,8 @@ class Stub {
       return { index: i.index, name: i.name, original_quantity: i.quantity, original_unit: i.unit, scaled_quantity: q, scaled_unit: i.unit,
         fixed, factor: f, source, heuristic: source === 'rule' || source === 'fallback', fallback: source === 'fallback', note: source === 'fallback' ? 'model value out of bounds' : null, weight: null, originalNote: i.note || null };
     });
-    const weights = wmode === 'off' ? null : this.weigh(rows, wmode, req.lookup === true);
+    if (req.small_amounts === true && wmode === 'off') return err(400, 'bad_request', '`small_amounts` works only with `weights` dry or all');
+    const weights = wmode === 'off' ? null : this.weigh(rows, wmode, req.lookup === true, req.small_amounts === true);
     // the stub model's advice (AI mode): a note on step 1, a practical amount for the first scalable
     // row, and a yield wording when the recipe's yield is worded
     const yieldWords = String(d.servings_text || '').trim();
@@ -2482,9 +2502,11 @@ class Stub {
    * Weight conversion of the scaled rows like src/density.rs `apply_weights` (with a small table):
    * sets each row's `weight`, `scaled_quantity`/`scaled_unit` of converted rows and `newNote` (the
    * note the Cooklang text gets), and answers the summary. A lookup asks the stub model
-   * (`densityAnswers`) about the unknown names and keeps its answers in `densityCache`.
+   * (`densityAnswers`) about the unknown names and keeps its answers in `densityCache`. `small`:
+   * `small_amounts` (below a tablespoon too, not a pinch or a dash; grams to two significant
+   * figures below 10).
    */
-  weigh(rows, mode, lookup) {
+  weigh(rows, mode, lookup, small = false) {
     const key = (n) => String(n).toLowerCase().trim().replace(/s$/, '');
     const known = (name) => {
       const t = DENSITY_TABLE[key(name)];
@@ -2499,7 +2521,7 @@ class Stub {
       if (row.fixed) return false;
       const a = amountOf(row.scaled_quantity);
       const u = unitOf(row.scaled_unit);
-      return !!a && !!u && u[0] === 'volume' && a.lo * u[1] >= TBSP_ML * 0.9999;
+      return !!a && !!u && u[0] === 'volume' && bigEnough(a.lo * u[1], row.scaled_unit, small);
     };
     let lookedUp = 0;
     if (lookup) {
@@ -2515,8 +2537,9 @@ class Stub {
         }
       }
     }
-    const round = (x) => (x < 50 ? Math.round(x) : Math.round(x / 5) * 5);
-    const text = (a) => (a.sep != null ? `${Math.round(a.lo)}${a.sep}${Math.round(a.hi)}` : String(Math.round(a.lo)));
+    const round = (x) => (small && x < 10 ? roundSmall(x) : x < 50 ? Math.round(x) : Math.round(x / 5) * 5);
+    const num = (x) => (x >= 10 ? String(Math.round(x)) : x.toFixed(3).replace(/0+$/, '').replace(/\.$/, ''));
+    const text = (a) => (a.sep != null ? `${num(a.lo)}${a.sep}${num(a.hi)}` : num(a.lo));
     // like src/density.rs `shown`: from 1000 g or ml in kg or l, to two decimals without trailing zeros
     const big = (x) => (x / 1000).toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
     const shown = (a, small, large) => (a.lo < 1000 ? [text(a), small]
@@ -2539,8 +2562,8 @@ class Stub {
       if (u[0] === 'count') { w.reason = 'count'; continue; }
       if (u[0] === 'mass') {
         if (u[1] === 1) { w.reason = 'grams'; continue; }
-        const g = mapAmount(a, (v) => Math.round(v * u[1]));
-        if (g.lo < 1) { w.reason = 'small_amount'; continue; }
+        const g = mapAmount(a, (v) => (small && v * u[1] < 10 ? roundSmall(v * u[1]) : Math.round(v * u[1])));
+        if (g.lo <= 0 || (!small && g.lo < 1)) { w.reason = 'small_amount'; continue; }
         // kilograms from 1 kg are already what is shown
         if (u[1] === 1000 && g.lo >= 1000) { w.reason = 'grams'; continue; }
         w.source = 'exact'; converted++;
@@ -2548,13 +2571,22 @@ class Stub {
         continue;
       }
       const ml = mapAmount(a, (v) => v * u[1]);
-      if (ml.lo < TBSP_ML * 0.9999) { w.reason = 'small_amount'; continue; }
+      if (!bigEnough(ml.lo, row.scaled_unit, small)) { w.reason = 'small_amount'; continue; }
+      // like src/density.rs BRANDS: plain kosher salt stays as written, weighed in each brand
+      if (key(row.name) === 'kosher salt') {
+        w.reason = 'depends_on_brand'; w.estimate = true;
+        w.by_brand = [['Diamond Crystal', 135], ['Morton', 230]].map(([brand, perCup]) => {
+          const [quantity, unit] = shown(mapAmount(ml, (v) => round(v * perCup / CUP_ML)), 'g', 'kg');
+          return { brand, quantity, unit };
+        });
+        continue;
+      }
       const k = known(row.name);
       if (!k) { w.reason = 'unknown_ingredient'; if (!unknown.includes(row.name)) unknown.push(row.name); continue; }
       if (k.notWeighed) { w.reason = 'not_weighed'; continue; }
       if (k.liquid && mode === 'dry') {
         w.reason = 'liquid_kept'; w.entry = k.entry;
-        if (u[1] !== 1 && u[1] !== 1000) change(...shown(mapAmount(ml, (v) => Math.round(v / 5) * 5), 'ml', 'l'), false);
+        if (u[1] !== 1 && u[1] !== 1000 && ml.lo >= TBSP_ML * 0.9999) change(...shown(mapAmount(ml, (v) => Math.round(v / 5) * 5), 'ml', 'l'), false);
         continue;
       }
       Object.assign(w, { source: k.source, estimate: true, density: Math.round(k.density * 1000) / 1000, entry: k.entry });
@@ -2562,7 +2594,7 @@ class Stub {
       change(...shown(mapAmount(ml, (v) => round(v * k.density)), 'g', 'kg'), true);
     }
     return {
-      mode, converted, estimated, unknown, lookup_count: Math.min(unknown.length, 24), looked_up: lookedUp,
+      mode, small_amounts: small, converted, estimated, unknown, lookup_count: Math.min(unknown.length, 24), looked_up: lookedUp,
       model: lookedUp ? 'stub-model' : null, disclaimer: estimated ? WEIGHT_DISCLAIMER : null,
     };
   }
@@ -2588,11 +2620,16 @@ const DENSITY_TABLE = {
 };
 /** unit -> [dimension, factor] like scale.rs `unit_info`; null for a unit it does not know. */
 function unitOf(unit) {
-  const u = String(unit || '').trim().toLowerCase().replace(/s$/, '');
+  // like unit_info: a capital T is a tablespoon and a small t a teaspoon, before the case is dropped
+  // abbreviation points are not part of the unit ("c.", "fl. oz.")
+  const w = String(unit || '').replace(/\./g, ' ').trim().replace(/\s+/g, ' ');
+  if (w === 'T' || w === 'Ts') return ['volume', 14.7868];
+  if (w === 't' || w === 'ts') return ['volume', 4.92892];
+  const u = w.toLowerCase().replace(/s$/, '');
   const T = {
     '': ['count', 1], g: ['mass', 1], gram: ['mass', 1], kg: ['mass', 1000], mg: ['mass', 0.001], oz: ['mass', 28.3495], ounce: ['mass', 28.3495],
     lb: ['mass', 453.592], pound: ['mass', 453.592], ml: ['volume', 1], l: ['volume', 1000], tsp: ['volume', 4.92892], teaspoon: ['volume', 4.92892],
-    tbsp: ['volume', 14.7868], tablespoon: ['volume', 14.7868], cup: ['volume', 236.588], clove: ['count', 1], pinch: ['volume', 0.3],
+    tbsp: ['volume', 14.7868], tablespoon: ['volume', 14.7868], cup: ['volume', 236.588], c: ['volume', 236.588], clove: ['count', 1], pinch: ['volume', 0.3],
   };
   return T[u] || null;
 }
@@ -2612,16 +2649,27 @@ function amountOf(q) {
  * fixed, has an amount that can be read and is a mass in another unit than grams (at least 1 g) or
  * a volume of at least one tablespoon whose name is not a recipe reference. No table is consulted.
  */
-function weighableOf(ingredients) {
+function weighableOf(ingredients, small = false) {
   return (ingredients || []).some((i) => {
     if (i.fixed) return false;
     const a = amountOf(i.quantity);
     const u = unitOf(i.unit);
     if (!a || !u) return false;
-    if (u[0] === 'mass') { const g = Math.round(a.lo * u[1]); return u[1] !== 1 && g >= 1 && !(u[1] === 1000 && g >= 1000); }
-    if (u[0] === 'volume') return a.lo * u[1] >= TBSP_ML * 0.9999 && !/^\.\.?\//.test(String(i.name || ''));
+    if (u[0] === 'mass') { const g = small && a.lo * u[1] < 10 ? roundSmall(a.lo * u[1]) : Math.round(a.lo * u[1]); return u[1] !== 1 && g > 0 && (small || g >= 1) && !(u[1] === 1000 && g >= 1000); }
+    if (u[0] === 'volume') return bigEnough(a.lo * u[1], i.unit, small) && !/^\.\.?\//.test(String(i.name || ''));
     return false;
   });
+}
+/** Like src/density.rs `big_enough`: a tablespoon, or with `small` anything but a pinch or a dash. */
+function bigEnough(ml, unit, small) {
+  if (!small) return ml >= TBSP_ML * 0.9999;
+  return ml > 0 && !/^(pinch|pinchs|pinches|dash|dashs|dashes)$/.test(String(unit || '').trim().toLowerCase());
+}
+/** Like src/density.rs `round_small`: two significant figures below 10. */
+function roundSmall(x) {
+  if (!(x > 0) || x >= 10) return x < 50 ? Math.round(x) : Math.round(x / 5) * 5;
+  const p = 10 ** (1 - Math.floor(Math.log10(x)));
+  return Math.round(x * p) / p;
 }
 function mapAmount(a, f) { return a.sep != null ? { lo: f(a.lo), sep: a.sep, hi: f(a.hi) } : { lo: f(a.lo) }; }
 

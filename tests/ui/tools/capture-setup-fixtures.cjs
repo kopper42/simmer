@@ -3,7 +3,7 @@
 // stub replays (tests/ui/fixtures/setup-responses.json). Run it again when the API changes:
 //
 //   dev/cargo.sh build                                  # builds target/debug/simmer
-//   node tests/ui/tools/capture-setup-fixtures.cjs [path/to/simmer]
+//   node tests/ui/tools/capture-setup-fixtures.cjs [path/to/simmer]   # CAPTURE_PORT=… if 18474 is taken
 //
 // It starts the server twice, each time with an empty data directory under target/ and bound
 // to 127.0.0.1: once with nothing set (setup, every Test call, finish, then the settings API as
@@ -24,6 +24,8 @@ const BIN = path.resolve(process.argv[2] || path.join(TOP, 'target/debug/simmer'
 const OUT = path.resolve(__dirname, '../fixtures/setup-responses.json');
 const PASSWORD = 'correct horse battery';
 const NOWHERE = '127.0.0.1:1';
+// the two runs of the server listen here and one above; CAPTURE_PORT moves them when the port is taken
+const PORT = Number(process.env.CAPTURE_PORT || 18474);
 
 async function start(port, env) {
   const dir = fs.mkdtempSync(path.join(fs.mkdirSync(path.join(TOP, 'target/setup-fixtures'), { recursive: true }) || path.join(TOP, 'target/setup-fixtures'), 'run-'));
@@ -63,11 +65,29 @@ async function start(port, env) {
   return { call, stop, code };
 }
 
-/** A stand-in AI endpoint on this machine: GET /v1/models lists two models; /locked/v1 wants a key. */
+/**
+ * A stand-in AI endpoint on this machine: GET /v1/models lists three models, one of them said to
+ * read pictures and one an embedding model; /locked/v1 wants a key. POST /v1/chat/completions
+ * answers the settings Test's tasks (src/setup/probe.rs) as a model would: `my-model` the text
+ * task, `my-vision-model` the picture too; other names are not served (404, as llama-swap).
+ */
 async function aiEndpoint() {
+  const json = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
   const server = http.createServer((req, res) => {
-    if (req.url === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ object: 'list', data: [{ id: 'my-model' }, { id: 'my-vision-model' }] })); return; }
-    if (req.url === '/locked/v1/models') { res.writeHead(401, { 'content-type': 'application/json' }); res.end('{"error":"no key"}'); return; }
+    if (req.url === '/v1/models') return json(res, 200, { object: 'list', data: [{ id: 'my-model' }, { id: 'my-vision-model', capabilities: { vision: true } }, { id: 'my-embedder', context_length: 8192 }] });
+    if (req.url === '/locked/v1/models') return json(res, 401, { error: 'no key' });
+    if (req.url === '/v1/chat/completions' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (d) => { body += d; });
+      req.on('end', () => {
+        const q = JSON.parse(body);
+        if (!['my-model', 'my-vision-model'].includes(q.model)) return json(res, 404, { error: 'no router for requested model' });
+        const picture = body.includes('image_url');
+        const said = !picture ? { eggs: 1, flour_g: 100 } : q.model === 'my-vision-model' ? { colours: ['red', 'green', 'blue'] } : { colours: [] };
+        json(res, 200, { choices: [{ message: { role: 'assistant', content: JSON.stringify(said) } }] });
+      });
+      return;
+    }
     res.writeHead(404); res.end();
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -79,7 +99,7 @@ async function main() {
   const out = { _about: 'Answers of the real server, recorded by tests/ui/tools/capture-setup-fixtures.cjs. Do not edit by hand.' };
 
   // ---- a server with nothing set ----
-  let s = await start(18474, {});
+  let s = await start(PORT, {});
   const C = { withCode: true };
   out.me_in_setup = await s.call('GET', '/api/me');
   out.health_in_setup = await s.call('GET', '/health');
@@ -110,9 +130,16 @@ async function main() {
   // an AI endpoint that answers (a stand-in on this machine); its port is written as 8080
   const ai = await aiEndpoint();
   const aiCall = async (body) => JSON.parse(JSON.stringify(await s.call('POST', '/api/setup/test/ai', { ...C, body })).split(`127.0.0.1:${ai.port}`).join('ai.example.org:8080'));
-  out.test.ai_ok = await aiCall({ base_url: ai.url + '/v1', model: 'my-model' });
+  // the times in the answers ("in 0.0 s") are written as 1.2 s, so a new recording differs only where the API does
+  const steady = (v) => JSON.parse(JSON.stringify(v).replace(/ in \d+(\.\d)? s\b/g, ' in 1.2 s'));
+  out.test.ai_ok = steady(await aiCall({ base_url: ai.url + '/v1', model: 'my-model', vision_model: 'my-vision-model' }));
+  out.test.ai_ok_text_only = steady(await aiCall({ base_url: ai.url + '/v1', model: 'my-model' }));
+  out.test.ai_vision_blind = steady(await aiCall({ base_url: ai.url + '/v1', model: 'my-model', vision_model: 'my-model' }));
+  out.test.ai_part_vision = steady(await aiCall({ base_url: ai.url + '/v1', vision_model: 'my-vision-model', part: 'vision' }));
+  out.test.ai_bare_name = steady(await aiCall({ base_url: ai.url + '/v1', model: 'org/my-model', part: 'text' }));
+  out.test.ai_wrong_kind = steady(await aiCall({ base_url: ai.url + '/v1', model: 'my-embedder', part: 'text' }));
   out.test.ai_ok_no_model = await aiCall({ base_url: ai.url + '/v1' });
-  out.test.ai_model_missing = await aiCall({ base_url: ai.url + '/v1', model: 'another-model' });
+  out.test.ai_model_missing = steady(await aiCall({ base_url: ai.url + '/v1', model: 'another-model' }));
   out.test.ai_wants_key = await aiCall({ base_url: ai.url + '/locked/v1', model: 'my-model' });
   await ai.stop();
   // a PostgreSQL database that answers: only when CAPTURE_PG_URL names one (the test reads, it changes nothing)
@@ -190,7 +217,7 @@ async function main() {
   await s.stop();
 
   // ---- a server with settings from variables, reached through a pretend HTTPS proxy ----
-  s = await start(18475, { SIMMER_MCP_MODE: 'read-only', SIMMER_LLM_API_KEY: 'sk-from-the-environment', SIMMER_LLM_BASE_URL: `http://${NOWHERE}/v1`, SIMMER_DATABASE_URL: 'sqlite:/data/simmer.db'.replace('/data', path.join(TOP, 'target/setup-fixtures/never-opened')) });
+  s = await start(PORT + 1, { SIMMER_MCP_MODE: 'read-only', SIMMER_LLM_API_KEY: 'sk-from-the-environment', SIMMER_LLM_BASE_URL: `http://${NOWHERE}/v1`, SIMMER_DATABASE_URL: 'sqlite:/data/simmer.db'.replace('/data', path.join(TOP, 'target/setup-fixtures/never-opened')) });
   const proxy = { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'recipes.example.org', 'x-forwarded-for': '203.0.113.7' };
   out.fixed = {
     state: await s.call('GET', '/api/setup/state', { withCode: true, headers: proxy }),
@@ -202,7 +229,8 @@ async function main() {
   out.too_many_attempts_right_code = await s.call('GET', '/api/setup/state', { withCode: true });
   await s.stop();
 
-  fs.writeFileSync(OUT, JSON.stringify(out, null, 1).split(path.join(TOP, 'target/setup-fixtures/never-opened')).join('/data') + '\n');
+  // the ports are written as the usual ones, whatever CAPTURE_PORT said
+  fs.writeFileSync(OUT, JSON.stringify(out, null, 1).split(path.join(TOP, 'target/setup-fixtures/never-opened')).join('/data').split(`127.0.0.1:${PORT}`).join('127.0.0.1:18474').split(`127.0.0.1:${PORT + 1}`).join('127.0.0.1:18475') + '\n');
   console.log('wrote', path.relative(TOP, OUT));
 }
 

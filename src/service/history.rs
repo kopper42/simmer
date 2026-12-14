@@ -216,7 +216,8 @@ impl AppService {
             variation: adapted_from_id.is_some(),
             adapted_from_id,
         };
-        let weighable = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient));
+        let weighable = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient), false);
+        let weighable_small = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient), true);
         let detail = RecipeDetail {
             summary,
             servings_text: d.servings_text,
@@ -234,6 +235,7 @@ impl AppService {
             adapted_from: None,
             adapted_from_id,
             weighable,
+            weighable_small,
         };
         Ok(detail)
     }

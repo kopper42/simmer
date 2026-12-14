@@ -5,10 +5,18 @@
 //
 // Each model field gets a "Choose…" button that opens one dialog, the same for every field:
 // the endpoint's models, a box to narrow them down, the model in use marked. The field itself
-// stays a text field with the names as suggestions, because an endpoint may run a model it
-// does not list.
+// stays a plain text field, because an endpoint may run a model it does not list.
+//
+// Where the list says what a model is for (`model_info` of the answer: text, reads pictures,
+// makes pictures, speech, embeddings), the dialog shows only the models that fit the field,
+// with "Show all" for the rest; a model the list says nothing about is always shown. Picking a
+// model puts it in the field and closes the dialog; `opts.onPick` is then told, and the panel
+// tests the model under its field (a listed name is not always one the endpoint serves).
+//
+// Below the model fields the reading of the list is said as a check: passed with the number of
+// models, or failed with the reason.
 
-import { el, setKids } from '../../core/dom.js';
+import { el, setKids, uid } from '../../core/dom.js';
 import { button, dialog, input } from '../../core/ui.js';
 import { icon } from '../../core/icons.js';
 import { say } from './controls.js';
@@ -17,43 +25,53 @@ import { labelOf } from './model.js';
 const web = (url) => /^https?:\/\/[^/\s]+/i.test(url || '');
 const byName = (a, b) => a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
 const count = (n) => `${n} ${n === 1 ? 'model' : 'models'}`;
+// what a model is for, in words, from the kinds the server read in the list (src/setup/probe.rs model_kinds)
+const KIND_WORDS = { text: 'text', vision: 'reads pictures', pictures: 'makes pictures', audio: 'speech', embeddings: 'embeddings' };
+const kindWords = (kinds) => kinds.map((k) => KIND_WORDS[k] || k).join(', ');
 
 /**
  * The model list of one endpoint.
  * @param {{ model: object, test: (name: string, body: object) => Promise<object> }} ctx
- * @param {{ kind: 'text'|'pictures', url: string, key: string, fields: string[], active: () => boolean }} opts
+ * @param {{ kind: 'text'|'pictures', url: string, key: string, fields: string[], active: () => boolean,
+ *   wants?: Object<string, string>, onPick?: (key: string, name: string) => void }} opts
  *   `fields` are the settings that name a model of this endpoint; `active` says whether the
- *   endpoint may be asked now (the AI features are switched on).
- * @returns {{ datalist: HTMLElement, status: HTMLElement, attach: (root: HTMLElement) => void, fill: (names: string[]) => void }}
+ *   endpoint may be asked now (the AI features are switched on). `wants` names, per field,
+ *   the kind of model that fits it (`text`, `vision`, `pictures`); `onPick` is called after a
+ *   model was picked in the dialog and put in its field.
+ * @returns {{ status: HTMLElement, attach: (root: HTMLElement) => void, fill: (names: string[], info?: object[]) => void }}
  */
 export function modelList(ctx, opts) {
   const { model } = ctx;
-  const datalist = el('datalist', {});
-  const status = el('p', { class: 'cfg-note muted cfg-models-status', role: 'status' });
+  const status = el('p', { class: 'cfg-note cfg-models-status', role: 'status' });
   // what is known about the list: 'none' (never asked, or no address), 'reading', 'ready', 'failed'
   let state = 'none';
   let names = [];
+  let info = new Map();  // name -> { kinds: string[], context?: number }, where the list says
   let why = '';          // the reason of 'failed'
   let asked = null;      // the address and key the list was last asked for
   let turn = 0;
   let repaint = null;    // the open dialog's redraw
 
   const show = () => {
-    setKids(datalist, names.map((n) => el('option', { value: n })));
+    status.dataset.state = state;
     setKids(status,
       state === 'reading' ? 'Reading the models the endpoint offers…'
-        : state === 'ready' ? `The endpoint offers ${count(names.length)}. Pick one with "Choose…", or type a name.`
-          : state === 'failed' ? ['The models could not be listed', why ? [': ', why] : '.', ' You can still type a name.']
+        : state === 'ready' ? [icon('check', { size: 'sm' }), el('span', {}, el('strong', {}, 'The endpoint answers: '), `it offers ${count(names.length)}. Pick one with "Choose…", or type a name.`)]
+          : state === 'failed' ? [icon('alert', { size: 'sm' }), el('span', {}, el('strong', {}, 'The models could not be listed'), why ? [': ', why] : '.', ' Check the address and the key. You can still type a name.')]
             : '');
     if (repaint) repaint();
   };
-  const set = (next, list, reason) => {
+  const set = (next, list, reason, about) => {
     state = next;
     names = [...new Set((Array.isArray(list) ? list : []).filter((n) => typeof n === 'string' && n.trim()))].sort(byName);
+    info = new Map((Array.isArray(about) ? about : []).filter((m) => m && typeof m.id === 'string').map((m) => [m.id, { kinds: Array.isArray(m.kinds) ? m.kinds : [], context: m.context }]));
     why = reason || '';
     show();
   };
-  const fill = (list) => set('ready', list);
+  const fill = (list, about) => set('ready', list, '', about);
+  const kindsOf = (n) => (info.get(n) || { kinds: [] }).kinds;
+  /** Does the model fit a field that wants `want`? Yes when the list says nothing about it. */
+  const fits = (n, want) => !want || !kindsOf(n).length || kindsOf(n).includes(want);
 
   /** Ask the endpoint, unless the same address and key were asked last. */
   const load = async (again) => {
@@ -75,7 +93,7 @@ export function modelList(ctx, opts) {
       return;
     }
     if (mine !== turn) return;
-    if (r && Array.isArray(r.models) && r.models.length) fill(r.models);
+    if (r && Array.isArray(r.models) && r.models.length) fill(r.models, r.model_info);
     else set('failed', [], say(r && r.summary));
   };
 
@@ -87,13 +105,26 @@ export function modelList(ctx, opts) {
     const said = el('p', { class: 'cfg-model-said', role: 'status' });
     const list = el('ul', { class: 'cfg-model-list', 'aria-label': 'Models the endpoint offers' });
     const again = button({ label: 'Read the list again', variant: 'quiet', onClick: () => load(true) });
-    const take = (name) => { model.set(key, name, list); model.setError(key, null); d.close(name); };
+    const want = (opts.wants || {})[key] || '';
+    let everything = false;   // "Show all": the models that do not fit too
+    const widen = button({ label: 'Show all', variant: 'quiet', class: 'cfg-model-all', onClick: () => { everything = !everything; draw(); } });
+    const take = (name) => {
+      model.set(key, name, list);
+      model.setError(key, null);
+      d.close(name);
+      if (opts.onPick) opts.onPick(key, name);
+    };
     const items = () => [...list.querySelectorAll('button')];
     const draw = () => {
       const url = String(model.get(opts.url) || '').trim();
       const now = model.get(key) || '';
       const q = find.value.trim().toLowerCase();
-      const hits = q ? names.filter((n) => n.toLowerCase().includes(q)) : names;
+      const fitting = names.filter((n) => fits(n, want));
+      const hidden = names.length - fitting.length;
+      const shown = everything || !hidden ? names : fitting;
+      const hits = q ? shown.filter((n) => n.toLowerCase().includes(q)) : shown;
+      widen.hidden = state !== 'ready' || !hidden;
+      setKids(widen.querySelector(':scope > span') || widen, everything ? 'Show only the models that fit' : `Show all (${hidden} more)`);
       setKids(from, web(url) ? ['From ', el('code', {}, url)] : 'No address is given yet. Enter the address of the endpoint first.');
       find.disabled = state !== 'ready';
       again.disabled = state === 'reading' || !web(url);
@@ -102,10 +133,18 @@ export function modelList(ctx, opts) {
           : state === 'failed' ? ['The models could not be listed', why ? [': ', why] : '.', ' You can still type a name in the field.']
             : state !== 'ready' ? ''
               : !hits.length ? 'No model has that in its name.'
-                : q ? `${hits.length} of ${count(names.length)}` : count(names.length));
-      setKids(list, state !== 'ready' ? [] : hits.map((n) => el('li', {},
-        el('button', { type: 'button', class: ['cfg-model-item', n === now && 'is-current'], 'aria-current': n === now ? 'true' : null, onclick: () => take(n) },
-          el('span', { class: 'cfg-model-name' }, n), n === now ? el('span', { class: 'cfg-model-mark' }, icon('check', { size: 'sm' }), 'In use') : null))));
+                : q ? `${hits.length} of ${count(shown.length)}`
+                  : shown.length < names.length ? `${count(shown.length)} that fit, of ${names.length}` : count(names.length));
+      // the button is named by the model's name; what it is for and "In use" describe it
+      setKids(list, state !== 'ready' ? [] : hits.map((n) => {
+        const nameId = uid('mn'), kindsId = kindsOf(n).length ? uid('mk') : null, markId = n === now ? uid('mu') : null;
+        return el('li', {},
+          el('button', { type: 'button', class: ['cfg-model-item', n === now && 'is-current', !fits(n, want) && 'is-unfit'], 'aria-current': n === now ? 'true' : null,
+            'aria-labelledby': nameId, 'aria-describedby': [kindsId, markId].filter(Boolean).join(' ') || null, onclick: () => take(n) },
+          el('span', { class: 'cfg-model-text' }, el('span', { class: 'cfg-model-name', id: nameId }, n),
+            kindsId ? el('span', { class: 'cfg-model-kinds muted small', id: kindsId }, kindWords(kindsOf(n))) : null),
+          markId ? el('span', { class: 'cfg-model-mark', id: markId }, icon('check', { size: 'sm' }), 'In use') : null));
+      }));
       list.hidden = state !== 'ready' || !hits.length;
     };
     find.addEventListener('input', draw);
@@ -120,7 +159,7 @@ export function modelList(ctx, opts) {
       if (i < 0) find.focus(); else if (i < all.length) all[i].focus();
     });
     const d = dialog({
-      title: label, class: 'cfg-model-dialog', body: [from, find, said, list], initialFocus: find,
+      title: label, class: 'cfg-model-dialog', body: [from, find, said, list, widen], initialFocus: find,
       actions: [again, button({ label: 'Cancel', onClick: () => d.close(undefined) })],
       onClose: () => { repaint = null; },
     });
@@ -160,5 +199,5 @@ export function modelList(ctx, opts) {
     else setTimeout(() => load(), 0);
   };
 
-  return { datalist, status, attach, fill };
+  return { status, attach, fill };
 }

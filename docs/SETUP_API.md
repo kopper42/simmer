@@ -500,20 +500,71 @@ Request: `{"base_url": "http://ai.example.org:8080/v1", "model": "my-model", "ap
 `model` and `api_key` are optional, and so are:
 
 - `kind`: `"text"` (the default) or `"pictures"`. It says which saved settings fill in what
-  is left out: `ai.base_url`, its key and model, or `ai.picture_gen.base_url`, its key and
-  model. A saved key is only ever sent to the saved address of the same kind.
+  is left out: `ai.base_url`, its key, its fallback and its models, or
+  `ai.picture_gen.base_url`, its key and model. A saved key is only ever sent to the saved
+  address of the same kind.
+- `vision_model` (text only): the model for drafts from pictures. Left out, the saved one is
+  used only when the request names no model at all, so a form whose field was emptied is
+  tested without one.
+- `base_url_fallback` (text only): the second address. Left out, the saved one is used when
+  the request gives no `base_url` either. The key goes with it where it was typed, or where
+  both addresses are the saved ones.
+- `part` (text only): `"text"` or `"vision"` tests that model alone, and not the fallback.
+  `"fallback"` tests the second address alone, with the text model (`model`, or the saved one
+  where the request names no model and gives no address): the two addresses swap, so the
+  checks are `endpoint` and `model` at the second address, the key is the one that goes with it
+  (above), and a note says when both addresses resolve to the same machine. It answers 400 when
+  there is no second address (given or saved) or no model. The settings screens send one part
+  per field: the Test beside each model field and beside the second address.
 - `list_only`: `true` reads the endpoint's list of models and nothing else. No model is
   checked and no request is sent to a model. The settings screens use it to offer the models
   under the model fields, whenever the address or the key was changed.
+- `make_picture` (pictures only; 400 otherwise): `true` makes one picture, 512×512, with
+  the time limit of `ai.picture_gen.timeout_secs`, and answers it as `picture`: a JPEG data
+  URL of at most 320 pixels a side. A hosted provider charges for it.
 
 The server asks the endpoint for its models (`GET <base_url>/models`; for `kind: "pictures"`
 at the `picture_models_path` of the provider preset with that address, when it names one)
-with a time limit of
-8 seconds and without following redirects. Checks: `endpoint`, and `model` when one was
-named (it must be in the list). Where the endpoint has no list of models and a model was
-named, one tiny chat request is sent to that model instead; never for `kind: "pictures"`
-(a picture model takes no chat request) and never with `list_only`. Extra field: `models`
-(up to 2000 names).
+with a time limit of 8 seconds and without following redirects. Extra fields: `models` (up to
+2000 names) and, where the list says what a model is for, `model_info`:
+`[{"id", "kinds", "context"?}]`. `kinds` holds `text`, `vision` (reads pictures), `pictures`
+(makes pictures), `audio` or `embeddings`. They are read from `architecture`
+(`input_modalities`, `output_modalities`, `modality`) and `capabilities` as OpenRouter and
+llama-swap send them, and for embedding and speech models that say nothing, from well-known
+parts of their names (`embed`, `bge-`, `whisper`, `tts`). `context` is `context_length`.
+
+**Text: real requests.** A listed name is not taken on trust: a proxy such as llama-swap can
+list names it does not serve. With the time limit of `ai.timeout_secs`, and in the form the
+drafts use (a JSON object asked for, the retry without `response_format` on a 400, the quirks
+of the provider preset), the server sends:
+
+- check `model`: the text model a small task with a known answer (half of 2 eggs and 200 g
+  flour, as `{"eggs", "flour_g"}`). It fails with the endpoint's own words when the request
+  fails, with a hint when the endpoint does not serve the name (404, "no router", "model not
+  found"), when the answer is not JSON, when it is wrong, and when the model thought and gave
+  no answer. A model `model_info` says is not for text is not asked.
+- When the endpoint does not serve a name it lists and the name has a prefix (`org/name`),
+  the name without it is tried the same way. If that one answers right, the check still fails
+  ("the endpoint lists org/name, but does not serve that name; it answers to name … Use name
+  instead.") and the extra field `better` names it: `{"model": "name"}` or
+  `{"vision_model": "name"}`. A proxy such as llama-swap behind another can list one and serve
+  the other.
+- check `vision`: the vision model a picture of three stripes, red, green and blue, asking for
+  their colours. It fails when the model cannot take the picture or does not name the three
+  colours. A model `model_info` says does not read pictures is not asked.
+- check `fallback`: the text task at the fallback address (not with `part`; `part: "fallback"`
+  tests it as the main address instead).
+
+The check `endpoint` passes on the list, or, where there is no list, on the first answer of a
+model. Extra field: `ready`, `{"text": bool, "vision": bool}`, with only the parts tested. Notes:
+no text model or no vision model set; a context (from `model_info`) too short for
+`drafts.max_text_chars`; a request that took more than half its time limit; a fallback that
+resolves to the same machine as the main address. With `list_only` none of this is done.
+
+**Pictures.** Check `model`: the named model must be in the list (unless `make_picture`, which
+proves it either way), and must not be listed as something else than a picture model. Check
+`picture` with `make_picture`: the picture was made and can be read; a failure gives the
+endpoint's own answer.
 
 **The key.** A provider can list its models without a key (OpenRouter does), so a list that
 answers says nothing about the key. Unless `list_only` is set, the server then checks the key
@@ -529,9 +580,10 @@ limit and without following redirects. Check `key`:
   answered 500 when asked about it". A key check address that is out of order does not fail
   a test of an endpoint that works.
 
-Where there is no key check, a `kind: "pictures"` test says so in `notes`: "the key was not
-checked for certain: a provider can list its models without a key, and this test does not
-make a picture".
+Where there is no key check, a `kind: "pictures"` test without `make_picture` says so in
+`notes`: "the key was not checked for certain: a provider can list its models without a key,
+and this test does not make a picture". A key check that fails stops the test there: no model
+is asked.
 
 For `kind: "pictures"` with no key sent and no picture key saved, the key of the text
 endpoint (`ai.api_key`) is sent when the address is the same as the saved `ai.base_url`

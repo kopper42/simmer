@@ -351,16 +351,26 @@ async fn the_settings_carry_the_ai_provider_presets_and_read_the_file_each_time(
 
 /// An endpoint that lists models to the key `good-key` only.
 async fn fake_ai() -> String {
-    let app = Router::new().route(
-        "/v1/models",
-        axum::routing::get(|h: HeaderMap| async move {
-            if h.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer good-key") {
-                (StatusCode::OK, axum::Json(json!({ "data": [{ "id": "small" }] })))
-            } else {
-                (StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": "no key" })))
-            }
-        }),
-    );
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            axum::routing::get(|h: HeaderMap| async move {
+                if h.get("authorization").and_then(|v| v.to_str().ok()) == Some("Bearer good-key") {
+                    (StatusCode::OK, axum::Json(json!({ "data": [{ "id": "small" }] })))
+                } else {
+                    (StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": "no key" })))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(|h: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                if h.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer good-key") {
+                    return (StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": "no key" })));
+                }
+                fake_chat(&body)
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -416,17 +426,34 @@ async fn the_ai_switches_and_the_endpoint_apply_with_the_next_request() {
     assert_eq!(s.me(&s.admin).await["ai"]["smart_scale"], false);
 }
 
+/// What a fake model answers to the settings Test's requests (src/setup/probe.rs): the text
+/// task right; the test picture's colours for the model `eyes` only, which reads pictures.
+/// Another model name than `small`, `m` and `eyes` is not served (404, as llama-swap answers).
+fn fake_chat(body: &Value) -> (StatusCode, axum::Json<Value>) {
+    let model = body["model"].as_str().unwrap_or_default();
+    if !["small", "m", "eyes"].contains(&model) {
+        return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": "no router for requested model" })));
+    }
+    let picture = body.to_string().contains("image_url");
+    let said = match (picture, model) {
+        (true, "eyes") => json!({ "colours": ["red", "green", "blue"] }),
+        (true, _) => json!({ "colours": [] }),
+        (false, _) => json!({ "eggs": 1, "flour_g": 100 }),
+    };
+    (StatusCode::OK, axum::Json(json!({ "choices": [{ "message": { "content": said.to_string() } }] })))
+}
+
 /// An endpoint without a list of models; it counts the chat requests it gets.
 async fn fake_ai_without_a_list() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let chats = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = chats.clone();
     let app = Router::new().route(
         "/v1/chat/completions",
-        axum::routing::post(move || {
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
             let seen = seen.clone();
             async move {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                axum::Json(json!({ "choices": [{ "message": { "content": "OK" } }] }))
+                fake_chat(&body)
             }
         }),
     );
@@ -524,6 +551,8 @@ async fn fake_provider() -> (String, Arc<std::sync::Mutex<Vec<(String, Option<St
             if log(&c, "/v1/key", &h) { (StatusCode::OK, axum::Json(json!({ "data": {} }))) } else { (StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": "no" }))) }
         }))
         .route("/flaky/v1/models", get(|| async { axum::Json(json!({ "data": [{ "id": "small" }] })) }))
+        .route("/v1/chat/completions", post(|axum::Json(body): axum::Json<Value>| async move { fake_chat(&body) }))
+        .route("/flaky/v1/chat/completions", post(|axum::Json(body): axum::Json<Value>| async move { fake_chat(&body) }))
         .route("/flaky/v1/key", get(move |h: HeaderMap| async move {
             log(&d, "/flaky/v1/key", &h);
             StatusCode::INTERNAL_SERVER_ERROR
@@ -575,7 +604,7 @@ async fn the_endpoint_test_checks_the_key_where_the_provider_can_tell() {
     let (st, v) = test(json!({ "base_url": format!("{p}/v1"), "model": "small", "api_key": "good-key" })).await;
     assert_eq!((st, &v["ok"]), (StatusCode::OK, &json!(true)), "{v}");
     assert_eq!((&check(&v, "key")["ok"], &check(&v, "key")["message"]), (&json!(true), &json!("Router accepts the key")), "{v}");
-    assert!(notes(&v).is_empty() && v.get("notes").is_none(), "no notes, no field: {v}");
+    assert_eq!(notes(&v), ["No model for pictures is set, so drafts from pictures and video are off."], "only that no vision model was named: {v}");
     let (_, v) = test(json!({ "base_url": format!("{p}/v1"), "model": "small", "api_key": "wrong-key-SECRET" })).await;
     assert_eq!((&v["ok"], &check(&v, "endpoint")["ok"], &check(&v, "key")["ok"]), (&json!(false), &json!(true), &json!(false)), "{v}");
     assert_eq!(v["summary"], "Router answered 401: it does not accept this key");
@@ -588,7 +617,7 @@ async fn the_endpoint_test_checks_the_key_where_the_provider_can_tell() {
     let (_, v) = test(json!({ "base_url": format!("{p}/flaky/v1"), "model": "small", "api_key": "good-key" })).await;
     assert_eq!(v["ok"], true, "{v}");
     assert!(v["checks"].as_array().unwrap().iter().all(|c| c["id"] != "key"), "{v}");
-    assert_eq!(notes(&v), ["the key was not checked: Flaky answered 500 when asked about it"]);
+    assert_eq!(notes(&v), ["the key was not checked: Flaky answered 500 when asked about it", "No model for pictures is set, so drafts from pictures and video are off."]);
     // only the list: no key check
     let asked = seen.lock().unwrap().len();
     let (_, v) = test(json!({ "base_url": format!("{p}/v1"), "list_only": true })).await;
@@ -606,9 +635,9 @@ async fn the_endpoint_test_checks_the_key_where_the_provider_can_tell() {
     let (_, v) = test(json!({ "kind": "pictures", "base_url": format!("{plain}/v1"), "model": "small", "api_key": "good-key" })).await;
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(notes(&v), ["the key was not checked for certain: a provider can list its models without a key, and this test does not make a picture"]);
-    // ... a text endpoint has no such note: its test does not stand for anything it did not ask
+    // ... a text endpoint has no such note: its test asks the model itself
     let (_, v) = test(json!({ "base_url": format!("{plain}/v1"), "model": "small", "api_key": "good-key" })).await;
-    assert!(v.get("notes").is_none(), "{v}");
+    assert_eq!(notes(&v), ["No model for pictures is set, so drafts from pictures and video are off."], "{v}");
 }
 
 /// Ask for a picture of a draft and follow the job to its end.
@@ -1186,4 +1215,173 @@ async fn the_shopping_switch_given_by_a_variable_is_fixed() {
     let (st, e) = s.put(json!({ "set": { "shopping.enabled": false } })).await;
     assert_eq!((st.as_u16(), code(&e)), (409, Some("setting_fixed")), "{e}");
     assert_eq!(s.me(&s.admin).await["shopping"]["enabled"], true);
+}
+
+/// A server like llama-swap behind a proxy: it lists names it does not serve (`org/small`),
+/// says what some models are for, and has models that misbehave: `thinker` thinks and gives no
+/// answer, `dunce` gets the task wrong, `plain` refuses `response_format` (400), as some
+/// llama-server builds do. Chat requests are counted.
+async fn fake_model_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::routing::{get, post};
+    let chats: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let seen = chats.clone();
+    let app = Router::new()
+        .route("/v1/models", get(|| async {
+            axum::Json(json!({ "data": [
+                { "id": "org/small", "architecture": { "modality": "text->text" }, "context_length": 4096 },
+                { "id": "org/eyes", "capabilities": { "vision": true } },
+                { "id": "small" },
+                { "id": "eyes", "capabilities": { "vision": true } },
+                { "id": "embed-1" },
+                { "id": "paint", "architecture": { "input_modalities": ["text"], "output_modalities": ["image"] } },
+                { "id": "thinker" }, { "id": "dunce" }, { "id": "plain", "context_length": 4096 },
+            ] }))
+        }))
+        .route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = |content: Value| (StatusCode::OK, axum::Json(json!({ "choices": [{ "message": content }] })));
+                match body["model"].as_str().unwrap_or_default() {
+                    "thinker" => answer(json!({ "content": "", "reasoning_content": "Let me think about eggs for a long while" })),
+                    "dunce" => answer(json!({ "content": "{\"eggs\": 2, \"flour_g\": 200}" })),
+                    "plain" if body.get("response_format").is_some() => (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": "response_format is not supported" }))),
+                    "plain" => answer(json!({ "content": "<think>half</think>{\"eggs\": \"1\", \"flour_g\": 100.0}" })),
+                    _ => fake_chat(&body),
+                }
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), chats)
+}
+
+#[tokio::test]
+async fn the_endpoint_test_sends_the_models_real_requests_and_says_what_works() {
+    let s = Server::new(&[], json!({})).await;
+    let (ai, chats) = fake_model_server().await;
+    let base = format!("{ai}/v1");
+    let test = |body: Value| as_user(&s.app, &s.admin, "POST", "/api/settings/test/ai", body);
+    let message = |v: &Value, id: &str| check(v, id)["message"].as_str().unwrap().to_string();
+
+    // a listed name the server does not serve, which it serves without the prefix: said, and
+    // named in `better` for the screen
+    let (st, v) = test(json!({ "base_url": base, "model": "org/small", "vision_model": "org/eyes" })).await;
+    assert_eq!((st, &v["ok"], &check(&v, "endpoint")["ok"]), (StatusCode::OK, &json!(false), &json!(true)), "{v}");
+    let m = message(&v, "model");
+    assert!(m.starts_with("the endpoint lists org/small, but does not serve that name; it answers to small (correctly, in ") && m.ends_with("). Use small instead."), "{m}");
+    assert!(message(&v, "vision").starts_with("the endpoint lists org/eyes, but does not serve that name; it answers to eyes"), "{v}");
+    assert_eq!((&v["ready"], &v["better"]), (&json!({ "text": false, "vision": false }), &json!({ "model": "small", "vision_model": "eyes" })), "{v}");
+    // ... and one it serves under no name: the server's own words, and a hint
+    let (_, v) = test(json!({ "base_url": base, "model": "org/nothing" })).await;
+    let m = message(&v, "model");
+    assert!(m.contains("no router for requested model") && m.contains("does not serve a model by this name"), "{m}");
+    assert!(v.get("better").is_none(), "{v}");
+    assert_eq!(v["ready"], json!({ "text": false }), "{v}");
+
+    // text and vision both work
+    let (_, v) = test(json!({ "base_url": base, "model": "small", "vision_model": "eyes" })).await;
+    assert_eq!((&v["ok"], &v["ready"]), (&json!(true), &json!({ "text": true, "vision": true })), "{v}");
+    assert!(message(&v, "model").starts_with("the model small answered a test task correctly in "), "{v}");
+    assert!(message(&v, "vision").starts_with("the model eyes read a test picture correctly in "), "{v}");
+    // what the list says about the models
+    let info = v["model_info"].as_array().unwrap();
+    let kinds = |id: &str| info.iter().find(|m| m["id"] == id).map(|m| m["kinds"].clone());
+    assert_eq!(kinds("eyes"), Some(json!(["text", "vision"])));
+    assert_eq!(kinds("embed-1"), Some(json!(["embeddings"])));
+    assert_eq!(kinds("paint"), Some(json!(["pictures"])));
+    assert_eq!(kinds("small"), None, "nothing is known about it");
+
+    // a text model as the vision model: it answers, but does not see the picture
+    let (_, v) = test(json!({ "base_url": base, "model": "small", "vision_model": "small" })).await;
+    assert_eq!((&v["ok"], &v["ready"]), (&json!(false), &json!({ "text": true, "vision": false })), "{v}");
+    assert!(message(&v, "vision").contains("does not seem to read pictures"), "{v}");
+
+    // models the list calls something else are not asked
+    let before = chats.load(std::sync::atomic::Ordering::SeqCst);
+    let (_, v) = test(json!({ "base_url": base, "model": "embed-1", "vision_model": "paint" })).await;
+    assert_eq!(message(&v, "model"), "the endpoint lists embed-1 as a model for embeddings (search), not for text");
+    assert_eq!(message(&v, "vision"), "the endpoint lists paint as a model for making pictures: it does not read pictures");
+    assert_eq!(chats.load(std::sync::atomic::Ordering::SeqCst), before, "no request was sent");
+
+    // a model that only thinks, and one that gets the task wrong
+    let (_, v) = test(json!({ "base_url": base, "model": "thinker" })).await;
+    assert!(message(&v, "model").contains("spent its whole answer on thinking"), "{v}");
+    let (_, v) = test(json!({ "base_url": base, "model": "dunce" })).await;
+    assert!(message(&v, "model").contains("got a simple task wrong"), "{v}");
+    // the retry without response_format, as the drafts do; a think block and numbers as text are fine
+    let (_, v) = test(json!({ "base_url": base, "model": "plain", "part": "text" })).await;
+    assert_eq!(v["ok"], true, "{v}");
+    // ... and its short context gets a note
+    assert_eq!(notes(&v), ["The model plain takes 4096 tokens at a time. A long web page or pasted text (up to 60000 characters) may not fit; drafts from short pages are fine."], "{v}");
+
+    // one part only: the chooser checks the model just picked
+    let before = chats.load(std::sync::atomic::Ordering::SeqCst);
+    let (_, v) = test(json!({ "base_url": base, "vision_model": "eyes", "part": "vision" })).await;
+    assert_eq!((&v["ok"], &v["ready"]), (&json!(true), &json!({ "vision": true })), "{v}");
+    assert!(v["checks"].as_array().unwrap().iter().all(|c| c["id"] != "model"), "{v}");
+    assert!(v.get("notes").is_none(), "no note about the text model: {v}");
+    assert_eq!(chats.load(std::sync::atomic::Ordering::SeqCst), before + 1);
+    let (st, v) = test(json!({ "base_url": base, "part": "both" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+
+    // the fallback address: tested too, and said to be the same machine
+    let fallback = base.replace("127.0.0.1", "localhost");
+    let (_, v) = test(json!({ "base_url": base, "model": "small", "base_url_fallback": fallback })).await;
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(message(&v, "fallback").starts_with("the fallback address answers too: small answered the test task in "), "{v}");
+    assert!(notes(&v).iter().any(|n| n.starts_with("The fallback address is the same machine")), "{v}");
+    assert!(notes(&v).iter().any(|n| n.starts_with("No model for pictures is set")), "{v}");
+
+    // the fallback alone: the text model at the second address, nothing else
+    let (_, v) = test(json!({ "base_url": base, "model": "small", "vision_model": "eyes", "base_url_fallback": fallback, "part": "fallback" })).await;
+    assert_eq!((&v["ok"], &v["ready"]), (&json!(true), &json!({ "text": true })), "{v}");
+    let ids: Vec<&str> = v["checks"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["endpoint", "model"], "{v}");
+    assert_eq!(notes(&v), ["The fallback address is the same machine as the main address, so it does not help when that machine is down."], "{v}");
+    let (st, v) = test(json!({ "base_url": base, "model": "small", "part": "fallback" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "no second address: {v}");
+    let (st, v) = test(json!({ "base_url": base, "model": "small", "base_url_fallback": format!("{base}/"), "part": "fallback" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "the same address twice: {v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("the same address as base_url"), "{v}");
+    let (st, v) = test(json!({ "base_url": base, "base_url_fallback": fallback, "part": "fallback" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "no text model: {v}");
+
+    // the saved settings, vision model included, with an empty request
+    s.change(json!({ "set": { "ai.enabled": true, "ai.base_url": base, "ai.model": "small", "ai.vision_model": "eyes" } })).await;
+    let (_, v) = test(json!({})).await;
+    assert_eq!((&v["ok"], &v["ready"]), (&json!(true), &json!({ "text": true, "vision": true })), "{v}");
+    // a form whose vision field was emptied names the text model only: no saved vision model
+    let (_, v) = test(json!({ "model": "small" })).await;
+    assert_eq!(v["ready"], json!({ "text": true }), "{v}");
+}
+
+#[tokio::test]
+async fn the_picture_test_makes_a_picture_only_when_asked() {
+    let s = Server::new(&[], json!({})).await;
+    let (p, seen) = fake_provider().await;
+    provider_file(&s, &p);
+    let test = |body: Value| as_user(&s.app, &s.admin, "POST", "/api/settings/test/ai", body);
+    let made = |from: usize| seen.lock().unwrap()[from..].iter().filter(|(path, _)| path == "/v1/images").count();
+
+    let from = seen.lock().unwrap().len();
+    let (_, v) = test(json!({ "kind": "pictures", "base_url": format!("{p}/v1"), "model": "paint", "api_key": "good-key" })).await;
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(v.get("picture").is_none());
+    assert_eq!(made(from), 0, "the plain test makes no picture");
+
+    let (_, v) = test(json!({ "kind": "pictures", "base_url": format!("{p}/v1"), "model": "paint", "api_key": "good-key", "make_picture": true })).await;
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(check(&v, "picture")["message"].as_str().unwrap().starts_with("the model paint made a test picture in "), "{v}");
+    assert!(v["picture"].as_str().unwrap().starts_with("data:image/jpeg;base64,"), "{v}");
+    assert_eq!(made(from), 1);
+
+    // without the key the picture is not made: the key check fails first
+    let (_, v) = test(json!({ "kind": "pictures", "base_url": format!("{p}/v1"), "model": "paint", "make_picture": true })).await;
+    assert_eq!((&v["ok"], v.get("picture")), (&json!(false), None), "{v}");
+    assert_eq!(made(from), 1);
+
+    let (st, v) = test(json!({ "base_url": format!("{p}/v1"), "make_picture": true })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
 }

@@ -135,6 +135,10 @@ pub struct ScaleToolParams {
     /// Stores the answers on the server, so it is refused while MCP is read-only.
     #[serde(default)]
     pub lookup: bool,
+    /// With `weights`: weigh amounts below a tablespoon too (not a pinch or a dash), shown to
+    /// two significant figures below 10 g.
+    #[serde(default)]
+    pub small_amounts: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -712,7 +716,7 @@ impl RecipeMcp {
                 feature: None,
             }));
         }
-        ok(self.svc.scale_recipe(&p.id, ScaleRequest { mode: p.mode, ingredient: p.ingredient, occurrence: p.occurrence, quantity: p.quantity, unit: p.unit, factor: p.factor, servings: p.servings, constraints: p.constraints, weights: p.weights, lookup: p.lookup }, true).await)
+        ok(self.svc.scale_recipe(&p.id, ScaleRequest { mode: p.mode, ingredient: p.ingredient, occurrence: p.occurrence, quantity: p.quantity, unit: p.unit, factor: p.factor, servings: p.servings, constraints: p.constraints, weights: p.weights, lookup: p.lookup, small_amounts: p.small_amounts }, true).await)
     }
 
     #[tool(

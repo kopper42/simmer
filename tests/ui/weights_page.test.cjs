@@ -20,12 +20,15 @@ const DRINK_ID = 'c0ffee00-0000-4000-8000-0000000000a3';
 const DRINK = '---\ntitle: Warm milk\n---\n\nHeat @milk{2%cups} and @water{1/2%cup}.\n';
 const EGGS_ID = 'c0ffee00-0000-4000-8000-0000000000a4';
 const EGGS = '---\ntitle: Eggs\n---\n\nBoil @eggs{4} for ~{8%minutes}.\n';
+const SPICE_ID = 'c0ffee00-0000-4000-8000-0000000000a5';
+const SPICE = '---\ntitle: Spice butter\n---\n\nBeat @butter{1/2%tsp} with @salt{1/4%tsp} and @nutmeg{1%pinch}.\n';
 
 function addAll(stub) {
   stub.addRecipe(detailFromSource({ id: CAKE_ID, path: 'cake.cook', slug: 'cake' }, CAKE));
   stub.addRecipe(detailFromSource({ id: BREAD_ID, path: 'quick-bread.cook', slug: 'quick-bread' }, BREAD));
   stub.addRecipe(detailFromSource({ id: DRINK_ID, path: 'warm-milk.cook', slug: 'warm-milk' }, DRINK));
   stub.addRecipe(detailFromSource({ id: EGGS_ID, path: 'eggs.cook', slug: 'eggs' }, EGGS));
+  stub.addRecipe(detailFromSource({ id: SPICE_ID, path: 'spice-butter.cook', slug: 'spice-butter' }, SPICE));
 }
 /** Open a recipe by id and wait for its title. */
 async function open(page, id, title) {
@@ -94,10 +97,10 @@ test('By weight converts the list and the steps in place and marks estimates; pr
     assert.equal(await sw.getAttribute('aria-pressed'), 'true');
     // under the list: the disclaimer, then what is weighed with the other choice
     assert.deepEqual(await page.locator('.ing-weights-foot > *').evaluateAll((ns) => ns.map((n) => n.className.split(' ')[0])),
-      ['weights-disclaimer', 'weights-what-line', 'weights-unknown']);
+      ['weights-disclaimer', 'weights-what-line', 'weights-small', 'weights-unknown']);
     assert.equal(await page.locator('.weights-what-line').textContent(), 'Dry ingredients only. Weigh liquids too');
     assert.equal(await page.locator('.weights-what-line').getByRole('button').textContent(), 'Weigh liquids too');
-    assert.deepEqual(await pref(page), { on: true, what: 'dry' });
+    assert.deepEqual(await pref(page), { on: true, what: 'dry', small: false });
     // back
     await sw.click();
     await page.locator('.weights-disclaimer').waitFor({ state: 'detached' });
@@ -105,7 +108,7 @@ test('By weight converts the list and the steps in place and marks estimates; pr
     assert.equal(back.flour, '2 cups flour (sifted)');
     assert.equal(await page.locator('.ing-from, .ing-approx').count(), 0);
     assert.equal(await page.locator('.recipe-method .chip-ing', { hasText: 'flour' }).first().textContent(), '2 cups flour');
-    assert.deepEqual(await pref(page), { on: false, what: 'dry' });
+    assert.deepEqual(await pref(page), { on: false, what: 'dry', small: false });
   }));
 
 test('the choice is remembered on another recipe and after a reload, shown without rebuilding the header', () =>
@@ -167,12 +170,12 @@ test('"Weigh liquids too" weighs liquids too and "Dry ingredients only" goes bac
     assert.equal((await rows(page)).milk, '≈about 245 g milk from 1 cup');
     assert.equal(await line.textContent(), 'Liquids are weighed too. Dry ingredients only');
     assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Dry ingredients only', 'the focus stays on the link');
-    assert.deepEqual(await pref(page), { on: true, what: 'all' });
+    assert.deepEqual(await pref(page), { on: true, what: 'all', small: false });
     await other.click();
     await page.waitForFunction(() => /235 ml/.test(document.querySelector('.recipe-panel li[data-index="3"]').textContent));
     assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'dry' });
     assert.equal(await line.textContent(), 'Dry ingredients only. Weigh liquids too');
-    assert.deepEqual(await pref(page), { on: true, what: 'dry' });
+    assert.deepEqual(await pref(page), { on: true, what: 'dry', small: false });
     // nothing dry to weigh: the same line says so, the offer made once
     await open(page, DRINK_ID, 'Warm milk');
     await line.filter({ hasText: 'No dry ingredient' }).waitFor();
@@ -183,6 +186,54 @@ test('"Weigh liquids too" weighs liquids too and "Dry ingredients only" goes bac
     await page.waitForFunction(() => /490 g/.test(document.querySelector('.recipe-panel li[data-index="0"]').textContent));
     assert.equal(await line.textContent(), 'Liquids are weighed too. Dry ingredients only');
     assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'all' });
+  }));
+
+test('"Small spoon amounts too" weighs teaspoons to two significant figures, is remembered, and offers the toggle for teaspoons alone', () =>
+  withPage({ hash: '#/' }, async ({ page, stub }) => {
+    addAll(stub);
+    // teaspoons alone: no toggle while small amounts are not chosen
+    await open(page, SPICE_ID, 'Spice butter');
+    assert.equal(await byWeight(page).count(), 0);
+    await open(page, CAKE_ID, 'Cake');
+    await byWeight(page).click();
+    await page.locator('.weights-disclaimer').waitFor();
+    assert.equal((await rows(page)).salt, '1 tsp salt', 'below a tablespoon: as written');
+    const box = page.getByRole('checkbox', { name: 'Small spoon amounts too (teaspoons)' });
+    assert.equal(await box.isChecked(), false);
+    assert.equal(await page.locator('.weights-small-hint').isVisible(), false);
+    await box.check();
+    await page.waitForFunction(() => /6 g/.test(document.querySelector('.recipe-panel li[data-index="4"]').textContent));
+    assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'dry', small_amounts: true });
+    assert.equal((await rows(page)).salt, '≈about 6 g salt from 1 tsp');
+    assert.equal(await page.locator('.weights-small-hint').isVisible(), true);
+    assert.equal(await page.evaluate(() => document.activeElement.name), 'weights-small', 'the focus stays on the checkbox');
+    assert.deepEqual(await pref(page), { on: true, what: 'dry', small: true });
+    // remembered: the teaspoons-only recipe now has the toggle, on, with tenths of a gram; a pinch stays
+    await open(page, SPICE_ID, 'Spice butter');
+    await page.waitForFunction(() => /1\.5 g/.test(document.querySelector('.recipe-panel li[data-index="1"]')?.textContent || ''));
+    assert.equal(await byWeight(page).getAttribute('aria-pressed'), 'true');
+    const r = await rows(page);
+    assert.match(r.butter, /^≈about 2\.4 g butter from /);
+    assert.equal(r.nutmeg, '1 pinch nutmeg');
+    // unticked: the request goes without small_amounts and the amounts are back as written
+    await box.uncheck();
+    await page.waitForFunction(() => !/ g/.test(document.querySelector('.recipe-panel li[data-index="1"]').textContent));
+    assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'dry' });
+    assert.deepEqual(await pref(page), { on: true, what: 'dry', small: false });
+  }));
+
+test('plain kosher salt stays as written with the weight in each brand, on the page and in cook mode', () =>
+  withPage({ hash: '#/' }, async ({ page, stub }) => {
+    const id = 'c0ffee00-0000-4000-8000-0000000000a6';
+    stub.addRecipe(detailFromSource({ id, path: 'rub.cook', slug: 'rub' }, '---\ntitle: Rub\n---\n\nMix @kosher salt{2%tsp} and @sugar{1%cup}.\n'));
+    await page.evaluate(() => localStorage.setItem('simmer-weights', JSON.stringify({ on: true, what: 'dry', small: true })));
+    await open(page, id, 'Rub');
+    await page.locator('.ing-brands').waitFor();
+    assert.equal((await rows(page))['kosher salt'], '2 tsp kosher salt by brand: Diamond Crystal ≈ 5.6 g · Morton ≈ 9.6 g');
+    assert.equal(await page.locator('.weights-unknown').count(), 0, 'not offered as unknown');
+    await page.evaluate((h) => { location.hash = h; }, '#/r/' + id + '/cook');
+    await page.locator('.ing-brands').first().waitFor();
+    assert.match(await page.locator('.ing-brands').first().textContent(), /Diamond Crystal ≈ 5\.6 g · Morton ≈ 9\.6 g/);
   }));
 
 test('ingredients the table does not know are named; "Look up with AI" asks once with the wait estimate', async () => {
@@ -247,7 +298,7 @@ test('an error turns the toggle off and says so under the heading', () =>
     assert.match(await err.textContent(), /The weight table could not be read\./);
     assert.equal(await byWeight(page).getAttribute('aria-pressed'), 'false');
     assert.equal((await rows(page)).flour, '2 cups flour (sifted)');
-    assert.deepEqual(await pref(page), { on: false, what: 'dry' });
+    assert.deepEqual(await pref(page), { on: false, what: 'dry', small: false });
     // trying again works and clears the message
     await byWeight(page).click();
     await page.locator('.weights-disclaimer').waitFor();

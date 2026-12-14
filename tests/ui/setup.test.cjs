@@ -52,7 +52,7 @@ async function fillAdmin(page, a = PASSWORD, b = a) {
 }
 const levels = (page) => page.locator('select.cfg-level').evaluateAll((all) => Object.fromEntries(all.map((s) => [s.name, s.value])));
 const errorOf = (loc) => loc.evaluate((t) => (t.getAttribute('aria-describedby') || '').split(' ').filter(Boolean).map((id) => document.getElementById(id)).filter((n) => n && n.classList.contains('field-error') && !n.hidden).map((n) => n.textContent).join(' '));
-const testResult = (page) => step(page).locator('.cfg-test-result');
+const testResult = (page) => step(page).locator('.cfg-test-result, .cfg-field-result');
 
 // ---- the code -----------------------------------------------------------------------------------
 
@@ -640,14 +640,16 @@ test('setup: Test the recipe store, the AI endpoint and the directory: a pass an
     assert.equal(await step(page).locator('input[name="ai.enabled"]').isChecked(), false, 'AI is off to begin with');
     await step(page).locator('input[name="ai.enabled"]').check();
     await step(page).locator('input[name="ai.base_url"]').fill('http://unreachable.example.org/v1');
-    await step(page).getByRole('button', { name: 'Test the AI endpoint' }).click();
+    await step(page).locator('input[name="ai.model"]').fill('my-model');
+    await step(page).getByRole('button', { name: 'Test Model', exact: true }).click();
     await fail().waitFor();
     await step(page).locator('input[name="ai.base_url"]').fill('http://ai.example.org:8080/v1');
     await step(page).locator('input[name="ai.api_key"]').fill('sk-typed-here');
-    await step(page).getByRole('button', { name: 'Test the AI endpoint' }).click();
+    await step(page).getByRole('button', { name: 'Test Model', exact: true }).click();
     await pass().waitFor();
     assert.equal(stub.requests('POST', '/api/setup/test/ai').pop().body.api_key, 'sk-typed-here');
     // a model is needed when the AI is on
+    await step(page).locator('input[name="ai.model"]').fill('');
     await next(page);
     assert.equal(await stepId(page), 'ai');
     assert.ok((await errorOf(step(page).locator('input[name="ai.model"]'))).length > 0);

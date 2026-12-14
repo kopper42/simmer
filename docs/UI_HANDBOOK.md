@@ -1021,8 +1021,9 @@ height as one without, and the row fits on one line in the 260px column (900px w
 and the title never shrinks). Narrower than that (400% zoom, 320px) the row may wrap: the tools
 go under the title, right-aligned. Anything added to that row must keep this. With the
 list hidden on a phone the toggle stays in the heading row, because it changes the method too. A
-recipe without `weighable: true`, and the page of a temporary variation, have none. The choice is kept for every
-recipe in `localStorage["simmer-weights"]` (`{ "on": true|false, "what": "dry"|"all" }`, read and
+recipe without `weighable: true` (with small amounts chosen: without `weighable_small: true`, `weighableFor`),
+and the page of a temporary variation, have none. The choice is kept for every
+recipe in `localStorage["simmer-weights"]` (`{ "on": true|false, "what": "dry"|"all", "small": true|false }`, read and
 written only through `core/weights.js` `readPref` / `writePref`); cook mode and the Scale sheet
 follow the same choice. It is a view: nothing is saved.
 
@@ -1047,6 +1048,16 @@ follow the same choice. It is a view: nothing is saved.
   with the same link: "No dry ingredient here is measured by volume. [Weigh liquids too]" or
   "Nothing here can be weighed, liquids included. [Dry ingredients only]". The link sends the
   request again; the line is the same node throughout, so the focus stays on the link.
+- **By brand**: a row the server left as written because its weight depends on the brand
+  (`weight.reason` `depends_on_brand`, plain kosher salt) ends with "by brand: Diamond Crystal ≈
+  5.6 g · Morton ≈ 9.6 g" (`core/render.js` `brandText`, `.ing-from.ing-brands`), on the page, in
+  cook mode, in print and in shared text; the Scale sheet shows the same line under the row.
+- **Small spoon amounts**: under that line a checkbox (`.weights-small`, `label.check.small`) "Small
+  spoon amounts too (teaspoons)", off by default, kept as `small` in the choice. Ticked, every
+  request sends `small_amounts: true` (`weightsBody`; the Scale sheet and cook mode too) and a hint
+  (`.weights-small-hint`, `aria-describedby` of the box) says the grams are to two significant
+  figures and that pinches and dashes stay. Changing it sends the request again; the box is the same
+  node throughout, so the focus stays on it.
 - **An error** turns the toggle off and shows an error banner under the heading row
   (`.ing-head + .weights-error`, "Could not show the amounts by weight" and the server's message);
   after the visitor's own click the stored choice is turned off too, a failure on opening leaves it.

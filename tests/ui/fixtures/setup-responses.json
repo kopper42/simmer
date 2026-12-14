@@ -14,8 +14,8 @@
   "status": 200,
   "body": {
    "status": "ok",
-   "version": "0.1.0",
-   "commit": "f70adde7d74b39dfb39e2f2a314f8fbbd0ce9a58",
+   "version": "0.1.0-rc.7",
+   "commit": "9ae14d23acff7757e3d4f3b0a754a21a580f0cdc",
    "setup_required": true
   }
  },
@@ -32,7 +32,7 @@
   "body": {
    "setup_required": true,
    "code_required": true,
-   "version": "0.1.0",
+   "version": "0.1.0-rc.7",
    "data_dir": "/data",
    "config_file": "/data/config.toml",
    "request": {
@@ -484,7 +484,7 @@
        "variable": null,
        "editable": true,
        "applies": "live",
-       "help": "Ask: questions about a recipe, and cooking questions on the home screen."
+       "help": "Ask: questions about a recipe, and on the home screen questions about cooking or about using Simmer."
       },
       "ai.features.smart_scale": {
        "key": "ai.features.smart_scale",
@@ -840,6 +840,162 @@
        "editable": true,
        "applies": "live",
        "help": "Units the lists prefer when they show a total: off (as the recipes say), metric or us."
+      },
+      "shopping.offline": {
+       "key": "shopping.offline",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The shopping lists without a connection (docs/SHOPPING_LISTS.md section 8a): a browser that has opened Simmer keeps the page and a copy of the lists, shows them where the server cannot be reached, and sends the ticks made there when it is back. Needs shopping lists on (shopping.enabled) and https. false: browsers are told to remove what they kept. A lost phone shows its copy of the lists for up to 7 days. Changed in Settings without a restart."
+      },
+      "shopping.destination.type": {
+       "key": "shopping.destination.type",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "none",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Where the lists go besides Simmer (docs/SHOPPING_LISTS.md section 6): none (Simmer only), webhook (a signed POST of the whole list after every change), home_assistant (a to-do list of Home Assistant) or caldav (a task list on a CalDAV server); docs/SHOPPING_DESTINATIONS.md. Which lists go there is chosen per list by an administrator (docs/SHOPPING_API.md, \"Destinations\"). Another type or address drops the links to the old one here; nothing is deleted there. Changed in Settings without a restart."
+      },
+      "shopping.destination.url": {
+       "key": "shopping.destination.url",
+       "kind": "text",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The destination's address (http:// or https://; a private address is fine). For the webhook, the address the POST goes to; for Home Assistant, its address; for CalDAV, the server or a task list. Redirects are never followed."
+      },
+      "shopping.destination.user": {
+       "key": "shopping.destination.user",
+       "kind": "text",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The user name, for a destination that needs one with its secret."
+      },
+      "shopping.destination.secret": {
+       "key": "shopping.destination.secret",
+       "kind": "text",
+       "secret": true,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The destination's one secret: the webhook's signing secret (HMAC-SHA256 of the body), Home Assistant's long-lived access token, or the CalDAV password or app password. One server has one destination, so it has one secret. Typed into Settings it is kept in <data directory>/secrets/shopping-destination; set by a variable it is fixed. A webhook without a secret sends nothing."
+      },
+      "shopping.destination.direction": {
+       "key": "shopping.destination.direction",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "two_way",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "What comes back from the destination: two_way (ticks, changed text, deleted and new items), send_and_ticks (only ticks) or send_only (nothing; a change made there to an item Simmer made is overwritten when the destination is next read). A type that cannot take changes back (the webhook) is always send_only."
+      },
+      "shopping.destination.poll_interval_secs": {
+       "key": "shopping.destination.poll_interval_secs",
+       "kind": "number",
+       "secret": false,
+       "set": true,
+       "value": 60,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "How often Simmer asks the destination for changes made there, in seconds (at least 15). A destination that tells about changes is asked at once."
+      },
+      "shopping.destination.aisle_in_title": {
+       "key": "shopping.destination.aisle_in_title",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Put the aisle in front of an item's title (\"Produce: 2 lemons\") where the destination has no categories."
+      },
+      "shopping.destination.recipes_in_description": {
+       "key": "shopping.destination.recipes_in_description",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": true,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Send the line's note and the recipes it is for as the item's description, where the destination has one."
+      },
+      "shopping.destination.keep_ticked_for_a_day": {
+       "key": "shopping.destination.keep_ticked_for_a_day",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "A ticked item stays in the destination for a day and is then deleted there (Simmer's list is not changed). false: it stays there, ticked, until the cart is cleared in Simmer."
+      },
+      "shopping.destination.new_lists": {
+       "key": "shopping.destination.new_lists",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "ask",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "A list created in Simmer: ask (an administrator chooses where it goes) or create (a list of the same name is made there, where the destination can; a webhook is switched on for it)."
+      },
+      "shopping.destination.tls_ca": {
+       "key": "shopping.destination.tls_ca",
+       "kind": "path",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "CA certificate (PEM) that signed the destination's certificate, for one from a private CA. Unset: the system's trusted certificates."
       }
      }
     }
@@ -858,6 +1014,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -872,6 +1029,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -886,6 +1044,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -900,6 +1059,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -914,6 +1074,7 @@
       "picture_model": null,
       "picture_path": "images",
       "picture_models_path": "images/models",
+      "key_check_path": "key",
       "quirks": []
      },
      {
@@ -928,6 +1089,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      }
     ],
@@ -1186,20 +1348,273 @@
    "body": {
     "models": [
      "my-model",
-     "my-vision-model"
+     "my-vision-model",
+     "my-embedder"
     ],
+    "model_info": [
+     {
+      "id": "my-vision-model",
+      "kinds": [
+       "text",
+       "vision"
+      ]
+     },
+     {
+      "id": "my-embedder",
+      "kinds": [
+       "embeddings"
+      ],
+      "context": 8192
+     }
+    ],
+    "ready": {
+     "text": true,
+     "vision": true
+    },
     "ok": true,
-    "summary": "the model my-model is offered",
+    "summary": "the model my-vision-model read a test picture correctly in 1.2 s",
     "checks": [
      {
       "id": "endpoint",
       "ok": true,
-      "message": "the endpoint answers and lists 2 models"
+      "message": "the endpoint answers and lists 3 models"
      },
      {
       "id": "model",
       "ok": true,
-      "message": "the model my-model is offered"
+      "message": "the model my-model answered a test task correctly in 1.2 s"
+     },
+     {
+      "id": "vision",
+      "ok": true,
+      "message": "the model my-vision-model read a test picture correctly in 1.2 s"
+     }
+    ]
+   }
+  },
+  "ai_ok_text_only": {
+   "status": 200,
+   "body": {
+    "models": [
+     "my-model",
+     "my-vision-model",
+     "my-embedder"
+    ],
+    "model_info": [
+     {
+      "id": "my-vision-model",
+      "kinds": [
+       "text",
+       "vision"
+      ]
+     },
+     {
+      "id": "my-embedder",
+      "kinds": [
+       "embeddings"
+      ],
+      "context": 8192
+     }
+    ],
+    "ready": {
+     "text": true
+    },
+    "ok": true,
+    "summary": "the model my-model answered a test task correctly in 1.2 s",
+    "checks": [
+     {
+      "id": "endpoint",
+      "ok": true,
+      "message": "the endpoint answers and lists 3 models"
+     },
+     {
+      "id": "model",
+      "ok": true,
+      "message": "the model my-model answered a test task correctly in 1.2 s"
+     }
+    ],
+    "notes": [
+     "No model for pictures is set, so drafts from pictures and video are off."
+    ]
+   }
+  },
+  "ai_vision_blind": {
+   "status": 200,
+   "body": {
+    "models": [
+     "my-model",
+     "my-vision-model",
+     "my-embedder"
+    ],
+    "model_info": [
+     {
+      "id": "my-vision-model",
+      "kinds": [
+       "text",
+       "vision"
+      ]
+     },
+     {
+      "id": "my-embedder",
+      "kinds": [
+       "embeddings"
+      ],
+      "context": 8192
+     }
+    ],
+    "ready": {
+     "text": true,
+     "vision": false
+    },
+    "ok": false,
+    "summary": "the model my-model answered, but did not see the test picture of three coloured stripes (it said “{\"colours\":[]}”): it does not seem to read pictures",
+    "checks": [
+     {
+      "id": "endpoint",
+      "ok": true,
+      "message": "the endpoint answers and lists 3 models"
+     },
+     {
+      "id": "model",
+      "ok": true,
+      "message": "the model my-model answered a test task correctly in 1.2 s"
+     },
+     {
+      "id": "vision",
+      "ok": false,
+      "message": "the model my-model answered, but did not see the test picture of three coloured stripes (it said “{\"colours\":[]}”): it does not seem to read pictures"
+     }
+    ]
+   }
+  },
+  "ai_part_vision": {
+   "status": 200,
+   "body": {
+    "models": [
+     "my-model",
+     "my-vision-model",
+     "my-embedder"
+    ],
+    "model_info": [
+     {
+      "id": "my-vision-model",
+      "kinds": [
+       "text",
+       "vision"
+      ]
+     },
+     {
+      "id": "my-embedder",
+      "kinds": [
+       "embeddings"
+      ],
+      "context": 8192
+     }
+    ],
+    "ready": {
+     "vision": true
+    },
+    "ok": true,
+    "summary": "the model my-vision-model read a test picture correctly in 1.2 s",
+    "checks": [
+     {
+      "id": "endpoint",
+      "ok": true,
+      "message": "the endpoint answers and lists 3 models"
+     },
+     {
+      "id": "vision",
+      "ok": true,
+      "message": "the model my-vision-model read a test picture correctly in 1.2 s"
+     }
+    ]
+   }
+  },
+  "ai_bare_name": {
+   "status": 200,
+   "body": {
+    "models": [
+     "my-model",
+     "my-vision-model",
+     "my-embedder"
+    ],
+    "model_info": [
+     {
+      "id": "my-vision-model",
+      "kinds": [
+       "text",
+       "vision"
+      ]
+     },
+     {
+      "id": "my-embedder",
+      "kinds": [
+       "embeddings"
+      ],
+      "context": 8192
+     }
+    ],
+    "better": {
+     "model": "my-model"
+    },
+    "ready": {
+     "text": false
+    },
+    "ok": false,
+    "summary": "the endpoint lists org/my-model, but does not serve that name; it answers to my-model (correctly, in 1.2 s). Use my-model instead.",
+    "checks": [
+     {
+      "id": "endpoint",
+      "ok": true,
+      "message": "the endpoint answers and lists 3 models"
+     },
+     {
+      "id": "model",
+      "ok": false,
+      "message": "the endpoint lists org/my-model, but does not serve that name; it answers to my-model (correctly, in 1.2 s). Use my-model instead."
+     }
+    ]
+   }
+  },
+  "ai_wrong_kind": {
+   "status": 200,
+   "body": {
+    "models": [
+     "my-model",
+     "my-vision-model",
+     "my-embedder"
+    ],
+    "model_info": [
+     {
+      "id": "my-vision-model",
+      "kinds": [
+       "text",
+       "vision"
+      ]
+     },
+     {
+      "id": "my-embedder",
+      "kinds": [
+       "embeddings"
+      ],
+      "context": 8192
+     }
+    ],
+    "ready": {
+     "text": false
+    },
+    "ok": false,
+    "summary": "the endpoint lists my-embedder as a model for embeddings (search), not for text",
+    "checks": [
+     {
+      "id": "endpoint",
+      "ok": true,
+      "message": "the endpoint answers and lists 3 models"
+     },
+     {
+      "id": "model",
+      "ok": false,
+      "message": "the endpoint lists my-embedder as a model for embeddings (search), not for text"
      }
     ]
    }
@@ -1209,16 +1624,38 @@
    "body": {
     "models": [
      "my-model",
-     "my-vision-model"
+     "my-vision-model",
+     "my-embedder"
     ],
+    "model_info": [
+     {
+      "id": "my-vision-model",
+      "kinds": [
+       "text",
+       "vision"
+      ]
+     },
+     {
+      "id": "my-embedder",
+      "kinds": [
+       "embeddings"
+      ],
+      "context": 8192
+     }
+    ],
+    "ready": {},
     "ok": true,
-    "summary": "the endpoint answers and lists 2 models",
+    "summary": "the endpoint answers and lists 3 models",
     "checks": [
      {
       "id": "endpoint",
       "ok": true,
-      "message": "the endpoint answers and lists 2 models"
+      "message": "the endpoint answers and lists 3 models"
      }
+    ],
+    "notes": [
+     "No text model is set, so Ask, smart scaling and drafts cannot work.",
+     "No model for pictures is set, so drafts from pictures and video are off."
     ]
    }
   },
@@ -1227,21 +1664,44 @@
    "body": {
     "models": [
      "my-model",
-     "my-vision-model"
+     "my-vision-model",
+     "my-embedder"
     ],
+    "model_info": [
+     {
+      "id": "my-vision-model",
+      "kinds": [
+       "text",
+       "vision"
+      ]
+     },
+     {
+      "id": "my-embedder",
+      "kinds": [
+       "embeddings"
+      ],
+      "context": 8192
+     }
+    ],
+    "ready": {
+     "text": false
+    },
     "ok": false,
-    "summary": "the endpoint does not list a model named another-model",
+    "summary": "the model another-model did not answer: The AI service returned 404 Not Found: {\"error\":\"no router for requested model\"}. The endpoint does not serve a model by this name, even if it lists it; try another name from the list (some servers want it without a prefix such as \"org/\")",
     "checks": [
      {
       "id": "endpoint",
       "ok": true,
-      "message": "the endpoint answers and lists 2 models"
+      "message": "the endpoint answers and lists 3 models"
      },
      {
       "id": "model",
       "ok": false,
-      "message": "the endpoint does not list a model named another-model"
+      "message": "the model another-model did not answer: The AI service returned 404 Not Found: {\"error\":\"no router for requested model\"}. The endpoint does not serve a model by this name, even if it lists it; try another name from the list (some servers want it without a prefix such as \"org/\")"
      }
+    ],
+    "notes": [
+     "No model for pictures is set, so drafts from pictures and video are off."
     ]
    }
   },
@@ -1538,7 +1998,8 @@
     },
     "shopping": {
      "enabled": false,
-     "unit_hint": "off"
+     "unit_hint": "off",
+     "offline": false
     },
     "can": {
      "read": true,
@@ -2027,7 +2488,7 @@
        "variable": null,
        "editable": true,
        "applies": "live",
-       "help": "Ask: questions about a recipe, and cooking questions on the home screen."
+       "help": "Ask: questions about a recipe, and on the home screen questions about cooking or about using Simmer."
       },
       "ai.features.smart_scale": {
        "key": "ai.features.smart_scale",
@@ -2383,6 +2844,162 @@
        "editable": true,
        "applies": "live",
        "help": "Units the lists prefer when they show a total: off (as the recipes say), metric or us."
+      },
+      "shopping.offline": {
+       "key": "shopping.offline",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The shopping lists without a connection (docs/SHOPPING_LISTS.md section 8a): a browser that has opened Simmer keeps the page and a copy of the lists, shows them where the server cannot be reached, and sends the ticks made there when it is back. Needs shopping lists on (shopping.enabled) and https. false: browsers are told to remove what they kept. A lost phone shows its copy of the lists for up to 7 days. Changed in Settings without a restart."
+      },
+      "shopping.destination.type": {
+       "key": "shopping.destination.type",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "none",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Where the lists go besides Simmer (docs/SHOPPING_LISTS.md section 6): none (Simmer only), webhook (a signed POST of the whole list after every change), home_assistant (a to-do list of Home Assistant) or caldav (a task list on a CalDAV server); docs/SHOPPING_DESTINATIONS.md. Which lists go there is chosen per list by an administrator (docs/SHOPPING_API.md, \"Destinations\"). Another type or address drops the links to the old one here; nothing is deleted there. Changed in Settings without a restart."
+      },
+      "shopping.destination.url": {
+       "key": "shopping.destination.url",
+       "kind": "text",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The destination's address (http:// or https://; a private address is fine). For the webhook, the address the POST goes to; for Home Assistant, its address; for CalDAV, the server or a task list. Redirects are never followed."
+      },
+      "shopping.destination.user": {
+       "key": "shopping.destination.user",
+       "kind": "text",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The user name, for a destination that needs one with its secret."
+      },
+      "shopping.destination.secret": {
+       "key": "shopping.destination.secret",
+       "kind": "text",
+       "secret": true,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The destination's one secret: the webhook's signing secret (HMAC-SHA256 of the body), Home Assistant's long-lived access token, or the CalDAV password or app password. One server has one destination, so it has one secret. Typed into Settings it is kept in <data directory>/secrets/shopping-destination; set by a variable it is fixed. A webhook without a secret sends nothing."
+      },
+      "shopping.destination.direction": {
+       "key": "shopping.destination.direction",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "two_way",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "What comes back from the destination: two_way (ticks, changed text, deleted and new items), send_and_ticks (only ticks) or send_only (nothing; a change made there to an item Simmer made is overwritten when the destination is next read). A type that cannot take changes back (the webhook) is always send_only."
+      },
+      "shopping.destination.poll_interval_secs": {
+       "key": "shopping.destination.poll_interval_secs",
+       "kind": "number",
+       "secret": false,
+       "set": true,
+       "value": 60,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "How often Simmer asks the destination for changes made there, in seconds (at least 15). A destination that tells about changes is asked at once."
+      },
+      "shopping.destination.aisle_in_title": {
+       "key": "shopping.destination.aisle_in_title",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Put the aisle in front of an item's title (\"Produce: 2 lemons\") where the destination has no categories."
+      },
+      "shopping.destination.recipes_in_description": {
+       "key": "shopping.destination.recipes_in_description",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": true,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Send the line's note and the recipes it is for as the item's description, where the destination has one."
+      },
+      "shopping.destination.keep_ticked_for_a_day": {
+       "key": "shopping.destination.keep_ticked_for_a_day",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "A ticked item stays in the destination for a day and is then deleted there (Simmer's list is not changed). false: it stays there, ticked, until the cart is cleared in Simmer."
+      },
+      "shopping.destination.new_lists": {
+       "key": "shopping.destination.new_lists",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "ask",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "A list created in Simmer: ask (an administrator chooses where it goes) or create (a list of the same name is made there, where the destination can; a webhook is switched on for it)."
+      },
+      "shopping.destination.tls_ca": {
+       "key": "shopping.destination.tls_ca",
+       "kind": "path",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "CA certificate (PEM) that signed the destination's certificate, for one from a private CA. Unset: the system's trusted certificates."
       }
      }
     }
@@ -3297,6 +3914,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -3311,6 +3929,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -3325,6 +3944,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -3339,6 +3959,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -3353,6 +3974,7 @@
       "picture_model": null,
       "picture_path": "images",
       "picture_models_path": "images/models",
+      "key_check_path": "key",
       "quirks": []
      },
      {
@@ -3367,6 +3989,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      }
     ],
@@ -4061,7 +4684,7 @@
        "variable": null,
        "editable": true,
        "applies": "live",
-       "help": "Ask: questions about a recipe, and cooking questions on the home screen."
+       "help": "Ask: questions about a recipe, and on the home screen questions about cooking or about using Simmer."
       },
       "ai.features.smart_scale": {
        "key": "ai.features.smart_scale",
@@ -4417,6 +5040,162 @@
        "editable": true,
        "applies": "live",
        "help": "Units the lists prefer when they show a total: off (as the recipes say), metric or us."
+      },
+      "shopping.offline": {
+       "key": "shopping.offline",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The shopping lists without a connection (docs/SHOPPING_LISTS.md section 8a): a browser that has opened Simmer keeps the page and a copy of the lists, shows them where the server cannot be reached, and sends the ticks made there when it is back. Needs shopping lists on (shopping.enabled) and https. false: browsers are told to remove what they kept. A lost phone shows its copy of the lists for up to 7 days. Changed in Settings without a restart."
+      },
+      "shopping.destination.type": {
+       "key": "shopping.destination.type",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "none",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Where the lists go besides Simmer (docs/SHOPPING_LISTS.md section 6): none (Simmer only), webhook (a signed POST of the whole list after every change), home_assistant (a to-do list of Home Assistant) or caldav (a task list on a CalDAV server); docs/SHOPPING_DESTINATIONS.md. Which lists go there is chosen per list by an administrator (docs/SHOPPING_API.md, \"Destinations\"). Another type or address drops the links to the old one here; nothing is deleted there. Changed in Settings without a restart."
+      },
+      "shopping.destination.url": {
+       "key": "shopping.destination.url",
+       "kind": "text",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The destination's address (http:// or https://; a private address is fine). For the webhook, the address the POST goes to; for Home Assistant, its address; for CalDAV, the server or a task list. Redirects are never followed."
+      },
+      "shopping.destination.user": {
+       "key": "shopping.destination.user",
+       "kind": "text",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The user name, for a destination that needs one with its secret."
+      },
+      "shopping.destination.secret": {
+       "key": "shopping.destination.secret",
+       "kind": "text",
+       "secret": true,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The destination's one secret: the webhook's signing secret (HMAC-SHA256 of the body), Home Assistant's long-lived access token, or the CalDAV password or app password. One server has one destination, so it has one secret. Typed into Settings it is kept in <data directory>/secrets/shopping-destination; set by a variable it is fixed. A webhook without a secret sends nothing."
+      },
+      "shopping.destination.direction": {
+       "key": "shopping.destination.direction",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "two_way",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "What comes back from the destination: two_way (ticks, changed text, deleted and new items), send_and_ticks (only ticks) or send_only (nothing; a change made there to an item Simmer made is overwritten when the destination is next read). A type that cannot take changes back (the webhook) is always send_only."
+      },
+      "shopping.destination.poll_interval_secs": {
+       "key": "shopping.destination.poll_interval_secs",
+       "kind": "number",
+       "secret": false,
+       "set": true,
+       "value": 60,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "How often Simmer asks the destination for changes made there, in seconds (at least 15). A destination that tells about changes is asked at once."
+      },
+      "shopping.destination.aisle_in_title": {
+       "key": "shopping.destination.aisle_in_title",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Put the aisle in front of an item's title (\"Produce: 2 lemons\") where the destination has no categories."
+      },
+      "shopping.destination.recipes_in_description": {
+       "key": "shopping.destination.recipes_in_description",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": true,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Send the line's note and the recipes it is for as the item's description, where the destination has one."
+      },
+      "shopping.destination.keep_ticked_for_a_day": {
+       "key": "shopping.destination.keep_ticked_for_a_day",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "A ticked item stays in the destination for a day and is then deleted there (Simmer's list is not changed). false: it stays there, ticked, until the cart is cleared in Simmer."
+      },
+      "shopping.destination.new_lists": {
+       "key": "shopping.destination.new_lists",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "ask",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "A list created in Simmer: ask (an administrator chooses where it goes) or create (a list of the same name is made there, where the destination can; a webhook is switched on for it)."
+      },
+      "shopping.destination.tls_ca": {
+       "key": "shopping.destination.tls_ca",
+       "kind": "path",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "CA certificate (PEM) that signed the destination's certificate, for one from a private CA. Unset: the system's trusted certificates."
       }
      }
     }
@@ -4488,6 +5267,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -4502,6 +5282,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -4516,6 +5297,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -4530,6 +5312,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -4544,6 +5327,7 @@
       "picture_model": null,
       "picture_path": "images",
       "picture_models_path": "images/models",
+      "key_check_path": "key",
       "quirks": []
      },
      {
@@ -4558,6 +5342,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      }
     ],
@@ -5014,7 +5799,7 @@
        "variable": null,
        "editable": true,
        "applies": "live",
-       "help": "Ask: questions about a recipe, and cooking questions on the home screen."
+       "help": "Ask: questions about a recipe, and on the home screen questions about cooking or about using Simmer."
       },
       "ai.features.smart_scale": {
        "key": "ai.features.smart_scale",
@@ -5370,6 +6155,162 @@
        "editable": true,
        "applies": "live",
        "help": "Units the lists prefer when they show a total: off (as the recipes say), metric or us."
+      },
+      "shopping.offline": {
+       "key": "shopping.offline",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The shopping lists without a connection (docs/SHOPPING_LISTS.md section 8a): a browser that has opened Simmer keeps the page and a copy of the lists, shows them where the server cannot be reached, and sends the ticks made there when it is back. Needs shopping lists on (shopping.enabled) and https. false: browsers are told to remove what they kept. A lost phone shows its copy of the lists for up to 7 days. Changed in Settings without a restart."
+      },
+      "shopping.destination.type": {
+       "key": "shopping.destination.type",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "none",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Where the lists go besides Simmer (docs/SHOPPING_LISTS.md section 6): none (Simmer only), webhook (a signed POST of the whole list after every change), home_assistant (a to-do list of Home Assistant) or caldav (a task list on a CalDAV server); docs/SHOPPING_DESTINATIONS.md. Which lists go there is chosen per list by an administrator (docs/SHOPPING_API.md, \"Destinations\"). Another type or address drops the links to the old one here; nothing is deleted there. Changed in Settings without a restart."
+      },
+      "shopping.destination.url": {
+       "key": "shopping.destination.url",
+       "kind": "text",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The destination's address (http:// or https://; a private address is fine). For the webhook, the address the POST goes to; for Home Assistant, its address; for CalDAV, the server or a task list. Redirects are never followed."
+      },
+      "shopping.destination.user": {
+       "key": "shopping.destination.user",
+       "kind": "text",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The user name, for a destination that needs one with its secret."
+      },
+      "shopping.destination.secret": {
+       "key": "shopping.destination.secret",
+       "kind": "text",
+       "secret": true,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "The destination's one secret: the webhook's signing secret (HMAC-SHA256 of the body), Home Assistant's long-lived access token, or the CalDAV password or app password. One server has one destination, so it has one secret. Typed into Settings it is kept in <data directory>/secrets/shopping-destination; set by a variable it is fixed. A webhook without a secret sends nothing."
+      },
+      "shopping.destination.direction": {
+       "key": "shopping.destination.direction",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "two_way",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "What comes back from the destination: two_way (ticks, changed text, deleted and new items), send_and_ticks (only ticks) or send_only (nothing; a change made there to an item Simmer made is overwritten when the destination is next read). A type that cannot take changes back (the webhook) is always send_only."
+      },
+      "shopping.destination.poll_interval_secs": {
+       "key": "shopping.destination.poll_interval_secs",
+       "kind": "number",
+       "secret": false,
+       "set": true,
+       "value": 60,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "How often Simmer asks the destination for changes made there, in seconds (at least 15). A destination that tells about changes is asked at once."
+      },
+      "shopping.destination.aisle_in_title": {
+       "key": "shopping.destination.aisle_in_title",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Put the aisle in front of an item's title (\"Produce: 2 lemons\") where the destination has no categories."
+      },
+      "shopping.destination.recipes_in_description": {
+       "key": "shopping.destination.recipes_in_description",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": true,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Send the line's note and the recipes it is for as the item's description, where the destination has one."
+      },
+      "shopping.destination.keep_ticked_for_a_day": {
+       "key": "shopping.destination.keep_ticked_for_a_day",
+       "kind": "boolean",
+       "secret": false,
+       "set": true,
+       "value": false,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "A ticked item stays in the destination for a day and is then deleted there (Simmer's list is not changed). false: it stays there, ticked, until the cart is cleared in Simmer."
+      },
+      "shopping.destination.new_lists": {
+       "key": "shopping.destination.new_lists",
+       "kind": "text",
+       "secret": false,
+       "set": true,
+       "value": "ask",
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "A list created in Simmer: ask (an administrator chooses where it goes) or create (a list of the same name is made there, where the destination can; a webhook is switched on for it)."
+      },
+      "shopping.destination.tls_ca": {
+       "key": "shopping.destination.tls_ca",
+       "kind": "path",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "CA certificate (PEM) that signed the destination's certificate, for one from a private CA. Unset: the system's trusted certificates."
       }
      }
     }
@@ -5441,6 +6382,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -5455,6 +6397,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -5469,6 +6412,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -5483,6 +6427,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      },
      {
@@ -5497,6 +6442,7 @@
       "picture_model": null,
       "picture_path": "images",
       "picture_models_path": "images/models",
+      "key_check_path": "key",
       "quirks": []
      },
      {
@@ -5511,6 +6457,7 @@
       "picture_model": null,
       "picture_path": null,
       "picture_models_path": null,
+      "key_check_path": null,
       "quirks": []
      }
     ],
@@ -5565,7 +6512,8 @@
    },
    "shopping": {
     "enabled": false,
-    "unit_hint": "off"
+    "unit_hint": "off",
+    "offline": false
    },
    "can": {
     "read": true,
@@ -5709,7 +6657,7 @@
    "body": {
     "setup_required": true,
     "code_required": true,
-    "version": "0.1.0",
+    "version": "0.1.0-rc.7",
     "data_dir": "/data",
     "config_file": "/data/config.toml",
     "request": {
@@ -6165,7 +7113,7 @@
         "variable": null,
         "editable": true,
         "applies": "live",
-        "help": "Ask: questions about a recipe, and cooking questions on the home screen."
+        "help": "Ask: questions about a recipe, and on the home screen questions about cooking or about using Simmer."
        },
        "ai.features.smart_scale": {
         "key": "ai.features.smart_scale",
@@ -6521,6 +7469,162 @@
         "editable": true,
         "applies": "live",
         "help": "Units the lists prefer when they show a total: off (as the recipes say), metric or us."
+       },
+       "shopping.offline": {
+        "key": "shopping.offline",
+        "kind": "boolean",
+        "secret": false,
+        "set": true,
+        "value": false,
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "The shopping lists without a connection (docs/SHOPPING_LISTS.md section 8a): a browser that has opened Simmer keeps the page and a copy of the lists, shows them where the server cannot be reached, and sends the ticks made there when it is back. Needs shopping lists on (shopping.enabled) and https. false: browsers are told to remove what they kept. A lost phone shows its copy of the lists for up to 7 days. Changed in Settings without a restart."
+       },
+       "shopping.destination.type": {
+        "key": "shopping.destination.type",
+        "kind": "text",
+        "secret": false,
+        "set": true,
+        "value": "none",
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "Where the lists go besides Simmer (docs/SHOPPING_LISTS.md section 6): none (Simmer only), webhook (a signed POST of the whole list after every change), home_assistant (a to-do list of Home Assistant) or caldav (a task list on a CalDAV server); docs/SHOPPING_DESTINATIONS.md. Which lists go there is chosen per list by an administrator (docs/SHOPPING_API.md, \"Destinations\"). Another type or address drops the links to the old one here; nothing is deleted there. Changed in Settings without a restart."
+       },
+       "shopping.destination.url": {
+        "key": "shopping.destination.url",
+        "kind": "text",
+        "secret": false,
+        "set": false,
+        "value": null,
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "The destination's address (http:// or https://; a private address is fine). For the webhook, the address the POST goes to; for Home Assistant, its address; for CalDAV, the server or a task list. Redirects are never followed."
+       },
+       "shopping.destination.user": {
+        "key": "shopping.destination.user",
+        "kind": "text",
+        "secret": false,
+        "set": false,
+        "value": null,
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "The user name, for a destination that needs one with its secret."
+       },
+       "shopping.destination.secret": {
+        "key": "shopping.destination.secret",
+        "kind": "text",
+        "secret": true,
+        "set": false,
+        "value": null,
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "The destination's one secret: the webhook's signing secret (HMAC-SHA256 of the body), Home Assistant's long-lived access token, or the CalDAV password or app password. One server has one destination, so it has one secret. Typed into Settings it is kept in <data directory>/secrets/shopping-destination; set by a variable it is fixed. A webhook without a secret sends nothing."
+       },
+       "shopping.destination.direction": {
+        "key": "shopping.destination.direction",
+        "kind": "text",
+        "secret": false,
+        "set": true,
+        "value": "two_way",
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "What comes back from the destination: two_way (ticks, changed text, deleted and new items), send_and_ticks (only ticks) or send_only (nothing; a change made there to an item Simmer made is overwritten when the destination is next read). A type that cannot take changes back (the webhook) is always send_only."
+       },
+       "shopping.destination.poll_interval_secs": {
+        "key": "shopping.destination.poll_interval_secs",
+        "kind": "number",
+        "secret": false,
+        "set": true,
+        "value": 60,
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "How often Simmer asks the destination for changes made there, in seconds (at least 15). A destination that tells about changes is asked at once."
+       },
+       "shopping.destination.aisle_in_title": {
+        "key": "shopping.destination.aisle_in_title",
+        "kind": "boolean",
+        "secret": false,
+        "set": true,
+        "value": false,
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "Put the aisle in front of an item's title (\"Produce: 2 lemons\") where the destination has no categories."
+       },
+       "shopping.destination.recipes_in_description": {
+        "key": "shopping.destination.recipes_in_description",
+        "kind": "boolean",
+        "secret": false,
+        "set": true,
+        "value": true,
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "Send the line's note and the recipes it is for as the item's description, where the destination has one."
+       },
+       "shopping.destination.keep_ticked_for_a_day": {
+        "key": "shopping.destination.keep_ticked_for_a_day",
+        "kind": "boolean",
+        "secret": false,
+        "set": true,
+        "value": false,
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "A ticked item stays in the destination for a day and is then deleted there (Simmer's list is not changed). false: it stays there, ticked, until the cart is cleared in Simmer."
+       },
+       "shopping.destination.new_lists": {
+        "key": "shopping.destination.new_lists",
+        "kind": "text",
+        "secret": false,
+        "set": true,
+        "value": "ask",
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "A list created in Simmer: ask (an administrator chooses where it goes) or create (a list of the same name is made there, where the destination can; a webhook is switched on for it)."
+       },
+       "shopping.destination.tls_ca": {
+        "key": "shopping.destination.tls_ca",
+        "kind": "path",
+        "secret": false,
+        "set": false,
+        "value": null,
+        "source": "default",
+        "fixed": false,
+        "variable": null,
+        "editable": true,
+        "applies": "live",
+        "help": "CA certificate (PEM) that signed the destination's certificate, for one from a private CA. Unset: the system's trusted certificates."
        }
       }
      }
@@ -6539,6 +7643,7 @@
        "picture_model": null,
        "picture_path": null,
        "picture_models_path": null,
+       "key_check_path": null,
        "quirks": []
       },
       {
@@ -6553,6 +7658,7 @@
        "picture_model": null,
        "picture_path": null,
        "picture_models_path": null,
+       "key_check_path": null,
        "quirks": []
       },
       {
@@ -6567,6 +7673,7 @@
        "picture_model": null,
        "picture_path": null,
        "picture_models_path": null,
+       "key_check_path": null,
        "quirks": []
       },
       {
@@ -6581,6 +7688,7 @@
        "picture_model": null,
        "picture_path": null,
        "picture_models_path": null,
+       "key_check_path": null,
        "quirks": []
       },
       {
@@ -6595,6 +7703,7 @@
        "picture_model": null,
        "picture_path": "images",
        "picture_models_path": "images/models",
+       "key_check_path": "key",
        "quirks": []
       },
       {
@@ -6609,6 +7718,7 @@
        "picture_model": null,
        "picture_path": null,
        "picture_models_path": null,
+       "key_check_path": null,
        "quirks": []
       }
      ],

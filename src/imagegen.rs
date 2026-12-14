@@ -58,6 +58,10 @@ pub const KEY_REFUSED: &str =
 enum Failure {
     /// The service answered 401 or 403: it does not accept the key, or wants one.
     KeyRefused(u16),
+    /// The service answered another error status: the status, and the start of its answer,
+    /// which may echo the prompt, so it is never logged; only the settings Test shows it
+    /// ([`ImageGenClient::generate_for_test`]), where the prompt is the test's own.
+    Status(String, String),
     /// Anything else, as a log message.
     Other(String),
 }
@@ -446,6 +450,10 @@ impl ImageGenClient {
                 tracing::warn!(endpoint = %self.base_str, status, key_set = self.api_key.is_some(), "the picture service refused the key (HTTP 401 or 403): check ai.picture_gen.api_key");
                 Err(AppError::UpstreamRefused { code: KEY_REFUSED_CODE, message: KEY_REFUSED.into() })
             }
+            Ok(Err(Failure::Status(status, _))) => {
+                tracing::warn!(endpoint = %self.base_str, why = %format!("the service answered HTTP {status}"), "picture generation failed");
+                Err(AppError::BadGateway(SERVICE_FAILED.into()))
+            }
             Ok(Err(Failure::Other(why))) => {
                 tracing::warn!(endpoint = %self.base_str, why = %why, "picture generation failed");
                 Err(AppError::BadGateway(SERVICE_FAILED.into()))
@@ -454,6 +462,23 @@ impl ImageGenClient {
                 tracing::warn!(endpoint = %self.base_str, timeout_secs = self.timeout.as_secs(), "picture generation timed out");
                 Err(AppError::BadGateway(format!("the picture-making AI model did not answer within {} s; try again later", self.timeout.as_secs())))
             }
+        }
+    }
+
+    /// One picture for the settings Test ([`crate::setup::probe`]): as [`Self::generate`],
+    /// without a slot, and with the reason of a failure in words, the service's own answer
+    /// included (the prompt is the test's, so it may be shown).
+    pub async fn generate_for_test(&self, prompt: &str) -> Result<Vec<u8>, String> {
+        let Some(base) = &self.base else {
+            return Err("no picture endpoint is set".into());
+        };
+        match tokio::time::timeout(self.timeout, self.generate_inner(base, prompt)).await {
+            Ok(Ok(b)) => Ok(b),
+            Ok(Err(Failure::KeyRefused(status))) => Err(format!("the endpoint answered {status}: it wants a key, or does not accept this one")),
+            Ok(Err(Failure::Status(status, said))) if said.is_empty() => Err(format!("the endpoint answered {status}")),
+            Ok(Err(Failure::Status(status, said))) => Err(format!("the endpoint answered {status}: {said}")),
+            Ok(Err(Failure::Other(why))) => Err(why),
+            Err(_) => Err(format!("no picture came within {} s, the time allowed for one picture", self.timeout.as_secs())),
         }
     }
 
@@ -486,7 +511,8 @@ impl ImageGenClient {
         }
         // the error body may echo the prompt: not logged
         if !status.is_success() {
-            return Err(format!("the service answered HTTP {status}").into());
+            let said = read_capped(res, 4096).await.map(|b| String::from_utf8_lossy(&b).trim().chars().take(300).collect()).unwrap_or_default();
+            return Err(Failure::Status(status.to_string(), said));
         }
         let body = read_capped(res, ENVELOPE_MAX_BYTES).await?;
         // up to ~43 MiB of JSON: parsed and decoded on the blocking pool (the picture lane),

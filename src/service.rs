@@ -2369,6 +2369,9 @@ impl AppService {
     }
 
     pub async fn scale_recipe(&self, reference: &str, req: ScaleRequest, allow_ai: bool) -> AppResult<ScaleResult> {
+        if req.small_amounts && req.weights == WeightMode::Off {
+            return Err(AppError::BadRequest("`small_amounts` works only with `weights` dry or all".into()));
+        }
         if req.lookup {
             if req.weights == WeightMode::Off {
                 return Err(AppError::BadRequest("`lookup` works only with `weights` dry or all".into()));
@@ -2380,7 +2383,7 @@ impl AppService {
             }
         }
         let (mut result, source) = self.scale_amounts(reference, &req, allow_ai).await?;
-        self.convert_weights(&mut result, req.weights, req.lookup).await?;
+        self.convert_weights(&mut result, req.weights, req.small_amounts, req.lookup).await?;
         if scale::converts_as_is(&req) {
             // the stored file with only the converted tokens changed, or nothing (never a wrong text)
             result.cook_as_written = match crate::density::cook_as_written(&source, &result) {

@@ -231,11 +231,11 @@ test('server settings: a setting that became fixed since the page was loaded: th
 test('server settings: Test the AI endpoint and the directory with what is typed, before saving: a pass and a failure', () =>
   withPage(AS_ADMIN, async ({ page, stub }) => {
     const ai = await open(page, 'ai');
-    await ai.getByRole('button', { name: 'Test the AI endpoint' }).click();
-    await ai.locator('.cfg-test-result .banner', { hasText: 'The test passed' }).waitFor();
+    await ai.getByRole('button', { name: 'Test Model', exact: true }).click();
+    await ai.locator('.cfg-field-result .banner', { hasText: 'The test passed' }).waitFor();
     await ai.locator('input[name="ai.base_url"]').fill('http://unreachable.example.org/v1');
-    await ai.getByRole('button', { name: 'Test the AI endpoint' }).click();
-    await ai.locator('.cfg-test-result .banner', { hasText: 'The test failed' }).waitFor();
+    await ai.getByRole('button', { name: 'Test Model', exact: true }).click();
+    await ai.locator('.cfg-field-result .banner', { hasText: 'The test failed' }).waitFor();
     assert.match(await ai.locator('.cfg-checks li').first().textContent(), /^Failed: /);
     assert.equal(stub.requests('POST', '/api/settings/test/ai').pop().body.base_url, 'http://unreachable.example.org/v1');
 
@@ -297,9 +297,11 @@ for (const colorScheme of ['light', 'dark']) {
       await page.locator('#toasts .toast').getByRole('button', { name: 'Dismiss' }).click();
       await check('access');
       const ai = await open(page, 'ai');
-      await ai.getByRole('button', { name: 'Test the AI endpoint' }).click();
-      await ai.locator('.cfg-test-result .banner').waitFor();
+      await ai.locator('input[name="ai.model"]').fill('my-model');
+      await ai.getByRole('button', { name: 'Test Model', exact: true }).click();
+      await ai.locator('.cfg-field-result .banner').waitFor();
       await check('ai');
+      await ai.locator('input[name="ai.model"]').fill('');   // as it was: nothing to give up when leaving
       for (const id of ['mcp', 'shopping', 'reach', 'storage']) { await open(page, id); await check(id); }
       await (await open(page, 'other')).locator('details > summary').click();
       await check('other');

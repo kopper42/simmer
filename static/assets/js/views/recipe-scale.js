@@ -26,10 +26,10 @@ import { whenEta } from '../core/eta.js';
 import { link, navigate } from '../core/router.js';
 import { qtyText } from '../core/format.js';
 import { splitCook, readField } from '../core/cooktext.js';
-import { renderRecipeBody } from '../core/render.js';
+import { renderRecipeBody, brandText } from '../core/render.js';
 import { sheet, field, input, select, segmented, button, pill, setBusy, banner, errorBanner, busyLine, disclosure, announce, emptyState, spinner } from '../core/ui.js';
 import * as state from '../core/state.js';
-import { modeFor } from '../core/weights.js';
+import { modeFor, weightsBody } from '../core/weights.js';
 
 /** Factor bounds of the API (`factor` and `servings` targets). */
 const MIN_FACTOR = 0.05;
@@ -80,13 +80,15 @@ export function weightLabel(i) {
 }
 
 /**
- * The volume a converted amount replaced, for beside it: "estimated from 2 cups", "from 8 oz"; null
- * when the amount was not converted.
+ * The volume a converted amount replaced, for beside it: "estimated from 2 cups", "from 8 oz"; the
+ * weight in each brand for one that depends on the brand ("by brand: Diamond Crystal ≈ 5.6 g ·
+ * Morton ≈ 9.6 g"); null when the amount was not converted.
  * @param {object} i a row of the scale result
  * @returns {string|null}
  */
 export function weightFrom(i) {
   const w = i.weight;
+  if (w && w.from_quantity == null && brandText(i)) return brandText(i);
   if (!w || w.from_quantity == null) return null;
   const from = qtyText(w.from_quantity, w.from_unit);
   return w.estimate ? `estimated from ${from}` : `from ${from}`;
@@ -284,7 +286,7 @@ function scaleBody(r, opts) {
       return;
     }
     const target = t.body;
-    const body = { mode: 'linear', ...target, ...(w ? { weights } : {}) };
+    const body = { mode: 'linear', ...target, ...weightsBody(weights) };
     busy.hidden = false;
     try {
       const res = await api(scaleUrl, { method: 'POST', body });
@@ -337,7 +339,7 @@ function scaleBody(r, opts) {
     whenEta('scale', waiting, (s) => { waiting.querySelector('.grow').textContent = `Asking the model to refine the amounts… ${s}`; });
     try {
       const notes = cookNotes.control.value.trim();
-      const w = weights !== 'off' ? { weights } : {};
+      const w = weightsBody(weights);
       const body = { mode: 'ai', ...target, ...(notes ? { constraints: notes } : {}), ...w };
       const res = await api(scaleUrl, { method: 'POST', body });
       if (my !== seq || !out.isConnected) return;

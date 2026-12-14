@@ -251,7 +251,7 @@ the page only avoids offering what would be refused.
 | Ask (on a recipe and on the home page) | `ai.ask` and `can.ai` |
 | Substitute action on an ingredient row (a recipe page; opens Ask) | `ai.ask` and `can.ai` |
 | "Smart (AI)" in the Scale sheet (linear scaling is always there) | `ai.smart_scale` and `can.ai` |
-| The "By weight" toggle at a recipe's Ingredients (shown when the detail's `weighable` is true) | always; its "Look up with AI" needs `ai.smart_scale` and `can.ai` |
+| The "By weight" toggle at a recipe's Ingredients (shown when the detail's `weighable` is true, or `weighable_small` with small amounts chosen) | always; its "Look up with AI" needs `ai.smart_scale` and `can.ai` |
 | "Keep these weights" (writes the converted amounts into the recipe, or saves a copy) | `can.modify` for Replace, `can.add` for "Save as a copy" |
 | Adding from pasted text or from a picture, reading a video link | `ai.drafts` and `can.ai` (and `can.add`) |
 | "Create with AI" in the editor, "Create a picture with AI" on a recipe | `ai.picture_gen`, `can.ai` and `can.modify` |

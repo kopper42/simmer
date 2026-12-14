@@ -84,7 +84,7 @@ export function fixedField(model, key, opts = {}) {
  * changed is shown as fixedField() does. Null when this server has no such setting.
  * @param {ReturnType<import('./model.js').createModel>} model
  * @param {string} key
- * @param {{ label?: string, hint?: string|Node|null, options?: Array<{value: string, label: string}>, placeholder?: string, list?: string, class?: string }} [opts]
+ * @param {{ label?: string, hint?: string|Node|null, options?: Array<{value: string, label: string}>, placeholder?: string, class?: string }} [opts]
  *   `hint: null` leaves the server's description out (a line above already says it).
  */
 export function settingField(model, key, opts = {}) {
@@ -149,7 +149,7 @@ export function settingField(model, key, opts = {}) {
     } else if (d.kind === 'number') {
       target = input({ ...common, type: 'number', min: '0', step: '1', inputmode: 'numeric' });
     } else {
-      target = input({ ...common, placeholder: opts.placeholder || spec.placeholder || null, list: opts.list || null });
+      target = input({ ...common, placeholder: opts.placeholder || spec.placeholder || null });
     }
     if (!options) write();
     f = field({ label, control: target, hint: hintOf(model, d, help, isList(d) ? 'One on each line.' : null), class: ['cfg-field', opts.class].filter(Boolean).join(' ') });
@@ -211,8 +211,10 @@ export function choice(opts) {
  * and what to do when it failed.
  * @param {{ ok: boolean, summary: string, checks: Array<{ id: string, ok: boolean, message: string }>, notes?: string[] }} r
  * @param {any[]} [extra] more lines learnt on the way
+ * @param {{ advice?: boolean }} [opts] `advice: false` leaves out what to do after a failure
+ *   (in a dialog, where "the values above" are not in view)
  */
-export function testResult(r, extra = []) {
+export function testResult(r, extra = [], opts = {}) {
   const checks = Array.isArray(r.checks) ? r.checks : [];
   const notes = Array.isArray(r.notes) ? r.notes.filter((n) => typeof n === 'string' && n.trim()) : [];
   const lines = el('ul', { class: 'cfg-checks' }, checks.map((c) => el('li', { class: c.ok ? 'is-ok' : 'is-failed', dataset: { check: c.id } },
@@ -221,7 +223,7 @@ export function testResult(r, extra = []) {
     extra.filter(Boolean).map((x) => el('li', { class: 'is-note' }, x)));
   return banner({
     kind: r.ok ? 'ok' : 'error', title: r.ok ? 'The test passed' : 'The test failed',
-    message: [lines, r.ok ? null : el('p', {}, 'Nothing was saved. Correct the values above and test again.')],
+    message: [lines, r.ok || opts.advice === false ? null : el('p', {}, 'Nothing was saved. Correct the values above and test again.')],
   });
 }
 
@@ -229,17 +231,20 @@ export function testResult(r, extra = []) {
  * A Test button with the place its answer is shown. `run()` resolves to the server's answer,
  * or to null when the values could not be sent (it has then said why next to a field).
  * `onResult(answer)` may return extra lines for the result.
- * @param {{ label?: string, run: () => Promise<object|null>, onResult?: (r: object) => any[]|void }} opts
+ * `waiting` is said while the answer is awaited; `busyLabel` replaces "Testing…" on the button;
+ * `before` is shown above the button.
+ * @param {{ label?: string, icon?: string, busyLabel?: string, waiting?: string, before?: any, class?: string, run: () => Promise<object|null>, onResult?: (r: object) => any[]|void }} opts
  */
 export function testBlock(opts) {
   const out = el('div', { class: 'cfg-test-result' });
-  const btn = button({ label: opts.label || 'Test', icon: 'check-circle', class: 'cfg-test' });
+  const btn = button({ label: opts.label || 'Test', icon: opts.icon || 'check-circle', class: 'cfg-test' });
   btn.addEventListener('click', async () => {
-    setKids(out);
-    setBusy(btn, true, 'Testing…');
+    setKids(out, opts.waiting ? el('p', { class: 'muted cfg-test-waiting', role: 'status' }, opts.waiting) : null);
+    setBusy(btn, true, opts.busyLabel || 'Testing…');
     try {
       const r = await opts.run();
-      if (!r || !btn.isConnected) return;
+      if (!btn.isConnected) return;
+      if (!r) { setKids(out); return; }
       setKids(out, testResult(r, (opts.onResult && opts.onResult(r)) || []));
     } catch (e) {
       if (e && e.handled) return;
@@ -250,7 +255,7 @@ export function testBlock(opts) {
       setBusy(btn, false);
     }
   });
-  return el('div', { class: 'cfg-test-block' }, el('div', { class: 'btn-row' }, btn), out);
+  return el('div', { class: ['cfg-test-block', opts.class] }, opts.before || null, el('div', { class: 'btn-row' }, btn), out);
 }
 
 export { labelOf };

@@ -8,6 +8,9 @@
 // Under the list, while it is on: the server's disclaimer (printed too); one line that says what is
 // weighed ("Dry ingredients only." or "Liquids are weighed too.", or that nothing here could be
 // weighed) with the other choice as a link button ("Weigh liquids too", "Dry ingredients only"); the
+// checkbox "Small spoon amounts too (teaspoons)" (`small_amounts`: amounts below a tablespoon are
+// weighed too, grams to two significant figures; with it the toggle is shown also for a recipe
+// that has only such amounts, `weighable_small`); the
 // ingredients left as written because the weight table does not know them, with "Look up with AI"
 // where smart scaling is offered (the same request with `lookup: true`, once); and "Keep these
 // weights" for a visitor who may change or add recipes (views/recipe-weights-keep.js, loaded when
@@ -20,14 +23,15 @@
 // An answer to an older choice, or one that arrives after the visitor left, is dropped.
 //
 // Kept for this browser (localStorage, through core/weights.js):
-//   simmer-weights   { "on": true|false, "what": "dry"|"all" }: the choice, for every recipe page
+//   simmer-weights   { "on": true|false, "what": "dry"|"all", "small": true|false }: the choice,
+//                    for every recipe page
 
 import { el, setKids } from '../core/dom.js';
 import { reload } from '../core/router.js';
 import { button, banner, errorBanner, busyLine, pill, announce, setBusy, withModule } from '../core/ui.js';
 import { whenEta } from '../core/eta.js';
 import * as state from '../core/state.js';
-import { readPref, writePref, convert, weighedRecipe } from '../core/weights.js';
+import { readPref, writePref, convert, weighedRecipe, weighableFor } from '../core/weights.js';
 
 const loadKeep = () => import('./recipe-weights-keep.js');
 
@@ -39,31 +43,38 @@ const WHAT_LINE = {
   dry: { text: 'Dry ingredients only.', none: 'No dry ingredient here is measured by volume.', other: 'Weigh liquids too' },
   all: { text: 'Liquids are weighed too.', none: 'Nothing here can be weighed, liquids included.', other: 'Dry ingredients only' },
 };
+const SMALL_LABEL = 'Small spoon amounts too (teaspoons)';
+const SMALL_HINT = 'Shown to two significant figures (0.38 g); a scale that reads 0.1 g or finer helps. Pinches and dashes stay as written.';
 const LOOKUP_HINT = 'An AI model only names what each ingredient is like; the server checks the answer and works out the grams. Answers are kept for everyone.';
 
 /**
- * The last conversion: `{ r, what, res, lookedUp }` (`r` the recipe object it was made for), so a
- * repaint of the same recipe (the session changed, a sheet closed) shows it without asking again.
+ * The last conversion: `{ r, what, small, res, lookedUp }` (`r` the recipe object it was made
+ * for), so a repaint of the same recipe (the session changed, a sheet closed) shows it without
+ * asking again.
  */
 let last = null;
-/** The request out now: `{ r, what, lookup, promise, ac }`, shared by prefetch() and the toggle. */
+/** The request out now: `{ r, what, small, lookup, promise, ac }`, shared by prefetch() and the toggle. */
 let pending = null;
+
+/** Whether the conversion `c` (`last`, `pending`) was made for this recipe and choice. */
+const madeFor = (c, r, what, small) => !!c && c.r === r && c.what === what && c.small === small;
 
 /**
  * Ask for the conversion of `r` (or join the same request already out).
  * @param {object} r recipe detail
  * @param {'dry'|'all'} what
+ * @param {boolean} small amounts below a tablespoon too
  * @param {boolean} lookup
  * @returns {Promise<object>} the scale response; rejects with `aborted: true` when cancelled
  */
-function request(r, what, lookup) {
-  if (pending && pending.r === r && pending.what === what && pending.lookup === lookup) return pending.promise;
+function request(r, what, small, lookup) {
+  if (madeFor(pending, r, what, small) && pending.lookup === lookup) return pending.promise;
   pending?.ac.abort();
   const ac = new AbortController();
-  const mine = { r, what, lookup, ac, promise: null };
-  mine.promise = convert(r.id, { what, lookup, signal: ac.signal }).then((res) => {
+  const mine = { r, what, small, lookup, ac, promise: null };
+  mine.promise = convert(r.id, { what, small, lookup, signal: ac.signal }).then((res) => {
     if (pending === mine) pending = null;
-    if (!ac.signal.aborted) last = { r, what, res, lookedUp: lookup };
+    if (!ac.signal.aborted) last = { r, what, small, res, lookedUp: lookup };
     return res;
   }, (e) => {
     if (pending === mine) pending = null;
@@ -73,8 +84,8 @@ function request(r, what, lookup) {
   return mine.promise;
 }
 
-/** Whether this recipe gets the toggle. */
-const offered = (r) => !!r && r.weighable === true && !!r.id;
+/** Whether this recipe gets the toggle (with small amounts chosen, also for teaspoons alone). */
+const offered = (r) => !!r && !!r.id && weighableFor(r);
 
 /**
  * Start converting `r` when the choice is on, before the page is shown (views/recipe.js waits a
@@ -85,8 +96,8 @@ const offered = (r) => !!r && r.weighable === true && !!r.id;
 export function prefetch(r) {
   const p = readPref();
   if (!offered(r) || !p.on) return null;
-  if (last && last.r === r && last.what === p.what) return null;
-  return request(r, p.what, false).catch(() => null);
+  if (madeFor(last, r, p.what, p.small)) return null;
+  return request(r, p.what, p.small, false).catch(() => null);
 }
 
 /**
@@ -96,7 +107,7 @@ export function prefetch(r) {
  */
 export function cached(r) {
   const p = readPref();
-  if (!offered(r) || !p.on || !last || last.r !== r || last.what !== p.what) return null;
+  if (!offered(r) || !p.on || !madeFor(last, r, p.what, p.small)) return null;
   return weighedRecipe(r, last.res);
 }
 
@@ -119,9 +130,10 @@ export function weightsControl(r, { paint }) {
   const pref = readPref();
   let on = pref.on;
   let what = pref.what;
+  let small = pref.small;
   let seq = 0;
   // the conversion shown now and whether it came from a lookup
-  let shown = on && last && last.r === r && last.what === what ? last : null;
+  let shown = on && madeFor(last, r, what, small) ? last : null;
 
   // a pressed pill while on; its name stays "By weight", aria-pressed says the state
   const toggle = pill({ label: 'By weight', icon: 'scale', active: on, class: 'weights-toggle no-print', onClick: () => choose(!on) });
@@ -148,6 +160,13 @@ export function weightsControl(r, { paint }) {
     whatText.textContent = none ? w.none : w.text;
     whatLink.textContent = w.other;
   };
+
+  // small spoon amounts too: a checkbox under that line, also kept in the page all along
+  const smallBox = el('input', { type: 'checkbox', name: 'weights-small', checked: small, 'aria-describedby': 'weights-small-hint' });
+  smallBox.addEventListener('change', () => setSmall(smallBox.checked));
+  const smallHint = el('p', { class: 'hint weights-small-hint', id: 'weights-small-hint', hidden: !small }, SMALL_HINT);
+  const smallLine = el('div', { class: 'weights-small no-print' },
+    el('label', { class: 'check small' }, smallBox, el('span', {}, SMALL_LABEL)), smallHint);
 
   const error = el('div', { class: 'weights-error no-print' });
   const foot = el('div', { class: 'ing-weights-foot' });
@@ -183,6 +202,15 @@ export function weightsControl(r, { paint }) {
     if (on) run({});
   }
 
+  /** Weigh amounts below a tablespoon too, or not. */
+  function setSmall(v) {
+    if (v === small) return;
+    small = v;
+    writePref({ small });
+    smallHint.hidden = !small;
+    if (on) run({});
+  }
+
   /**
    * Convert and show the answer. `auto`: the page opened with the choice on (a failure then
    * leaves the stored choice alone). `lookup`: "Look up with AI" (its button and the area for its
@@ -202,7 +230,7 @@ export function weightsControl(r, { paint }) {
     }
     let res;
     try {
-      res = await request(r, what, !!lookup);
+      res = await request(r, what, small, !!lookup);
     } catch (e) {
       if (my !== seq || !toggle.isConnected || e.aborted) return;
       setConverting(false);
@@ -224,7 +252,7 @@ export function weightsControl(r, { paint }) {
     }
     if (my !== seq || !toggle.isConnected || !on) return;
     setConverting(false);
-    shown = { r, what, res, lookedUp: !!lookup };
+    shown = { r, what, small, res, lookedUp: !!lookup };
     paint(weighedRecipe(r, res));
     fillFoot();
     const left = res.weights?.unknown?.length || 0;
@@ -233,14 +261,14 @@ export function weightsControl(r, { paint }) {
       // the button is gone: the visitor carries on at what the lookup left
       foot.querySelector('.weights-unknown')?.focus({ preventScroll: true });
     } else if (!auto) {
-      announce(`Amounts by weight${what === 'all' ? ', everything weighed' : ''}.`);
+      announce(`Amounts by weight${what === 'all' ? ', everything weighed' : ''}${small ? ', small amounts too' : ''}.`);
     }
   }
 
   /**
    * The lines under the list for the conversion shown now: disclaimer, what is weighed, the
-   * unknown names and their lookup, Keep these weights. The what-is-weighed line is never taken
-   * out of the page here, so a focused link keeps the focus.
+   * unknown names and their lookup, Keep these weights. The what-is-weighed line and the small
+   * amounts checkbox are never taken out of the page here, so a focused control keeps the focus.
    */
   function fillFoot() {
     const res = shown.res;
@@ -270,9 +298,10 @@ export function weightsControl(r, { paint }) {
         onClick: () => withModule(loadKeep, (mod) => mod.openKeep({ r, res, onReplaced: () => reload() }), () => keep.isConnected) });
       after.push(el('div', { class: 'weights-keep-row no-print' }, keep));
     }
-    for (const n of [...foot.children]) if (n !== whatLine) n.remove();
+    for (const n of [...foot.children]) if (n !== whatLine && n !== smallLine) n.remove();
     if (!whatLine.isConnected) foot.append(whatLine);
+    if (!smallLine.isConnected) whatLine.after(smallLine);
     whatLine.before(...before);
-    whatLine.after(...after);
+    smallLine.after(...after);
   }
 }
