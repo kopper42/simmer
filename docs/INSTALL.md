@@ -239,7 +239,7 @@ a day or once a week while video links are on, and installs nothing
 
 No root is needed, neither to build nor to run.
 
-**Build.** You need a current stable Rust (<https://rustup.rs>; the image is built with 1.100), a C compiler, `pkg-config`, the
+**Build.** You need Rust 1.100 or newer (<https://rustup.rs>; the image is built with 1.100.1, and an older cargo refuses to build), a C compiler, `pkg-config`, the
 OpenSSL headers and `git`. On Debian or Ubuntu: `sudo apt install build-essential pkg-config
 libssl-dev git` (the only step that needs root, and only if they are missing).
 

@@ -244,6 +244,12 @@ async fn t_shopping_conversion(State(env): State<Arc<Env>>, Json(b): Json<Value>
     }
 }
 
+/// Ends the process with status 0. A named fn, not `|| async { exit(0) }`: that block's output
+/// is `!`, which axum takes as a response only from Rust 1.100 on (`Infallible` is `!` there).
+async fn t_shutdown() {
+    std::process::exit(0)
+}
+
 async fn t_external(State(env): State<Arc<Env>>, Json(b): Json<Value>) -> Response {
     let path = b["path"].as_str().unwrap_or_default();
     match env.external(path, b["content"].as_str(), b["message"].as_str().unwrap_or("external edit")) {
@@ -471,7 +477,7 @@ fn app(env: &Env) -> Router {
         .route("/__test/imagegen/open", get(t_imagegen_open))
         .route("/__imagestub/v1/images/generations", post(stub_generate))
         .route("/__test/shopping/conversion", post(t_shopping_conversion))
-        .route("/__test/shutdown", post(|| async { std::process::exit(0) }))
+        .route("/__test/shutdown", post(t_shutdown))
         .with_state(shared);
     simmer::routes::app(env.svc.clone()).merge(test)
 }

@@ -192,7 +192,7 @@ docker run -d --name simmer-ci-pg --network simmer-ci --network-alias postgres \
 docker run --rm --network simmer-ci \
   -e DATABASE_URL=postgres://ci:ci@postgres/ci -e TEST_DATABASE_URL=postgres://ci:ci@postgres/ci \
   -e CI_REQUIRE_DB_TESTS=1 \
-  -v "$top:$top:ro" -v "$common:$common:ro" -w /work rust:1-bookworm \
+  -v "$top:$top:ro" -v "$common:$common:ro" -w /work rust:1.100.1-bookworm \
   sh -ec 'git config --global --add safe.directory "*"; git clone -q "$1" /work; exec bash scripts/ci/rust-tests.sh' sh "$top"
 docker rm -f simmer-ci-pg; docker network rm simmer-ci
 ```

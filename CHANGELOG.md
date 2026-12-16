@@ -28,6 +28,11 @@ running it on existing data. Read the notes of every release you pass.
 
 ### Changed
 
+- **Building from source asks for Rust 1.100 or newer.** `Cargo.toml` now names the Rust
+  release the project is built and tested with (`rust-version`), so an older toolchain is told
+  so instead of failing on some line. `dev/cargo.sh` uses that release too
+  (`rust:1.100.1-bookworm`) instead of whatever stable Rust is newest. Images and release
+  archives are built as before.
 - **The AI settings Test now proves the setup.** It used to check only that the endpoint
   answers and lists the model's name, and some servers (llama-swap behind a proxy) list names
   they do not serve. "Test the AI endpoint" now gives the text model a small task with a known
@@ -63,6 +68,11 @@ running it on existing data. Read the notes of every release you pass.
   `error.param`, else one its message mentions), else `size` and then `response_format`, at
   most once per field. The error's `type`, `code` and `param` are now logged, so such a
   refusal can be read in the log; its message is still never logged.
+- **Three things that failed on a contributor's machine and not on ours.** The test of
+  redirects to forbidden addresses no longer depends on what `localhost` resolves to on the
+  host; the test of the setup screen's database check passes on a PostgreSQL server that
+  accepts any password (`trust`); and `examples/ui_server.rs`, the server of the browser
+  tests, compiles on Rust older than 1.100. Simmer itself is unchanged by these.
 - **Recipes written with "c", "T" and "t" scale and convert to weights.** "1/4 c" is read as a
   cup, a capital "T" as a tablespoon and a small "t" as a teaspoon. Before, such recipes had no
   "By weight" toggle and these amounts did not convert between units.

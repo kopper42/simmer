@@ -21,7 +21,8 @@
 #   DEV_NETWORK     docker network shared with the dev Postgres (default recipe-dev)
 #   DEV_PG_HOST     dev Postgres container name                 (default recipe-dev-pg)
 #   DEV_PG_USER / DEV_PG_PASSWORD   credentials of the throwaway Postgres (default recipes/recipes)
-#   DEV_RUST_IMAGE  Rust image for development builds           (default rust:1-bookworm)
+#   DEV_RUST_IMAGE  Rust image for development builds           (default rust:1.100.1-bookworm,
+#                   the Rust release of the Dockerfile and the test workflows)
 #   DEV_CARGO_CACHE host directory for the cargo registry cache (default ~/.cache/recipe-dev/cargo)
 #   DEV_BUILD_ROOT  host directory for everything cargo builds  (default /build/cargo when that
 #                   exists and is writable, else ~/.cache/recipe-dev/build)
@@ -61,7 +62,7 @@ net="${DEV_NETWORK:-recipe-dev}"
 pg="${DEV_PG_HOST:-recipe-dev-pg}"
 pg_user="${DEV_PG_USER:-recipes}"
 pg_pass="${DEV_PG_PASSWORD:-recipes}"
-image="${DEV_RUST_IMAGE:-rust:1-bookworm}"
+image="${DEV_RUST_IMAGE:-rust:1.100.1-bookworm}"
 cache="${DEV_CARGO_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/recipe-dev/cargo}"
 docker="${DOCKER:-docker}"
 if [ -n "${DEV_BUILD_ROOT:-}" ]; then

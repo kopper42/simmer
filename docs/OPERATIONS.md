@@ -135,7 +135,7 @@ simmer-rollback <release-id>    # any installed release (see --list)
 
 The release build runs in **`rust:1.100.1-trixie`** (rustc 1.100.1 on Debian 13 "trixie"). Override it with `BUILD_IMAGE=...`.
 
-The binary links glibc and, through `native-tls`, `libssl.so.3` and `libcrypto.so.3` dynamically. A dynamically linked binary needs at run time at least the glibc symbol versions it was built against, so **build on the same distribution release as the server runs, or an older one**. A binary built in the default image does not run on Debian 12 (glibc 2.36). The `rust:1-bookworm` image that `dev/cargo.sh` uses for tests is Debian 12 and is fine for tests, but its binaries are not what the release scripts ship.
+The binary links glibc and, through `native-tls`, `libssl.so.3` and `libcrypto.so.3` dynamically. A dynamically linked binary needs at run time at least the glibc symbol versions it was built against, so **build on the same distribution release as the server runs, or an older one**. A binary built in the default image does not run on Debian 12 (glibc 2.36). The `rust:1.100.1-bookworm` image that `dev/cargo.sh` uses for tests is Debian 12 and is fine for tests, but its binaries are not what the release scripts ship.
 
 What the binary needs (`ldd`):
 

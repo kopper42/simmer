@@ -5,7 +5,7 @@ No local Rust toolchain is needed: everything runs in containers (docker or podm
 | File | Purpose |
 |---|---|
 | `dev/pg.sh` | Throwaway Postgres 16 on a private docker network, data in tmpfs |
-| `dev/cargo.sh` | Runs `cargo` in `rust:1-bookworm` on that network, with `DATABASE_URL`/`TEST_DATABASE_URL` set |
+| `dev/cargo.sh` | Runs `cargo` in `rust:1.100.1-bookworm` on that network, with `DATABASE_URL`/`TEST_DATABASE_URL` set |
 | `dev/reap-build-dirs.sh` | Removes build directories that are no longer used (run daily, see below) |
 | `dev/tools.Dockerfile` | Debian 13 image with the runtime packages, `psql` and `shellcheck` |
 | `dev/test-scripts-docker.sh` | Runs `scripts/test-scripts.sh` in that image, including the database tests |
@@ -35,7 +35,7 @@ DEV_DB=mybranch dev/cargo.sh run -q -- parity-table  # regenerate the table in d
 DEV_DB=mybranch dev/cargo.sh run -- --version
 ```
 
-`clippy` is not installed in the `rust:1-bookworm` image. Expected test result: no failures on either database.
+`clippy` is not installed in the `rust:1.100.1-bookworm` image. Expected test result: no failures on either database.
 
 The integration tests and `examples/` use `simmer::db::testing`, which exists only with the Cargo feature `testing`. Nothing has to be passed for it: a dev-dependency of the package on itself switches the feature on whenever tests or examples are built, and a normal `cargo build` leaves the module out.
 

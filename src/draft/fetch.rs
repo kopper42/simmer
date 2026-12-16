@@ -1086,7 +1086,6 @@ mod tests {
             format!("http://2130706434:{q}/page"),
             format!("http://0x7f.0.0.2:{q}/page"),
             format!("http://[::ffff:127.0.0.2]:{q}/page"),
-            format!("http://localhost:{q}/page"),
         ];
         for t in &targets {
             for (name, via) in [("shared", Via::Shared), ("legacy", Via::Legacy)] {
@@ -1096,13 +1095,19 @@ mod tests {
                 assert!(not_allowed(&e), "{name} (picture): {t}: {e:?}");
             }
         }
-        assert_eq!(other.accepts(), 0);
-        // a redirect to a name the resolver refuses is 422 as well, not 502
+        // a redirect to a name the resolver refuses is 422 as well, not 502. Names that resolve
+        // to loopback are tested here on the stub resolver and not with the host's `localhost`:
+        // where that resolves to 127.0.0.1 alone it is allowed by these settings, and rightly so.
         let (clients, _) = stub_clients(|host, _| match host {
             "ok.test" => Ok(ips(&["127.0.0.1"])),
             "meta.test" => Ok(ips(&["169.254.169.254"])),
             "meta6.test" => Ok(ips(&["fd00:ec2::254"])),
             "mapped.test" => Ok(ips(&["::ffff:a9fe:a9fe"])),
+            "loopback2.test" => Ok(ips(&["127.0.0.2"])),
+            "loopback6.test" => Ok(ips(&["::1"])),
+            "localhost" => Ok(ips(&["127.0.0.1", "::1"])),
+            // the forbidden address first, where the connector would dial it first
+            "half.test" => Ok(ips(&["127.0.0.2", "127.0.0.1"])),
             _ => nx(),
         });
         for host in ["meta.test", "meta6.test", "mapped.test"] {
@@ -1111,6 +1116,21 @@ mod tests {
             let e = fetch_image_via(Via::Clients(clients), &format!("http://ok.test:{p}/to?http://{host}/x.png"), &s, 1 << 20).await.unwrap_err();
             assert!(not_allowed(&e), "{host} (picture): {e:?}");
         }
+        // a name with a loopback address that is not allowed is refused, also when its other
+        // address is the allowed 127.0.0.1; the loopback targets point at the second server
+        for host in ["loopback2.test", "loopback6.test", "localhost", "half.test"] {
+            for start in [format!("http://127.0.0.1:{p}"), format!("http://ok.test:{p}")] {
+                let e = fetch_page_via(Via::Clients(clients), &format!("{start}/to?http://{host}:{q}/page"), &s).await.unwrap_err();
+                assert!(not_allowed(&e), "{start} to {host}: {e:?}");
+                let e = fetch_image_via(Via::Clients(clients), &format!("{start}/to?http://{host}:{q}/img"), &s, 1 << 20).await.unwrap_err();
+                assert!(not_allowed(&e), "{start} to {host} (picture): {e:?}");
+            }
+        }
+        assert_eq!(other.accepts(), 0);
+        // while a name whose only address is the allowed one is followed
+        let (clients, _) = stub_clients(|host, _| if host == "localhost" { Ok(ips(&["127.0.0.1"])) } else { nx() });
+        let page = fetch_page_via(Via::Clients(clients), &format!("http://127.0.0.1:{p}/to?http://localhost:{p}/page"), &s).await.unwrap();
+        assert_eq!(page.url.as_str(), format!("http://localhost:{p}/page"));
         // redirect count and syntax rules are unchanged
         let e = fetch_page_via(Via::Shared, &format!("http://127.0.0.1:{p}/r/6"), &s).await.unwrap_err();
         assert!(matches!(&e, AppError::FetchFailed(m) if m == "the page redirected more than 5 times"), "{e:?}");

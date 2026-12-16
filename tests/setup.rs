@@ -779,8 +779,17 @@ async fn the_database_test_reads_a_real_database() {
     let parsed = url::Url::parse(&pg).unwrap();
     let mut wrong = parsed.clone();
     wrong.set_password(Some("certainly-not-the-password")).unwrap();
+    // A server that trusts its clients (`trust` in pg_hba.conf) takes any password, so there is
+    // no refusal to see. Whether it does is asked of the server directly, not of the code under
+    // test; where passwords are checked (the dev database, CI) the refusal is always expected.
+    let trusting = <sqlx::postgres::PgConnection as sqlx::Connection>::connect(wrong.as_str()).await.is_ok();
     let (_, v) = i.setup("POST", "/api/setup/test/database", json!({ "kind": "postgres", "url": wrong.as_str() })).await;
-    assert_eq!(v["ok"], false, "{v}");
+    if trusting {
+        eprintln!("skipped the refusal of a wrong password: this PostgreSQL server accepts any password (trust in pg_hba.conf)");
+    } else {
+        assert_eq!(v["ok"], false, "{v}");
+    }
+    // the password is not echoed, whatever the server made of it
     assert!(!v.to_string().contains("certainly-not-the-password"), "{v}");
 }
 
