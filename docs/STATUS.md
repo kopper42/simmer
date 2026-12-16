@@ -52,7 +52,8 @@ following with stand-ins only:
 - **Pictures made by AI.** Tested against a stand-in only, never against a real picture model.
   Four provider presets are offered for pictures (Google Gemini, OpenAI, OpenRouter, xAI);
   none has been tried. Their paths come from the providers' documents. A request that is
-  refused with 400 or 422 is sent once more without `size`, because some of them take none.
+  refused with 400 or 422 is sent once more without the field it refuses (`size`, which some
+  take none of, or `response_format`, which OpenAI's gpt-image models refuse).
 - **Backup archives near the size limits**, and the password prompt of
   `simmer set-admin-password` on a terminal.
 - **The test workflow** in `.forgejo/workflows/` has never run on a Forgejo or GitHub runner.

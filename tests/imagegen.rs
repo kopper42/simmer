@@ -796,6 +796,66 @@ async fn a_preset_names_the_picture_path_and_a_refused_size_is_left_out() {
     assert_eq!(bodies.lock().unwrap().len(), 2, "/v1/images was not asked again");
 }
 
+/// OpenAI's gpt-image models refuse `response_format` (they always answer in base64), naming it
+/// in `error.param`: asked once more without that field only, keeping `size`. A refusal that
+/// names no field still leaves out `size` first, then `response_format`.
+#[tokio::test]
+async fn a_refused_response_format_is_left_out() {
+    let _g = DB_LOCK.lock().await;
+    for (named, expected_left_out) in [(true, vec!["response_format"]), (false, vec!["size", "response_format"])] {
+        let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let b = bodies.clone();
+        let app = axum::Router::new().route(
+            "/v1/images/generations",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let b = b.clone();
+                async move {
+                    let refused = body.get("response_format").is_some();
+                    b.lock().unwrap().push(body);
+                    if refused {
+                        let error = if named {
+                            json!({"error": {"message": "Unknown parameter: 'response_format'.", "type": "invalid_request_error", "param": "response_format", "code": "unknown_parameter"}})
+                        } else {
+                            json!({"error": {"message": "bad request"}})
+                        };
+                        (StatusCode::BAD_REQUEST, error.to_string())
+                    } else {
+                        (StatusCode::OK, json!({"created": 1, "data": [{"b64_json": b64(&png(640, 480))}]}).to_string())
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let data = tempfile::tempdir().unwrap();
+        let (dir, at) = (data.path().to_path_buf(), base.clone());
+        let Some(fx) = Fx::with::<&str>(&[], move |c| {
+            c.data_dir = dir;
+            c.image_gen = gen_cfg(&at);
+        })
+        .await
+        else {
+            return;
+        };
+        let (st, v) = fx.generate(json!({"draft": {"title": "Toast"}})).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), expected_left_out.len() + 1, "{sent:?}");
+        let mut expected = sent[0].clone();
+        for (i, field) in expected_left_out.iter().enumerate() {
+            expected.as_object_mut().unwrap().remove(*field);
+            if i + 1 == expected_left_out.len() {
+                assert_eq!(sent[i + 1], expected, "only {field} left out, the rest kept");
+            }
+        }
+        if named {
+            assert_eq!(sent[1]["size"], sent[0]["size"], "size is kept when the refusal names response_format");
+        }
+    }
+}
+
 #[tokio::test]
 async fn service_failures_are_502_with_a_plain_message() {
     let _g = DB_LOCK.lock().await;

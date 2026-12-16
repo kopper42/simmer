@@ -347,8 +347,12 @@ the same errors.
    `POST {SIMMER_IMAGE_GEN_BASE_URL}/images/generations` (or the `picture_path` of the
    provider preset with that address, [MCP.md](MCP.md#provider-presets)) with exactly
    `{"model", "prompt", "n": 1, "size", "response_format": "b64_json"}` (bearer token if
-   configured). An answer of 400 or 422 is asked once more without `size` (some services and
-   models take none). A `b64_json` answer is decoded (at most 32 MiB); a `url` answer (absolute or
+   configured). An answer of 400 or 422 is asked once more without the field it refuses: the
+   one its `error.param` names (OpenAI), else one its message mentions, else `size` and then
+   `response_format`; at most once per field. Some services and models take no `size`, and
+   OpenAI's gpt-image models refuse `response_format` (they always answer in base64). The
+   error's `type`, `code` and `param` are logged, never its message, which may echo the
+   prompt. A `b64_json` answer is decoded (at most 32 MiB); a `url` answer (absolute or
    relative) is fetched only when it has the base URL's scheme, host and port, with the same size
    cap; anything else fails. Redirects are never followed. The time limit covers all of it.
 3. **Prepare.** The bytes must be PNG, JPEG or WebP by magic number; pictures whose header claims
