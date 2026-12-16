@@ -58,10 +58,11 @@ pub const KEY_REFUSED: &str =
 enum Failure {
     /// The service answered 401 or 403: it does not accept the key, or wants one.
     KeyRefused(u16),
-    /// The service answered another error status: the status, and the start of its answer,
-    /// which may echo the prompt, so it is never logged; only the settings Test shows it
-    /// ([`ImageGenClient::generate_for_test`]), where the prompt is the test's own.
-    Status(String, String),
+    /// The service answered another error status: the status, the start of its answer, which
+    /// may echo the prompt, so it is never logged (only the settings Test shows it,
+    /// [`ImageGenClient::generate_for_test`], where the prompt is the test's own), and the
+    /// error's machine-readable fields ([`error_detail`]), which are safe to log.
+    Status(String, String, String),
     /// Anything else, as a log message.
     Other(String),
 }
@@ -450,8 +451,8 @@ impl ImageGenClient {
                 tracing::warn!(endpoint = %self.base_str, status, key_set = self.api_key.is_some(), "the picture service refused the key (HTTP 401 or 403): check ai.picture_gen.api_key");
                 Err(AppError::UpstreamRefused { code: KEY_REFUSED_CODE, message: KEY_REFUSED.into() })
             }
-            Ok(Err(Failure::Status(status, _))) => {
-                tracing::warn!(endpoint = %self.base_str, why = %format!("the service answered HTTP {status}"), "picture generation failed");
+            Ok(Err(Failure::Status(status, _, detail))) => {
+                tracing::warn!(endpoint = %self.base_str, why = %format!("the service answered HTTP {status}"), detail = %detail, "picture generation failed");
                 Err(AppError::BadGateway(SERVICE_FAILED.into()))
             }
             Ok(Err(Failure::Other(why))) => {
@@ -475,8 +476,8 @@ impl ImageGenClient {
         match tokio::time::timeout(self.timeout, self.generate_inner(base, prompt)).await {
             Ok(Ok(b)) => Ok(b),
             Ok(Err(Failure::KeyRefused(status))) => Err(format!("the endpoint answered {status}: it wants a key, or does not accept this one")),
-            Ok(Err(Failure::Status(status, said))) if said.is_empty() => Err(format!("the endpoint answered {status}")),
-            Ok(Err(Failure::Status(status, said))) => Err(format!("the endpoint answered {status}: {said}")),
+            Ok(Err(Failure::Status(status, said, _))) if said.is_empty() => Err(format!("the endpoint answered {status}")),
+            Ok(Err(Failure::Status(status, said, _))) => Err(format!("the endpoint answered {status}: {said}")),
             Ok(Err(Failure::Other(why))) => Err(why),
             Err(_) => Err(format!("no picture came within {} s, the time allowed for one picture", self.timeout.as_secs())),
         }
@@ -496,23 +497,35 @@ impl ImageGenClient {
         let endpoint = base.join(&self.path).map_err(|e| format!("bad endpoint: {e}"))?;
         let mut body = self.request_body(prompt);
         let mut res = self.post(endpoint.clone(), &body).await?;
-        // some services and models take no `size` (they answer 400 or 422 to it): asked once
-        // more without it, for the picture in the model's own size
-        if matches!(res.status().as_u16(), 400 | 422) {
-            if let Some(o) = body.as_object_mut() {
-                o.remove("size");
+        // Some services and models refuse an optional field with 400 or 422: some take no
+        // `size`, and OpenAI's gpt-image models refuse `response_format` (they always answer
+        // in base64). Asked again without the field the refusal names (OpenAI's `error.param`,
+        // else a field its message mentions), else without the next optional field still sent;
+        // at most once per field.
+        for _ in 0..OPTIONAL_FIELDS.len() {
+            if !matches!(res.status().as_u16(), 400 | 422) {
+                break;
             }
-            tracing::info!(endpoint = %self.base_str, status = %res.status(), "the picture service refused the request; asking once more without a size");
-            res = self.post(endpoint, &body).await?;
+            let status = res.status();
+            let said = read_capped(res, 4096).await.unwrap_or_default();
+            let sent = |f: &&str| body.get(*f).is_some();
+            let Some(field) = refused_field(&said).filter(sent).or_else(|| OPTIONAL_FIELDS.iter().copied().find(sent)) else {
+                return Err(Failure::Status(status.to_string(), error_snippet(&said), error_detail(&said)));
+            };
+            if let Some(o) = body.as_object_mut() {
+                o.remove(field);
+            }
+            tracing::info!(endpoint = %self.base_str, %status, left_out = field, detail = %error_detail(&said), "the picture service refused the request; asking once more without one field");
+            res = self.post(endpoint.clone(), &body).await?;
         }
         let status = res.status();
         if matches!(status.as_u16(), 401 | 403) {
             return Err(Failure::KeyRefused(status.as_u16()));
         }
-        // the error body may echo the prompt: not logged
+        // the error body may echo the prompt: only its machine-readable fields are logged
         if !status.is_success() {
-            let said = read_capped(res, 4096).await.map(|b| String::from_utf8_lossy(&b).trim().chars().take(300).collect()).unwrap_or_default();
-            return Err(Failure::Status(status.to_string(), said));
+            let said = read_capped(res, 4096).await.unwrap_or_default();
+            return Err(Failure::Status(status.to_string(), error_snippet(&said), error_detail(&said)));
         }
         let body = read_capped(res, ENVELOPE_MAX_BYTES).await?;
         // up to ~43 MiB of JSON: parsed and decoded on the blocking pool (the picture lane),
@@ -590,6 +603,48 @@ fn describe_reqwest(e: &reqwest::Error) -> &'static str {
     } else {
         "transport error"
     }
+}
+
+/// Request fields a picture service may refuse, in the order they are left out when a refusal
+/// does not say which one it means ([`ImageGenClient::generate`]).
+const OPTIONAL_FIELDS: [&str; 2] = ["size", "response_format"];
+
+/// The optional field an error answer names: its `error.param` (OpenAI), else the first
+/// optional field its `error.message` (or, when it is not JSON, its text) mentions.
+fn refused_field(body: &[u8]) -> Option<&'static str> {
+    let v: Option<Value> = serde_json::from_slice(body).ok();
+    let param = v.as_ref().and_then(|v| v.pointer("/error/param")).and_then(Value::as_str);
+    if let Some(p) = param {
+        if let Some(f) = OPTIONAL_FIELDS.iter().copied().find(|f| *f == p) {
+            return Some(f);
+        }
+    }
+    let text = match v.as_ref().and_then(|v| v.pointer("/error/message")).and_then(Value::as_str) {
+        Some(m) => m.to_lowercase(),
+        None => String::from_utf8_lossy(body).to_lowercase(),
+    };
+    OPTIONAL_FIELDS.iter().copied().find(|f| text.contains(f))
+}
+
+/// The start of an error answer, for the settings Test only (it may echo the prompt).
+fn error_snippet(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).trim().chars().take(300).collect()
+}
+
+/// The machine-readable fields of an OpenAI-style error answer (`error.type`, `error.code`,
+/// `error.param`), short and free of prompt text, so they may be logged. Empty when there are
+/// none.
+fn error_detail(body: &[u8]) -> String {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else { return String::new() };
+    ["type", "code", "param"]
+        .iter()
+        .filter_map(|k| {
+            let s = v.pointer(&format!("/error/{k}"))?.as_str()?;
+            let s: String = s.chars().filter(|c| c.is_ascii_alphanumeric() || "_-.".contains(*c)).take(60).collect();
+            (!s.is_empty()).then(|| format!("{k}={s}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 async fn read_capped(res: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
@@ -812,5 +867,19 @@ mod tests {
         assert!(!same_origin(&b, &url::Url::parse("http://evil.example/x").unwrap()));
         let s = url::Url::parse("https://gen.local/v1/").unwrap();
         assert!(same_origin(&s, &url::Url::parse("https://gen.local:443/x").unwrap()));
+    }
+    #[test]
+    fn a_refusal_names_its_field_and_only_safe_fields_are_logged() {
+        let openai = br#"{"error":{"message":"Unknown parameter: 'response_format'.","type":"invalid_request_error","param":"response_format","code":"unknown_parameter"}}"#;
+        assert_eq!(refused_field(openai), Some("response_format"));
+        assert_eq!(error_detail(openai), "type=invalid_request_error code=unknown_parameter param=response_format");
+        assert_eq!(refused_field(br#"{"error":{"message":"size is not supported"}}"#), Some("size"));
+        assert_eq!(refused_field(b"response_format: not allowed"), Some("response_format"), "plain text");
+        assert_eq!(refused_field(br#"{"error":{"message":"model exploded"}}"#), None);
+        assert_eq!(refused_field(br#"{"error":{"param":"prompt","message":"too long"}}"#), None, "not an optional field");
+        // the message (which may echo the prompt) is never part of the detail
+        assert_eq!(error_detail(br#"{"error":{"message":"a plate of secret soup"}}"#), "");
+        assert_eq!(error_detail(b"not json"), "");
+        assert_eq!(error_detail(br#"{"error":{"code":"bad code; drop table"}}"#), "code=badcodedroptable");
     }
 }

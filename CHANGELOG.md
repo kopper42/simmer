@@ -57,6 +57,12 @@ running it on existing data. Read the notes of every release you pass.
 
 ### Fixed
 
+- **Pictures made by AI work with OpenAI's gpt-image models.** They refuse `response_format`
+  (they always answer in base64) with 400, and Simmer asked again only without `size`, so every
+  picture failed. A 400 or 422 is now asked again without the field the refusal names (its
+  `error.param`, else one its message mentions), else `size` and then `response_format`, at
+  most once per field. The error's `type`, `code` and `param` are now logged, so such a
+  refusal can be read in the log; its message is still never logged.
 - **Recipes written with "c", "T" and "t" scale and convert to weights.** "1/4 c" is read as a
   cup, a capital "T" as a tablespoon and a small "t" as a teaspoon. Before, such recipes had no
   "By weight" toggle and these amounts did not convert between units.
