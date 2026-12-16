@@ -338,6 +338,8 @@ async fn the_setup_state_carries_the_ai_provider_presets() {
     assert_eq!(ids, ["anthropic", "google", "mistral", "openai", "openrouter", "xai"]);
     assert_eq!(p["list"][3]["pictures"], true);
     assert_eq!(p["list"][3]["quirks"], json!([]));
+    assert_eq!(p["list"][3]["picture_quirks"], json!(["no_response_format"]));
+    assert_eq!(p["list"][5]["picture_quirks"], json!(["no_size"]));
 
     std::fs::create_dir_all(i.data()).unwrap();
     std::fs::write(i.data().join("ai-providers.toml"), "[[provider]]\nid = \"openai\"\nname = \"OpenAI\"\nbase_url = \"https://api.openai.com/v1\"\nno_response_format = true\n").unwrap();
@@ -346,6 +348,8 @@ async fn the_setup_state_carries_the_ai_provider_presets() {
     assert_eq!((&p["file_found"], &p["file_error"]), (&json!(true), &Value::Null));
     assert_eq!(p["list"][3]["id"], "openai");
     assert_eq!(p["list"][3]["quirks"], json!(["no_response_format"]));
+    // the entry replaced the built-in whole: its picture quirk is gone too
+    assert_eq!(p["list"][3]["picture_quirks"], json!([]));
     assert_eq!(p["list"][3]["key_url"], Value::Null);
 
     // without the code there is no list

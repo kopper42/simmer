@@ -51,6 +51,13 @@ key_check_path = "auth/key"
 # request to this address. Default: false.
 no_temperature = false
 no_response_format = false
+# Picture quirks: fields of the picture request this provider refuses (only used when
+# pictures = true). They are separate from the quirks above, which are about the text
+# requests only. Without them the picture client still asks again without a field the
+# service refuses, but that costs one refused request per picture until it learns it.
+# Default: false.
+picture_no_size = false
+picture_no_response_format = false
 
 # Replace a built-in preset: same id, every field you want (the rest take their defaults,
 # not the built-in values).

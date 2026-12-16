@@ -280,6 +280,7 @@ fn preset(url: &str, no_temperature: bool, no_response_format: bool) -> Provider
         picture_models_path: None,
         key_check_path: None,
         quirks: Quirks { no_temperature, no_response_format },
+        picture_quirks: Default::default(),
     }
 }
 

@@ -108,15 +108,15 @@ const ORDER = Object.keys(BASE);
 const inOrder = (keys) => ORDER.filter((k) => keys.includes(k));
 
 // the built-in provider presets of the server (`ai_providers.list`), in display order
-const preset = (id, name, base_url, key_url, pictures = false, paths = [null, null], keyCheck = null) => ({ id, name, base_url, needs_key: true, key_url, model: null, vision_model: null, pictures, picture_model: null, picture_path: paths[0], picture_models_path: paths[1], key_check_path: keyCheck, quirks: [] });
+const preset = (id, name, base_url, key_url, pictures = false, paths = [null, null], keyCheck = null, pictureQuirks = []) => ({ id, name, base_url, needs_key: true, key_url, model: null, vision_model: null, pictures, picture_model: null, picture_path: paths[0], picture_models_path: paths[1], key_check_path: keyCheck, quirks: [], picture_quirks: pictureQuirks });
 const AI_PROVIDERS = Object.freeze({
   list: [
     preset('anthropic', 'Anthropic', 'https://api.anthropic.com/v1', 'https://console.anthropic.com/settings/keys'),
     preset('google', 'Google Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai', 'https://aistudio.google.com/apikey', true),
     preset('mistral', 'Mistral', 'https://api.mistral.ai/v1', 'https://console.mistral.ai/api-keys'),
-    preset('openai', 'OpenAI', 'https://api.openai.com/v1', 'https://platform.openai.com/api-keys', true),
+    preset('openai', 'OpenAI', 'https://api.openai.com/v1', 'https://platform.openai.com/api-keys', true, undefined, null, ['no_response_format']),
     preset('openrouter', 'OpenRouter', 'https://openrouter.ai/api/v1', 'https://openrouter.ai/keys', true, ['images', 'images/models'], 'key'),
-    preset('xai', 'xAI', 'https://api.x.ai/v1', 'https://console.x.ai', true),
+    preset('xai', 'xAI', 'https://api.x.ai/v1', 'https://console.x.ai', true, undefined, null, ['no_size']),
   ],
   file: '/var/lib/simmer/ai-providers.toml',
   file_found: false,

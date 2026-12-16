@@ -481,7 +481,7 @@ export function aiPanel(ctx) {
   model.onChange((k) => { if (['ai.base_url', 'ai.api_key', 'ai.picture_gen.base_url', 'ai.picture_gen.api_key'].includes(k)) paintShared(); });
   paintShared();
   const picPick = providers && providerPicker(model, {
-    presets: providers.list.filter((p) => p.pictures), label: 'Picture provider', url: 'ai.picture_gen.base_url', key: 'ai.picture_gen.api_key', saveWord,
+    presets: providers.list.filter((p) => p.pictures), label: 'Picture provider', url: 'ai.picture_gen.base_url', key: 'ai.picture_gen.api_key', saveWord, pictures: true,
     models: { 'ai.picture_gen.model': 'picture_model' },
     urlHint: (model.field('ai.picture_gen.base_url') || {}).help || null,
     keyHint: (model.field('ai.picture_gen.api_key') || {}).help || null,

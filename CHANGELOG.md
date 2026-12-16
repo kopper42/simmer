@@ -28,6 +28,14 @@ running it on existing data. Read the notes of every release you pass.
 
 ### Changed
 
+- **Pictures from xAI and OpenAI no longer start with a refused request.** xAI's
+  `grok-imagine-image` refuses `size` and OpenAI's gpt-image models refuse `response_format`,
+  so each picture cost one refused request before the one that worked. Their presets now leave
+  those fields out from the start (new preset fields `picture_no_size` and
+  `picture_no_response_format` in `ai-providers.toml`, shown as `picture_quirks` in the
+  settings API). For any other service, a field that was refused and then left out to make a
+  picture is left out of later requests too, until the server restarts or a picture setting
+  changes; nothing about it is stored.
 - **Building from source asks for Rust 1.100 or newer.** `Cargo.toml` now names the Rust
   release the project is built and tested with (`rust-version`), so an older toolchain is told
   so instead of failing on some line. `dev/cargo.sh` uses that release too

@@ -319,7 +319,7 @@ async fn the_settings_carry_the_ai_provider_presets_and_read_the_file_each_time(
         json!({ "id": "openrouter", "name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
                 "needs_key": true, "key_url": "https://openrouter.ai/keys",
                 "model": null, "vision_model": null, "pictures": true, "picture_model": null,
-                "picture_path": "images", "picture_models_path": "images/models", "key_check_path": "key", "quirks": [] })
+                "picture_path": "images", "picture_models_path": "images/models", "key_check_path": "key", "quirks": [], "picture_quirks": [] })
     );
 
     // the file changes the list on the next request, without a restart
@@ -337,7 +337,7 @@ async fn the_settings_carry_the_ai_provider_presets_and_read_the_file_each_time(
         json!({ "id": "office", "name": "Office proxy", "base_url": "http://192.0.2.10:4000/v1",
                 "needs_key": false, "key_url": null,
                 "model": "m1", "vision_model": null, "pictures": false, "picture_model": null,
-                "picture_path": null, "picture_models_path": null, "key_check_path": null, "quirks": ["no_temperature"] })
+                "picture_path": null, "picture_models_path": null, "key_check_path": null, "quirks": ["no_temperature"], "picture_quirks": [] })
     );
 
     // a file that is not valid: the built-in list, and the reason in plain words

@@ -364,6 +364,14 @@ pub struct ImageGenClient {
     timeout: Duration,
     api_key: Option<String>,
     slots: Arc<Semaphore>,
+    /// Optional fields the provider preset with this address says the service refuses
+    /// ([`crate::providers::picture_quirks_for`]): never sent.
+    omitted: Vec<&'static str>,
+    /// Optional fields this service refused in a request whose retry without them then made a
+    /// picture: left out of every later request. Kept in memory only; the client, and with it
+    /// what it learned, is rebuilt at start and when a picture setting changes
+    /// (`service/live.rs`), so it always belongs to the address and model it was learned for.
+    learned: std::sync::Mutex<Vec<&'static str>>,
 }
 
 impl ImageGenClient {
@@ -403,14 +411,18 @@ impl ImageGenClient {
             timeout,
             api_key: cfg.api_key.clone(),
             slots: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
+            omitted: vec![],
+            learned: std::sync::Mutex::new(vec![]),
         }
     }
 
     /// Make pictures where the provider preset with this client's address makes them
-    /// ([`crate::providers::picture_paths_for`]). A client built with [`Self::new`] alone uses
-    /// the OpenAI path.
+    /// ([`crate::providers::picture_paths_for`]), and leave out the fields that preset says its
+    /// service refuses ([`crate::providers::picture_quirks_for`]). A client built with
+    /// [`Self::new`] alone uses the OpenAI path and sends every field.
     pub fn with_providers(mut self, list: &[crate::providers::Provider]) -> Self {
         self.path = crate::providers::picture_paths_for(list, &self.base_str).0;
+        self.omitted = crate::providers::picture_quirks_for(list, &self.base_str).omitted_fields();
         self
     }
 
@@ -432,9 +444,29 @@ impl ImageGenClient {
             .map_err(|_| AppError::Busy("a picture is already being made; try again in a minute".into()))
     }
 
-    /// The request body sent for `prompt`.
+    /// The request body sent first for `prompt`: without the fields the provider preset leaves
+    /// out and those this client learned the service refuses.
     pub fn request_body(&self, prompt: &str) -> Value {
-        json!({ "model": self.model, "prompt": prompt, "n": 1, "size": self.size, "response_format": "b64_json" })
+        let mut body = json!({ "model": self.model, "prompt": prompt, "n": 1, "size": self.size, "response_format": "b64_json" });
+        let learned = self.learned.lock().map(|l| l.clone()).unwrap_or_default();
+        if let Some(o) = body.as_object_mut() {
+            for f in self.omitted.iter().chain(&learned) {
+                o.remove(*f);
+            }
+        }
+        body
+    }
+
+    /// Remember that the service makes pictures without `fields` after it refused them, so later
+    /// requests leave them out from the start. Logged once per field.
+    fn remember_refused(&self, fields: &[&'static str]) {
+        let Ok(mut learned) = self.learned.lock() else { return };
+        for f in fields {
+            if !learned.contains(f) {
+                learned.push(f);
+                tracing::info!(endpoint = %self.base_str, left_out = *f, "the picture service made a picture without a field it refused; later requests leave it out");
+            }
+        }
     }
 
     /// Ask the image service for one picture; returns its bytes (not yet checked). Every
@@ -501,7 +533,9 @@ impl ImageGenClient {
         // `size`, and OpenAI's gpt-image models refuse `response_format` (they always answer
         // in base64). Asked again without the field the refusal names (OpenAI's `error.param`,
         // else a field its message mentions), else without the next optional field still sent;
-        // at most once per field.
+        // at most once per field. When a request without them then makes a picture, they are
+        // remembered ([`Self::remember_refused`]); a chain that still fails teaches nothing.
+        let mut left_out: Vec<&'static str> = vec![];
         for _ in 0..OPTIONAL_FIELDS.len() {
             if !matches!(res.status().as_u16(), 400 | 422) {
                 break;
@@ -515,6 +549,7 @@ impl ImageGenClient {
             if let Some(o) = body.as_object_mut() {
                 o.remove(field);
             }
+            left_out.push(field);
             tracing::info!(endpoint = %self.base_str, %status, left_out = field, detail = %error_detail(&said), "the picture service refused the request; asking once more without one field");
             res = self.post(endpoint.clone(), &body).await?;
         }
@@ -532,7 +567,12 @@ impl ImageGenClient {
         // the base64 text borrowed from the body, not copied
         let answer = crate::blocking::run(&crate::blocking::PICTURE, move || read_answer(&body)).await.map_err(|e| format!("reading the answer failed: {e}"))??;
         let u = match answer {
-            Answer::Picture(bytes) => return Ok(bytes),
+            Answer::Picture(bytes) => {
+                // the request without these fields gave a picture: only that teaches, not a 2xx
+                // answer that holds none
+                self.remember_refused(&left_out);
+                return Ok(bytes);
+            }
             Answer::Url(u) => u,
         };
         let target = base.join(u.trim()).map_err(|_| "the answer's url is not a URL".to_string())?;
@@ -547,7 +587,9 @@ impl ImageGenClient {
         if !res.status().is_success() {
             return Err(format!("fetching the answer's url answered HTTP {}", res.status()).into());
         }
-        Ok(read_capped(res, SOURCE_MAX_BYTES).await?)
+        let bytes = read_capped(res, SOURCE_MAX_BYTES).await?;
+        self.remember_refused(&left_out);
+        Ok(bytes)
     }
 }
 

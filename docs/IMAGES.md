@@ -352,7 +352,13 @@ the same errors.
    `response_format`; at most once per field. Some services and models take no `size`, and
    OpenAI's gpt-image models refuse `response_format` (they always answer in base64). The
    error's `type`, `code` and `param` are logged, never its message, which may echo the
-   prompt. A `b64_json` answer is decoded (at most 32 MiB); a `url` answer (absolute or
+   prompt. When the request without the field then makes a picture, the client remembers the
+   field and leaves it out of its later requests, so the refusal costs one request once, not
+   once per picture; a request that still fails teaches nothing. This is kept in memory only
+   and dropped when the server restarts or a picture setting changes. A provider preset can
+   also name fields its service refuses (`picture_no_size`, `picture_no_response_format`;
+   built in for xAI, which refuses `size`, and OpenAI, which refuses `response_format`), and
+   those are never sent. A `b64_json` answer is decoded (at most 32 MiB); a `url` answer (absolute or
    relative) is fetched only when it has the base URL's scheme, host and port, with the same size
    cap; anything else fails. Redirects are never followed. The time limit covers all of it.
 3. **Prepare.** The bytes must be PNG, JPEG or WebP by magic number; pictures whose header claims

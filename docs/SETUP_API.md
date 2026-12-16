@@ -652,7 +652,7 @@ ordinary users, and `access.admin = off` does not close them.
        "model": null, "vision_model": null,
        "pictures": true, "picture_model": null,
        "picture_path": "images", "picture_models_path": "images/models",
-       "key_check_path": "key", "quirks": []}
+       "key_check_path": "key", "quirks": [], "picture_quirks": []}
     ],
     "file": "/data/ai-providers.toml",
     "file_found": false,
@@ -678,7 +678,9 @@ ordinary users, and `access.admin = off` does not close them.
   (`null`: `images/generations` and `models`). `key_check_path` is where, below the address,
   the Test buttons check the key (`null`: the key is not checked on its own).
   `quirks` names the request fields the AI client leaves out for that address
-  (`no_temperature`, `no_response_format`). `file` is where the override file goes,
+  (`no_temperature`, `no_response_format`), and `picture_quirks` the fields of the picture
+  request the picture client leaves out for that address (`no_size`, `no_response_format`;
+  set in the file as `picture_no_size` and `picture_no_response_format`). `file` is where the override file goes,
   `file_found` whether there is one, and `file_error` why it is not used (then `list` is the
   built-in list).
 

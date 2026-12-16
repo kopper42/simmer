@@ -34,6 +34,11 @@ const QUIRKS = {
   no_temperature: 'Simmer leaves out the temperature setting for this provider.',
   no_response_format: 'Simmer leaves out the JSON answer format for this provider and asks for JSON in the prompt.',
 };
+// the same for the picture model (`picture_quirks`): fields its picture requests leave out
+const PICTURE_QUIRKS = {
+  no_size: 'Simmer leaves out the picture size for this provider, so the size setting has no effect and pictures come in the model\'s own size.',
+  no_response_format: 'Simmer leaves out the answer format of picture requests for this provider.',
+};
 
 /**
  * `ai_providers` of an answer, checked: `{ list, file, fileError }`, or null when the server
@@ -51,6 +56,7 @@ export function providersOf(info) {
       model: text(x.model), vision_model: text(x.vision_model),
       pictures: x.pictures === true, picture_model: text(x.picture_model),
       quirks: Array.isArray(x.quirks) ? x.quirks.filter((q) => q in QUIRKS) : [],
+      picture_quirks: Array.isArray(x.picture_quirks) ? x.picture_quirks.filter((q) => q in PICTURE_QUIRKS) : [],
     }));
   return { list, file: text(p.file), fileError: text(p.file_error) };
 }
@@ -69,9 +75,10 @@ export function providerFileProblem(providers) {
  * `hint: picker.urlHint` and `hint: picker.keyHint`.
  * @param {ReturnType<import('./model.js').createModel>} model
  * @param {{ presets: object[], label: string, url: string, key: string, models: Object<string, string>,
- *   urlHint: any, keyHint: any, saveWord: string }} opts
+ *   urlHint: any, keyHint: any, saveWord: string, pictures?: boolean }} opts
  *   `models` maps a setting to the field of a preset that suggests its value
  *   (`{ 'ai.model': 'model' }`); `urlHint` and `keyHint` are the hints without a preset.
+ *   `pictures`: the picker of the picture endpoint, whose note explains `picture_quirks`, not `quirks`.
  */
 export function providerPicker(model, opts) {
   if (!opts.presets.length || !model.field(opts.url) || !model.canEdit(opts.url)) return null;
@@ -94,7 +101,7 @@ export function providerPicker(model, opts) {
     setKids(keyHint, p && p.needs_key ? [`${p.name} needs a key.`, p.key_url && web(p.key_url) ? [' Get one at ',
       el('a', { href: p.key_url, target: '_blank', rel: 'noopener noreferrer' }, p.key_url.replace(/^https?:\/\//i, '').replace(/\/+$/, '')), '.'] : null]
       : opts.keyHint);
-    const notes = p ? p.quirks.map((q) => QUIRKS[q]) : [];
+    const notes = !p ? [] : opts.pictures ? p.picture_quirks.map((q) => PICTURE_QUIRKS[q]) : p.quirks.map((q) => QUIRKS[q]);
     setKids(quirks, notes.join(' '));
     quirks.hidden = !notes.length;
   };

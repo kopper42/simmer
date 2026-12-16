@@ -19,6 +19,13 @@
 //! ([`crate::llm`]) matches each endpoint address to a preset ([`quirks_for`]) and leaves
 //! those fields out. The client reads the file when it is built: at start, and when a
 //! setting of the text model changes.
+//!
+//! A preset that makes pictures can also carry picture quirks: fields of the picture request
+//! its provider refuses ([`PictureQuirks`]). They are kept apart from the text quirks, because a
+//! provider can refuse a field in one request and take it in the other (OpenAI's picture models
+//! refuse `response_format`, its chat endpoint takes it). The picture client
+//! ([`crate::imagegen`]) matches its address to a preset ([`picture_quirks_for`]) and leaves
+//! those fields out from the first request on.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -62,6 +69,8 @@ pub struct Provider {
     /// `None`: the key cannot be checked without making something.
     pub key_check_path: Option<String>,
     pub quirks: Quirks,
+    /// Fields of the picture request the provider refuses; only used when `pictures` is set.
+    pub picture_quirks: PictureQuirks,
 }
 
 /// Request fields a provider refuses; the AI client leaves them out.
@@ -99,6 +108,42 @@ impl Quirks {
     }
 }
 
+/// Fields of the picture request a provider refuses; the picture client leaves them out. Apart
+/// from [`Quirks`], which are about the text requests only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PictureQuirks {
+    /// Leave out `size`.
+    pub no_size: bool,
+    /// Leave out `response_format`.
+    pub no_response_format: bool,
+}
+
+impl PictureQuirks {
+    /// The request fields to leave out, in the order of the names.
+    pub fn omitted_fields(&self) -> Vec<&'static str> {
+        let mut v = vec![];
+        if self.no_size {
+            v.push("size");
+        }
+        if self.no_response_format {
+            v.push("response_format");
+        }
+        v
+    }
+
+    /// The picture quirk names that are set, as the settings API shows them.
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut v = vec![];
+        if self.no_size {
+            v.push("no_size");
+        }
+        if self.no_response_format {
+            v.push("no_response_format");
+        }
+        v
+    }
+}
+
 impl Provider {
     fn builtin(id: &str, name: &str, base_url: &str, key_url: &str, pictures: bool) -> Self {
         Self {
@@ -115,7 +160,14 @@ impl Provider {
             picture_models_path: None,
             key_check_path: None,
             quirks: Quirks::default(),
+            picture_quirks: PictureQuirks::default(),
         }
+    }
+
+    /// A built-in whose picture models refuse some fields of the picture request.
+    fn with_picture_quirks(mut self, q: PictureQuirks) -> Self {
+        self.picture_quirks = q;
+        self
     }
 
     /// A built-in whose pictures are not at the OpenAI paths.
@@ -147,26 +199,33 @@ impl Provider {
             "picture_models_path": self.picture_models_path,
             "key_check_path": self.key_check_path,
             "quirks": self.quirks.names(),
+            "picture_quirks": self.picture_quirks.names(),
         })
     }
 }
 
 /// The presets compiled into the program, by name. None has model names (they go stale)
-/// or quirks (none has been tried against the real provider yet). A key check is set only
-/// where it was tried against the provider.
+/// or text quirks (none has been tried against the real provider yet). A key check is set only
+/// where it was tried against the provider. Two have a picture quirk, because each was seen to
+/// refuse that field: xAI refuses `size` (tried on 2026-12-16), and OpenAI's picture models
+/// refuse `response_format` (tried with `gpt-image-2`, and so OpenAI's API reference says).
 pub fn builtins() -> Vec<Provider> {
     vec![
         Provider::builtin("anthropic", "Anthropic", "https://api.anthropic.com/v1", "https://console.anthropic.com/settings/keys", false),
         Provider::builtin("google", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "https://aistudio.google.com/apikey", true),
         Provider::builtin("mistral", "Mistral", "https://api.mistral.ai/v1", "https://console.mistral.ai/api-keys", false),
-        Provider::builtin("openai", "OpenAI", "https://api.openai.com/v1", "https://platform.openai.com/api-keys", true),
+        // the gpt-image models always answer in base64 and refuse `response_format`; the older
+        // models that needed it are no longer offered
+        Provider::builtin("openai", "OpenAI", "https://api.openai.com/v1", "https://platform.openai.com/api-keys", true)
+            .with_picture_quirks(PictureQuirks { no_size: false, no_response_format: true }),
         // OpenRouter makes pictures at /images and lists the picture models at /images/models;
         // the request and the answer have the OpenAI shape. Its model lists answer without a
         // key; GET /key answers 200 only with a valid key (tried on 2026-12-12)
         Provider::builtin("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "https://openrouter.ai/keys", true)
             .with_picture_paths("images", "images/models")
             .with_key_check("key"),
-        Provider::builtin("xai", "xAI", "https://api.x.ai/v1", "https://console.x.ai", true),
+        // grok-imagine-image refuses `size` with a 400 that names no field (tried on 2026-12-16)
+        Provider::builtin("xai", "xAI", "https://api.x.ai/v1", "https://console.x.ai", true).with_picture_quirks(PictureQuirks { no_size: true, no_response_format: false }),
     ]
 }
 
@@ -241,6 +300,8 @@ const FIELDS: &[&str] = &[
     "key_check_path",
     "no_temperature",
     "no_response_format",
+    "picture_no_size",
+    "picture_no_response_format",
     "hidden",
 ];
 
@@ -310,6 +371,10 @@ pub fn apply(mut list: Vec<Provider>, text: &str) -> Result<Vec<Provider>, Strin
             picture_models_path,
             key_check_path,
             quirks: Quirks { no_temperature: e.bool("no_temperature")?.unwrap_or(false), no_response_format: e.bool("no_response_format")?.unwrap_or(false) },
+            picture_quirks: PictureQuirks {
+                no_size: e.bool("picture_no_size")?.unwrap_or(false),
+                no_response_format: e.bool("picture_no_response_format")?.unwrap_or(false),
+            },
         };
         match list.iter_mut().find(|q| q.id == id) {
             Some(q) => *q = p,
@@ -417,6 +482,13 @@ pub fn picture_paths_for(list: &[Provider], base_url: &str) -> (String, String) 
     )
 }
 
+/// The picture quirks of the preset with the address `base_url` that makes pictures; none when
+/// no such preset has it.
+pub fn picture_quirks_for(list: &[Provider], base_url: &str) -> PictureQuirks {
+    let want = normalize(base_url);
+    list.iter().find(|p| p.pictures && !want.is_empty() && normalize(&p.base_url) == want).map(|p| p.picture_quirks).unwrap_or_default()
+}
+
 /// Where the key of the endpoint with the address `base_url` can be checked: the name of the
 /// preset with that address that has a key check, and the path below the address.
 pub fn key_check_for(list: &[Provider], base_url: &str) -> Option<(String, String)> {
@@ -450,7 +522,7 @@ mod tests {
             assert!(p.base_url.starts_with("https://") && !p.base_url.ends_with('/'));
             check_url(p.key_url.as_deref().unwrap()).unwrap();
             assert!(p.needs_key);
-            assert_eq!(p.quirks, Quirks::default(), "no quirk is set until it is tried against the provider");
+            assert_eq!(p.quirks, Quirks::default(), "no text quirk is set until it is tried against the provider");
             assert!(p.model.is_none() && p.vision_model.is_none() && p.picture_model.is_none());
         }
         let pictures: Vec<&str> = list.iter().filter(|p| p.pictures).map(|p| p.id.as_str()).collect();
@@ -470,6 +542,17 @@ mod tests {
         assert_eq!(key_check_for(&list, "https://api.openai.com/v1"), None);
         assert_eq!(key_check_for(&list, "https://openrouter.ai/api/v2"), None);
         assert_eq!(key_check_for(&list, ""), None);
+        // picture quirks: only where a provider was seen to refuse the field
+        let pq: Vec<(&str, Vec<&str>)> = list.iter().filter(|p| p.picture_quirks != PictureQuirks::default()).map(|p| (p.id.as_str(), p.picture_quirks.names())).collect();
+        assert_eq!(pq, [("openai", vec!["no_response_format"]), ("xai", vec!["no_size"])]);
+        assert_eq!(picture_quirks_for(&list, "https://API.x.ai/v1/"), PictureQuirks { no_size: true, no_response_format: false });
+        assert_eq!(picture_quirks_for(&list, "https://api.openai.com/v1").omitted_fields(), ["response_format"]);
+        assert_eq!(picture_quirks_for(&list, "https://openrouter.ai/api/v1"), PictureQuirks::default());
+        assert_eq!(picture_quirks_for(&list, "http://192.0.2.7:8080/v1"), PictureQuirks::default(), "an address of one's own");
+        assert_eq!(picture_quirks_for(&list, ""), PictureQuirks::default());
+        // the picture quirks do not reach the text client
+        assert_eq!(quirks_for(&list, "https://api.openai.com/v1"), Quirks::default());
+        assert_eq!(quirks_for(&list, "https://api.x.ai/v1"), Quirks::default());
     }
 
     #[test]
@@ -491,8 +574,15 @@ mod tests {
             json!({ "id": "openrouter", "name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
                     "needs_key": true, "key_url": "https://openrouter.ai/keys",
                     "model": null, "vision_model": null, "pictures": true, "picture_model": null,
-                    "picture_path": "images", "picture_models_path": "images/models", "key_check_path": "key", "quirks": [] })
+                    "picture_path": "images", "picture_models_path": "images/models", "key_check_path": "key", "quirks": [],
+                    "picture_quirks": [] })
         );
+        assert_eq!(builtins()[5].to_json()["picture_quirks"], json!(["no_size"]));
+        assert_eq!(builtins()[3].to_json()["picture_quirks"], json!(["no_response_format"]));
+        assert_eq!(builtins()[3].to_json()["quirks"], json!([]));
+        let pq = PictureQuirks { no_size: true, no_response_format: true };
+        assert_eq!(pq.names(), ["no_size", "no_response_format"]);
+        assert_eq!(pq.omitted_fields(), ["size", "response_format"]);
         let q = Quirks { no_temperature: true, no_response_format: true };
         assert_eq!(q.names(), ["no_temperature", "no_response_format"]);
         assert_eq!(q.omitted_fields(), ["temperature", "response_format"]);
@@ -523,6 +613,7 @@ mod tests {
             picture_models_path = "images/models"
             key_check_path = "auth/key"
             vision_model = ""
+            picture_no_size = true
 
             [[provider]]
             id = "openrouter"
@@ -541,9 +632,15 @@ mod tests {
         assert_eq!(openai.key_url, None);
         assert!(!openai.pictures);
         assert!(openai.quirks.no_temperature && !openai.quirks.no_response_format);
+        // the built-in's picture quirk is gone with the rest of it
+        assert_eq!(openai.picture_quirks, PictureQuirks::default());
         let mine = &list[5];
         assert!(!mine.needs_key && mine.pictures);
         assert_eq!(mine.picture_model.as_deref(), Some("pic-1"));
+        assert_eq!(mine.picture_quirks, PictureQuirks { no_size: true, no_response_format: false });
+        assert_eq!(mine.quirks, Quirks::default(), "a picture quirk is not a text quirk");
+        assert_eq!(picture_quirks_for(&list, "http://192.0.2.10:4000/v1/"), mine.picture_quirks);
+        assert_eq!(quirks_for(&list, "http://192.0.2.10:4000/v1"), Quirks::default());
         assert_eq!(picture_paths_for(&list, "http://192.0.2.10:4000/v1/"), ("images".to_string(), "images/models".to_string()));
         // the entry that replaced OpenAI says nothing about pictures: it makes none
         assert_eq!(picture_paths_for(&list, "https://api.openai.com/v1"), (PICTURE_PATH.to_string(), MODELS_PATH.to_string()));
@@ -585,6 +682,8 @@ mod tests {
         assert!(err("[[provider]]\nid = \"a\"\nname = \"A\"\nbase_url = \"https://x.example/v1?k=1\"\n").contains("query"));
         assert!(err("[[provider]]\nid = \"a\"\nname = \"A\"\nbase_url = \"https://x.example/v1\"\nkey_url = \"https://x.example/#keys\"\n").contains("\"key_url\" must not have a query"));
         assert!(err("[[provider]]\nid = \"a\"\nname = \"A\"\nbase_url = \"https://x.example/v1\"\npictures = \"yes\"\n").contains("\"pictures\" must be true or false"));
+        assert!(err("[[provider]]\nid = \"a\"\nname = \"A\"\nbase_url = \"https://x.example/v1\"\npicture_no_size = 1\n").contains("\"picture_no_size\" must be true or false"));
+        assert!(err("[[provider]]\nid = \"a\"\nname = \"A\"\nbase_url = \"https://x.example/v1\"\npicture_no_response_format = \"yes\"\n").contains("\"picture_no_response_format\" must be true or false"));
         for bad in ["/images", "images/", "../admin", "images//x", "images?x=1", "https://other.example/images", ""] {
             let e = apply(builtins(), &format!("[[provider]]\nid = \"a\"\nname = \"A\"\nbase_url = \"https://x.example/v1\"\npicture_path = \"{bad}\"\n"));
             if bad.is_empty() {

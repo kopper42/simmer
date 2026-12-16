@@ -1377,3 +1377,126 @@ async fn the_picture_endpoint_uses_the_text_key_only_at_the_same_address_and_wit
     let all = stub.auth.lock().unwrap().clone();
     assert_eq!(all.iter().filter(|a| a.as_deref() == Some("Bearer text-key")).count(), 1, "the text key went out once, to the same address: {all:?}");
 }
+
+// ----- fields the picture service refuses ---------------------------------------------------------
+
+/// A picture service at `<base>/images/generations` that answers each request body with what
+/// `answer` returns (a status and its JSON); 200 is a picture. Returns the base URL and the
+/// bodies it got.
+async fn picture_service(answer: impl Fn(&Value) -> (u16, Value) + Send + Sync + 'static) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let (b, answer) = (bodies.clone(), Arc::new(answer));
+    let app = axum::Router::new().route(
+        "/v1/images/generations",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let (b, answer) = (b.clone(), answer.clone());
+            async move {
+                let (status, said) = answer(&body);
+                b.lock().unwrap().push(body);
+                let said = if status == 200 { json!({"created": 1, "data": [{"b64_json": b64(&png(64, 64))}]}) } else { said };
+                (StatusCode::from_u16(status).unwrap(), said.to_string())
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, bodies)
+}
+
+/// Like xAI's `grok-imagine-image`: `size` is refused with a 400 that names no field.
+fn refuses_size(body: &Value) -> (u16, Value) {
+    if body.get("size").is_some() {
+        (400, json!({"code": "Client specified an invalid argument", "error": "invalid argument"}))
+    } else {
+        (200, Value::Null)
+    }
+}
+
+/// A field that was refused, and then left out to make a picture, is left out of the client's
+/// later requests from the start: the second picture costs one request, not two. Only that
+/// field: `response_format` is still sent.
+#[tokio::test]
+async fn a_field_left_out_to_make_a_picture_is_left_out_of_later_requests() {
+    let (base, bodies) = picture_service(refuses_size).await;
+    let client = imagegen::ImageGenClient::new(&gen_cfg(&base));
+    assert!(client.request_body("p").get("size").is_some(), "nothing is learned before a picture");
+
+    client.generate("a plate of soup").await.unwrap();
+    assert_eq!(bodies.lock().unwrap().len(), 2, "the first picture: refused, then without size");
+    let body = client.request_body("p");
+    assert!(body.get("size").is_none() && body["response_format"] == "b64_json", "{body}");
+
+    client.generate("a plate of soup").await.unwrap();
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3, "the second picture is one request: {sent:?}");
+    assert!(sent[2].get("size").is_none(), "{}", sent[2]);
+    assert_eq!(sent[2]["response_format"], "b64_json");
+    assert_eq!(sent[2], sent[1], "the same body as the retry that worked");
+
+    // another client (after a restart or a change of a picture setting) starts afresh
+    let fresh = imagegen::ImageGenClient::new(&gen_cfg(&base));
+    assert!(fresh.request_body("p").get("size").is_some());
+}
+
+/// A retry chain that ends in an error teaches nothing: the next picture's first request has
+/// every field again. Both for a service that refuses every request with 400, and for one that
+/// refuses `size` and then the key.
+#[tokio::test]
+async fn a_retry_that_still_fails_teaches_nothing() {
+    let always_400 = |_: &Value| (400, json!({"error": {"message": "the prompt was refused"}}));
+    let size_then_401 = |b: &Value| if b.get("size").is_some() { (400, json!({"error": "invalid argument"})) } else { (401, json!({"error": "no key"})) };
+    // a 2xx answer that holds no picture is not a picture either (202: the stand-in makes
+    // every 200 a picture)
+    let size_then_empty = |b: &Value| if b.get("size").is_some() { (400, json!({"error": "invalid argument"})) } else { (202, json!({"created": 1, "data": []})) };
+    let services: [(&str, Box<dyn Fn(&Value) -> (u16, Value) + Send + Sync>); 3] =
+        [("always 400", Box::new(always_400)), ("size, then 401", Box::new(size_then_401)), ("size, then no picture", Box::new(size_then_empty))];
+    for (name, answer) in services {
+        let (base, bodies) = picture_service(answer).await;
+        let client = imagegen::ImageGenClient::new(&gen_cfg(&base));
+        client.generate("a plate of soup").await.unwrap_err();
+        let n = bodies.lock().unwrap().len();
+        assert!(n >= 2, "{name}: the failing picture was asked again: {n}");
+        assert_request_shape(&client.request_body("p"), "p");
+        client.generate("a plate of soup").await.unwrap_err();
+        let sent = bodies.lock().unwrap().clone();
+        assert_request_shape(&sent[n], "a plate of soup");
+    }
+}
+
+/// A preset that names a picture quirk for the service's address leaves that field out of the
+/// very first request: one request per picture. The preset must make pictures, and a text quirk
+/// does not reach the picture request.
+#[tokio::test]
+async fn a_preset_picture_quirk_leaves_the_field_out_from_the_first_request() {
+    let (base, bodies) = picture_service(refuses_size).await;
+    let data = tempfile::tempdir().unwrap();
+    let file = format!("[[provider]]\nid = \"mine\"\nname = \"Mine\"\nbase_url = \"{base}/\"\nneeds_key = false\npictures = true\npicture_no_size = true\n");
+    std::fs::write(data.path().join("ai-providers.toml"), file).unwrap();
+    let mut cfg = Config::for_tests("postgres://unused");
+    cfg.data_dir = data.path().to_path_buf();
+    cfg.image_gen = gen_cfg(&base);
+    let client = imagegen::ImageGenClient::for_config(&cfg);
+    let body = client.request_body("p");
+    assert!(body.get("size").is_none() && body["response_format"] == "b64_json", "{body}");
+    client.generate("a plate of soup").await.unwrap();
+    let sent = bodies.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].get("size").is_none());
+    assert_eq!(sent[0]["response_format"], "b64_json");
+
+    // the same quirk on a preset that makes no pictures, and a text quirk: every field is sent
+    let list = simmer::providers::apply(
+        vec![],
+        &format!("[[provider]]\nid = \"mine\"\nname = \"Mine\"\nbase_url = \"{base}\"\npicture_no_size = true\nno_response_format = true\n"),
+    )
+    .unwrap();
+    assert_request_shape(&imagegen::ImageGenClient::new(&gen_cfg(&base)).with_providers(&list).request_body("p"), "p");
+
+    // the built-in presets: OpenAI never gets response_format, xAI never gets size
+    let builtins = simmer::providers::builtins();
+    let openai = imagegen::ImageGenClient::new(&gen_cfg("https://api.openai.com/v1")).with_providers(&builtins).request_body("p");
+    assert!(openai.get("response_format").is_none() && openai.get("size").is_some(), "{openai}");
+    let xai = imagegen::ImageGenClient::new(&gen_cfg("https://api.x.ai/v1")).with_providers(&builtins).request_body("p");
+    assert!(xai.get("size").is_none() && xai.get("response_format").is_some(), "{xai}");
+}

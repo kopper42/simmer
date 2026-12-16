@@ -606,7 +606,7 @@ fn the_example_provider_file_is_valid_and_shows_every_field() {
     let list = simmer::providers::apply(simmer::providers::builtins(), &text).expect("the example file is valid");
     let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids, ["anthropic", "google", "mistral", "openai", "openrouter", "office-proxy"]);
-    for field in ["id", "name", "base_url", "needs_key", "key_url", "model", "vision_model", "pictures", "picture_model", "picture_path", "picture_models_path", "key_check_path", "no_temperature", "no_response_format", "hidden"] {
+    for field in ["id", "name", "base_url", "needs_key", "key_url", "model", "vision_model", "pictures", "picture_model", "picture_path", "picture_models_path", "key_check_path", "no_temperature", "no_response_format", "picture_no_size", "picture_no_response_format", "hidden"] {
         assert!(text.lines().any(|l| l.starts_with(&format!("{field} = "))), "the example shows {field}");
     }
 }

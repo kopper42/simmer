@@ -290,8 +290,8 @@ key; the Test buttons of the AI settings ask it ([SETUP_API.md](SETUP_API.md#ai)
 built-in preset has one, since none was tried. Google's address is known to
 serve its Imagen models; its other picture models may not answer there.
 The built-in presets suggest no model names, because those go out of date; type the model
-the provider lists. None of them has been tried against the real provider yet
-([STATUS.md](STATUS.md)).
+the provider lists. Only the picture endpoints of xAI and OpenAI have been tried against the
+real provider ([STATUS.md](STATUS.md)); they are the two presets with picture quirks.
 
 **The override file.** `ai-providers.toml` in the data directory changes the list. It holds
 `[[provider]]` entries ([deploy/ai-providers.example.toml](../deploy/ai-providers.example.toml)
@@ -305,7 +305,8 @@ Fields: `id` (lowercase letters, digits, `-` and `_`), `name`, `base_url`, `need
 (default true), `key_url`, `model`, `vision_model`, `pictures` (default false),
 `picture_model`, `picture_path` and `picture_models_path` (paths below the address, without a
 `/` at either end; defaults `images/generations` and `models`), `key_check_path` (a path of
-the same kind; default none), and the quirks `no_temperature` and `no_response_format` (default false).
+the same kind; default none), the quirks `no_temperature` and `no_response_format` (default false),
+and the picture quirks `picture_no_size` and `picture_no_response_format` (default false).
 `base_url` and `key_url` must be `http://` or `https://` addresses without a user name,
 password, query or fragment. An unknown field, an id used twice, more than 100 entries or a
 file over 256 KiB makes the whole file invalid. A missing file is normal. A file that cannot
@@ -321,6 +322,18 @@ The AI client reads the file at start, and again when a setting of the text mode
 (the master switch, an address, the key, a model name, the time limit or a size limit).
 After editing the file, restart the server, or save such a change. The settings screens
 read the file on every visit.
+
+**Picture quirks** are fields of the picture request a provider refuses, kept apart from the
+quirks above because a provider can refuse a field in one request and take it in the other.
+When the picture endpoint's address is the address of a preset that makes pictures, the
+picture client leaves out `size` (`picture_no_size`) or `response_format`
+(`picture_no_response_format`) from the first request on. Built in: xAI has `no_size`
+(`grok-imagine-image` refuses `size`) and OpenAI has `no_response_format` (its gpt-image
+models refuse it and always answer in base64). Without a picture quirk a refused field still
+costs only one request: the picture client asks again without it, and once a picture was
+made that way it leaves the field out until the server restarts or a picture setting changes
+([IMAGES.md](IMAGES.md)). The picture client reads the file at start and when a picture
+setting changes.
 
 ## Writes: revisions, idempotency, outcomes
 

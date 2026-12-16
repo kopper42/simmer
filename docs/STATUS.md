@@ -47,13 +47,19 @@ following with stand-ins only:
   (frontier) model behind an OpenAI-compatible endpoint is expected to work and has not been
   tried. The AI settings offer presets for six hosted providers
   ([MCP.md](MCP.md#provider-presets)); their addresses come from the providers' documents and
-  none has been tried. The presets name no quirks (request fields a provider refuses) yet;
-  they get them once a provider has been tested. Until then, `ai-providers.toml` can set them.
-- **Pictures made by AI.** Tested against a stand-in only, never against a real picture model.
-  Four provider presets are offered for pictures (Google Gemini, OpenAI, OpenRouter, xAI);
-  none has been tried. Their paths come from the providers' documents. A request that is
-  refused with 400 or 422 is sent once more without the field it refuses (`size`, which some
-  take none of, or `response_format`, which OpenAI's gpt-image models refuse).
+  none has been tried for text. The presets name no quirks for text requests (fields a
+  provider refuses) yet; they get them once a provider has been tested. Until then,
+  `ai-providers.toml` can set them. Pictures are below.
+- **Pictures made by AI.** Four provider presets are offered for pictures (Google Gemini,
+  OpenAI, OpenRouter, xAI). xAI was tried on 2026-12-16 with `grok-imagine-image`: it refuses
+  `size`, the request without it made a picture. OpenAI was tried by an outside contributor
+  with `gpt-image-2` (pull request 2): it refuses `response_format`. These two presets now
+  leave those fields out from the start. Google Gemini and OpenRouter have not been tried for
+  pictures; their paths come from the providers' documents (only OpenRouter's key check was
+  tried, [MCP.md](MCP.md#provider-presets)). A request that is refused with 400 or 422 is sent
+  once more without the field it refuses, and a field that was left out that way and then
+  gave a picture is left out of later requests until the server restarts or a picture setting
+  changes.
 - **Backup archives near the size limits**, and the password prompt of
   `simmer set-admin-password` on a terminal.
 - **The test workflow** in `.forgejo/workflows/` has never run on a Forgejo or GitHub runner.

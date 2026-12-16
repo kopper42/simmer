@@ -131,6 +131,33 @@ test('providers: suggested models fill only empty fields or the previous suggest
     });
   }));
 
+test('providers: the picture picker explains picture quirks, the text picker only its own quirks', () =>
+  withPage(asAdmin({ aiProviders: { list: [...AI_PROVIDERS.list, OWN, { ...OTHER, id: 'old', name: 'Old Paint', pictures: true, picture_quirks: undefined }] } }), async ({ page }) => {
+    const r = await openAi(page);
+    const note = r.locator('.cfg-provider-quirks');   // first: the text picker's, last: the picture picker's
+    await r.locator('details', { hasText: 'Pictures made by AI: their own endpoint' }).locator('summary').click();
+    assert.equal(await note.count(), 2);
+    assert.equal(await note.last().isVisible(), false);
+    await picPicker(r).selectOption({ label: 'xAI' });
+    assert.equal(await note.last().textContent(), 'Simmer leaves out the picture size for this provider, so the size setting has no effect and pictures come in the model\'s own size.');
+    await picPicker(r).selectOption({ label: 'OpenAI' });
+    assert.equal(await note.last().textContent(), 'Simmer leaves out the answer format of picture requests for this provider.');
+    await picPicker(r).selectOption({ label: 'Google Gemini' });
+    assert.equal(await note.last().isVisible(), false, 'no picture quirks: no note');
+    // Kitchen AI has text quirks only: the picture picker says nothing about them
+    await picPicker(r).selectOption({ label: 'Kitchen AI' });
+    assert.equal(await note.last().isVisible(), false);
+    // a preset without the key (an older server) is as one without picture quirks
+    await picPicker(r).selectOption({ label: 'Old Paint' });
+    assert.equal(await chosen(picPicker(r)), 'Old Paint');
+    assert.equal(await note.last().isVisible(), false);
+    // the text picker: no picture note for the same presets
+    for (const name of ['xAI', 'OpenAI', 'Google Gemini']) {
+      await picker(r).selectOption({ label: name });
+      assert.equal(await note.first().isVisible(), false, name);
+    }
+  }));
+
 test('providers: a key link that is not a web address is not shown; no picture presets, no picture picker', () =>
   withPage(asAdmin({ aiProviders: { list: [{ ...OTHER, needs_key: true, key_url: 'javascript:alert(1)' }] } }), async ({ page }) => {
     const r = await openAi(page);
