@@ -402,3 +402,57 @@ async fn a_saved_draft_keeps_author_and_the_yield_text() {
     assert_eq!(detail.servings_text.as_deref(), Some("14–16 4-inch pancakes"));
 }
 
+/// A fake `yt-dlp` that writes `info` as `<id>.info.json` in the directory of its `-o`
+/// argument (the id is what follows `v=` in its last argument), and no captions.
+fn fake_ytdlp(dir: &std::path::Path, info: &Value) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let info_file = dir.join("info.json");
+    std::fs::write(&info_file, info.to_string()).unwrap();
+    let program = dir.join("yt-dlp");
+    let text = format!(
+        "#!/bin/sh\nout=\"\"; prev=\"\"; last=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n  prev=\"$a\"; last=\"$a\"\ndone\ncp '{}' \"${{out%/*}}/${{last##*v=}}.info.json\"\n",
+        info_file.display()
+    );
+    std::fs::write(&program, text).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+/// A video's hashtags: one that names an existing category or tag (a used one, a defined one
+/// or a member of a tag group that nothing uses yet) is applied in the existing spelling; the
+/// others are not labels, also when the model copied them.
+#[tokio::test]
+async fn a_videos_hashtags_that_name_existing_labels_are_applied() {
+    let taxonomy = "{\"version\": 2, \"tags\": [\"italian\"], \"tag_groups\": [{\"name\": \"Cuisine\", \"tags\": [\"italian\", \"thai\"]}, {\"name\": \"Diet\", \"tags\": [\"gluten-free\"]}]}\n";
+    let (_g, fx) = fixture!(&[
+        ("a.cook", &cook("A", "tags: [make-ahead, Quick]\ncategory: Dinner")),
+        ("b.cook", &cook("B", "tags: [make-ahead, one pot]")),
+        ("recipe-taxonomy.json", taxonomy),
+    ]);
+    let description = "Garlic confit: 3 heads of garlic, 300 ml olive oil.\n\
+        #MakeAhead #glutenfree#thai #DINNERS #easyrecipes #fyp #1 #make_ahead\nMore: https://www.instagram.com/simmer.kitchen/#quick";
+    let info = json!({"id": "Hash0000001", "title": "The BEST garlic confit #onepot", "channel": "Simmer Kitchen", "description": description,
+        "duration": 60, "subtitles": {}, "automatic_captions": {}});
+    let dir = tempfile::tempdir().unwrap();
+    let answer = json!({"recipe": {"title": "Garlic Confit", "description": null, "servings": null, "prep_minutes": null, "cook_minutes": null,
+        "tags": ["easyrecipe", "FYP", "Confit", "makeahead"], "categories": ["fyp"], "suggested_tags": ["make-ahead", "Quick", "italian"], "suggested_categories": ["Dinner"],
+        "body": "Peel @garlic{3%heads} and cover with @olive oil{300%ml}.\n"}, "warnings": []});
+    let model = model_server(answer).await;
+    let mut cfg = fx.cfg.clone();
+    with_model(&mut cfg, &model);
+    cfg.drafts.video_ytdlp = Some(fake_ytdlp(dir.path(), &info));
+    let svc = fx.service_with(cfg);
+    let r = svc.draft_recipe(DraftRequest { source: "url".into(), url: Some("https://www.youtube.com/watch?v=Hash0000001".into()), ..Default::default() }).await.unwrap();
+    let d = r.into_draft().expect("a draft").draft;
+    // "Confit" is the model's own; the hashtags follow in the caption's order (title first);
+    // "#DINNERS" is the plural of the category "Dinner"
+    assert_eq!(d.tags, ["Confit", "one pot", "make-ahead", "gluten-free", "thai"], "{d:?}");
+    assert_eq!(d.categories, ["Dinner"], "{d:?}");
+    // what was applied is not suggested as well; "#quick" is part of a web address
+    assert_eq!(d.suggested_tags, ["Quick", "italian"], "{d:?}");
+    assert!(d.suggested_categories.is_empty(), "{d:?}");
+    // the model is told that a hashtag is not a label
+    assert!(model.system(0).contains("A hashtag (#dinner, #easyrecipe) is not a label the material names"), "{}", model.system(0));
+    // and that one which implies an existing label is a reason to suggest it, not to apply it
+    assert!(model.system(0).contains("A hashtag can point to an existing label without naming it"), "{}", model.system(0));
+}

@@ -1,7 +1,8 @@
 'use strict';
 // Home with tag groups defined (views/home.js, docs/TAXONOMY.md "Tag groups"): the filter row is a
-// Category menu and one menu per group; one choice per menu, the choices combine; counts come from
-// GET /api/facets. Without groups the pill row of home.test.cjs stays.
+// Category menu, one menu per group and "Other tags" for the tags in no group (here: baking); one
+// choice per menu, the choices combine; counts come from GET /api/facets. Without groups the pill
+// row of home.test.cjs stays.
 //
 // The collection (the stub's `pictures` set, nine recipes):
 //   Bread [baking]                         Garlic Pasta [quick, vegetarian] Dinner
@@ -23,6 +24,9 @@ const GROUPS = [
 // the `pictures` set has one recipe whose picture is missing on purpose: its 404 is expected
 const PIC_404 = ['404'];
 const grouped = (extra = {}) => ({ stub: { pictures: true, tagGroups: GROUPS }, ...extra, allowHttp: [...PIC_404, ...(extra.allowHttp || [])] });
+
+/** The menus of the row, in order: "Other tags" holds baking, the one used tag that is in no group. */
+const MENUS = ['Category', 'Diet', 'Meal', 'Speed', 'Other tags'];
 
 const nav = (page) => page.getByRole('navigation', { name: 'Filter recipes' });
 const menuButton = (page, name) => nav(page).getByRole('button', { name, exact: true });
@@ -60,19 +64,19 @@ async function open(page, name) {
 }
 const choose = async (page, menu, name) => { await open(page, menu); await option(page, name).click(); };
 
-test('with groups: a Category menu, a divider and one menu per group in file order; no pill row, no hint', () =>
+test('with groups: a Category menu, a divider, one menu per group in file order, then "Other tags"; no pill row, no hint', () =>
   withPage(grouped(), async ({ page, stub }) => {
     await cardCount(page, 9);
     await menuButton(page, 'Category').waitFor();
-    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), ['Category', 'Diet', 'Meal', 'Speed'],
+    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), MENUS,
       'a group whose tags no recipe uses (Unused) and an empty group get no menu');
     // the divider sits between Category and the groups
     assert.deepEqual(await nav(page).locator('.filter-menu-row > *').evaluateAll((k) => k.map((x) => x.className.split(' ')[0])),
-      ['filter-menu', 'filter-sep', 'filter-menu', 'filter-menu', 'filter-menu']);
+      ['filter-menu', 'filter-sep', 'filter-menu', 'filter-menu', 'filter-menu', 'filter-menu']);
     assert.equal(await page.locator('.filter-row, .filter-group, .pill-more').count(), 0, 'the pill row is gone');
     assert.equal(await nav(page).getByRole('link').count(), 0, 'nothing is chosen: no remove control, no loose pill');
-    assert.equal((await nav(page).innerText()).replace(/\s+/g, ' ').trim(), 'Category Diet Meal Speed', 'no explanatory line under the row');
-    for (const name of ['Category', 'Diet', 'Meal', 'Speed']) {
+    assert.equal((await nav(page).innerText()).replace(/\s+/g, ' ').trim(), MENUS.join(' '), 'no explanatory line under the row');
+    for (const name of MENUS) {
       const b = menuButton(page, name);
       assert.equal(await b.getAttribute('aria-haspopup'), 'menu');
       assert.equal(await b.getAttribute('aria-expanded'), 'false');
@@ -139,7 +143,7 @@ test('choices combine across menus and with the category and the search', () =>
     let q = listRequests(stub).at(-1).query;
     assert.deepEqual([q.tags, q.category], ['vegetarian,quick', 'Lunch']);
     assert.equal(await page.locator('main .result-count').textContent(), '1 recipe in Lunch tagged vegetarian and quick');
-    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), ['Category: Lunch', 'Diet: vegetarian', 'Meal', 'Speed: quick']);
+    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), ['Category: Lunch', 'Diet: vegetarian', 'Meal', 'Speed: quick', 'Other tags']);
     // the search narrows the same set and keeps the choices
     await page.fill('#q', 'lettuce');
     await hashIs(page, '#/?tags=vegetarian,quick&category=Lunch&q=lettuce');
@@ -209,7 +213,7 @@ test('the remove control clears one menu and leaves the others; focus moves to t
     await hashIs(page, '#/?category=Dinner&tags=quick');
     await cardCount(page, 1);
     await lastListQuery(stub, (q) => q.tags === 'quick');
-    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), ['Category: Dinner', 'Diet', 'Meal', 'Speed: quick']);
+    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), ['Category: Dinner', 'Diet', 'Meal', 'Speed: quick', 'Other tags']);
     assert.ok(await page.evaluate(() => document.activeElement?.dataset.key === 'menu:group:Diet'), 'focus moved to the Diet button');
     await nav(page).getByRole('link', { name: 'Remove Category filter: Dinner' }).click();
     await hashIs(page, '#/?tags=quick');
@@ -220,23 +224,55 @@ test('the remove control clears one menu and leaves the others; focus moves to t
     assert.equal(await nav(page).getByRole('link').count(), 0);
   }));
 
-test('a tag in the URL that is in no group shows as a removable pill, and combines with the menus', () =>
-  withPage(grouped({ hash: '#/?tags=baking' }), async ({ page, stub }) => {
+test('the tags that are in no group share the last menu, "Other tags", and combine with the other menus', () =>
+  withPage(grouped(), async ({ page, stub }) => {
+    await cardCount(page, 9);
+    await open(page, 'Other tags');
+    assert.deepEqual(await options(page), [['baking', '1', false, false]], 'every used tag that no group holds, by name');
+    await option(page, 'baking').click();
+    await hashIs(page, '#/?tags=baking');
     await cardCount(page, 1);
     assert.deepEqual(await titles(page), ['Bread']);
-    const loose = nav(page).getByRole('link', { name: 'baking, active filter, remove' });
-    await loose.waitFor();
-    assert.equal(await loose.getAttribute('aria-current'), 'true');
-    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), ['Category', 'Diet', 'Meal', 'Speed'], 'no menu claims it');
+    assert.equal((await lastListQuery(stub, (q) => q.tags === 'baking')).tags, 'baking');
+    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), ['Category', 'Diet', 'Meal', 'Speed', 'Other tags: baking']);
     assert.equal(await page.locator('main .result-count').textContent(), '1 recipe tagged baking');
-    // it narrows the menus' counts like any other filter
+    // it narrows the other menus' counts like any other filter; its own menu still counts without it
     await open(page, 'Speed');
     assert.deepEqual(await options(page), [['quick', '0', true, false], ['slow', '0', true, false]]);
     await page.keyboard.press('Escape');
-    await loose.click();
+    await open(page, 'Other tags: baking');
+    assert.deepEqual(await options(page), [['baking', '1', false, true]]);
+    await page.keyboard.press('Escape');
+    await nav(page).getByRole('link', { name: 'Remove Other tags filter: baking' }).click();
     await hashIs(page, '#/');
     await cardCount(page, 9);
     assert.equal(listRequests(stub).at(-1).query.tags, undefined);
+  }));
+
+test('a tag in the URL that is in no group shows on "Other tags"; one that no recipe has too, and can be removed', () =>
+  withPage(grouped({ hash: '#/?tags=baking,vegetarian' }), async ({ page }) => {
+    await menuButton(page, 'Other tags: baking').waitFor();
+    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), ['Category', 'Diet: vegetarian', 'Meal', 'Speed', 'Other tags: baking']);
+    assert.equal(await nav(page).locator('.pill[data-key^="tag:"]').count(), 0, 'no loose pill: every chosen tag is on a menu');
+    await page.goto('/#/?tags=gone');
+    await menuButton(page, 'Other tags: gone').waitFor();
+    await open(page, 'Other tags: gone');
+    assert.deepEqual(await options(page), [['gone', '0', false, true], ['baking', '1', false, false]], 'the chosen tag is listed first, and is not disabled');
+    await page.keyboard.press('Escape');
+    await nav(page).getByRole('link', { name: 'Remove Other tags filter: gone' }).click();
+    await hashIs(page, '#/');
+    await cardCount(page, 9);
+  }));
+
+test('a second tag of one menu (a hand-made link) shows as a removable pill beside the menus', () =>
+  withPage(grouped({ hash: '#/?tags=quick,slow' }), async ({ page }) => {
+    const loose = nav(page).getByRole('link', { name: 'slow, active filter, remove' });
+    await loose.waitFor();
+    assert.equal(await loose.getAttribute('aria-current'), 'true');
+    assert.deepEqual(await nav(page).locator('.filter-menu-btn').allInnerTexts(), ['Category', 'Diet', 'Meal', 'Speed: quick', 'Other tags']);
+    await loose.click();
+    await hashIs(page, '#/?tags=quick');
+    await cardCount(page, 2);
   }));
 
 test('several tags that match nothing together: the empty state names them and "Clear filters" clears all', () =>
@@ -246,7 +282,7 @@ test('several tags that match nothing together: the empty state names them and "
     assert.equal(await page.locator('main .result-count').textContent(), 'No recipes found.');
     // the row still offers every way out
     await menuButton(page, 'Diet: vegetarian').waitFor();
-    await nav(page).getByRole('link', { name: 'baking, active filter, remove' }).waitFor();
+    await nav(page).getByRole('link', { name: 'Remove Other tags filter: baking' }).waitFor();
     await page.getByRole('link', { name: 'Clear filters' }).click();
     await hashIs(page, '#/');
     await cardCount(page, 9);
@@ -341,27 +377,34 @@ test('options are radio items with a checked state and a name that includes the 
     assert.equal(await menuButton(page, 'Speed: quick').getAttribute('aria-controls'), await list.getAttribute('id'));
   }));
 
+// under 600px the menus are behind one Filters button (tests/ui/filters_phone.test.cjs has the rest)
 for (const [width, height] of [[360, 740], [412, 915]]) {
-  test(`phone ${width}px: the row wraps inside the page and an open menu stays inside the viewport`, () =>
+  test(`phone ${width}px: the row is a Filters button and the chosen filters, inside the page; the sheet holds the menus and stays inside the viewport`, () =>
     withPage(grouped({ viewport: { width, height }, hash: '#/?tags=vegetarian,quick&category=Dinner' }), async ({ page }) => {
       await cardCount(page, 1);
+      await nav(page).getByRole('button', { name: 'Filters, 3 chosen' }).waitFor();
+      assert.equal(await nav(page).locator('.filter-menu-btn').count(), 0, 'no menu buttons in the row');
       // waited for, not measured once: the row may still be laying out when the card is there
-      const inside = await page.waitForFunction((sel) => [...document.querySelectorAll(sel)].map((e) => e.getBoundingClientRect())
-        .every((r) => r.left >= 0 && r.right <= window.innerWidth && r.width > 0), '.filter-menu-btn, .filter-menu-remove', { timeout: 3000 })
+      const inside = await page.waitForFunction(() => [...document.querySelectorAll('nav[aria-label="Filter recipes"] :is(a, button)')].map((e) => e.getBoundingClientRect())
+        .every((r) => r.left >= 0 && r.right <= window.innerWidth && r.width > 0), null, { timeout: 3000 })
         .then(() => true, () => false);
       assert.ok(inside, 'every control of the row is inside the viewport');
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'the page does not scroll sideways');
-      const tops = await page.locator('.filter-menu').evaluateAll((els) => new Set(els.map((e) => Math.round(e.getBoundingClientRect().top))).size);
-      assert.ok(tops > 1, 'the row wrapped onto more than one line');
-      for (const name of ['Category: Dinner', 'Meal', 'Speed: quick']) {
-        await open(page, name);
-        const box = await menuBox(page);
-        assert.ok(box.x >= 0 && box.x + box.width <= width + 0.5, `${name}: ${JSON.stringify(box)} is inside ${width}px`);
-        assert.ok(box.y >= 0 && box.y + box.height <= height + 0.5, `${name}: ${JSON.stringify(box)} is inside ${height}px`);
-        assert.ok(await option(page, name === 'Meal' ? 'side' : name.split(': ')[1]).isVisible());
-        await page.keyboard.press('Escape');
-        assert.equal(await page.locator('[role="menu"]:not([hidden])').count(), 0);
+      assert.deepEqual(await nav(page).getByRole('link').evaluateAll((ls) => ls.map((l) => l.getAttribute('aria-label'))),
+        ['Dinner, active filter, remove', 'vegetarian, active filter, remove', 'quick, active filter, remove']);
+      await nav(page).getByRole('button', { name: 'Filters, 3 chosen' }).click();
+      const sheet = page.getByRole('dialog', { name: 'Filters' });
+      await sheet.waitFor();
+      await sheet.evaluate((d) => Promise.all(d.getAnimations().map((a) => a.finished)));
+      const box = await sheet.boundingBox();
+      assert.ok(box.x >= 0 && box.x + box.width <= width + 0.5, `${JSON.stringify(box)} is inside ${width}px`);
+      assert.ok(box.y >= 0 && box.y + box.height <= height + 0.5, `${JSON.stringify(box)} is inside ${height}px`);
+      assert.deepEqual(await sheet.locator('h3').allTextContents(), MENUS);
+      for (const [menu, name] of [['Category', 'Dinner'], ['Meal', 'side'], ['Speed', 'quick']]) {
+        assert.ok(await sheet.getByRole('group', { name: menu, exact: true }).getByRole('button', { name: new RegExp('^' + name + '\\b') }).isVisible(), `${menu}: ${name}`);
       }
+      await page.keyboard.press('Escape');
+      await sheet.waitFor({ state: 'detached' });
     }));
 }
 

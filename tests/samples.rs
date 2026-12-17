@@ -78,15 +78,15 @@ async fn the_sample_recipes_import_cleanly_and_only_once() {
         assert_eq!(text.contains("\nimage_generated: true\n"), !photo, "{recipe}");
     }
 
-    // the definitions and the three groups
+    // the definitions and the two groups (no group repeats the categories)
     let tags = serde_json::to_value(f.svc.tag_listing("tag").await.unwrap()).unwrap();
     let defined: BTreeSet<String> = tags["items"].as_array().unwrap().iter().filter(|t| t["defined"] == json!(true)).map(|t| t["name"].as_str().unwrap().to_string()).collect();
     for t in ["sample", "italian", "vegan", "gluten-free", "make-ahead", "component"] {
         assert!(defined.contains(t), "{t} is defined: {defined:?}");
     }
     let groups: Vec<&str> = tags["groups"].as_array().unwrap().iter().map(|g| g["name"].as_str().unwrap()).collect();
-    assert_eq!(groups, ["Cuisine", "Course", "Diet"], "{tags}");
-    assert_eq!(tags["groups"][2]["tags"], json!(["vegetarian", "vegan", "gluten-free"]));
+    assert_eq!(groups, ["Cuisine", "Diet"], "{tags}");
+    assert_eq!(tags["groups"][1]["tags"], json!(["vegetarian", "vegan", "gluten-free"]));
     let cats = serde_json::to_value(f.svc.tag_listing("category").await.unwrap()).unwrap();
     let defined_cats = cats["items"].as_array().unwrap().iter().filter(|t| t["defined"] == json!(true)).count();
     assert_eq!(defined_cats, 6, "{cats}");

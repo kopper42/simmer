@@ -27,15 +27,15 @@ Separate recipes or sections: parts made for and served in the same dish (a sauc
 Rules:
 - Copy every quantity and unit exactly as written. Never invent ingredients, quantities, units, times, servings, descriptions or steps. Do not convert units and do not calculate. Use null for anything the material does not state.
 - One language: the whole recipe is written in ONE language, the language the steps are written in in the material. This rule does not choose a language and never translates material that is all in one language; it only forbids a mixed result. Everything you write follows that language: title, description, section names (the == Name == lines), ingredient names, preparation notes, cookware names, notes ("> " lines), servings_text and the tags the material names. A part of the material in another language is translated into it; a section heading in another language (such as "Part 1") is translated, never copied. Proper names stay exactly as written, never translated or transliterated: the author (person, website, page or channel), a book or magazine title given as source, brand names. Web addresses are unchanged. Quantities keep their digits and amounts exactly; the word for a unit may be written in the recipe's language, never converted. suggested_tags and suggested_categories are still spelled exactly as listed, whatever their language. warnings and reason are written in the recipe's language.
-- title: the recipe's name as written, in the recipe's language (if it has none, a short plain name for the dish).
+- title: the name of the dish, in the recipe's language. For written material (pasted text, a web page, a photo): the recipe's name as written; if it has none, a short plain name for the dish. For a video: the line starting with "Video:" is the video's headline or the first line of its caption, written to attract viewers, and it is often not the name of a dish. Use it only when it names the dish, and then take the dish's name from it as written ("Classic Beef Stroganoff" stays as it is), leaving out only what is not part of the name: superlatives and exclamations, promises, calorie or nutrient numbers, emojis, hashtags and the channel's name ("The BEST Crispy Chicken Thighs EVER!! #dinner" becomes "Crispy Chicken Thighs"). When it does not name the dish, use the name the description or the speaker gives the dish; when the material never names it, write a short plain name of 2 to 6 words from the main ingredients and the kind of dish ("Beef and Broccoli Stir-Fry"), with nothing the material does not state and no nutrition claims.
 - description: copy the material's own introduction or description sentence if it has one, in the recipe's language; never write one yourself; else null.
 - author: the person and/or the website, blog, book or channel the material credits the recipe to, as written and never translated, for example "Sally McKenney (Sally's Baking Addiction)" or "Cafe Delites"; else null. Never guess an author.
 - source: the web address (http:// or https://) of the original recipe when the material gives one; else the title of the book or magazine the material names as the recipe's origin; else null. A person's, website's or channel's name is never the source: it belongs in author.
 - servings: only when the material states a number of servings, portions or people as one plain number ("serves 4"). Otherwise null.
 - servings_text: the yield as the material states it when it is not one plain number of servings, without the word "serves": a range ("serves 5-6" becomes "5-6"), pieces ("makes 15 rolls" becomes "15 rolls"), an amount ("about 2 cups"). null when servings is set or the material states no yield.
 - prep_minutes and cook_minutes: only when the material states a preparation or cooking/baking time as one number; hours become minutes. Never add up the times of the steps. A range ("45-50 min") is null, with a warning.
-- tags: [] unless the material itself names them (a label or heading such as "Vegetarian" or "Dessert"); at most 5, lowercase. categories: [] unless the material names a course or category. No commas or slashes in tags or categories.
-- suggested_tags: up to 6 tags that clearly fit this recipe (course, main ingredient, cuisine, diet, occasion), chosen ONLY from the existing tags listed in the user message, spelled exactly as listed; never invent one; [] when none fit or no tags are listed. suggested_categories: at most 1 category, chosen only from the existing categories listed; else [].
+- tags: [] unless the material itself names them (a label or heading such as "Vegetarian" or "Dessert"); at most 5, lowercase. categories: [] unless the material names a course or category. No commas or slashes in tags or categories. A hashtag (#dinner, #easyrecipe) is not a label the material names: never copy one into tags or categories.
+- suggested_tags: up to 6 tags that clearly fit this recipe (course, main ingredient, cuisine, diet, occasion), chosen ONLY from the existing tags listed in the user message, spelled exactly as listed; never invent one; [] when none fit or no tags are listed. suggested_categories: at most 1 category, chosen only from the existing categories listed; else []. A hashtag can point to an existing label without naming it (#healthyrecipesfordinner points to a main-course category, #30minutemeals to a tag for quick recipes): suggest that label when the recipe itself fits it. A hashtag alone is not enough, since hashtags are written to attract viewers.
 - body: the method in Cooklang markup, one step per paragraph, one blank line between steps:
   * mark each ingredient at its first mention as @name{quantity%unit}, for example @flour{250%g}, @eggs{2}, @olive oil{2%tbsp}; @salt{} when no amount is given. Always use the braces. Ingredient names contain only letters, digits, spaces, hyphens and apostrophes.
   * a package, can, jar or bottle size is not the quantity: count the packages and put the size in the note, copied as written: "1 (0.25 ounce) package active dry yeast" becomes @active dry yeast{1%package}(0.25 ounce); "1 28 oz can crushed tomatoes" becomes @crushed tomatoes{1%can}(28 oz); "2 (15 oz) cans tomato sauce" becomes @tomato sauce{2%cans}(15 oz each).
@@ -300,6 +300,123 @@ impl Labels {
         draft.suggested_categories.extend(in_title(&self.categories));
         self.filter(draft);
     }
+
+    /// Labels from the hashtags of a video's caption (`texts`: its title, description and
+    /// pinned comment). A hashtag that names an existing category, else an existing tag, is
+    /// added to the draft in the existing spelling ([`hashtag_key`]: `#MealPrep` names
+    /// "meal-prep"; of several spellings the first listed, which is the most used). A label
+    /// of exactly that name comes before one that is its singular or plural ([`same_name`]:
+    /// `#soup` names "Soups" unless something is named "soup"). A hashtag
+    /// that names no existing label is not a label: when the model copied one into `tags` or
+    /// `categories` it is taken out. Each list holds at most `max` names; then
+    /// [`Self::filter`], so nothing added here is also suggested.
+    pub fn hashtags(&self, draft: &mut Draft, texts: &[&str], max: usize) {
+        let mut found: Vec<String> = vec![];
+        for t in texts {
+            for h in hashtags(t) {
+                let k = hashtag_key(&h);
+                if !found.contains(&k) {
+                    found.push(k);
+                }
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        for (list, existing) in [(&mut draft.tags, &self.tags), (&mut draft.categories, &self.categories)] {
+            // also in the other number: "easyrecipe" for `#easyrecipes`
+            list.retain(|t| !found.iter().any(|f| same_name(f, &hashtag_key(t))) || existing.iter().any(|e| label_key(e) == label_key(t)));
+        }
+        // the exact name first, then its singular or plural ([`same_name`])
+        let named = |existing: &[String], k: &str, exact: bool| existing.iter().find(|e| if exact { hashtag_key(e) == k } else { same_name(&hashtag_key(e), k) }).cloned();
+        for k in &found {
+            let (c, t) = (&self.categories, &self.tags);
+            let (list, label) = match (named(c, k, true), named(t, k, true)) {
+                (Some(c), _) => (&mut draft.categories, c),
+                (None, Some(t)) => (&mut draft.tags, t),
+                (None, None) => match (named(c, k, false), named(t, k, false)) {
+                    (Some(c), _) => (&mut draft.categories, c),
+                    (None, Some(t)) => (&mut draft.tags, t),
+                    (None, None) => continue,
+                },
+            };
+            // the draft may hold another spelling of it already ("mealprep" beside "meal-prep")
+            let key = hashtag_key(&label);
+            if list.len() < max && !list.iter().any(|h| same_name(&hashtag_key(h), &key)) {
+                list.push(label);
+            }
+        }
+        self.filter(draft);
+        // nor in another spelling of a label the draft has
+        for (suggested, have) in [(&mut draft.suggested_tags, &draft.tags), (&mut draft.suggested_categories, &draft.categories)] {
+            let have: Vec<String> = have.iter().map(|h| hashtag_key(h)).collect();
+            suggested.retain(|s| !have.iter().any(|h| same_name(h, &hashtag_key(s))));
+        }
+    }
+}
+
+/// Do two [`hashtag_key`]s name the same label: equal, or one the plural of the other by the
+/// regular English endings (`soup`/`soups`, `dish`/`dishes`, `berry`/`berries`)? The shorter
+/// one has at least 3 characters, so `#as` is not the plural of "a".
+pub fn same_name(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if short.chars().count() < 3 {
+        return false;
+    }
+    long.strip_suffix("es") == Some(short)
+        || long.strip_suffix('s') == Some(short)
+        || matches!((long.strip_suffix("ies"), short.strip_suffix('y')), (Some(l), Some(s)) if l == s)
+}
+
+/// Most hashtags read from one text ([`hashtags`]).
+pub const MAX_HASHTAGS: usize = 100;
+
+/// The hashtags of a caption, without the `#`, in the text's order, at most
+/// [`MAX_HASHTAGS`]. A hashtag starts at the start of the text, after whitespace or
+/// punctuation, or right after another hashtag (`#quick#dinner`); never after a letter, a
+/// digit, `_`, `&` or `/`, so `&#39;` and the fragment of a web address are not hashtags. It
+/// is made of letters, digits and `_` (and the marks of scripts written with them), and has
+/// at least one letter: `#1` is a rank.
+pub fn hashtags(text: &str) -> Vec<String> {
+    // Latin-1 signs, general punctuation, CJK punctuation and full-width signs end a hashtag
+    let ends = |c: char| matches!(c, '\u{a0}'..='\u{bf}' | '\u{2000}'..='\u{206f}' | '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ff0f}');
+    let part = |c: char| c.is_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace() && !ends(c));
+    let mut out = vec![];
+    let mut before: Option<char> = None;
+    let mut after_tag = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let starts = matches!(c, '#' | '\u{ff03}') && (after_tag || before.is_none_or(|b| !(b.is_alphanumeric() || matches!(b, '_' | '&' | '/' | '#' | '\u{ff03}'))));
+        after_tag = false;
+        before = Some(c);
+        if !starts {
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(&n) = chars.peek().filter(|n| part(**n)) {
+            word.push(n);
+            before = Some(n);
+            chars.next();
+        }
+        if word.chars().any(char::is_alphabetic) {
+            out.push(word);
+            after_tag = true;
+            if out.len() == MAX_HASHTAGS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The key a hashtag and a label are compared by: [`label_key`] without its spaces, since a
+/// hashtag cannot hold one (`#glutenfree` names "gluten-free", "Gluten Free" and
+/// "gluten_free").
+pub fn hashtag_key(name: &str) -> String {
+    label_key(name).replace(' ', "")
 }
 
 /// Does `phrase` occur in `text` with no letter or digit right before or after it?
@@ -343,7 +460,7 @@ pub fn user_content_with(material: &Material<'_>, mode: Mode<'_>, labels: Option
             defuse_markers(text)
         )),
         Material::Video { url, text } => Value::String(format!(
-            "Material: the title, description, pinned comment and transcript of the video {url}, between the markers. Automatic captions may mishear words and numbers, and amounts spoken aloud may be approximate; prefer amounts written in the description or pinned comment, and add a warning for any amount taken only from the spoken words.\n<<<MATERIAL\n{}\nMATERIAL>>>\n{ask}",
+            "Material: the headline, description, pinned comment and transcript of the video {url}, between the markers. Automatic captions may mishear words and numbers, and amounts spoken aloud may be approximate; prefer amounts written in the description or pinned comment, and add a warning for any amount taken only from the spoken words.\n<<<MATERIAL\n{}\nMATERIAL>>>\n{ask}",
             defuse_markers(text)
         )),
         Material::Images(imgs) => {
@@ -992,6 +1109,74 @@ mod tests {
     }
 
     #[test]
+    fn hashtags_are_read_from_a_caption() {
+        let h = |t: &str| hashtags(t);
+        assert_eq!(h("#MealPrep dinner #easy_recipe, (#gluten-free) #quick#dinner."), ["MealPrep", "easy_recipe", "gluten", "quick", "dinner"]);
+        assert_eq!(h("Line one\n#crème #ต้มยำ ＃和食、#dinner…"), ["crème", "ต้มยำ", "和食", "dinner"]);
+        // not hashtags: a rank, a bare sign, a fragment, an entity, a sign inside a word
+        assert_eq!(h("#1 tip # no https://a.example/page#steps https://a.example/#top don&#39;t C#minor a_#b ##x"), Vec::<String>::new());
+        assert_eq!(h("#1#dinner #2nd"), ["2nd"]);
+        assert_eq!(h(&"#a ".repeat(500)).len(), MAX_HASHTAGS);
+        assert_eq!(hashtag_key("Gluten Free"), "glutenfree");
+        assert_eq!(hashtag_key("gluten_free"), hashtag_key("#GLUTEN-free".trim_start_matches('#')));
+    }
+
+    #[test]
+    fn hashtags_that_name_existing_labels_are_applied_and_the_others_are_not_labels() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let labels = Labels { tags: s(&["meal-prep", "mealprep", "Quick", "dessert", "air fryer"]), categories: s(&["Dessert", "Main Course"]) };
+        let mut d = Draft {
+            tags: s(&["mealprep", "easyrecipe", "Sunday", "QUICK"]),
+            categories: s(&["fyp", "Baking"]),
+            suggested_tags: s(&["meal-prep", "Quick", "air fryer"]),
+            suggested_categories: s(&["Dessert"]),
+            ..Default::default()
+        };
+        labels.hashtags(&mut d, &["Best ever #MealPrep #easyrecipe #fyp", "", "#dessert #maincourse #airfryer #MEALPREP #sunday"], 10);
+        // "mealprep" exists, so the model's tag stays; "easyrecipe", "Sunday" and "fyp" name
+        // nothing that exists; "QUICK" and "Baking" are not hashtags, so they are the model's own
+        assert_eq!(d.tags, s(&["mealprep", "QUICK", "air fryer"]));
+        // a name that is a category and a tag is the category
+        assert_eq!(d.categories, s(&["Baking", "Dessert", "Main Course"]));
+        assert_eq!((d.suggested_tags.clone(), d.suggested_categories.clone()), (s(&[]), s(&[])));
+
+        // of two spellings the first listed (the most used) is taken; the lists stay within `max`
+        let mut d = Draft { tags: s(&["a", "b"]), ..Default::default() };
+        labels.hashtags(&mut d, &["#mealprep #quick #airfryer"], 3);
+        assert_eq!(d.tags, s(&["a", "b", "meal-prep"]));
+        // singular and plural name the same label; the exact name comes first
+        let plural = Labels { tags: s(&["cookie", "berries", "quick", "desserts", "pie"]), categories: s(&["Soups", "Side Dishes", "Dessert"]) };
+        let mut d = Draft { tags: s(&["soup", "Cookies"]), suggested_tags: s(&["berries", "quick"]), ..Default::default() };
+        plural.hashtags(&mut d, &["#soup #sidedish #cookies #berry #desserts #pies #as #quicks"], 10);
+        // "soup" and "Cookies" were the model's copies of hashtags and are no tags here: the
+        // first is the category "Soups", the second the tag "cookie"; "desserts" is a tag of
+        // exactly that name, so the category "Dessert" is not taken
+        assert_eq!(d.tags, s(&["cookie", "berries", "desserts", "pie", "quick"]));
+        assert_eq!(d.categories, s(&["Soups", "Side Dishes"]));
+        assert_eq!(d.suggested_tags, s(&[]));
+        for (a, b, same) in [
+            ("soup", "soups", true),
+            ("dishes", "dish", true),
+            ("tomato", "tomatoes", true),
+            ("berry", "berries", true),
+            ("pie", "pies", true),
+            ("a", "as", false),
+            ("bbq", "bbq", true),
+            ("curry", "currys", true),
+            ("pasta", "pastry", false),
+            ("glass", "glasses", true),
+            ("thai", "thaies", true),
+            ("soup", "soupss", false),
+        ] {
+            assert_eq!((same_name(a, b), same_name(b, a)), (same, same), "{a} / {b}");
+        }
+        // no hashtags: nothing changes, and nothing is filtered
+        let mut d = Draft { tags: s(&["new"]), suggested_tags: s(&["not checked here"]), ..Default::default() };
+        labels.hashtags(&mut d, &["No hashtags here.", ""], 10);
+        assert_eq!((d.tags, d.suggested_tags), (s(&["new"]), s(&["not checked here"])));
+    }
+
+    #[test]
     fn author_yield_and_suggestions_are_read() {
         let a = interpret(
             Ok(json!({"recipe": {"title": "Rolls", "author": " Sally McKenney\n(Sally's Baking Addiction) ", "servings": null, "servings_text": "15 rolls",
@@ -1070,6 +1255,24 @@ mod tests {
         for rule in ["stays in the original recipe's language", "unless the request itself asks for a translation"] {
             assert!(VARIATION_SYSTEM.contains(rule), "variation prompt lacks {rule:?}");
         }
+    }
+
+    #[test]
+    fn a_video_headline_is_not_taken_as_the_title() {
+        for rule in [
+            "For written material (pasted text, a web page, a photo): the recipe's name as written; if it has none, a short plain name for the dish.",
+            "For a video: the line starting with \"Video:\" is the video's headline or the first line of its caption, written to attract viewers, and it is often not the name of a dish.",
+            "(\"The BEST Crispy Chicken Thighs EVER!! #dinner\" becomes \"Crispy Chicken Thighs\")",
+            "write a short plain name of 2 to 6 words from the main ingredients and the kind of dish (\"Beef and Broccoli Stir-Fry\"), with nothing the material does not state and no nutrition claims.",
+        ] {
+            assert!(SYSTEM.contains(rule), "draft prompt lacks {rule:?}");
+        }
+        assert!(!SYSTEM.contains("the recipe's name as written, in the recipe's language"));
+        let u = user_content(&Material::Video { url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", text: "Video: Soup" }, Mode::AllowList);
+        let u = u.as_str().unwrap();
+        assert!(u.starts_with("Material: the headline, description, pinned comment and transcript of the video https://www.youtube.com/watch?v=dQw4w9WgXcQ,"), "{u}");
+        // the variation prompt keeps its own title rule
+        assert!(!VARIATION_SYSTEM.contains("\"Video:\""));
     }
 
     #[test]

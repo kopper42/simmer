@@ -404,25 +404,46 @@ test('variations switch: contrast and targets in light and dark (a11y audit), an
       }
     });
   }
-  for (const tagGroups of [undefined, [{ name: 'Meal', tags: ['baking'] }]]) {
-    await withPage({ viewport: { width: 360, height: 740 }, hash: '#/?variation=false', stub: tagGroups ? { tagGroups } : {} }, async ({ page, stub }) => {
-      addVariations(stub);
-      await page.reload();
-      await settled(page, 'false');
-      if (tagGroups) await page.getByRole('navigation', { name: 'Filter recipes' }).getByRole('button', { name: 'Meal', exact: true }).waitFor();
-      const m = await page.evaluate(() => ({
-        page: document.documentElement.scrollWidth <= window.innerWidth,
-        opts: [...document.querySelectorAll('.vswitch-opt')].map((o) => { const r = o.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }),
-        sw: (() => { const r = document.querySelector('.vswitch').getBoundingClientRect(); return [r.left, r.right]; })(),
-      }));
-      assert.equal(m.page, true, 'no sideways scroll of the page');
-      for (const [w, h] of m.opts) assert.ok(w >= 44 && h >= 44, `tap target ${w}x${h}`);
-      // in the menu row it wraps inside the screen; in the pill row it scrolls with the row
-      if (tagGroups) assert.ok(m.sw[0] >= 0 && m.sw[1] <= 360, JSON.stringify(m.sw));
-      await choose(page, 'Only', 'true');
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
-    });
-  }
+  // the pill row: the switch scrolls with the row
+  await withPage({ viewport: { width: 360, height: 740 }, hash: '#/?variation=false' }, async ({ page, stub }) => {
+    addVariations(stub);
+    await page.reload();
+    await settled(page, 'false');
+    const m = await page.evaluate(() => ({
+      page: document.documentElement.scrollWidth <= window.innerWidth,
+      opts: [...document.querySelectorAll('.vswitch-opt')].map((o) => { const r = o.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }),
+    }));
+    assert.equal(m.page, true, 'no sideways scroll of the page');
+    for (const [w, h] of m.opts) assert.ok(w >= 44 && h >= 44, `tap target ${w}x${h}`);
+    await choose(page, 'Only', 'true');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  });
+  // with tag groups a phone has the Filters button: the choice is a chip in the row and a
+  // three-way switch in the sheet (tests/ui/filters_phone.test.cjs has the rest)
+  await withPage({ viewport: { width: 360, height: 740 }, hash: '#/?variation=false', stub: { tagGroups: [{ name: 'Meal', tags: ['baking'] }] } }, async ({ page, stub }) => {
+    addVariations(stub);
+    await page.reload();
+    const nav = page.getByRole('navigation', { name: 'Filter recipes' });
+    await nav.getByRole('link', { name: 'Variations hidden, active filter, remove' }).waitFor();
+    assert.equal(await nav.getByRole('radiogroup').count(), 0, 'the switch is in the sheet, not in the row');
+    await nav.getByRole('button', { name: 'Filters, 1 chosen' }).click();
+    const sheet = page.getByRole('dialog', { name: 'Filters' });
+    const sw = sheet.getByRole('radiogroup', { name: 'Variations' });
+    await sw.waitFor();
+    assert.equal(await sw.getByRole('radio', { name: 'Hide', checked: true }).count(), 1);
+    const m = await page.evaluate(() => ({
+      page: document.documentElement.scrollWidth <= window.innerWidth,
+      opts: [...document.querySelectorAll('.filter-sheet [role="radio"]')].map((o) => { const r = o.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height), r.left, r.right]; }),
+    }));
+    assert.equal(m.page, true, 'no sideways scroll of the page');
+    for (const [w, h, l, r] of m.opts) assert.ok(w >= 44 && h >= 44 && l >= 0 && r <= 360, `tap target ${w}x${h} at ${l}..${r}`);
+    await sw.getByRole('radio', { name: 'Only' }).click();
+    await sheet.getByRole('button', { name: 'Show 2 recipes' }).click();
+    await page.waitForFunction(() => /variation=true/.test(location.hash));
+    await nav.getByRole('link', { name: 'Only variations, active filter, remove' }).waitFor();
+    assert.equal(lists(stub).at(-1).query.variation, 'true');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  });
 });
 
 test('variations switch: in the menu row after a divider; the facet requests carry the choice; Clear filters resets it', () =>

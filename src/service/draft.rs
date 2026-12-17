@@ -34,6 +34,23 @@ const MAX_LINKED_PAGES: usize = 5;
 const PICK_TITLE_MAX: usize = 200;
 /// The warning on every AI draft made from a video.
 const VIDEO_WARNING: &str = "Drafted from a video's spoken words and description; check the amounts.";
+
+/// The note on a video draft whose title is not the video's own title (docs/DRAFTS.md): the
+/// model named the dish itself, so the owner can compare it with `video_title`.
+fn video_title_note(video_title: &str) -> String {
+    format!("The model wrote this title. The video is titled “{video_title}”.")
+}
+
+/// `s` with its first character in uppercase when it is a lowercase letter (a video draft's
+/// title, docs/DRAFTS.md); the rest is untouched.
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_lowercase() => c.to_uppercase().chain(chars).collect(),
+        _ => s.to_string(),
+    }
+}
+
 /// Longest title of a variation (as for every AI draft, see `ai::interpret`).
 const VARIATION_TITLE_MAX: usize = 200;
 
@@ -326,6 +343,9 @@ impl AppService {
                     (Some(m), true) => m.clone(),
                     _ => return Err(AppError::Unavailable("picture drafts need a vision model (LLM_VISION_MODEL), which is not configured".into())),
                 };
+                if self.cfg.ai.drafts_withheld {
+                    return Err(self.cfg.drafts_withheld());
+                }
                 let sizes: Vec<usize> = images.iter().map(|i| i.bytes.len()).collect();
                 let types: Vec<&str> = images.iter().map(|i| i.media_type).collect();
                 tracing::info!(images = images.len(), bytes = ?sizes, types = ?types, "draft: from pictures");
@@ -389,9 +409,17 @@ impl AppService {
         if instruction.contains('\0') || context.is_some_and(|c| c.contains('\0')) {
             return Err(AppError::BadRequest("the instruction or the context contains a NUL character".into()));
         }
-        // a variation is a draft (the Drafts feature) made from a question about a recipe (Ask)
-        self.require_feature(Feature::Drafts)?;
+        // a variation is a draft (the Drafts feature) made from a question about a recipe (Ask).
+        // A visitor who may not use the AI is turned away last: that is the answer only when
+        // nothing is switched off or missing
+        let withheld = self.cfg.feature(Feature::Drafts) == crate::features::Availability::Withheld;
+        if !withheld {
+            self.require_feature(Feature::Drafts)?;
+        }
         self.require_feature(Feature::Ask)?;
+        if withheld {
+            return Err(self.cfg.drafts_withheld());
+        }
         let path = db::resolve(&self.pool, reference).await?;
         let stored = db::get_stored(&self.pool, &path).await?;
         let mut parsed = crate::cooklang::parse(&stored.source_text);
@@ -645,8 +673,21 @@ impl AppService {
         };
         tracing::info!(video = %r, chars = text.chars().count(), span = span.is_some(), "draft: asking the model about a video");
         let model = self.llm.model.clone();
-        match self.ai_answer(&Material::Video { url: &canonical, text: &text }, ask, &model, Some(&source), "video").await? {
+        let labels = self.existing_labels().await.unwrap_or_default();
+        match self.ai_answer_with(&Material::Video { url: &canonical, text: &text }, ask, &model, Some(&source), "video", &labels).await? {
             AiOutcome::Draft(mut draft, warnings) => {
+                labels.ai(&mut draft);
+                // the caption's hashtags: those that name an existing label are applied, the
+                // others are not labels (docs/DRAFTS.md)
+                let caption = [v.title.as_str(), v.description.as_str(), v.pinned_comment.as_deref().unwrap_or("")];
+                self.with_group_tags(labels).await.hashtags(&mut draft, &caption, MAX_TAGS);
+                draft.title = capitalize_first(&draft.title);
+                // a title the model wrote itself is named next to the video's (a picked title
+                // was chosen by the user), before the model's own warnings
+                let video_title = crate::draft::one_line(&v.title);
+                if ask.pick.is_none() && !video_title.is_empty() && title_key(&draft.title) != title_key(&video_title) {
+                    first.push(video_title_note(&video_title));
+                }
                 first.extend(warnings);
                 let mut warnings = first;
                 // the channel is who the video credits, unless the model read another author
@@ -778,10 +819,28 @@ impl AppService {
         Some(labels)
     }
 
+    /// `labels` and the members of the tag groups that no recipe uses and the definitions
+    /// file does not define (a group may list such a tag): they exist for a hashtag to name.
+    async fn with_group_tags(&self, mut labels: ai::Labels) -> ai::Labels {
+        for g in self.tag_groups().await.unwrap_or_default() {
+            for t in g.tags {
+                let k = super::label_key(&t);
+                if validate_tag_name(&t).is_ok() && !labels.tags.iter().any(|e| super::label_key(e) == k) {
+                    labels.tags.push(t);
+                }
+            }
+        }
+        labels
+    }
+
     async fn ai_answer_with(&self, material: &Material<'_>, ask: &Ask<'_>, model: &str, forced_source: Option<&str>, what: &str, labels: &ai::Labels) -> AppResult<AiOutcome> {
-        // every draft that uses the model passes here: never with the switch off
+        // every draft that uses the model passes here: never with the switch off, and never
+        // for a visitor who may not use the AI
         if !self.cfg.ai.on(Feature::Drafts) {
             return Err(self.cfg.feature_off(Feature::Drafts));
+        }
+        if self.cfg.ai.drafts_withheld {
+            return Err(self.cfg.drafts_withheld());
         }
         // reading a batch of web addresses: wait for the import's AI turn first
         let _turn = match super::import_urls::import_read() {
@@ -1056,6 +1115,16 @@ fn preferred_first(list: Vec<(String, bool)>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_video_title_gets_a_capital_first_letter() {
+        assert_eq!(capitalize_first("beef stew"), "Beef stew");
+        assert_eq!(capitalize_first("éclairs au café"), "Éclairs au café");
+        for same in ["Beef stew", "3-bean chili", "", "¡hola"] {
+            assert_eq!(capitalize_first(same), same);
+        }
+        assert_eq!(video_title_note("Soup!"), "The model wrote this title. The video is titled “Soup!”.");
+    }
 
     #[test]
     fn the_spelling_label_spelling_asks_for_leads_each_group() {

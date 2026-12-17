@@ -502,7 +502,8 @@ Security:
 
 Import can read a list of recipe page addresses. Each page is read the way the Add page reads
 one web address (docs/DRAFTS.md): the page's schema.org recipe data when it has some, without AI;
-otherwise its text goes to the AI model, when one is configured and drafts are switched on. A
+otherwise its text goes to the AI model, when one is configured, drafts are switched on and the
+one who started the batch may use the AI (the access group `ai`, docs/ACCESS.md). A
 video link is read like on the Add page, when video links are enabled. The recipes found are
 staged like converted recipes, so the preview, the matches, the three choices, the pictures and
 the one apply commit are the ones above. Read with the AI model, a recipe can be wrong in places:
@@ -532,7 +533,9 @@ review the preview, and the recipes after the import.
   first, and a warning names the others.
 - **An address that could not be read** (not found, not a recipe, no AI model for a page
   without recipe data, the model busy every time) is a failed item of the report with the
-  reason, so nothing is dropped silently. An address given twice is read once; the second is a
+  reason, so nothing is dropped silently. So is an address that needs the AI model in a batch
+  started by someone without the `ai` group: the model is not asked for it, and the reason says
+  so. The pages of that batch that carry recipe data are read as usual. An address given twice is read once; the second is a
   skipped item.
 - **Progress**: `GET /api/backup/import/{id}/progress` (below). When everything is read the
   batch is staged (`upload.kind` `urls`, `upload.origin` `{ "urls": <number of addresses> }`)
@@ -589,7 +592,7 @@ batch can see it. A cancelled batch is removed at once, so its progress answers 
 
 Simmer carries twelve sample recipes in the program itself (`samples/` in the source tree,
 embedded at build time): breads, soups, desserts and main dishes, all tagged `sample`, with
-the tag and category definitions they use (three tag groups: Cuisine, Course, Diet) and a
+the tag and category definitions they use (two tag groups: Cuisine and Diet) and a
 picture for every recipe (ten made by AI). Everything in the set is CC0 or public domain;
 `samples/README.md` lists the sources.
 
@@ -628,7 +631,7 @@ picture for every recipe (ten made by AI). Everything in the set is CC0 or publi
 | Export with accounts | `GET /api/backup/export/full` | `read` and `admin` (the shopping part as above) |
 | Upload and preview | `POST /api/backup/import` | `add` |
 | Read a repository or a folder, and preview | `POST /api/backup/import/source` | `add` |
-| Read web addresses (in the background) | `POST /api/backup/import/urls` | `add` |
+| Read web addresses (in the background) | `POST /api/backup/import/urls` | `add`; an address that needs the AI model is read only with `ai` |
 | Progress of reading web addresses | `GET /api/backup/import/{id}/progress` | `add` |
 | Add the sample recipes (`?preview=true`: change nothing) | `POST /api/import/samples` | `add`; definitions only with `modify` |
 | Preview again, or apply | `POST /api/backup/import/{id}` | `add`; `use_imported` also `modify`; `accounts` also `admin`; the shopping part is taken with `shopping_write` or `admin` |

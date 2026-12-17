@@ -31,19 +31,18 @@ fn q(text: Option<&str>) -> ListQuery {
     ListQuery { q: text.map(str::to_string), ..Default::default() }
 }
 
-/// The lowercase, separator-folded key of a label (`service::label_check::label_key`).
-fn label_key(name: &str) -> String {
-    let lowered = name.to_lowercase().replace(['-', '_'], " ");
-    lowered.split_whitespace().collect::<Vec<_>>().join(" ")
+/// The key a label is counted by: its lowercase name, as the index stores it.
+fn key_of(name: &str) -> String {
+    name.to_lowercase()
 }
 
-/// `AppService::facets` as it was before the rewrite: everything counted from one row per
-/// matching recipe (the reference facet rows).
+/// `AppService::facets` counted the plain way: everything from one row per matching recipe
+/// (the reference facet rows).
 async fn reference_facets(pool: &db::Pool, q: &ListQuery) -> Facets {
     let rows = reference::facet_rows(pool, q).await.unwrap();
     let groups = taxonomy::groups_from_state(db::get_state(pool, taxonomy::STATE_GROUPS).await.unwrap().as_deref());
     let selected = q.tag_filters();
-    let category = q.category.as_deref().map(label_key).filter(|c| !c.is_empty());
+    let category = q.category.as_deref().filter(|c| !c.trim().is_empty()).map(key_of);
     let has_category = |cats: &[String]| category.as_ref().is_none_or(|c| cats.contains(c));
     let has_tags = |tags: &[String], skip: &[String]| selected.iter().filter(|t| !skip.contains(t)).all(|t| tags.contains(t));
     let total = rows.iter().filter(|(t, c)| has_category(c) && has_tags(t, &[])).count() as i64;
@@ -52,28 +51,37 @@ async fn reference_facets(pool: &db::Pool, q: &ListQuery) -> Facets {
         .unwrap()
         .into_iter()
         .map(|c| {
-            let key = label_key(&c.name);
+            let key = key_of(&c.name);
             FacetCount { recipes: rows.iter().filter(|(t, cats)| has_tags(t, &[]) && cats.contains(&key)).count() as i64, name: c.name }
         })
         .collect();
     let names = db::list_tags(pool, "tag").await.unwrap();
+    // the tags of no group: one more menu, which leaves out the selected tags of no group
+    let grouped: Vec<String> = groups.iter().flat_map(|g| g.tags.iter().map(|t| key_of(t))).collect();
+    let loose: Vec<String> = selected.iter().filter(|t| !grouped.contains(t)).cloned().collect();
+    let other = names
+        .iter()
+        .map(|t| (t, key_of(&t.name)))
+        .filter(|(_, key)| !grouped.contains(key))
+        .map(|(t, key)| FacetCount { name: t.name.clone(), recipes: rows.iter().filter(|(tg, c)| has_category(c) && has_tags(tg, &loose) && tg.contains(&key)).count() as i64 })
+        .collect();
     let groups = groups
         .into_iter()
         .map(|g| {
-            let own: Vec<String> = g.tags.iter().map(|t| label_key(t)).collect();
+            let own: Vec<String> = g.tags.iter().map(|t| key_of(t)).collect();
             let tags = g
                 .tags
                 .iter()
                 .zip(&own)
                 .map(|(m, key)| FacetCount {
-                    name: names.iter().find(|t| &label_key(&t.name) == key).map_or_else(|| m.clone(), |t| t.name.clone()),
+                    name: names.iter().find(|t| &key_of(&t.name) == key).map_or_else(|| m.clone(), |t| t.name.clone()),
                     recipes: rows.iter().filter(|(t, c)| has_category(c) && has_tags(t, &own) && t.contains(key)).count() as i64,
                 })
                 .collect();
             FacetGroup { name: g.name, tags }
         })
         .collect();
-    Facets { total, categories, groups }
+    Facets { total, categories, groups, other }
 }
 
 /// Facet rows with each row's names sorted and the rows sorted: the order of either is not

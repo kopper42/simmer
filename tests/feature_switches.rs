@@ -370,6 +370,58 @@ async fn on_but_not_configured_is_unavailable_not_feature_off() {
     }
 }
 
+/// AI drafts withheld from one request (the draft route does this for a visitor without the
+/// access group `ai`): a draft that needs no model is made, one that needs it is refused with
+/// nothing sent, and "switched off" and "not set up" are answered first, as to everybody.
+#[tokio::test]
+async fn withheld_drafts_are_made_without_the_model_and_refused_where_they_need_it() {
+    let host = ai_host().await;
+    let config = |tweak: &dyn Fn(&mut Config)| {
+        let mut cfg = Config::for_tests("postgres://nobody:nothing@127.0.0.1:1/none");
+        configure(&mut cfg, &host, AiSwitches { drafts_withheld: true, ..Default::default() });
+        tweak(&mut cfg);
+        cfg
+    };
+    let with = |tweak: &dyn Fn(&mut Config)| lazy_service(config(tweak));
+    let draft = |svc: AppService, body: Value| async move { api(&svc, "POST", "/api/recipes/draft", body).await };
+    let page = |name: &str| json!({"source": "url", "url": format!("{}/{name}", host.origin)});
+    let text = json!({"source": "text", "text": "Soup: boil 1 onion in 1 l water for 20 minutes."});
+    let picture = json!({"source": "image", "images": [{"media_type": "image/png", "data": b64(&png())}]});
+
+    // everything set up: the page with recipe data is drafted, the rest is withheld
+    let svc = with(&|_| {});
+    let (st, v) = draft(svc.clone(), page("page")).await;
+    assert_eq!((st, v["method"].as_str()), (StatusCode::OK, Some("structured_data")), "{v}");
+    for body in [page("plain"), text.clone(), picture.clone()] {
+        let (st, v) = draft(svc.clone(), body.clone()).await;
+        assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, simmer::features::WITHHELD), "{body}: {v}");
+    }
+    // it is no feature of its own in the report, and the other features are not touched
+    assert_eq!(config(&|_| {}).feature(Feature::Drafts), Availability::Withheld);
+    assert_eq!(config(&|_| {}).feature(Feature::Ask), Availability::Available);
+    assert_eq!(svc.ai_features()["drafts"], json!(false));
+
+    // switched off: that is the answer
+    let svc = with(&|c| c.ai.drafts = false);
+    for body in [page("plain"), text.clone(), picture.clone()] {
+        let (st, v) = draft(svc.clone(), body.clone()).await;
+        assert_off("withheld and switched off", st, &v, Feature::Drafts);
+    }
+    // no text model: that is the answer (a page without recipe data: 422, as with AI drafts on)
+    let svc = with(&|c| {
+        c.llm_model.clear();
+        c.llm_vision_model = None;
+    });
+    let (st, v) = draft(svc.clone(), page("plain")).await;
+    assert_eq!((st, code(&v)), (StatusCode::UNPROCESSABLE_ENTITY, "no_recipe_found"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("no AI model is configured"), "{v}");
+    for body in [text, picture] {
+        let (st, v) = draft(svc.clone(), body.clone()).await;
+        assert_eq!((st, code(&v)), (StatusCode::SERVICE_UNAVAILABLE, "unavailable"), "{body}: {v}");
+    }
+    assert_eq!(host.hits(), 0, "a withheld draft never reaches the AI host");
+}
+
 // ----- what keeps working with AI off -------------------------------------------------------------
 
 #[tokio::test]

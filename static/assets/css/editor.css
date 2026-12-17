@@ -129,7 +129,11 @@ html:has(.editor-page) #main { padding-bottom: var(--s4); }
 /* before there is anything to show, the status is a plain sentence, not a shouted label */
 .preview-box:has(> .preview-head:empty) .preview-status { font-size: var(--fs-sm); font-weight: 400; letter-spacing: 0; text-transform: none; }
 .chips-hint { margin-top: calc(-1 * var(--s2)); }
-/* a draft's suggested tags and categories: one-tap "add" chips under the label input */
+/* a draft's suggested tags and categories are added to the label inputs: marked there with a
+   dashed line, and named in the notice with "Remove all" */
+.chip-token.is-suggested { background: var(--surface); outline: 1px dashed var(--field-line); outline-offset: -1px; }
+.draft-suggested { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); margin-top: var(--s3); }
+/* one that was removed: a one-tap "add" chip under the label input */
 .suggest-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-top: var(--s2); }
 .suggest-label { color: var(--ink-2); font-size: var(--fs-sm); }
 .suggest-chip {

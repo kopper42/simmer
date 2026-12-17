@@ -37,6 +37,7 @@ Some endpoints need more than one group:
 |---|---|
 | Ask about a recipe (`POST /api/recipes/{id}/ask`) | `read` and `ai` |
 | Draft a recipe (`POST /api/recipes/draft`) | `add`; a draft that needs the AI (pasted text, pictures, video, a page without recipe data) also needs `ai` |
+| Import from web addresses (`POST /api/backup/import/urls`) | `add`; an address that needs the AI (a video, a page without recipe data) is read only with `ai`, and is a failed item of the batch without it |
 | Make a picture with AI (`POST /api/images/generate`; its job: `GET` and `DELETE /api/images/generate/{job}`) | `modify` and `ai` |
 | Smart scaling (`POST /api/recipes/{id}/scale` with `mode: "ai"`), and the density lookup of weights (`lookup: true`) | `read` and `ai` |
 | What became of a change (`GET /api/operations/{id}`) | any one of `add`, `modify`, `remove`, `note` |
@@ -129,6 +130,18 @@ warns about both at start and in `check-config`.
 
 The error object also carries `group`, the group that refused. With several groups (section 1)
 "switched off" is reported before "log in", because logging in would not help.
+
+A draft is the one request whose need for `ai` shows only while it is made (a page that
+carries recipe data needs no AI). For it the same order holds between the feature and the
+group: where AI drafts are switched off (403 `feature_off`) or no model is set up (503
+`unavailable`, or 422 `no_recipe_found` for a page without recipe data), a visitor without
+`ai` gets that answer, like everybody else. The refusal for `ai` comes only where the AI could
+have made the draft, so "log in" is never said where logging in would not help.
+
+Import from web addresses reads each address like such a draft, in the background. A batch
+started by a visitor without `ai` is read without the model: the pages that carry recipe data
+are read, and every other address is a failed item whose reason says that it needs the AI
+model, which the visitor may not use. The batch itself is not refused.
 
 `GET /api/me` tells the web UI in advance what the visitor may do:
 

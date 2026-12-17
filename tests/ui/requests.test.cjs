@@ -470,9 +470,10 @@ test('recipe page: its ResizeObserver and media query listener are let go on lea
     assert.deepEqual(await counts(), on);
     await page.evaluate(() => { location.hash = '#/'; });
     await page.locator('.recipe-card').first().waitFor();
-    // Home watches its list of cards (views/home.js watchLabels): one observer, new with this list.
-    // The list of the first visit had its own before the counting began, let go on leaving Home.
-    assert.deepEqual(await settled([base[0] + 1, base[1]]), [base[0] + 1, base[1]], 'all let go on leaving');
+    // Home watches its list of cards (views/home.js watchLabels): one observer, new with this list,
+    // and the window's width for its filter row (watchPhone): one listener, new with this page.
+    // Those of the first visit were there before the counting began, let go on leaving Home.
+    assert.deepEqual(await settled([base[0] + 1, base[1] + 1]), [base[0] + 1, base[1] + 1], 'all let go on leaving');
     await page.evaluate((id) => { location.hash = '#/r/' + id; }, PASTA);
     await page.locator('.recipe-hero').waitFor();
     assert.deepEqual(await settled(on), on, 'Home lets its observer go too');

@@ -103,7 +103,7 @@ pub(super) fn rows() -> Vec<(Endpoint, MethodRouter<Live>)> {
                 "POST",
                 "/api/backup/import/urls",
                 "",
-                "{urls: [\"https://...\", ...]} (1 to SIMMER_IMPORT_URLS_MAX, duplicates read once); 202 with upload.id and progress; the addresses are read in the background, a few side by side (at most 2 per site, one AI request at a time) (schema.org data without AI, else the AI model) and staged; poll the progress, then preview and apply as for an upload; CLI: simmer import --urls; not exposed over MCP",
+                "{urls: [\"https://...\", ...]} (1 to SIMMER_IMPORT_URLS_MAX, duplicates read once); 202 with upload.id and progress; the addresses are read in the background, a few side by side (at most 2 per site, one AI request at a time) (schema.org data without AI, else the AI model, which needs the ai group: without it such an address is a failed item) and staged; poll the progress, then preview and apply as for an upload; CLI: simmer import --urls; not exposed over MCP",
             ),
             post(from_urls),
         ),
@@ -382,7 +382,23 @@ struct UrlsBody {
 /// characters fit).
 const URLS_BODY_LIMIT: usize = 2 * 1024 * 1024 + 64 * 1024;
 
-async fn from_urls(State(s): State<AppService>, actor: Option<Extension<Actor>>, headers: HeaderMap, body: Body) -> AppResult<Response> {
+/// `POST /api/backup/import/urls`. The route needs the `add` group. A page without recipe data
+/// is read by the AI model, which needs the `ai` group as on the draft route: for a visitor
+/// without it the batch is read with AI drafts withheld
+/// ([`crate::features::AiSwitches::drafts_withheld`]), so the pages that carry recipe data are
+/// read and every other address is a failed item that says why. The model is never asked.
+async fn from_urls(State(s): State<AppService>, actor: Option<Extension<Actor>>, granted: Option<Extension<Granted>>, headers: HeaderMap, body: Body) -> AppResult<Response> {
+    // without the gate (tests through `api_router`) nobody is known and nothing is withheld
+    let s = match granted.is_some_and(|Extension(g)| g.require(Group::Ai).is_err()) {
+        false => s,
+        true => {
+            let mut cfg = (*s.cfg).clone();
+            cfg.ai.drafts_withheld = true;
+            let mut s = s;
+            s.cfg = std::sync::Arc::new(cfg);
+            s
+        }
+    };
     let Some(bytes) = super::read_capped(&headers, body, URLS_BODY_LIMIT).await else {
         return Err(AppError::PayloadTooLarge(format!("request body larger than {URLS_BODY_LIMIT} bytes")));
     };

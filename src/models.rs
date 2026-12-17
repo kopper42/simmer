@@ -1292,6 +1292,9 @@ pub struct Facets {
     /// Every tag group in file order, each member counted with that group's own selected
     /// tags ignored.
     pub groups: Vec<FacetGroup>,
+    /// Every tag that is in no group, by name (the "Other tags" menu), each counted with the
+    /// selected tags that are in no group ignored. Without groups this is every tag.
+    pub other: Vec<FacetCount>,
 }
 
 /// Result of `POST /api/taxonomy/export` and `simmer export-taxonomy`.

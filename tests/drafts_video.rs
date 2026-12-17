@@ -940,6 +940,68 @@ async fn a_long_transcript_is_cut_with_a_warning() {
     assert!(!model.user(1).contains("[transcript cut]") && model.user(1).contains("marker3000."));
 }
 
+// ----- 6b. the draft's title ------------------------------------------------------------------
+
+/// [`confit_recipe`] with this title and these warnings from the model.
+fn confit_titled(title: &str, warnings: Value) -> Value {
+    let mut r = confit_recipe();
+    r["recipe"]["title"] = json!(title);
+    r["warnings"] = warnings;
+    r
+}
+
+const TITLE_NOTE: &str = "The model wrote this title. The video is titled “Garlic Confit & Confit Garlic Pasta”.";
+
+#[tokio::test]
+async fn a_title_the_model_wrote_is_named_next_to_the_videos_title() {
+    let info = info_json("Title000001", DESCRIPTION, Some(PINNED), None, two_chapters(), true);
+    let yt = FakeYtdlp::writing(&info, Some(&marker_vtt(3000)));
+    let model = model_server(|n| match n {
+        0 => confit_titled("Garlic Confit", json!(["Check the oil temperature."])),
+        1 => confit_titled("garlic confit & confit garlic pasta!", json!([])),
+        2 => confit_titled("pasta with garlic confit", json!([])),
+        3 => confit_titled("3 heads of garlic, slowly", json!([])),
+        _ => confit_titled("Garlic Confit", json!([])),
+    })
+    .await;
+    let url = "https://youtu.be/Title000001";
+
+    // a title of its own: the note names the video's title, after the cut warning and before
+    // the model's own warnings; a title with a capital first letter is unchanged
+    let svc = service(Some(&yt), Some(&model), |c| c.drafts.max_text_chars = 1500);
+    let (st, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["draft"]["title"], "Garlic Confit");
+    let w = warnings(&v);
+    assert_eq!(w[..3], [CUT_WARNING.to_string(), TITLE_NOTE.to_string(), "Check the oil temperature.".to_string()], "{w:?}");
+    assert_eq!(w.last().map(String::as_str), Some(VIDEO_WARNING), "{w:?}");
+
+    // the video's own title apart from case and punctuation: no note; the first letter is made a capital
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (st, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["draft"]["title"], "Garlic confit & confit garlic pasta!");
+    assert!(!warnings(&v).iter().any(|w| w.starts_with("The model wrote this title")), "{v}");
+
+    // a picked title was chosen by the user: no note, but still a capital first letter
+    let (st, v) = draft(&svc, json!({"source": "url", "url": url, "pick": {"title": "Confit garlic pasta", "start_secs": 70}})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["draft"]["title"], "Pasta with garlic confit");
+    assert!(!warnings(&v).iter().any(|w| w.starts_with("The model wrote this title")), "{v}");
+
+    // a title starting with a digit is unchanged, and gets the note
+    let (st, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["draft"]["title"], "3 heads of garlic, slowly");
+    assert_eq!(warnings(&v)[0], TITLE_NOTE, "{v}");
+
+    // `combine` gets the note like a plain request
+    let (st, v) = draft(&svc, json!({"source": "url", "url": url, "combine": true})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(warnings(&v)[0], TITLE_NOTE, "{v}");
+    assert_eq!(model.count(), 5);
+}
+
 // ----- 7. limits and odd input ------------------------------------------------------------------
 
 async fn draft_with_headers(svc: &AppService, body: Value) -> (StatusCode, axum::http::HeaderMap, Value) {

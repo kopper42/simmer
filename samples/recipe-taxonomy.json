@@ -5,11 +5,7 @@
     "italian",
     "indian",
     "mexican",
-    "breakfast",
     "brunch",
-    "dessert",
-    "soup",
-    "bread",
     "component",
     "roast",
     "vegetarian",
@@ -35,7 +31,6 @@
   ],
   "tag_groups": [
     {"name": "Cuisine", "tags": ["italian", "indian", "mexican"]},
-    {"name": "Course", "tags": ["breakfast", "brunch", "soup", "roast", "bread", "component", "dessert"]},
     {"name": "Diet", "tags": ["vegetarian", "vegan", "gluten-free"]}
   ]
 }

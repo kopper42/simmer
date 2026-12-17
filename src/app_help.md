@@ -23,7 +23,7 @@ Simmer is a recipe collection that runs on the household's own server. Recipes a
 
 ## Home: the recipe list
 - Home lists every recipe as cards or as a list (a switch; the choice is kept in this browser).
-- Filters: a category and tags, as pills, or as menus when the administrator set up tag groups. Each option shows how many recipes it would give. Filters and search are part of the address, so a filtered list can be bookmarked.
+- Filters: a category and tags, as pills, or as menus when the administrator set up tag groups (a menu per group, and "Other tags" for the tags that are in no group). Each option shows how many recipes it would give. On a phone the menus are behind a "Filters" button: it opens a panel with every menu, where the choices are made first and then applied with "Show N recipes", and the chosen filters show beside the button, each with an × to remove it. Filters and search are part of the address, so a filtered list can be bookmarked.
 - Recipes that are variations of another recipe carry a "Variation" badge; a "Variations" switch (All, Only, Hide) appears once the collection has any.
 - "Select" puts the list in select mode: tick recipes (or "Select all" for everything matching the search and filters), then Export them as a backup archive or Remove them (with permission; a preview is shown first). Escape or Done leaves select mode.
 
@@ -106,7 +106,7 @@ From a picture: take or upload photos of a recipe card, a cookbook page or a scr
 
 ## Adding from a video
 <!-- needs: video -->
-A link to a cooking video (YouTube, Instagram, TikTok, Facebook, Vimeo, Dailymotion) pasted into the web address field is read as a video and turned into a draft by the AI.
+A link to a cooking video (YouTube, Instagram, TikTok, Facebook, Vimeo, Dailymotion) pasted into the web address field is read as a video and turned into a draft by the AI. Hashtags in the video's caption that name a category or tag the collection already has (#mealprep for "meal-prep", #soup for "Soups") are put on the draft; other hashtags are left out. A draft also opens with the category and tags the collection already has that fit the recipe, marked as suggested with a dashed outline; remove one with its ×, or all of them with "Remove all" in the notice above the form.
 
 ## The editor
 "Edit" (More actions menu) or a new recipe opens the editor: "About" (title, description, servings, times, source, author, categories, tags, pictures) and "Ingredients and steps" written in Cooklang, with an insert toolbar and a help disclosure that explains the notation (for example: Cook @spaghetti{200%g} in a #large pot{} for ~{9%minutes}.). A live preview shows the result (on a phone, switch between Form and Preview). "Suggestions" under the steps point out possible mistakes but never block saving. Pictures can be uploaded in the Pictures section or placed in a step with the toolbar's Picture button. Leaving with unsaved changes asks first.

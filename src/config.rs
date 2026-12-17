@@ -212,6 +212,7 @@ impl Config {
                     drafts: on("AI_FEATURE_DRAFTS")?,
                     picture_gen: on("AI_FEATURE_PICTURE_GEN")?,
                     shopping: on("AI_FEATURE_SHOPPING")?,
+                    drafts_withheld: false,
                 }
             },
             // off unless set: an upgrade never turns shopping lists on

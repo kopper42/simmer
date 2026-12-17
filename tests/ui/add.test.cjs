@@ -427,7 +427,7 @@ test('without AI drafts the ways that need the AI are not offered; their pages s
     // reached by its address all the same, the page says that it is not available
     await open(page, 'image');
     await page.getByRole('heading', { level: 1, name: 'From a picture' }).waitFor();
-    assert.match(await panel(page, 'image').textContent(), /No picture-reading AI model is configured on this server\./);
+    assert.match(await panel(page, 'image').textContent(), /Not available on this server.*Pictures are read by the AI features, which are switched off or not set up on this server\./);
     assert.ok(await page.getByRole('button', { name: 'Read the picture' }).isDisabled());
     assert.ok(await page.getByRole('button', { name: PICK }).isDisabled());
     assert.ok(await panel(page, 'image').getByRole('link', { name: 'Type it in' }).isVisible(), 'the panel offers another way');
@@ -435,7 +435,8 @@ test('without AI drafts the ways that need the AI are not offered; their pages s
     await page.waitForTimeout(200);
     assert.equal(await page.locator('.thumb').count(), 0);
     await open(page, 'text');
-    assert.match(await panel(page, 'text').textContent(), /No AI model is configured on this server/);
+    assert.match(await panel(page, 'text').textContent(), /Pasted text is sorted into a recipe by the AI features, which are switched off or not set up on this server\./);
+    assert.equal(await panel(page, 'text').getByRole('link', { name: 'Log in' }).count(), 0, 'a login would not help');
     assert.ok(await page.locator('#draft-text').isDisabled());
     assert.ok(await page.getByRole('button', { name: 'Sort into a recipe' }).isDisabled());
     // a failed fetch then points to typing it in, not to the unavailable text way
@@ -447,6 +448,76 @@ test('without AI drafts the ways that need the AI are not offered; their pages s
     await banner.getByRole('link', { name: 'Type it in' }).waitFor();
     assert.equal(await banner.getByRole('link', { name: 'Paste the recipe text instead' }).count(), 0);
     assert.equal(drafts(stub).length, 1);
+  }));
+
+test('without AI drafts the web address page says before the attempt what it can read, and an address that needs the AI fails with that reason', () =>
+  withPage({ login: 'alice', allowHttp: [403, 503], stub: { drafts: { ...DR.me_drafts, text: false, image: false } } }, async ({ page, stub }) => {
+    await open(page, 'url');
+    await page.getByRole('heading', { level: 1, name: 'From a web address' }).waitFor();
+    assert.match(await page.locator('.page-head').textContent(), /filled in from the recipe data the page carries/);
+    const note = page.locator('#way-url-no-ai');
+    assert.equal(await note.textContent(), 'Most recipe sites carry recipe data, and their pages can be read. Other pages and video links need the AI features, which are switched off or not set up on this server.');
+    assert.equal(await note.getByRole('link').count(), 0);
+    assert.ok(await page.locator('#draft-url').isEnabled(), 'a page that carries recipe data can still be read');
+    // a video link: the server says that no model is configured (503), the page says it plainly
+    stub.override('POST', '/api/recipes/draft', 503, { error: { code: 'unavailable', message: 'no AI model is configured (LLM_MODEL), so a video cannot be turned into a recipe' } });
+    await page.fill('#draft-url', 'https://www.instagram.com/reel/abc123/');
+    await page.getByRole('button', { name: 'Get recipe' }).click();
+    const banner = panel(page, 'url').locator('.banner[role=alert]');
+    await banner.getByRole('link', { name: 'Type it in' }).waitFor();
+    assert.match(await banner.textContent(), /^This address can only be read with the AI features, which are switched off or not set up on this server\. Type the recipe in instead\./);
+    assert.doesNotMatch(await banner.textContent(), /LLM_MODEL|Try again later|Log in|session/);
+    // switched off (403 feature_off) reads the same
+    stub.override('POST', '/api/recipes/draft', 403, { error: { code: 'feature_off', message: 'this feature is switched off on this server: AI recipe drafts (setting ai.enabled)', feature: 'drafts' } });
+    await page.getByRole('button', { name: 'Get recipe' }).click();
+    await page.waitForFunction(() => /switched off or not set up/.test(document.querySelector('#way-panel-url .banner[role=alert]')?.textContent || ''));
+    assert.doesNotMatch(await banner.textContent(), /setting ai\.enabled|Try again later/);
+  }));
+
+test('with the AI set up the web address page has no such note', () =>
+  withPage({ login: 'alice' }, async ({ page }) => {
+    await open(page, 'url');
+    await page.getByRole('heading', { level: 1, name: 'From a web address' }).waitFor();
+    assert.equal(await page.locator('#way-url-no-ai').count(), 0);
+    assert.match(await page.locator('.page-head').textContent(), /The form is filled in from it/);
+  }));
+
+// a server where anybody may add and the AI is for people who are logged in
+const OPEN_ADD = { preset: 'kiosk', levels: { add: 'anyone' } };
+
+test('a visitor who may add but must log in for the AI: the pages say "log in", and so does a draft that turns out to need the AI', () =>
+  withPage({ allowHttp: [401], stub: { access: OPEN_ADD, users: ['alice'] } }, async ({ page, stub }) => {
+    await open(page);
+    assert.equal(await card(page, 'From text').count(), 0);
+    assert.equal(await card(page, 'From a web address').count(), 1);
+    await open(page, 'text');
+    await page.getByRole('heading', { level: 1, name: 'From text' }).waitFor();
+    assert.match(await panel(page, 'text').textContent(), /Log in to use this.*Pasted text is sorted into a recipe by the AI features, which need a login on this server\./);
+    assert.equal(await panel(page, 'text').getByRole('link', { name: 'Log in' }).getAttribute('href'), '#/login?next=' + encodeURIComponent('#/new/text'));
+    await open(page, 'url');
+    const note = page.locator('#way-url-no-ai');
+    assert.match(await note.textContent(), /Other pages and video links need the AI features, which need a login on this server\. Log in$/);
+    assert.equal(await note.getByRole('link', { name: 'Log in' }).getAttribute('href'), '#/login?next=' + encodeURIComponent('#/new/url'));
+    // the server's refusal for the access group `ai` (401): not "your session has expired"
+    stub.override('POST', '/api/recipes/draft', 401, { error: { code: 'unauthorized', message: 'log in to use the AI features (missing or invalid credentials).', group: 'ai' } });
+    await page.fill('#draft-url', 'https://www.instagram.com/reel/abc123/');
+    await page.getByRole('button', { name: 'Get recipe' }).click();
+    const banner = panel(page, 'url').locator('.banner[role=alert]');
+    await banner.getByRole('link', { name: 'Log in' }).waitFor();
+    assert.match(await banner.textContent(), /^This address can only be read with the AI features, which need a login on this server\./);
+    assert.doesNotMatch(await banner.textContent(), /session has expired/);
+    assert.ok(await banner.getByRole('link', { name: 'Type it in' }).isVisible());
+    assert.equal(await page.locator('#draft-url').inputValue(), 'https://www.instagram.com/reel/abc123/', 'what was entered stays');
+  }));
+
+test('a visitor who may add, on a server without the AI: no "log in" anywhere on the add pages', () =>
+  withPage({ stub: { access: OPEN_ADD, users: ['alice'], drafts: { ...DR.me_drafts, text: false, image: false } } }, async ({ page }) => {
+    await open(page, 'url');
+    assert.match(await page.locator('#way-url-no-ai').textContent(), /which are switched off or not set up on this server\.$/);
+    await open(page, 'image');
+    await page.getByRole('heading', { level: 1, name: 'From a picture' }).waitFor();
+    assert.match(await panel(page, 'image').textContent(), /Not available on this server/);
+    assert.equal(await page.locator('main').getByRole('link', { name: 'Log in' }).count(), 0);
   }));
 
 test('on a phone the read button is still on screen with two pictures (the usual case)', { skip: 'known gap: the optional "Link to the original" field pushes the read button below a 664px phone screen' }, () =>
@@ -481,8 +552,11 @@ const formOf = (page) => page.evaluate(() => ({
 }));
 const asForm = (d) => {
   const s = (x) => (x == null ? '' : String(x));
-  // the yield as written (`servings_text`) wins over the plain number
-  return { title: s(d.title), description: s(d.description), servings: s(d.servings_text || d.servings), prep: s(d.prep_minutes), cook: s(d.cook_minutes), source: s(d.source), author: s(d.author), tags: d.tags, categories: d.categories, body: d.body };
+  // the yield as written (`servings_text`) wins over the plain number; the suggested labels the
+  // draft does not hold itself are in the fields too
+  const withSuggested = (own, more) => [...own, ...(more || []).filter((x) => !own.some((o) => o.toLowerCase() === x.toLowerCase()))];
+  return { title: s(d.title), description: s(d.description), servings: s(d.servings_text || d.servings), prep: s(d.prep_minutes), cook: s(d.cook_minutes), source: s(d.source), author: s(d.author),
+    tags: withSuggested(d.tags, d.suggested_tags), categories: withSuggested(d.categories, d.suggested_categories), body: d.body };
 };
 
 test('after a hand-off the editor shows the filled form, the notice and the preview', () =>

@@ -26,8 +26,47 @@ running it on existing data. Read the notes of every release you pass.
   by a factor of 1.7, so "kosher salt" stays in spoons with a line under it: "by brand: Diamond
   Crystal ≈ 5.6 g · Morton ≈ 9.6 g". A recipe that names the brand converts as before.
 
+- **Home has a menu for the tags that are in no group.** With tag groups set up, a tag that no
+  group holds could only be found through search. Those tags now share a last menu, "Other
+  tags", in name order, with the same counts as the other menus. `GET /api/facets` carries them
+  as `other`.
+
 ### Changed
 
+- **A draft opens with its suggested category and tags already filled in.** The labels a draft
+  suggests from the ones you already have used to wait as small "add" chips under the fields,
+  below the first screen, and were easy to miss. They are now in the Categories and Tags fields
+  when the draft opens, marked with a dashed outline, and the notice above the form names them
+  with a "Remove all" button. Remove one with its ×; it goes back to being an "add" chip. This
+  is the editor only: the API, the MCP tool and the import of many addresses still keep the
+  suggestions apart from the recipe's own labels.
+- **A video's hashtags become labels only when they name one you already have.** A draft from
+  a video used to take whatever hashtags the caption carried as new tags (`easyrecipe`, `fyp`).
+  Now a hashtag in the video's title, description or pinned comment that names an existing
+  category or tag is put on the draft in your spelling, and every other hashtag is left out.
+  Names are compared without case, spaces, `-` and `_`, so `#MealPrep` gives "meal-prep", and a
+  singular matches its plural, so `#soup` gives "Soups" and `#desserts` gives "Dessert".
+  Members of the tag groups count even when no recipe uses them yet. A hashtag that only implies
+  a label (`#healthyrecipesfordinner` for "Main Course") is not applied; the AI may offer that
+  label among the suggested tags and categories instead. Tags made from hashtags by earlier
+  drafts stay until you rename, merge or delete them.
+- **The sample recipes no longer come with a "Course" tag group.** Its tags (breakfast, soup,
+  bread, dessert) repeated the samples' categories, so the Home screen offered the same choice in
+  two menus. Those four tags are gone from the samples; brunch, roast and component stay as tags
+  without a group. A collection that already imported the samples keeps what it has: remove the
+  group with `PUT /api/tag-groups` or by editing `recipe-taxonomy.json`.
+- **On a phone, Home's filter menus are behind one Filters button.** With tag groups set up, the
+  row of menus took up to four lines of a phone's screen. Under 600px wide it is now one line: a
+  "Filters" button with the number of chosen filters, then a chip for each chosen filter, which
+  removes it. The button opens a sheet with every menu as a section of chips with their counts
+  and the Variations switch; the choices there update the counts and "Show N recipes", and are
+  applied together when that button is pressed. Wider screens keep the row of menus.
+- **A recipe drafted from a video gets the dish's name as its title, not the video's headline.**
+  A headline or caption written to attract viewers ("600 calories 67g protein ... makes 10
+  meals!") is no longer copied as the title: the model keeps only the dish's name from it, or
+  takes the name the description or the speaker gives, or writes a short plain name. When the
+  title differs from the video's, "Things to check" says so and names the video's title. A
+  title that starts with a lowercase letter gets a capital first letter.
 - **Pictures from xAI and OpenAI no longer start with a refused request.** xAI's
   `grok-imagine-image` refuses `size` and OpenAI's gpt-image models refuse `response_format`,
   so each picture cost one refused request before the one that worked. Their presets now leave
@@ -70,6 +109,45 @@ running it on existing data. Read the notes of every release you pass.
 
 ### Fixed
 
+- **Tags and categories with a hyphen can be chosen in Home's filter menus.** A name with a
+  hyphen or an underscore ("make-ahead", "one-pot", "gluten-free") was always counted as 0
+  recipes, so its option was greyed out and could not be chosen, although recipes carry it.
+  The counts now match the name the way the recipe list does.
+- **Adding a recipe without the AI features says what is going on.** On a server where
+  anybody may add recipes and the AI features are switched off or not set up, a web address
+  that needs the AI (a video link, or a page without recipe data) was answered with "You are
+  not logged in, or your session has expired", although logging in would not have helped.
+  The server now gives the real reason (403 `feature_off`, 503 `unavailable` or 422
+  `no_recipe_found`) and keeps "log in" for the case where a login would let the visitor use
+  the AI. In the web UI, "From a web address" says before the attempt that only pages that
+  carry recipe data can be read and that other pages and video links need the AI features;
+  the pages of "From text" and "From a picture" give the true reason (switched off or not
+  set up, a login is needed, or not allowed) with a "Log in" button where it helps; and
+  Import, "From web addresses", no longer promises that the AI model reads a page without
+  recipe data when it cannot.
+- **Import from web addresses no longer uses the AI model for someone who may not use it.**
+  The import needs only the permission to add recipes, and it sent every page without recipe
+  data to the AI model, also for a visitor without the AI permission (access group `ai`). On a
+  server where anybody may add recipes, somebody who was not logged in could spend the model's
+  time that way. Such a batch is now read without the model: the pages that carry recipe data
+  are read, and every other address is a failed item that says it needs the AI model. The
+  Import page says so before the addresses are read, with a "Log in" link where logging in
+  would help.
+- **A logged-in user's import from web addresses works where anybody may add recipes.** On
+  such a server the progress of the batch was answered with "no such batch of web addresses"
+  to the logged-in user who had started it, because the server did not look at the login for
+  a read that everybody may make, and took the user for a visitor. The same held for the text
+  of a recipe in the import preview, and for the progress of a picture made by AI where
+  changing recipes and the AI are open to everybody. The server now looks at the login for
+  these reads.
+- **The first web pages fetched after a start no longer lose part of their time limit.**
+  The first fetch of a page or a page's picture sets up the server's connections for web
+  pages, and that time counted against the page's time limit
+  (`SIMMER_DRAFT_FETCH_TIMEOUT_SECS`). Several fetches arriving at once each did that work for
+  themselves, which made it many times slower. It is now done once, and the time limit starts
+  after it. On a running server this was about a tenth of a second; in the test suite, where
+  many fetches start together, it was 3 to 4 seconds and made two timing tests of the import
+  from web addresses fail now and then.
 - **Pictures made by AI work with OpenAI's gpt-image models.** They refuse `response_format`
   (they always answer in base64) with 400, and Simmer asked again only without `size`, so every
   picture failed. A 400 or 422 is now asked again without the field the refusal names (its

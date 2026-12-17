@@ -791,6 +791,56 @@ const URLS = '/api/backup/import/urls';
 const urlsBodies = (stub) => stub.log.filter((r) => r.method === 'POST' && r.path === URLS).map((r) => r.body);
 const urlsForm = (page) => page.locator('.import-source-form[data-source="urls"]');
 const SLOW = { timeout: 20000 };
+/** Anybody may add; the AI is for people who are logged in (a server set up without accounts). */
+const OPEN_ADD = { preset: 'kiosk', levels: { add: 'anyone' } };
+
+test('from web addresses: the form says how a page without recipe data is read, by the AI model or not at all', async () => {
+  await withPage({ hash: '#/import', login: 'alice' }, async ({ page }) => {
+    await page.getByText('From web addresses').click();
+    assert.match(await urlsForm(page).locator('.import-urls-how').textContent(), /or, when it has none, by the AI model\./);
+  });
+  // AI drafts switched off or not set up (GET /api/me `ai.drafts`)
+  await withPage({ hash: '#/import', login: 'alice', stub: { ai: { drafts: false } } }, async ({ page }) => {
+    await page.getByText('From web addresses').click();
+    const how = await urlsForm(page).locator('.import-urls-how').textContent();
+    assert.match(how, /from the recipe data the page carries\. A page without recipe data cannot be read, because the AI features are switched off or not set up on this server\./);
+    assert.doesNotMatch(how, /by the AI model/);
+  });
+  // set up, but this visitor must log in for the AI (anybody may add): said, with the way to log in
+  await withPage({ hash: '#/import', stub: { access: OPEN_ADD } }, async ({ page }) => {
+    await page.getByText('From web addresses').click();
+    const how = urlsForm(page).locator('.import-urls-how');
+    assert.match(await how.textContent(), /A page without recipe data cannot be read, because the AI features need a login on this server\. Log in to have them read too\. Review what was read/);
+    assert.match(await how.getByRole('link', { name: 'Log in' }).getAttribute('href'), /^#\/login/);
+  });
+  // set up, and logging in would not help: the AI is for administrators, and this is a user
+  await withPage({ hash: '#/import', login: 'alice', stub: { access: { preset: 'shared', levels: { ai: 'admin' } } } }, async ({ page }) => {
+    await page.getByText('From web addresses').click();
+    const how = urlsForm(page).locator('.import-urls-how');
+    assert.match(await how.textContent(), /A page without recipe data cannot be read, because you may not use the AI features on this server\. Review what was read/);
+    assert.equal(await how.getByRole('link').count(), 0);
+  });
+});
+
+test('from web addresses: for a visitor who may not use the AI, a page without recipe data is a failed address that says why', () =>
+  withPage({ hash: '#/import', allowConsole: [/Failed to load resource/], stub: { access: OPEN_ADD } }, async ({ page, stub }) => {
+    const [a, b] = ['https://example.org/pancakes', 'https://example.org/soup'];
+    stub.webPages[a] = { title: 'Weekend Pancakes', method: 'structured_data' };
+    stub.webPages[b] = { title: 'Granny\'s Soup', method: 'ai' };
+    await page.getByText('From web addresses').click();
+    await urlsForm(page).getByLabel('Addresses of recipe pages').fill([a, b].join('\n'));
+    await urlsForm(page).getByRole('button', { name: 'Read the addresses' }).click();
+    const panel = page.locator('.import-urls-progress');
+    await panel.waitFor();
+    // nothing here waits for the AI model
+    assert.equal(await panel.locator('.import-urls-how').textContent(), 'The pages are read one after another. You can leave this open; nothing is changed until you import.');
+    await page.getByRole('heading', { name: 'Preview', level: 2 }).waitFor(SLOW);
+    assert.equal(await summary(page), '2 recipe files: 1 new, 0 already here, 0 matches with a recipe that is here and 1 failed.');
+    const failed = page.locator('.import-item', { hasText: b });
+    assert.match(await failed.textContent(), /Failed/);
+    assert.match(await failed.textContent(), /can only be read with the AI model, which you may not use on this server/);
+    assert.equal(await item(page, 'Weekend Pancakes').locator('.import-format').textContent(), 'Read from a web page');
+  }));
 
 test('from web addresses: every address of pasted text and of a bookmarks file is taken, each once, and counted', () =>
   withPage({ hash: '#/import', login: 'alice' }, async ({ page, stub }) => {

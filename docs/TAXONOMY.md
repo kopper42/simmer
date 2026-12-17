@@ -53,8 +53,8 @@ not exist, `revision` is the null id (40 zeros), and that is the value to send a
 ## Tag groups
 
 Tags are several kinds of thing (cuisine, diet, equipment, ...). A tag can be put into one named group, and the Home
-screen then shows one small filter menu per group instead of one long row of tag pills. Tags in no group get no menu;
-they are found through search, which matches tag names.
+screen then shows one small filter menu per group instead of one long row of tag pills. The tags that recipes use and
+no group holds share one last menu, "Other tags", in name order, so every tag a recipe carries can be chosen.
 
 ```json
 {

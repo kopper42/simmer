@@ -51,7 +51,8 @@
 // `?preview=true` changes nothing; `opts.samplesError` makes it fail; `stub.samplesRequests`).
 //
 // POST /api/backup/import/urls starts a batch of web addresses (`stub.webPages[url]` says what
-// each page gives; any other address fails with a 404): 400 for none, too many
+// each page gives; any other address fails with a 404; a page of method `ai` fails for a visitor
+// without the `ai` group and when AI drafts are switched off): 400 for none, too many
 // (`opts.importUrlsMax`, default 50) or one that is not http(s); 422 url_not_allowed for a
 // private host. Each GET .../progress reads one more address, so the progress advances across
 // polls; when all are read the batch is an upload of kind `urls` (converted recipes with
@@ -572,8 +573,13 @@ class Stub {
     if (p === '/api/recipes/preview') return g('read');
     // smart scaling asks for `ai` as well (the handler does, on the real server)
     if (/^\/api\/recipes\/[^/]+\/scale$/.test(p)) return body && (body.mode === 'ai' || body.lookup === true) ? g('read', 'ai') : g('read');
-    // a draft that needs the AI (pasted text, pictures) also needs `ai`
-    if (p === '/api/recipes/draft') return body && body.source && body.source !== 'url' ? g('add', 'ai') : g('add');
+    // a draft that needs the AI (pasted text, pictures) also needs `ai`. Where AI drafts are
+    // switched off the answer is that (403 `feature_off`, from the handler), for every visitor:
+    // "log in" is said only where a login would help (src/routes.rs `draft`)
+    if (p === '/api/recipes/draft') {
+      const needsAi = body && body.source && body.source !== 'url' && !this.featureOff('drafts') && !(body.source === 'variation' && this.featureOff('ask'));
+      return needsAi ? g('add', 'ai') : g('add');
+    }
     if (/^\/api\/recipes\/[^/]+\/notes$/.test(p)) return g('note');
     if (method === 'POST' && p === '/api/recipes') return g('add');
     if (method === 'PUT' && /^\/api\/recipes\/[^/]+$/.test(p)) return g('modify');
@@ -958,6 +964,13 @@ class Stub {
             const own = g.tags.map((t) => t.toLowerCase());
             return { name: g.name, tags: g.tags.map((name) => ({ name, recipes: base.filter((d) => inCat(d) && inTags(d, own) && has(d, 'tags', name)).length })) };
           }),
+          // the tags of no group, by name: one more menu, counted without its own selection
+          other: (() => {
+            const grouped = (this.opts.tagGroups || []).flatMap((g) => g.tags.map((t) => t.toLowerCase()));
+            const loose = wanted.filter((t) => !grouped.includes(t));
+            const names = [...new Set([...this.recipes.values()].filter((d) => !this.hidden.has(d.id)).flatMap((d) => d.tags || []))].filter((t) => !grouped.includes(t.toLowerCase())).sort();
+            return names.map((name) => ({ name, recipes: base.filter((d) => inCat(d) && inTags(d, loose) && has(d, 'tags', name)).length }));
+          })(),
         } };
       }
       const list = base.filter((d) => inCat(d) && inTags(d));
@@ -1447,7 +1460,11 @@ class Stub {
       const id = crypto.randomBytes(16).toString('hex');
       const progress = { state: 'reading', done: 0, total: urls.length, current: urls[0], items: urls.map((u) => ({ url: u, status: 'waiting' })), ...(duplicates.length ? { duplicates } : {}), started_at: new Date().toISOString() };
       progress.items[0].status = 'reading';
-      this.batches.set(id, { id, owner: actor || null, urls, duplicates, progress });
+      // the model is for the `ai` group (src/routes/backup.rs from_urls); `noAi`: why a page without recipe data is not read
+      const off = this.featureOff('drafts');
+      const noAi = off ? off.body.error.message
+        : this.decide({ all: ['ai'] }, visitor) ? 'this address can only be read with the AI model, which you may not use on this server (access group ai)' : null;
+      this.batches.set(id, { id, owner: actor || null, urls, duplicates, progress, noAi });
       return { status: 202, body: { upload: { id, kind: 'urls', expires_at: new Date(Date.now() + 3600e3).toISOString() }, progress: clone(progress) } };
     }
     if ((m = p.match(/^\/api\/backup\/import\/([^/]+)\/progress$/)) && method === 'GET') {
@@ -1457,7 +1474,8 @@ class Stub {
       if (pr.state === 'reading') {
         const it = pr.items[pr.done];
         const page = this.webPages[it.url];
-        if (page && !page.reason) Object.assign(it, { status: 'done', title: page.title, method: page.method || 'structured_data' });
+        if (page && !page.reason && page.method === 'ai' && b.noAi) Object.assign(it, { status: 'failed', reason: b.noAi });
+        else if (page && !page.reason) Object.assign(it, { status: 'done', title: page.title, method: page.method || 'structured_data' });
         else Object.assign(it, { status: 'failed', reason: (page && page.reason) || 'the page could not be fetched: HTTP 404 Not Found' });
         pr.done += 1;
         if (pr.done < pr.total) { pr.current = pr.items[pr.done].url; pr.items[pr.done].status = 'reading'; } else {

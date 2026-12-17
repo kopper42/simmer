@@ -353,6 +353,10 @@ fn shown(u: &str) -> String {
     if s.len() < u.len() { format!("{s}...") } else { s }
 }
 
+/// The reason of an address that needs the AI model, in a batch started by a visitor without
+/// the `ai` group ([`crate::features::AiSwitches::drafts_withheld`]).
+const NEEDS_AI_GROUP: &str = "this address can only be read with the AI model, which you may not use on this server (access group ai)";
+
 /// An error of one address as the reason of its failed item.
 fn reason_of(e: &AppError) -> String {
     let m = e.to_string();
@@ -729,6 +733,7 @@ impl AppService {
             Ok(DraftAnswer::Draft(r)) => r,
             Ok(DraftAnswer::Choose(_)) => return Err("the page holds several recipes and none was drafted".into()),
             Err(AppError::Busy(_)) => return Err(format!("the AI model was busy with other requests; tried {BUSY_TRIES} times. Import this address again later")),
+            Err(AppError::SwitchedOff { code: crate::features::WITHHELD, .. }) => return Err(NEEDS_AI_GROUP.into()),
             Err(e) => return Err(reason_of(&e)),
         };
         let draft = resp.draft;

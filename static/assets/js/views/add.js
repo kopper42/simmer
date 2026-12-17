@@ -40,11 +40,23 @@ const WAYS = [
   { id: 'text', way: 'text', label: 'From text', icon: 'text', line: 'Paste a recipe from a message or a document.' },
   { id: 'image', way: 'picture', label: 'From a picture', icon: 'camera', line: 'A photo of a cookbook page or a recipe card.' },
 ];
-const WAY_OFF_REASON = {
-  url: 'Reading recipes from web addresses is turned off on this server.',
-  text: 'No AI model is configured on this server, so pasted text cannot be sorted into a recipe.',
-  image: 'No picture-reading AI model is configured on this server.',
+/** Why this visitor is not offered the drafts that need the AI (state.aiWhyNot), or null when they are. */
+const aiWhyNot = () => state.aiWhyNot('drafts');
+/** How a sentence about "the AI features" goes on, for each answer of aiWhyNot(). */
+const AI_WHY_NOT = {
+  server: 'which are switched off or not set up on this server',
+  login: 'which need a login on this server',
+  denied: 'which you may not use on this server',
 };
+/** Why a way is not available: the sentence on its card and on its page. */
+function wayOffReason(id, why) {
+  if (id === 'url') return 'Reading recipes from web addresses is turned off on this server.';
+  if (id === 'text') return why ? `Pasted text is sorted into a recipe by the AI features, ${AI_WHY_NOT[why]}.` : 'No AI model is configured on this server, so pasted text cannot be sorted into a recipe.';
+  // the AI is there for this visitor, but no model that reads pictures
+  return why ? `Pictures are read by the AI features, ${AI_WHY_NOT[why]}.` : 'No picture-reading AI model is configured on this server.';
+}
+/** "Log in", coming back to this page afterwards. */
+const logInButton = () => button({ label: 'Log in', icon: 'login', href: link.login(location.hash || link.add()) });
 const byWay = (w) => WAYS.find((x) => x.way === w);
 
 // ---- what the user entered, kept until a draft is made from it (errors, Cancel and Back keep it;
@@ -117,8 +129,9 @@ export async function show(ctx) {
   // feature is on and the visitor may use the AI (GET /api/me `ai.drafts`, `can.ai`); a web
   // page that carries recipe data needs no AI. `hidden`: not shown among the choices at all.
   const ai = state.aiOn('drafts');
+  // `why`: the reason the AI ways are not offered (aiWhyNot()), for the pages to say
   const avail = { type: true, url: drafts.url !== false, text: ai && drafts.text !== false, image: ai && drafts.image !== false, video: ai && drafts.video === true,
-    hidden: { text: !ai, image: !ai } };
+    hidden: { text: !ai, image: !ai }, why: aiWhyNot() };
   // the add screens are not the editor's queue walk; a queue restored after a reload goes on drafting
   endEditing();
   resume();
@@ -171,7 +184,7 @@ function chooser(avail, queue) {
           el('span', { class: 'choice-name', id: nameId }, w.label),
           off ? el('span', { class: 'tag add-choice-tag', id: tagId }, 'Not available') : null),
         el('span', { class: 'add-choice-line', id: lineId }, line),
-        off ? el('span', { class: 'add-choice-reason', id: offId }, WAY_OFF_REASON[w.id]) : null),
+        off ? el('span', { class: 'add-choice-reason', id: offId }, wayOffReason(w.id, avail.why)) : null),
       el('span', { class: 'add-choice-go' }, icon('chevron-right'))));
   });
   return el('div', { class: 'page add-page' },
@@ -196,16 +209,19 @@ function wayPage(w, avail, limits) {
   const build = { url: urlPanel, text: textPanel, image: picturePanel }[w.id];
   const leads = {
     url: avail.video ? 'Paste the address of a recipe page or a video link. The form is filled in from it, for you to check before saving.'
+      : avail.why ? 'Paste the address of a recipe page. The form is filled in from the recipe data the page carries, for you to check before saving.'
       : 'Paste the address of a recipe page. The form is filled in from it, for you to check before saving.',
     text: 'Paste a recipe from an e-mail, a message or a document. An AI model sorts it into a recipe.',
     image: 'A cookbook page, a handwritten recipe or a recipe card. An AI model reads it.',
   };
   const off = !avail[w.id];
   const panel = el('section', { class: ['card', 'card-lg', 'way-panel', off && 'is-off'], id: 'way-panel-' + w.id, 'aria-label': w.label });
+  // an AI way that a login would open says so and leads there; else the reason, and another way
+  const viaLogin = w.id !== 'url' && avail.why === 'login';
   const offNote = off ? banner({
-    kind: 'warn', role: null, id: 'way-off-' + w.id, title: 'Not available on this server',
-    message: WAY_OFF_REASON[w.id],
-    actions: [button({ label: 'Type it in', icon: 'keyboard', href: link.add('type') }), button({ label: 'Other ways', variant: 'quiet', href: link.add() })],
+    kind: 'warn', role: null, id: 'way-off-' + w.id, title: viaLogin ? 'Log in to use this' : avail.why === 'denied' && w.id !== 'url' ? 'Not available to you' : 'Not available on this server',
+    message: wayOffReason(w.id, avail.why),
+    actions: [viaLogin ? logInButton() : null, button({ label: 'Type it in', icon: 'keyboard', href: link.add('type') }), button({ label: 'Other ways', variant: 'quiet', href: link.add() })].filter(Boolean),
   }) : null;
   const ctx = { w, avail, limits, ui, panel };
   // a draft queue started from this way: its list takes the place of the form until it ends
@@ -265,6 +281,8 @@ function nextStep(kind, e, avail) {
     return { text: kind === 'text' ? 'Check that the text holds the ingredients and the steps, or type the recipe in.'
       : 'Try a sharper, well lit picture of the whole recipe, or type the recipe in.', links: [typeIt()] };
   }
+  // the AI is switched off or not set up: waiting would not change that
+  if ((code === 'unavailable' || code === 'feature_off') && avail.why === 'server') return { text: 'Type the recipe in instead.', links: [typeIt()] };
   if (code === 'ai_unavailable' || code === 'unavailable' || st === 503) return { text: 'Try again later, or type the recipe in.', links: [typeIt()] };
   if (st === 413) {
     return { text: kind === 'image' ? 'Remove a picture or use a smaller one, then try again.'
@@ -287,9 +305,20 @@ function linkRefused(e) {
 
 /** The error banner for a failed draft: the server's message, the next step, links to go on. */
 function draftError(kind, e, avail) {
+  const x = (e.data && e.data.error) || {};
+  // the draft needs the AI, and this visitor may use it only after a login: say that, not
+  // "your session has expired" (nobody was logged in)
+  if (e.status === 401 && x.group === 'ai' && !state.loggedIn() && state.loginPossible()) {
+    return banner({ kind: 'error', message: `${kind === 'url' ? 'This address can only be read with' : 'This needs'} the AI features, which need a login on this server.`,
+      actions: [logInButton(), goLink('Type it in', 'type', 'keyboard')] });
+  }
   if (e.status === 401) return errorBanner(e);
   const next = nextStep(kind, e, avail);
-  return banner({ kind: 'error', message: next.text ? [describeError(e), ' ', next.text] : describeError(e), actions: next.links });
+  // a web address that only the AI could read, on a server where it is switched off or not set
+  // up: the reason in plain words (the server's own names a setting)
+  const noAi = kind === 'url' && avail.why === 'server' && (e.code === 'unavailable' || e.code === 'feature_off');
+  const what = noAi ? `This address can only be read with the AI features, ${AI_WHY_NOT.server}.` : describeError(e);
+  return banner({ kind: 'error', message: next.text ? [what, ' ', next.text] : what, actions: next.links });
 }
 
 /**
@@ -480,6 +509,10 @@ function urlPanel(ctx) {
     avail.video
       ? field({ label: 'Web address of a recipe page or a video link', control: box, hint: 'For example https://example.com/pancakes or the link to a video (YouTube, Facebook, Instagram, TikTok, Vimeo, Dailymotion)' })
       : field({ label: 'Web address of the recipe', control: box, hint: 'For example https://example.com/pancakes' }),
+    // without the AI only a page that carries recipe data can be read: said before the attempt
+    avail.why ? el('p', { class: 'way-note', id: 'way-url-no-ai' }, icon('info', { size: 'sm' }),
+      el('span', {}, `Most recipe sites carry recipe data, and their pages can be read. Other pages and video links need the AI features, ${AI_WHY_NOT[avail.why]}.`,
+        avail.why === 'login' ? [' ', el('a', { href: link.login(location.hash || link.add('url')) }, 'Log in')] : null)) : null,
     actions(btn, NOT_SAVED, ui),
     el('p', { class: 'add-import add-import-urls muted' }, 'Several links? ', el('a', { href: link.import() }, 'Import them all at once'), '.'));
   f.addEventListener('submit', (e) => { e.preventDefault(); btn.click(); });

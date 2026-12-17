@@ -401,6 +401,7 @@ async fn facet_counts_ignore_the_selection_of_their_own_menu() {
     let f = facets(&fx, ListQuery::default()).await;
     assert_eq!(f["groups"], json!([]));
     assert_eq!(counts(&f["categories"]), want(&[("Dinner", 2), ("Lunch", 2)]));
+    assert_eq!(counts(&f["other"]), want(&[("american", 2), ("Italian", 2), ("quick", 2), ("vegetarian", 2)]), "no group holds any tag");
 
     let rev = fx.svc.tag_listing("tag").await.unwrap().definitions.revision;
     as_done(fx.svc.set_tag_groups_opts(TagGroupsSet { groups: cuisine_and_diet() }, at(&rev)).await.unwrap());
@@ -413,6 +414,7 @@ async fn facet_counts_ignore_the_selection_of_their_own_menu() {
     assert_eq!(counts(&f["groups"][0]["tags"]), want(&[("american", 2), ("Italian", 2), ("thai", 0)]));
     assert_eq!(counts(&f["groups"][1]["tags"]), want(&[("vegetarian", 2)]));
     assert_eq!(counts(&f["categories"]), want(&[("Dinner", 2), ("Lunch", 2)]));
+    assert_eq!(counts(&f["other"]), want(&[("quick", 2)]), "the tags that are in no group");
 
     // one cuisine chosen: the Cuisine menu still counts every cuisine as if none were chosen
     // (so the user can switch); the other menus are narrowed by it
@@ -421,6 +423,7 @@ async fn facet_counts_ignore_the_selection_of_their_own_menu() {
     assert_eq!(counts(&f["groups"][0]["tags"]), want(&[("american", 2), ("Italian", 2), ("thai", 0)]));
     assert_eq!(counts(&f["groups"][1]["tags"]), want(&[("vegetarian", 1)]));
     assert_eq!(counts(&f["categories"]), want(&[("Dinner", 1), ("Lunch", 1)]));
+    assert_eq!(counts(&f["other"]), want(&[("quick", 1)]), "narrowed by the other menus");
 
     // a choice in every menu: each menu ignores only its own
     let all = ListQuery { tags: Some("Italian,vegetarian".into()), category: Some("dinner".into()), ..Default::default() };
@@ -430,14 +433,21 @@ async fn facet_counts_ignore_the_selection_of_their_own_menu() {
     assert_eq!(counts(&f["groups"][0]["tags"]), want(&[("american", 0), ("Italian", 1), ("thai", 0)]), "vegetarian dinners per cuisine");
     assert_eq!(counts(&f["groups"][1]["tags"]), want(&[("vegetarian", 1)]), "italian dinners per diet");
 
-    // a selected tag that is in no group narrows every menu; `tag` counts like `tags`
+    // a selected tag that is in no group narrows every menu but its own, the tags in no
+    // group; `tag` counts like `tags`
     for q in [tags("quick"), ListQuery { tag: Some("quick".into()), ..Default::default() }] {
         let f = facets(&fx, q).await;
         assert_eq!(f["total"], 2);
         assert_eq!(counts(&f["groups"][0]["tags"]), want(&[("american", 1), ("Italian", 1), ("thai", 0)]));
         assert_eq!(counts(&f["groups"][1]["tags"]), want(&[("vegetarian", 1)]));
         assert_eq!(counts(&f["categories"]), want(&[("Dinner", 2), ("Lunch", 0)]));
+        assert_eq!(counts(&f["other"]), want(&[("quick", 2)]));
     }
+    // a tag of the route that no recipe has is that menu's own selection too
+    let f = facets(&fx, tags("quick,nowhere")).await;
+    assert_eq!(f["total"], 0);
+    assert_eq!(counts(&f["other"]), want(&[("quick", 2)]));
+    assert_eq!(counts(&f["groups"][1]["tags"]), want(&[("vegetarian", 0)]));
 
     // the text search narrows everything
     let f = facets(&fx, ListQuery { q: Some("Salad".into()), ..Default::default() }).await;
@@ -457,6 +467,48 @@ async fn facet_counts_ignore_the_selection_of_their_own_menu() {
     let (st, h) = http(&app, "GET", "/api/facets?tags=italian&category=Dinner", &[], Value::Null).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(h, direct);
+}
+
+/// A name with a hyphen, an underscore or two words is counted like any other, with and
+/// without a filter: the counts match the lowercase name, as the recipe list's filters do.
+#[tokio::test]
+async fn facet_counts_find_names_with_a_hyphen_an_underscore_or_a_space() {
+    let files = [
+        ("a.cook", cook("Stew", "make-ahead, one_pot, slow cooker", "Main-Dishes")),
+        ("b.cook", cook("Chili", "make-ahead, loose-tag", "Main-Dishes")),
+        ("c.cook", cook("Toast", "", "Breakfast")),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
+    let (_g, fx) = fixture!(&files);
+    let rev = fx.svc.tag_listing("tag").await.unwrap().definitions.revision;
+    let groups = vec![group("Practical", &["make-ahead", "one_pot"]), group("Equipment", &["Slow Cooker"])];
+    as_done(fx.svc.set_tag_groups_opts(TagGroupsSet { groups }, at(&rev)).await.unwrap());
+
+    // no filter (the plain counts)
+    let f = facets(&fx, ListQuery::default()).await;
+    assert_eq!(f["total"], 3);
+    assert_eq!(counts(&f["groups"][0]["tags"]), want(&[("make-ahead", 2), ("one_pot", 1)]));
+    assert_eq!(counts(&f["groups"][1]["tags"]), want(&[("slow cooker", 1)]));
+    assert_eq!(counts(&f["categories"]), want(&[("Breakfast", 1), ("Main-Dishes", 2)]));
+    assert_eq!(counts(&f["other"]), want(&[("loose-tag", 1)]));
+
+    // with a filter (counted from the rows), and what an option counts is what choosing it lists
+    let f = facets(&fx, ListQuery { category: Some("main-dishes".into()), ..Default::default() }).await;
+    assert_eq!(f["total"], 2);
+    assert_eq!(counts(&f["groups"][0]["tags"]), want(&[("make-ahead", 2), ("one_pot", 1)]));
+    assert_eq!(counts(&f["groups"][1]["tags"]), want(&[("slow cooker", 1)]));
+    assert_eq!(counts(&f["categories"]), want(&[("Breakfast", 1), ("Main-Dishes", 2)]));
+    assert_eq!(counts(&f["other"]), want(&[("loose-tag", 1)]));
+    assert_eq!(titles(&fx, tags("make-ahead")).await, ["Chili", "Stew"]);
+    let f = facets(&fx, tags("make-ahead")).await;
+    assert_eq!(f["total"], 2);
+    assert_eq!(counts(&f["groups"][0]["tags"]), want(&[("make-ahead", 2), ("one_pot", 1)]), "the menu's own choice is left out");
+    assert_eq!(counts(&f["groups"][1]["tags"]), want(&[("slow cooker", 1)]));
+    assert_eq!(counts(&f["other"]), want(&[("loose-tag", 1)]));
+    let f = facets(&fx, tags("loose-tag")).await;
+    assert_eq!(f["total"], 1);
+    assert_eq!(counts(&f["groups"][0]["tags"]), want(&[("make-ahead", 1), ("one_pot", 0)]));
+    assert_eq!(counts(&f["categories"]), want(&[("Breakfast", 0), ("Main-Dishes", 1)]));
 }
 
 // ----- HTTP and MCP ----------------------------------------------------------------------------------

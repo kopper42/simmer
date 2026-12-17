@@ -153,6 +153,20 @@ export const can = (group) => session.can[group] === true;
 export const aiOn = (feature) => session.ai[feature] === true && can('ai');
 
 /**
+ * Why this visitor is not offered an AI feature, or null when they are ({@link aiOn}):
+ * `server`: it is switched off or not set up, for everybody (GET /api/me `ai`); `login`: it is
+ * set up, and logging in would let this visitor use it (`can.ai`, the level of the access group
+ * `ai`); `denied`: set up, but not for this visitor.
+ * @param {'ask'|'smart_scale'|'drafts'|'picture_gen'} feature
+ * @returns {'server'|'login'|'denied'|null}
+ */
+export function aiWhyNot(feature) {
+  if (aiOn(feature)) return null;
+  if (session.ai[feature] !== true) return 'server';
+  return loginWouldHelp('ai') ? 'login' : 'denied';
+}
+
+/**
  * The shopping lists (GET /api/me `shopping`): `{ enabled, unit_hint, offline }`. Off when the
  * server does not say (an older server). `offline`: browsers may keep the page and the lists for
  * use without a connection (core/offline.js).

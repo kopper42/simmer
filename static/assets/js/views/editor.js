@@ -25,7 +25,8 @@
 // Recipe quality: an Author field beside Source (`author`
 // front-matter key, sent and patched like `source`); the preview's advisory `warnings` in a calm
 // "Suggestions" panel under the steps (never blocks saving); a draft's `suggested_tags` and
-// `suggested_categories` as one-tap "add" chips under the label inputs; a draft's `author` and
+// `suggested_categories` put into the label inputs when the draft opens (marked there, listed in
+// the notice with "Remove all"; one that is removed is a one-tap "add" chip under its input); a draft's `author` and
 // `servings_text` (else `servings`) fill the form.
 // Variations (views/recipe-variation.js, docs/DRAFTS.md): a draft with `adapted_from` (the
 // original's id) saves it as the front matter key `adapted_from`; its notice says it is an AI
@@ -473,8 +474,12 @@ export async function show(ctx) {
   const variationRow = el('div', { class: 'editor-variation span-2', role: 'group', 'aria-label': 'Variation', hidden: true });
   // "Mark as a variation of…" (paintMark): only while the recipe has no original
   const markBox = el('div', { class: 'editor-mark-variation' });
-  // a draft's suggested labels: one-tap "add" chips under each label input (paintLabelSuggestions)
+  // a draft's suggested labels: added to the label inputs when the draft opens (fillForm), and
+  // one-tap "add" chips under each input for those that were removed (paintLabelSuggestions)
   const labelSuggest = { tags: [], categories: [] };
+  // the notice's line that names the suggestions the inputs hold, with "Remove all"; it is quiet
+  // inside the notice's live region (removing a chip is already announced)
+  const appliedLine = el('div', { class: 'draft-suggested', hidden: true, 'aria-live': 'off' });
   const suggestRows = {
     categories: el('div', { class: 'suggest-row', role: 'group', hidden: true, dataset: { for: 'categories' } }),
     tags: el('div', { class: 'suggest-row', role: 'group', hidden: true, dataset: { for: 'tags' } }),
@@ -1111,7 +1116,10 @@ export async function show(ctx) {
     source.value = str(dr.source); author.value = str(dr.author);
     tags.setValues(Array.isArray(dr.tags) ? dr.tags : []);
     cats.setValues(Array.isArray(dr.categories) ? dr.categories : []);
-    setLabelSuggestions({ tags: dr.suggested_tags, categories: dr.suggested_categories });
+    // a label the draft itself names is not a suggestion (the server leaves those out already)
+    const notIn = (xs, own) => (Array.isArray(xs) ? xs : []).filter((x) => typeof x === 'string' && !own.some((o) => o.toLowerCase() === x.trim().toLowerCase()));
+    setLabelSuggestions({ tags: notIn(dr.suggested_tags, tags.values()), categories: notIn(dr.suggested_categories, cats.values()) });
+    applyLabelSuggestions();
     body.value = str(dr.body);
     // a web page's picture, or a variation's copied original (draft.image), becomes the main picture
     // a picture draft's own pictures (draft.source_images) are kept as the original pictures; a
@@ -1132,10 +1140,38 @@ export async function show(ctx) {
     labelSuggest.categories = clean(sg.categories);
     paintLabelSuggestions();
   }
-  /** One chip per suggestion the form does not hold yet; a removed label's chip comes back. */
+  /**
+   * A new draft's suggestions go straight into the label inputs: the form is in front of a person
+   * before anything is saved, and each one can be removed there, or all at once in the notice.
+   */
+  function applyLabelSuggestions() {
+    for (const k of ['categories', 'tags']) {
+      const box = k === 'tags' ? tags : cats;
+      // the input leaves out a name it already holds (case ignored)
+      box.setValues([...box.values(), ...labelSuggest[k]]);
+    }
+    paintLabelSuggestions();
+  }
+  /** The suggestions an input holds now, in the suggestions' order. */
+  function appliedSuggestions(k) {
+    const have = new Set((k === 'tags' ? tags : cats).values().map((x) => x.toLowerCase()));
+    return labelSuggest[k].filter((x) => have.has(x.toLowerCase()));
+  }
+  /**
+   * The inputs' chips that are suggestions are marked; the notice names them, with "Remove all";
+   * under each input, one "add" chip per suggestion it does not hold (a removed one comes back).
+   */
   function paintLabelSuggestions() {
     for (const k of ['categories', 'tags']) {
       const box = k === 'tags' ? tags : cats;
+      const suggested = new Set(labelSuggest[k].map((x) => x.toLowerCase()));
+      for (const chip of box.querySelectorAll('.chip-token')) {
+        const on = suggested.has(chip.dataset.name.toLowerCase());
+        chip.classList.toggle('is-suggested', on);
+        const note = chip.querySelector('.chip-suggested');
+        if (on && !note) chip.firstElementChild.after(el('span', { class: 'vh chip-suggested' }, ' (suggested)'));
+        else if (!on && note) note.remove();
+      }
       const have = new Set(box.values().map((x) => x.toLowerCase()));
       const left = labelSuggest[k].filter((x) => !have.has(x.toLowerCase()));
       const row = suggestRows[k];
@@ -1154,6 +1190,33 @@ export async function show(ctx) {
           dataset: { suggest: k, name }, disabled: locked, onclick: () => acceptLabel(k, name, i),
         }, icon('plus'), el('span', {}, name))));
     }
+    paintAppliedLine();
+  }
+  function paintAppliedLine() {
+    const names = [...appliedSuggestions('categories'), ...appliedSuggestions('tags')];
+    const key = JSON.stringify(names);
+    if (appliedLine.dataset.key === key) return;
+    appliedLine.dataset.key = key;
+    appliedLine.hidden = !names.length;
+    if (!names.length) { setKids(appliedLine); return; }
+    setKids(appliedLine,
+      el('span', { class: 'draft-suggested-text' },
+        el('strong', {}, names.length === 1 ? 'Suggested label added: ' : 'Suggested labels added: '), names.join(' · '), '.'),
+      button({ label: 'Remove all', size: 'sm', class: 'draft-suggested-remove', attrs: { 'aria-label': 'Remove all suggested labels' }, onClick: removeAppliedSuggestions }));
+  }
+  /** "Remove all" in the notice: the suggestions leave the inputs and are "add" chips again. */
+  function removeAppliedSuggestions() {
+    if (locked) return;
+    for (const k of ['categories', 'tags']) {
+      const box = k === 'tags' ? tags : cats;
+      const drop = new Set(appliedSuggestions(k).map((x) => x.toLowerCase()));
+      if (!drop.size) continue;
+      box.setValues(box.values().filter((x) => !drop.has(x.toLowerCase())));
+      box.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    announce('Removed the suggested labels.');
+    // the button is gone with its line: the keyboard stays in the notice
+    noticeBox.querySelector('.banner')?.focus({ preventScroll: true });
   }
   function acceptLabel(k, name, i) {
     const box = k === 'tags' ? tags : cats;
@@ -1293,6 +1356,8 @@ export async function show(ctx) {
   function setNotice(h) {
     currentNotice = h || null;
     setKids(noticeBox, h ? draftNotice(h, () => { currentNotice = null; }, saveLabel) : null);
+    // the suggestions the label inputs hold, with "Remove all" (paintAppliedLine keeps it current)
+    noticeBox.querySelector('.banner-body')?.append(appliedLine);
   }
 
   // ---- the page ----

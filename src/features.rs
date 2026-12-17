@@ -86,18 +86,24 @@ pub struct AiSwitches {
     pub drafts: bool,
     pub picture_gen: bool,
     pub shopping: bool,
+    /// Not a setting: the draft route and the import from web addresses set it for one request
+    /// (one batch) of a visitor who may not use the AI (the access group `ai`). Such a draft is
+    /// made as far as it needs no model, and where
+    /// it does, the answer is [`Availability::Withheld`]. It is looked at last: drafts that are
+    /// switched off or not set up answer that, to this visitor as to everybody.
+    pub drafts_withheld: bool,
 }
 
 impl Default for AiSwitches {
     fn default() -> Self {
-        Self { enabled: true, ask: true, smart_scale: true, drafts: true, picture_gen: true, shopping: true }
+        Self { enabled: true, ask: true, smart_scale: true, drafts: true, picture_gen: true, shopping: true, drafts_withheld: false }
     }
 }
 
 impl AiSwitches {
     /// Every switch off (tests).
     pub fn all_off() -> Self {
-        Self { enabled: false, ask: false, smart_scale: false, drafts: false, picture_gen: false, shopping: false }
+        Self { enabled: false, ask: false, smart_scale: false, drafts: false, picture_gen: false, shopping: false, drafts_withheld: false }
     }
 
     fn own(&self, f: Feature) -> bool {
@@ -116,6 +122,9 @@ impl AiSwitches {
     }
 }
 
+/// The code of [`Config::drafts_withheld`].
+pub const WITHHELD: &str = "ai_withheld";
+
 /// The answer of [`Config::feature`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Availability {
@@ -124,6 +133,9 @@ pub enum Availability {
     SwitchedOff,
     /// Switched on, but the endpoint or the model it needs is not configured.
     NotConfigured,
+    /// AI drafts only: on and configured, but this request's visitor may not use the AI
+    /// ([`AiSwitches::drafts_withheld`]).
+    Withheld,
 }
 
 impl Availability {
@@ -146,7 +158,19 @@ impl Config {
             Feature::Ask | Feature::SmartScale | Feature::Drafts | Feature::Shopping => self.ai_configured(),
             Feature::PictureGen => self.image_gen.enabled(),
         };
-        if configured { Availability::Available } else { Availability::NotConfigured }
+        match configured {
+            false => Availability::NotConfigured,
+            true if f == Feature::Drafts && self.ai.drafts_withheld => Availability::Withheld,
+            true => Availability::Available,
+        }
+    }
+
+    /// The error of a draft that needs the model, for a visitor who may not use the AI
+    /// ([`AiSwitches::drafts_withheld`]). The draft route answers the refusal of the access
+    /// group `ai` in its place (401 or 403), and a batch of web addresses gives the address its
+    /// own reason, so nobody is sent this one.
+    pub fn drafts_withheld(&self) -> AppError {
+        AppError::SwitchedOff { code: WITHHELD, message: "this draft needs the AI model, which this visitor may not use (access group ai)".into(), feature: Some(Feature::Drafts.key()) }
     }
 
     /// The `feature_off` error of a feature that is switched off.
@@ -163,12 +187,14 @@ impl Config {
 impl AppService {
     /// `Ok(true)`: the feature is available. `Ok(false)`: it is on but not configured (the
     /// caller answers as it did before the switches existed). `Err`: it is switched off
-    /// (403 `feature_off`).
+    /// (403 `feature_off`), or it is a draft for a visitor who may not use the AI
+    /// ([`Config::drafts_withheld`]).
     pub fn feature_ready(&self, f: Feature) -> AppResult<bool> {
         match self.cfg.feature(f) {
             Availability::Available => Ok(true),
             Availability::NotConfigured => Ok(false),
             Availability::SwitchedOff => Err(self.cfg.feature_off(f)),
+            Availability::Withheld => Err(self.cfg.drafts_withheld()),
         }
     }
 

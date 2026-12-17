@@ -59,15 +59,16 @@ recipe's `image:` line.
 
 ## Tags and categories
 
-`recipe-taxonomy.json` defines every tag and category the recipes use, and three tag groups
+`recipe-taxonomy.json` defines every tag and category the recipes use, and two tag groups
 for the filter menus of the home screen:
 
 - **Cuisine**: italian, indian, mexican
-- **Course**: breakfast, brunch, soup, roast, bread, component, dessert
 - **Diet**: vegetarian, vegan, gluten-free
 
-The other tags (baking, cookies, comfort, make-ahead, one-pan, quick, spicy, sunday, weeknight,
-sample) are defined without a group. The definitions file holds names only; it has no room for
+The other tags (baking, brunch, component, cookies, comfort, make-ahead, one-pan, quick, roast,
+spicy, sunday, weeknight, sample) are defined without a group. The category says what kind of
+dish a recipe is (Breakfast, Soups, Breads, Desserts, ...), so no tag repeats it and there is no
+"Course" group: its menu would offer the Category menu's choices a second time. The definitions file holds names only; it has no room for
 descriptions.
 
 When you change a file here, run the test `tests/samples.rs`: every recipe must import without

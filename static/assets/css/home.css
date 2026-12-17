@@ -106,6 +106,36 @@
 /* a group can hold many tags: the list scrolls inside itself, on a phone's bottom sheet too */
 .filter-menu .menu { max-height: min(60vh, 26rem); overflow-y: auto; overscroll-behavior: contain; }
 
+/* tag groups defined, on a phone (views/home.js paintPhone): one line with the Filters button,
+ * then a removable chip per chosen filter. It wraps when many are chosen; a long name is cut with
+ * an ellipsis inside its chip, so nothing reaches past the page. */
+.filter-phone-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); padding: 4px var(--gutter); }
+.filter-phone-row > .pill { max-width: 100%; }
+.filter-phone-row > .pill > span:not(.count) { overflow: hidden; text-overflow: ellipsis; }
+.filter-sheet-btn .icon { color: var(--ink-2); }
+/* the number of chosen filters: a small badge in the active-filter colours */
+.filter-sheet-btn .count {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 6px;
+  border-radius: var(--r-pill); background: var(--accent-soft); color: var(--accent); font-weight: 600; font-size: var(--fs-xs);
+}
+
+/* the Filters sheet (views/home-filters.js): a section per menu, its options as wrapping chips.
+ * The body scrolls inside the sheet; the footer with "Clear all" and "Show N recipes" stays. */
+.filter-sheet .dialog-body { gap: var(--s4); min-height: 0; }
+.filter-sheet-body { display: flex; flex-direction: column; gap: var(--s4); }
+.filter-sheet-section { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.filter-sheet-heading { margin: 0; font-size: var(--fs-sm); font-weight: 600; color: var(--ink-2); }
+.filter-sheet-options { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.filter-sheet-options > .pill { max-width: 100%; min-height: var(--tap); }
+.filter-sheet-options > .pill > span:not(.count) { overflow: hidden; text-overflow: ellipsis; }
+/* an option that would give no recipe: still focusable and read out (aria-disabled), but faint */
+.filter-sheet-options > .pill[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+.filter-sheet-options > .pill[aria-disabled="true"]:hover { border-color: var(--line); }
+.filter-sheet-variations { align-self: flex-start; }
+.filter-sheet-variations button { min-height: var(--tap); min-width: calc(var(--tap) + var(--s4)); }
+.filter-sheet .dialog-foot { justify-content: space-between; flex-wrap: nowrap; }
+.filter-sheet-show { flex: 1 1 auto; }
+
 .result-count { margin: var(--s4) 0 var(--s3); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
 .result-count[hidden] { display: none; }
 

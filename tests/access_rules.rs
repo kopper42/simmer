@@ -18,6 +18,7 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use simmer::access::{AccessConfig, Group, Level, Preset, Rule, Visitor, CHANGES};
 use simmer::config::{doc, load_from, Config};
+use simmer::features::AiSwitches;
 use simmer::routes;
 use simmer::service::AppService;
 use tower::ServiceExt;
@@ -579,6 +580,179 @@ async fn a_draft_needs_the_ai_group_only_when_it_needs_the_ai() {
     // and without the add group nothing is drafted at all
     let e = with_access(AccessConfig::default().with(Group::Add, Level::Admin));
     assert_eq!(send(&e.app, "POST", draft, &e.user.headers(), Some(link), PEER).await.refusal(), Some("forbidden"));
+}
+
+/// "Log in" is the answer only where a login would help. Where AI drafts are switched off or
+/// not set up, a visitor without the `ai` group is told that, like everybody else.
+#[tokio::test]
+async fn a_draft_that_cannot_use_the_ai_says_so_also_to_a_visitor_without_the_ai_group() {
+    let text = json!({"source": "text", "text": "Garlic toast. Toast bread, rub with garlic."});
+    let picture = json!({"source": "image", "images": [{"media_type": "image/png", "data": png_base64()}]});
+    let variation = json!({"source": "variation", "recipe": "x", "instruction": "less salt"});
+    let draft = "/api/recipes/draft";
+    // anybody may add, the AI is for people who are logged in: a server set up without accounts
+    let open = || AccessConfig::preset(Preset::Kiosk).with(Group::Add, Level::Anyone);
+    let anon = h(&[J]);
+
+    // the AI is set up: logging in would help, and the answer says so
+    let e = env(|c| {
+        c.access = open();
+        c.llm_vision_model = Some("test-vision".into());
+    });
+    for body in [&text, &picture, &variation] {
+        let r = send(&e.app, "POST", draft, &anon, Some(body.clone()), PEER).await;
+        assert_eq!((r.status, r.refusal(), r.body["error"]["group"].as_str()), (StatusCode::UNAUTHORIZED, Some("login"), Some("ai")), "{body}: {}", r.body);
+    }
+
+    // switched off, by the master switch or by the feature's own: 403 feature_off, not "log in"
+    for (off, setting) in [(AiSwitches { enabled: false, ..Default::default() }, "ai.enabled"), (AiSwitches { drafts: false, ..Default::default() }, "ai.features.drafts")] {
+        let e = env(|c| {
+            c.access = open();
+            c.llm_vision_model = Some("test-vision".into());
+            c.ai = off.clone();
+        });
+        for body in [&text, &picture, &variation] {
+            let r = send(&e.app, "POST", draft, &anon, Some(body.clone()), PEER).await;
+            assert_eq!((r.status, r.code(), r.refusal(), r.body["error"]["feature"].as_str()), (StatusCode::FORBIDDEN, "feature_off", None, Some("drafts")), "{body}: {}", r.body);
+            assert!(r.body["error"]["message"].as_str().unwrap().contains(setting), "{}", r.body);
+        }
+    }
+    // a variation needs Ask too: that switch is named when it is the one that is off
+    let e = env(|c| {
+        c.access = open();
+        c.ai.ask = false;
+    });
+    let r = send(&e.app, "POST", draft, &anon, Some(variation.clone()), PEER).await;
+    assert_eq!((r.code(), r.body["error"]["feature"].as_str()), ("feature_off", Some("ask")), "{}", r.body);
+
+    // no model is configured: 503, with the reason
+    let e = env(|c| {
+        c.access = open();
+        c.llm_model = String::new();
+        c.llm_vision_model = None;
+    });
+    for (body, reason) in [(&text, "no AI model is configured"), (&picture, "vision model"), (&variation, "not set up")] {
+        let r = send(&e.app, "POST", draft, &anon, Some(body.clone()), PEER).await;
+        assert_eq!((r.status, r.code(), r.refusal()), (StatusCode::SERVICE_UNAVAILABLE, "unavailable", None), "{body}: {}", r.body);
+        assert!(r.body["error"]["message"].as_str().unwrap().contains(reason), "{}", r.body);
+    }
+    // a vision model without a text model: pictures could be read, so for them "log in" is the answer
+    let e = env(|c| {
+        c.access = open();
+        c.llm_model = String::new();
+        c.llm_vision_model = Some("test-vision".into());
+    });
+    let r = send(&e.app, "POST", draft, &anon, Some(picture.clone()), PEER).await;
+    assert_eq!((r.status, r.refusal()), (StatusCode::UNAUTHORIZED, Some("login")), "{}", r.body);
+    assert_eq!(send(&e.app, "POST", draft, &anon, Some(text.clone()), PEER).await.code(), "unavailable");
+}
+
+/// Import from web addresses needs `add`; the model needs `ai`, as on the draft route. A
+/// visitor who may add but may not use the AI gets the pages that carry recipe data, and the
+/// others as failed items that say why: the model is not asked. Where the `ai` group is open to
+/// the same visitor, the same list goes to the model.
+#[tokio::test]
+async fn a_batch_of_web_addresses_reaches_the_model_only_for_the_ai_group() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    const WITH_DATA: &str = r#"<!doctype html><html><head><title>Flatbread</title><script type="application/ld+json">{"@context":"https://schema.org","@type":"Recipe","name":"Flatbread","recipeYield":"2","recipeIngredient":["2 cups flour","1 cup water"],"recipeInstructions":[{"@type":"HowToStep","text":"Mix the flour and the water."},{"@type":"HowToStep","text":"Bake for 10 minutes."}]}</script></head><body>x</body></html>"#;
+    const WITHOUT_DATA: &str = "<html><head><title>Soup</title></head><body><article><h1>Soup</h1><ul><li>1 onion</li><li>2 carrots</li><li>1 l stock</li></ul><p>Chop the onion and carrots, simmer in the stock for 20 minutes.</p></article></body></html>";
+    // the pages, and a model that counts what it is asked
+    let calls: Arc<AtomicUsize> = Arc::default();
+    let c = calls.clone();
+    let html = |s: &'static str| move || async move { ([("content-type", "text/html; charset=utf-8")], s) };
+    let stubs = Router::new()
+        .route("/flatbread", axum::routing::get(html(WITH_DATA)))
+        .route("/soup", axum::routing::get(html(WITHOUT_DATA)))
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                let recipe = json!({"title": "Soup", "servings": null, "source": null, "tags": [], "categories": [], "body": "Chop the @onion{1} and @carrots{2}, simmer in the @stock{1%l} for ~{20%minutes}.\n"});
+                let content = json!({"recipe": recipe, "warnings": []}).to_string();
+                async move { ([("content-type", "application/json")], json!({"choices": [{"message": {"role": "assistant", "content": content}}]}).to_string()) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, stubs).await.unwrap() });
+    let urls = json!({ "urls": [format!("{base}/flatbread"), format!("{base}/soup")] });
+    let anon = h(&[J]);
+
+    // nobody is logged in; `ai`: the level of the AI group on this server
+    let read = |ai: Level| {
+        let (urls, anon, base) = (urls.clone(), anon.clone(), base.clone());
+        async move {
+            let tmp = tempfile::tempdir().unwrap();
+            let e = env(|c| {
+                c.data_dir = tmp.path().to_path_buf();
+                c.repo_dir = tmp.path().join("repo");
+                c.drafts.url_allow_private = true;
+                c.llm_base_url = format!("{base}/v1");
+                c.llm_base_url_fallback = String::new();
+                c.access = AccessConfig::preset(Preset::Kiosk).with(Group::Add, Level::Anyone).with(Group::Ai, ai);
+            });
+            let r = send(&e.app, "POST", "/api/backup/import/urls", &anon, Some(urls), PEER).await;
+            assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+            let progress = format!("/api/backup/import/{}/progress", r.body["upload"]["id"].as_str().unwrap());
+            for _ in 0..300 {
+                let r = send(&e.app, "GET", &progress, &anon, None, PEER).await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+                if r.body["state"] != "reading" {
+                    return r.body;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("the batch was still being read after 30 s");
+        }
+    };
+
+    // anybody may add, the AI is for people who are logged in: a server set up without accounts
+    let p = read(Level::User).await;
+    assert_eq!(p["state"], "ready", "{p}");
+    assert_eq!((p["items"][0]["status"].as_str(), p["items"][0]["method"].as_str()), (Some("done"), Some("structured_data")), "{p}");
+    assert_eq!(p["items"][1]["status"], "failed", "{p}");
+    let reason = p["items"][1]["reason"].as_str().unwrap();
+    assert!(reason.contains("AI model") && reason.contains("may not use") && reason.contains("access group ai"), "{reason}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing of this visitor's batch goes to the model");
+
+    let p = read(Level::Anyone).await;
+    assert_eq!((p["items"][1]["status"].as_str(), p["items"][1]["method"].as_str()), (Some("done"), Some("ai")), "{p}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Where anybody may add, the reads of an import are open to everyone too, and they are
+/// answered only to the one who started it. A logged-in user's batch is theirs there as well:
+/// the gate looks at the session for these reads, so the user is not taken for a visitor.
+#[tokio::test]
+async fn a_logged_in_user_follows_their_own_batch_where_adding_is_open_to_everyone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = env(|c| {
+        c.data_dir = tmp.path().to_path_buf();
+        c.repo_dir = tmp.path().join("repo");
+        c.drafts.url_allow_private = true;
+        c.access = AccessConfig::preset(Preset::Kiosk).with(Group::Add, Level::Anyone);
+    });
+    // nothing listens there: the address fails at once, which is all this batch needs
+    let urls = json!({ "urls": ["http://127.0.0.1:9/recipe"] });
+    let anon = h(&[J]);
+    for (who, other) in [(e.user.headers(), anon.clone()), (anon.clone(), e.user.headers())] {
+        let r = send(&e.app, "POST", "/api/backup/import/urls", &who, Some(urls.clone()), PEER).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+        let progress = format!("/api/backup/import/{}/progress", r.body["upload"]["id"].as_str().unwrap());
+        let r = send(&e.app, "GET", &progress, &who, None, PEER).await;
+        assert_eq!((r.status, r.body["total"].as_u64()), (StatusCode::OK, Some(1)), "the one who started it: {}", r.body);
+        // and nobody else's
+        assert_eq!(send(&e.app, "GET", &progress, &other, None, PEER).await.status, StatusCode::NOT_FOUND);
+    }
+}
+
+fn png_base64() -> String {
+    use base64::Engine;
+    let img = image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([(x * 3) as u8, (y * 5) as u8, 120]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Png).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(out.into_inner())
 }
 
 // ----- 6. open editing --------------------------------------------------------------------------

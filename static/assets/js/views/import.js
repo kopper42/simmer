@@ -53,6 +53,18 @@ export const POLL_MS = 2000;
 /** Largest bookmarks or text file read for addresses. */
 const BOOKMARKS_MAX_BYTES = 20 * 1024 * 1024;
 const URL_STATUS = Object.freeze({ waiting: 'Waiting', reading: 'Reading', done: 'Read', failed: 'Failed' });
+/**
+ * Why a page without recipe data is not read by the AI model for this visitor, or null when it
+ * is: AI drafts are switched off or not set up (`server`), or this visitor may not use the AI
+ * (`login`: logging in would help; `denied`). The server reads such a batch without the model.
+ */
+const aiWhyNot = () => state.aiWhyNot('drafts');
+/** What becomes of a page without recipe data, for each answer of aiWhyNot(). */
+const NO_AI_PAGES = Object.freeze({
+  server: 'A page without recipe data cannot be read, because the AI features are switched off or not set up on this server.',
+  login: 'A page without recipe data cannot be read, because the AI features need a login on this server.',
+  denied: 'A page without recipe data cannot be read, because you may not use the AI features on this server.',
+});
 const METHOD_LABEL = Object.freeze({ structured_data: 'from the page\'s recipe data', ai: 'by the AI model' });
 const ACCEPT = /\.(zip|cook|json|paprikarecipes|paprikarecipe)$/i;
 const CHOICE_LABEL = Object.freeze({ keep_mine: 'Keep mine', use_imported: 'Use the imported one', keep_both: 'Keep both' });
@@ -281,11 +293,17 @@ export async function show(ctx) {
       announce(`${plural(more.length, 'address', 'addresses')} added from ${f.name || 'the file'}.`);
       box.focus();
     });
+    // a page without recipe data is read by the AI model, when this visitor may use it
+    const why = aiWhyNot();
     const form = el('form', { class: 'stack-sm import-source-form', dataset: { source: 'urls' }, novalidate: true },
       boxField, found,
       el('div', { class: 'btn-row' }, fileBtn, fileInput),
       fileMsg,
-      el('p', { class: 'muted small' }, 'Each page is read the way a web address is on the Add page: from the recipe data the page carries, or, when it has none, by the AI model. Review what was read before you import it.'),
+      el('p', { class: 'muted small import-urls-how' }, why
+        ? ['Each page is read the way a web address is on the Add page: from the recipe data the page carries. ', NO_AI_PAGES[why], ' ',
+          why === 'login' ? [el('a', { href: link.login(location.hash || link.import()) }, 'Log in'), ' to have them read too. '] : null,
+          'Review what was read before you import it.']
+        : 'Each page is read the way a web address is on the Add page: from the recipe data the page carries, or, when it has none, by the AI model. Review what was read before you import it.'),
       el('div', { class: 'btn-row' }, button({ label: 'Read the addresses', icon: 'download', variant: 'primary', type: 'submit', class: 'import-source-go' })));
     form.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -364,7 +382,9 @@ export async function show(ctx) {
       el('p', { id: labelId, class: 'import-up-label' }, `Reading ${plural(first.total || 0, 'web address', 'web addresses')}`),
       el('div', { class: 'import-bar-row' }, bar, count),
       current,
-      el('p', { class: 'muted small' }, 'The pages are read one after another; a page without recipe data waits for the AI model. You can leave this open; nothing is changed until you import.'),
+      el('p', { class: 'muted small import-urls-how' }, aiWhyNot()
+        ? 'The pages are read one after another. You can leave this open; nothing is changed until you import.'
+        : 'The pages are read one after another; a page without recipe data waits for the AI model. You can leave this open; nothing is changed until you import.'),
       list,
       el('div', { class: 'btn-row' }, cancel)));
     paint(first);

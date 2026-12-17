@@ -38,6 +38,9 @@
 @media (max-width: 599px) { .way-actions-row .way-go { width: 100%; } }
 .way-reassure { display: flex; gap: var(--s2); align-items: flex-start; font-size: var(--fs-sm); color: var(--ink-2); line-height: var(--lh-ui); }
 .way-reassure .icon { flex: none; margin-top: 2px; }
+/* what the way cannot do here (a web address without the AI features), above the button */
+.way-note { display: flex; gap: var(--s2); align-items: flex-start; font-size: var(--fs-sm); color: var(--ink-2); line-height: var(--lh-ui); }
+.way-note .icon { flex: none; margin-top: 2px; }
 .draft-status-slot:empty, .draft-err-slot:empty, .pic-msg:empty { display: none; }
 
 /* text */

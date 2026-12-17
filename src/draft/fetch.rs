@@ -76,7 +76,7 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Url;
@@ -437,14 +437,14 @@ impl Clients {
 }
 
 /// The process-wide web-fetch clients, built on first use (off the async workers, since
-/// building loads the system CA bundle). A failed build is not remembered.
+/// building loads the system CA bundle). They are built once: fetches that arrive while the
+/// first one builds them wait for that build instead of each making their own (many at once
+/// take seconds each, where one takes a tenth of a second). A failed build is not remembered.
 async fn shared_clients() -> AppResult<&'static Clients> {
-    static SHARED: OnceLock<Clients> = OnceLock::new();
-    if let Some(c) = SHARED.get() {
-        return Ok(c);
-    }
-    let built = tokio::task::spawn_blocking(|| Clients::new(Arc::new(SystemLookup))).await.map_err(|e| AppError::Internal(format!("http client: {e}")))??;
-    Ok(SHARED.get_or_init(|| built))
+    static SHARED: tokio::sync::OnceCell<Clients> = tokio::sync::OnceCell::const_new();
+    SHARED
+        .get_or_try_init(|| async { tokio::task::spawn_blocking(|| Clients::new(Arc::new(SystemLookup))).await.map_err(|e| AppError::Internal(format!("http client: {e}")))? })
+        .await
 }
 
 /// Which clients a fetch uses.
@@ -569,11 +569,10 @@ pub async fn fetch_page(raw: &str, s: &FetchSettings) -> AppResult<Page> {
 async fn fetch_page_via(via: Via, raw: &str, s: &FetchSettings) -> AppResult<Page> {
     let first = check_url(raw)?;
     let limit = s.timeout;
-    let work = async {
-        let hop = via.hop(s).await?;
-        fetch_inner(first, s, &hop).await
-    };
-    match tokio::time::timeout(limit, work).await {
+    // before the clock starts: the time limit is for the server that is asked, and the first
+    // fetch after a start waits here until the clients are built
+    let hop = via.hop(s).await?;
+    match tokio::time::timeout(limit, fetch_inner(first, s, &hop)).await {
         Ok(r) => r,
         Err(_) => Err(AppError::FetchFailed(format!("the page did not load within {} s (DRAFT_FETCH_TIMEOUT_SECS)", limit.as_secs()))),
     }
@@ -691,11 +690,8 @@ pub async fn fetch_image(raw: &str, s: &FetchSettings, max: usize) -> AppResult<
 
 async fn fetch_image_via(via: Via, raw: &str, s: &FetchSettings, max: usize) -> AppResult<(crate::images::MediaType, Vec<u8>)> {
     let first = check_url(raw)?;
-    let work = async {
-        let hop = via.hop(s).await?;
-        fetch_image_inner(first, s, max, &hop).await
-    };
-    match tokio::time::timeout(s.timeout, work).await {
+    let hop = via.hop(s).await?; // not on the clock, see `fetch_page_via`
+    match tokio::time::timeout(s.timeout, fetch_image_inner(first, s, max, &hop)).await {
         Ok(r) => r,
         Err(_) => Err(AppError::FetchFailed(format!("the picture did not load within {} s", s.timeout.as_secs()))),
     }

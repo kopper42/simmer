@@ -49,6 +49,14 @@ mod warnings;
 mod label_check;
 /// The one comparison key of a tag or category name (also used by draft suggestions).
 pub(crate) use label_check::label_key;
+
+/// The key the facet counts match a tag or category by: its lowercase name, which is what
+/// the index stores (`lower(name)`, `name_key`) and what the recipe list's `tag`, `tags` and
+/// `category` filters compare. Not [`label_key`]: that one also reads `-` and `_` as spaces,
+/// which no stored name does, so "make-ahead" would never be found.
+fn facet_key(name: &str) -> String {
+    name.to_lowercase()
+}
 pub mod duplicates;
 pub mod ref_check;
 pub use backup_source::{GitSource, ImportSource, SourceRules};
@@ -2637,85 +2645,78 @@ impl AppService {
     ///
     /// Every menu allows one choice, so a menu's counts answer "how many recipes would I see
     /// if I chose this option instead": they apply every filter except the menu's own
-    /// selection. Categories are one menu; each tag group is one. Selected tags that are in no
-    /// group always apply. Counted in memory from one row per recipe, so the client never
-    /// pages through recipes.
+    /// selection. Categories are one menu; each tag group is one; the tags that are in no
+    /// group are one more (`other`). Counted in memory from one row per recipe, so the client
+    /// never pages through recipes.
+    ///
+    /// A label is matched by [`facet_key`], the lowercase name the recipe list's `tag`, `tags`
+    /// and `category` filters match, so an option's count is what choosing it lists.
     pub async fn facets(&self, mut q: ListQuery) -> AppResult<Facets> {
         let groups = self.tag_groups().await?;
         let any = self.resolve_adapted_from(&mut q).await?;
         let selected = q.tag_filters();
-        let category = q.category.as_deref().map(label_key).filter(|c| !c.is_empty());
+        // a blank category is no filter, as in the recipe list
+        let category = q.category.as_deref().filter(|c| !c.trim().is_empty()).map(facet_key);
         let blank = |s: &Option<String>| s.as_deref().is_none_or(|s| s.trim().is_empty());
-        if selected.is_empty() && category.is_none() && blank(&q.q) && blank(&q.ingredient) && q.variation.is_none() && q.adapted_from.is_none() && any {
-            // No filter: every count is a plain count, so no row per recipe is read. The same
-            // numbers as below with every filter true: `total` is every recipe (those with no
-            // label too), a label's count the recipes carrying it.
-            return self.unfiltered_facets(groups).await;
-        }
-        let rows = if any { db::facet_rows(&self.pool, &q).await? } else { vec![] };
+        let unfiltered = selected.is_empty() && category.is_none() && blank(&q.q) && blank(&q.ingredient) && q.variation.is_none() && q.adapted_from.is_none() && any;
+        // No filter: every count is a plain count, so no row per recipe is read. The same
+        // numbers as with rows and every filter true: `total` is every recipe (those with no
+        // label too), a label's count the recipes carrying it.
+        let (total, rows, plain) = if unfiltered {
+            let plain: HashMap<(String, String), i64> = db::label_counts(&self.pool).await?.into_iter().map(|(kind, key, n)| ((kind, key), n)).collect();
+            (db::count_recipes(&self.pool).await?, vec![], Some(plain))
+        } else {
+            let rows = if any { db::facet_rows(&self.pool, &q).await? } else { vec![] };
+            (0, rows, None)
+        };
         let has_category = |cats: &[String]| category.as_ref().is_none_or(|c| cats.contains(c));
         // the selected tags must all be present, except those `skip` lists (a menu's own)
         let has_tags = |tags: &[String], skip: &[String]| selected.iter().filter(|t| !skip.contains(t)).all(|t| tags.contains(t));
-        let total = rows.iter().filter(|(t, c)| has_category(c) && has_tags(t, &[])).count() as i64;
+        let total = if unfiltered { total } else { rows.iter().filter(|(t, c)| has_category(c) && has_tags(t, &[])).count() as i64 };
+        let count_category = |key: &String| match &plain {
+            Some(p) => p.get(&("category".to_string(), key.clone())).copied().unwrap_or(0),
+            None => rows.iter().filter(|(t, cats)| has_tags(t, &[]) && cats.contains(key)).count() as i64,
+        };
+        // a tag of the menu whose members are `own`
+        let count_tag = |key: &String, own: &[String]| match &plain {
+            Some(p) => p.get(&("tag".to_string(), key.clone())).copied().unwrap_or(0),
+            None => rows.iter().filter(|(t, c)| has_category(c) && has_tags(t, own) && t.contains(key)).count() as i64,
+        };
         let categories = db::list_tags(&self.pool, "category")
             .await?
             .into_iter()
-            .map(|c| {
-                let key = label_key(&c.name);
-                FacetCount { recipes: rows.iter().filter(|(t, cats)| has_tags(t, &[]) && cats.contains(&key)).count() as i64, name: c.name }
-            })
+            .map(|c| FacetCount { recipes: count_category(&facet_key(&c.name)), name: c.name })
             .collect();
         let names = db::list_tags(&self.pool, "tag").await?;
+        let grouped: HashSet<String> = groups.iter().flat_map(|g| g.tags.iter().map(|t| facet_key(t))).collect();
+        // every tag of the index that no group holds, and every selected one (a tag of the
+        // route that no recipe has is still this menu's own selection)
+        let loose: Vec<String> = selected.iter().filter(|t| !grouped.contains(*t)).cloned().collect();
+        let other = names
+            .iter()
+            .filter_map(|t| {
+                let key = facet_key(&t.name);
+                (!grouped.contains(&key)).then(|| FacetCount { name: t.name.clone(), recipes: count_tag(&key, &loose) })
+            })
+            .collect();
         let groups = groups
             .into_iter()
             .map(|g| {
-                let own: Vec<String> = g.tags.iter().map(|t| label_key(t)).collect();
+                let own: Vec<String> = g.tags.iter().map(|t| facet_key(t)).collect();
                 let tags = g
                     .tags
                     .iter()
                     .zip(&own)
                     .map(|(m, key)| FacetCount {
                         // the index's display name, as in `GET /api/tags`
-                        name: names.iter().find(|t| &label_key(&t.name) == key).map_or_else(|| m.clone(), |t| t.name.clone()),
-                        recipes: rows.iter().filter(|(t, c)| has_category(c) && has_tags(t, &own) && t.contains(key)).count() as i64,
+                        name: names.iter().find(|t| &facet_key(&t.name) == key).map_or_else(|| m.clone(), |t| t.name.clone()),
+                        recipes: count_tag(key, &own),
                     })
                     .collect();
                 FacetGroup { name: g.name, tags }
             })
             .collect();
-        Ok(Facets { total, categories, groups })
-    }
-
-    /// [`Self::facets`] with no filter, from per-label counts. A label's key is matched as
-    /// the rows above match it: the database's lowercase name against `label_key`.
-    async fn unfiltered_facets(&self, groups: Vec<taxonomy::TagGroup>) -> AppResult<Facets> {
-        let total = db::count_recipes(&self.pool).await?;
-        let counts: HashMap<(String, String), i64> = db::label_counts(&self.pool).await?.into_iter().map(|(kind, key, n)| ((kind, key), n)).collect();
-        let count = |kind: &str, key: &str| counts.get(&(kind.to_string(), key.to_string())).copied().unwrap_or(0);
-        let categories = db::list_tags(&self.pool, "category")
-            .await?
-            .into_iter()
-            .map(|c| FacetCount { recipes: count("category", &label_key(&c.name)), name: c.name })
-            .collect();
-        let names = db::list_tags(&self.pool, "tag").await?;
-        let groups = groups
-            .into_iter()
-            .map(|g| {
-                let tags = g
-                    .tags
-                    .iter()
-                    .map(|m| {
-                        let key = label_key(m);
-                        FacetCount {
-                            name: names.iter().find(|t| label_key(&t.name) == key).map_or_else(|| m.clone(), |t| t.name.clone()),
-                            recipes: count("tag", &key),
-                        }
-                    })
-                    .collect();
-                FacetGroup { name: g.name, tags }
-            })
-            .collect();
-        Ok(Facets { total, categories, groups })
+        Ok(Facets { total, categories, groups, other })
     }
 
     pub async fn create_tag(&self, kind: &str, req: TagCreate) -> AppResult<Value> {

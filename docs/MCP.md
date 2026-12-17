@@ -839,14 +839,17 @@ and empty ones ignored. The single `tag` still works and is one more tag the rec
 ```json
 { "total": 7,
   "categories": [{"name": "Dinner", "recipes": 4}, {"name": "Lunch", "recipes": 0}],
-  "groups": [{"name": "Cuisine", "tags": [{"name": "american", "recipes": 2}, {"name": "italian", "recipes": 3}]}] }
+  "groups": [{"name": "Cuisine", "tags": [{"name": "american", "recipes": 2}, {"name": "italian", "recipes": 3}]}],
+  "other": [{"name": "make-ahead", "recipes": 3}] }
 ```
 
 `total` is the recipe list's `total` for the same filters. Each menu allows one choice, so its counts say how many
 recipes choosing that option **instead** would give: `categories` (every category, by name) is counted with all the
 filters except `category`; each group's `tags` (every member, in file order, by display name) are counted with all
-the filters except the selected tags that belong to that same group. Selected tags that are in no group always apply.
-An option with `recipes: 0` leads to an empty list.
+the filters except the selected tags that belong to that same group. `other` (every tag that is in no group, by name;
+every tag when there are no groups) is one more menu, counted with all the filters except the selected tags that are in
+no group. A name is matched as the recipe list's filters match it: without regard to case, and otherwise as written
+(`make-ahead` is not `make ahead`). An option with `recipes: 0` leads to an empty list.
 
 ### Health, readiness, sync status and diagnostics
 
@@ -1214,7 +1217,7 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Export backup with accounts | `GET /api/backup/export/full` | `read` and `admin` | — | the same archive plus accounts/user-state.json (password hashes, never passwords; no settings, tokens or keys); CLI: simmer export-backup --with-accounts; not exposed over MCP |
 | Import: upload and preview | `POST /api/backup/import` | `add` | — | multipart/form-data: a backup archive, a zip of .cook files, .cook files, or the export of another recipe app (Paprika, Mealie, Tandoor, Nextcloud Cookbook, schema.org Recipe JSON; converted to Cooklang); changes nothing; answers the report with upload.id and preview_token; the upload waits on the server (SIMMER_IMPORT_STAGING_TTL_SECS); not exposed over MCP |
 | Import: from a git repository or a folder on the server | `POST /api/backup/import/source` | `add` | — | {git: {url, ref, subdir, username, password}} or {path, subdir}; https/http/ssh addresses must be public unless SIMMER_IMPORT_GIT_ALLOW_PRIVATE; file:// and paths inside SIMMER_IMPORT_ROOTS; changes nothing; answers like the upload, with upload.origin; CLI: simmer import --git; not exposed over MCP |
-| Import: from web addresses | `POST /api/backup/import/urls` | `add` | — | {urls: ["https://...", ...]} (1 to SIMMER_IMPORT_URLS_MAX, duplicates read once); 202 with upload.id and progress; the addresses are read in the background, a few side by side (at most 2 per site, one AI request at a time) (schema.org data without AI, else the AI model) and staged; poll the progress, then preview and apply as for an upload; CLI: simmer import --urls; not exposed over MCP |
+| Import: from web addresses | `POST /api/backup/import/urls` | `add` | — | {urls: ["https://...", ...]} (1 to SIMMER_IMPORT_URLS_MAX, duplicates read once); 202 with upload.id and progress; the addresses are read in the background, a few side by side (at most 2 per site, one AI request at a time) (schema.org data without AI, else the AI model, which needs the ai group: without it such an address is a failed item) and staged; poll the progress, then preview and apply as for an upload; CLI: simmer import --urls; not exposed over MCP |
 | Import: progress of reading web addresses | `GET /api/backup/import/{id}/progress` | `add` | — | state (reading, ready, failed, cancelled), done, total, current, items [{url, status, title, method, reason}]; not exposed over MCP |
 | Import: apply with choices | `POST /api/backup/import/{id}` | `add` | — | {preview_token, choices: {"<index>": keep_mine | use_imported | keep_both}, on_certain, on_probable, accounts, preview}; one commit; use_imported also needs modify, accounts needs admin; Idempotency-Key; CLI: simmer import; not exposed over MCP |
 | Import: add the sample recipes | `POST /api/import/samples` | `add` | — | the twelve sample recipes built into the server, with their tag definitions and pictures, through the same import; ?preview=true changes nothing; recipes the collection has already are kept, so a second run adds nothing; definitions need modify; not exposed over MCP |

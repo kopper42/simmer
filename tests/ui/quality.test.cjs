@@ -228,38 +228,65 @@ test('warnings: fixed text clears the list; an edit maps lines past its front ma
 
 // ---- a draft's author, yield and suggested labels --------------------------------------------------
 
-test('suggested labels: one-tap chips add the tag or category; a removed label comes back as a chip; Save sends them', () =>
+test('suggested labels: a draft opens with them in the fields, marked; one or all can be removed and come back as chips; Save sends what is left', () =>
   withPage({ login: 'alice' }, async ({ page, stub }) => {
     const d = { ...DR.text_ai.body.draft, suggested_tags: ['quick', 'Sweet', 'vegetarian'] };
     await seedDraft(page, { draft: d, method: 'ai', model: 'M', warnings: [], sourceLabel: 'the text you pasted' });
     await openEditor(page, null);
-    // "Sweet" is already a tag of the draft (case ignored): no chip for it
+    const marked = () => page.locator('form .chip-token.is-suggested').evaluateAll((xs) => xs.map((x) => x.dataset.name));
+    const line = page.locator('.editor-notices .draft-suggested');
+    const removeAll = page.getByRole('button', { name: 'Remove all suggested labels' });
+    // the suggestions are in the fields; "Sweet" is a tag of the draft itself (case ignored), not a suggestion
+    assert.deepEqual(await chips(page, 'tag'), ['breakfast', 'sweet', 'quick', 'vegetarian']);
+    assert.deepEqual(await chips(page, 'cat'), ['Breakfast', 'Dinner']);
+    assert.deepEqual(await marked(), ['Dinner', 'quick', 'vegetarian']);
+    // the mark is also words, for a screen reader only
+    assert.equal(await page.locator('form .chip-token[data-name=quick] .chip-suggested.vh').textContent(), ' (suggested)');
+    assert.equal(await page.locator('form .chip-token[data-name=sweet] .chip-suggested').count(), 0);
+    assert.deepEqual([await suggestChips(page, 'tags'), await suggestChips(page, 'categories')], [[], []]);
+    assert.equal(await page.locator('.suggest-row[data-for=tags]').isHidden(), true);
+    // the notice names them
+    assert.equal((await line.locator('.draft-suggested-text').innerText()).trim(), 'Suggested labels added: Dinner · quick · vegetarian.');
+    assert.equal(await removeAll.innerText(), 'Remove all');
+    await page.locator('.preview-box .tags', { hasText: 'Dinner' }).waitFor();
+    // one at a time: it leaves the field and the notice, and is an "add" chip under the field
+    await page.getByRole('button', { name: 'Remove tag quick' }).click();
+    assert.deepEqual(await chips(page, 'tag'), ['breakfast', 'sweet', 'vegetarian']);
+    assert.deepEqual(await suggestChips(page, 'tags'), ['quick']);
+    assert.equal(await page.getByRole('group', { name: 'Suggested tag' }).count(), 1);
+    assert.equal((await line.locator('.draft-suggested-text').innerText()).trim(), 'Suggested labels added: Dinner · vegetarian.');
+    await page.getByRole('button', { name: 'Add tag quick' }).click();
+    assert.deepEqual(await marked(), ['Dinner', 'vegetarian', 'quick']);
+    await page.waitForFunction(() => /Added tag quick\./.test([...document.querySelectorAll('[data-announcer]')].map((r) => r.textContent).join(' ')));
+    // all at once: the draft's own labels stay
+    await removeAll.click();
+    assert.deepEqual(await chips(page, 'tag'), ['breakfast', 'sweet']);
+    assert.deepEqual(await chips(page, 'cat'), ['Breakfast']);
+    assert.deepEqual(await marked(), []);
+    assert.equal(await line.isHidden(), true);
     assert.deepEqual(await suggestChips(page, 'tags'), ['quick', 'vegetarian']);
     assert.deepEqual(await suggestChips(page, 'categories'), ['Dinner']);
     assert.equal(await page.getByRole('group', { name: 'Suggested tags' }).count(), 1);
     assert.equal(await page.getByRole('group', { name: 'Suggested category' }).count(), 1);
-    // nothing is added by itself
-    assert.deepEqual(await chips(page, 'tag'), ['breakfast', 'sweet']);
+    assert.equal(await page.evaluate(() => document.activeElement === document.querySelector('.editor-notices .banner')), true, 'the focus stays in the notice');
+    await page.waitForFunction(() => /Removed the suggested labels\./.test([...document.querySelectorAll('[data-announcer]')].map((r) => r.textContent).join(' ')));
+    await page.locator('.preview-box .tags', { hasText: 'Dinner' }).waitFor({ state: 'detached' });
+    // the chips put them back, with the keyboard staying in the row
     await page.getByRole('button', { name: 'Add tag quick' }).click();
     assert.deepEqual(await chips(page, 'tag'), ['breakfast', 'sweet', 'quick']);
-    assert.deepEqual(await suggestChips(page, 'tags'), ['vegetarian']);
     assert.equal(await page.evaluate(() => document.activeElement.dataset.name), 'vegetarian', 'the focus moves to the next chip');
-    await page.waitForFunction(() => /Added tag quick\./.test([...document.querySelectorAll('[data-announcer]')].map((r) => r.textContent).join(' ')));
     await page.keyboard.press('Enter');
     assert.deepEqual(await suggestChips(page, 'tags'), []);
     assert.equal(await page.locator('.suggest-row[data-for=tags]').isHidden(), true);
     assert.equal(await page.evaluate(() => document.activeElement === document.querySelector('.suggest-row[data-for=tags]').closest('.field').querySelector('.chip-input input')), true, 'then to the tag input');
+    assert.equal((await line.locator('.draft-suggested-text').innerText()).trim(), 'Suggested labels added: quick · vegetarian.');
     await page.getByRole('button', { name: 'Add category Dinner' }).click();
     assert.deepEqual(await chips(page, 'cat'), ['Breakfast', 'Dinner']);
-    // removing a suggested label brings its chip back
-    await page.getByRole('button', { name: 'Remove tag quick' }).click();
-    assert.deepEqual(await suggestChips(page, 'tags'), ['quick']);
-    await page.getByRole('button', { name: 'Add tag quick' }).click();
     await page.locator('.preview-box .tags', { hasText: 'Dinner' }).waitFor();
     await save(page);
     await page.getByRole('heading', { name: d.title, level: 1 }).waitFor();
     const [post] = writes(stub, 'POST');
-    assert.deepEqual(post.body.tags, ['breakfast', 'sweet', 'vegetarian', 'quick']);
+    assert.deepEqual(post.body.tags, ['breakfast', 'sweet', 'quick', 'vegetarian']);
     assert.deepEqual(post.body.categories, ['Breakfast', 'Dinner']);
     assert.equal(post.body.author, 'Grandma');
     assert.deepEqual(post.body.metadata, { servings: '2-3' });
@@ -267,7 +294,7 @@ test('suggested labels: one-tap chips add the tag or category; a removed label c
     assert.ok(!/suggest/.test(JSON.stringify(post.body)), 'suggestions are not sent');
   }));
 
-test('draft queue: each item shows its suggested labels, and the link to the original goes with every pick', () =>
+test('draft queue: each item opens with its suggested labels, and the link to the original goes with every pick', () =>
   withPage({ login: 'alice' }, async ({ page, stub }) => {
     stub.chooseAnswers.text = DR.choose_text;
     await page.evaluate(() => { location.hash = '#/new/text'; });
@@ -279,12 +306,11 @@ test('draft queue: each item shows its suggested labels, and the link to the ori
     await page.locator('.queue-pos', { hasText: 'Recipe 1 of 2: Pancakes' }).waitFor();
     await page.waitForFunction(() => document.querySelector('input[name=title]')?.value === 'Pancakes');
     assert.equal(await page.inputValue('input[name=source]'), 'https://example.com/brunch');
-    assert.deepEqual(await suggestChips(page, 'tags'), ['quick']);
-    await page.getByRole('button', { name: 'Add tag quick' }).click();
+    assert.deepEqual([await chips(page, 'tag'), await suggestChips(page, 'tags')], [['quick'], []], 'the suggestion is in the field');
     await page.getByRole('button', { name: 'Save and next' }).click();
     await page.locator('.queue-pos', { hasText: 'Recipe 2 of 2: Blueberry syrup' }).waitFor();
     await page.waitForFunction(() => document.querySelector('input[name=title]')?.value === 'Blueberry syrup');
-    assert.deepEqual(await suggestChips(page, 'tags'), ['quick'], 'the next item has its own chips');
+    assert.deepEqual(await chips(page, 'tag'), ['quick'], 'the next item has its own suggestions');
     const sent = drafts(stub);
     assert.equal(sent[0].body.url, 'https://example.com/brunch');
     assert.ok(sent.filter((r) => r.body.pick).every((r) => r.body.url === 'https://example.com/brunch'), 'every pick carries the link');

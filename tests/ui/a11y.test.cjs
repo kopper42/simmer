@@ -156,10 +156,13 @@ const STATES = [
   { name: 'editor, edit', hash: '#/r/' + PASTA + '/edit', login: true },
   { name: 'editor, new with errors', hash: '#/new/type', login: true, act: async (p) => { await p.getByRole('button', { name: 'Save recipe' }).click(); await p.getByText('Add a title.').waitFor(); } },
   { name: 'editor, insert popover', hash: '#/new/type', login: true, act: async (p) => { await p.getByRole('button', { name: 'Ingredient' }).click(); await p.getByRole('dialog', { name: 'Insert an ingredient' }).waitFor(); } },
-  // recipe quality: a draft's suggested labels as chips, Author, and the Suggestions list
+  // recipe quality: a draft's suggested labels (in the fields, and one as an "add" chip), Author, and the Suggestions list
   { name: 'editor, a draft with suggested labels and suggestions', hash: '#/new', login: true, act: async (p) => {
     await p.evaluate(() => { sessionStorage.setItem('simmer-pending-draft', JSON.stringify({ method: 'ai', model: 'M', warnings: [], sourceLabel: 'the text you pasted',
       draft: { title: 'PIZZA SAUCE', author: 'Grandma', servings_text: '2-3', tags: ['sweet'], categories: [], suggested_tags: ['quick', 'vegetarian'], suggested_categories: ['Dinner'], body: 'Add @tomato sauce{2 (15oz)}.\n' } })); location.hash = '#/new/type'; });
+    // the suggestions are in the fields (marked, named in the notice); one is removed, so it is an "add" chip
+    await p.locator('.chip-token.is-suggested').first().waitFor(); await p.locator('.draft-suggested').waitFor();
+    await p.getByRole('button', { name: 'Remove tag quick' }).click();
     await p.locator('.suggest-chip').first().waitFor(); await p.locator('.suggestions').waitFor();
   } },
   { name: 'add', hash: '#/new', login: true },

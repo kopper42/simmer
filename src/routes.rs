@@ -1138,6 +1138,15 @@ impl Granted {
     }
 }
 
+/// Reads that are answered only to the one who started the thing they ask about: a batch of web
+/// addresses and a staged upload (`GET /api/backup/import/{id}/...`), a picture job
+/// (`GET /api/images/generate/{job}`). Their handlers compare the caller with the owner, so the
+/// gate must know who is logged in also where the route is open to everyone: taken for a
+/// visitor, a logged-in user would be told that their own batch does not exist.
+fn answers_its_owner(path: &str) -> bool {
+    path.starts_with("/api/backup/import/") || path.starts_with("/api/images/generate/")
+}
+
 fn bearer_challenge() -> Response {
     let mut r = AppError::unauthorized().into_response();
     r.headers_mut().insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
@@ -1216,10 +1225,11 @@ async fn auth(AxState(route): AxState<RouteGate>, mut req: Request, next: Next) 
     // someone who is not logged in may use this route
     let open = rule.decide(levels, Visitor::Anonymous).allowed();
 
-    // The session is only looked at where it is used (writes, routes that need a login, and
-    // /api/me), so ordinary page reads on an open server do not cost an epoch lookup.
+    // The session is only looked at where it is used (writes, routes that need a login,
+    // /api/me, and the reads that belong to the one who asks), so ordinary page reads on an
+    // open server do not cost an epoch lookup.
     let mut visitor = Visitor::Anonymous;
-    let wants_session = write || !open || path == "/api/me";
+    let wants_session = write || !open || path == "/api/me" || answers_its_owner(&path);
     if wants_session
         && let Some(secret) = cfg.session_secret.as_deref()
         && let Some(sess) = session_from(req.headers(), secret)
@@ -1593,8 +1603,10 @@ async fn serve_image(State(s): State<AppService>, Path((hh, file)): Path<(String
 ///
 /// The route needs the `add` group. A draft that needs the AI also needs the `ai` group, but
 /// only the service finds out whether it does (a page with structured recipe data does not).
-/// So for a visitor without the `ai` group the service runs with AI drafts switched off, and
-/// its "switched off" answer is replaced by the gate's own refusal for the `ai` group.
+/// So for a visitor without the `ai` group the service runs with AI drafts withheld
+/// ([`crate::features::AiSwitches::drafts_withheld`]), and its "withheld" answer is replaced by
+/// the gate's own refusal for the `ai` group. Drafts that are switched off or not set up answer
+/// that instead, as they do to everybody: "log in" is said only where a login would help.
 async fn draft(State(s): State<AppService>, granted: Option<Extension<Granted>>, headers: HeaderMap, body: axum::body::Body) -> Response {
     // without the gate (tests through `api_router`) nobody is known and nothing is refused here
     let ai_refusal = granted.and_then(|Extension(g)| g.require(Group::Ai).err());
@@ -1602,7 +1614,7 @@ async fn draft(State(s): State<AppService>, granted: Option<Extension<Granted>>,
         None => s,
         Some(_) => {
             let mut cfg = (*s.cfg).clone();
-            cfg.ai.drafts = false;
+            cfg.ai.drafts_withheld = true;
             let mut s = s;
             s.cfg = Arc::new(cfg);
             s
@@ -1628,7 +1640,7 @@ async fn draft(State(s): State<AppService>, granted: Option<Extension<Granted>>,
     };
     match (s.draft_recipe(req).await, ai_refusal) {
         (Ok(d), _) => Json(d).into_response(),
-        (Err(AppError::SwitchedOff { code: "feature_off", .. }), Some(refusal)) => refusal,
+        (Err(AppError::SwitchedOff { code: crate::features::WITHHELD, .. }), Some(refusal)) => refusal,
         (Err(e), _) => e.into_response(),
     }
 }

@@ -8,12 +8,17 @@
 // - At least one tag group is defined: a "Category" menu and one menu per group. One choice per
 //   menu; the choices combine (a recipe must match all of them). The chosen tags are the `tags=a,b`
 //   entry of the query; an old `tag=x` link still works. Each option shows how many recipes it
-//   would give (GET /api/facets, asked again with every change). Tags in no group have no menu:
-//   they are found through search, and one that is in the URL shows as a removable pill.
+//   would give (GET /api/facets, asked again with every change). The tags that recipes use and no
+//   group holds share one last menu, "Other tags", by name. A chosen tag that no menu can show (a
+//   second tag of one menu, from a hand-made link) is a removable pill.
+//   Under 600px (the phone breakpoint, followed with matchMedia) this form is one line instead: a
+//   "Filters" button with the number of chosen filters, then a removable chip per chosen filter.
+//   The button opens a bottom sheet with every menu (views/home-filters.js), whose choices are
+//   staged and applied with one navigation. Both forms take what each menu offers from menuModel().
 //
 // Variations (docs/DRAFTS.md): a recipe whose front matter names its original (`adapted_from`) has
 // a "Variation" badge on its card or row (`variation` of each summary). A "Variations" switch at the
-// end of either filter row has three positions: All (the default, nothing in the route), Only
+// end of either filter row (in the Filters sheet on a phone with tag groups) has three positions: All (the default, nothing in the route), Only
 // (`variation=true`) and Hide (`variation=false`), in the hash query and in the list and facet
 // requests, reset like the other filters. It is offered once a list answer of this visit has held a
 // variation, or while Only or Hide is in the route, so a collection without variations has no
@@ -49,7 +54,7 @@ import { icon } from '../core/icons.js';
 import { api, loadTaxonomy } from '../core/api.js';
 import * as state from '../core/state.js';
 import * as offline from '../core/offline.js';
-import { link, setTitle, setQuery, navigate, reload } from '../core/router.js';
+import { link, setTitle, setQuery, navigate, reload, onRoute } from '../core/router.js';
 import { pageHead, pill, tag, button, emptyState, errorBanner, loading, skeleton, menu, setBusy, announce, withModule } from '../core/ui.js';
 import { mins, plural } from '../core/format.js';
 import { pictureFrame } from '../core/pictures.js';
@@ -161,7 +166,8 @@ export async function show(ctx) {
   // data-layout is on the page before it is in the DOM: home.css widens the page for the cards
   const page = el('div', { class: 'page home', dataset: { layout } }, pageHead({ title: 'Recipes' }), filters,
     el('div', { class: 'home-toolbar' }, status, ask, selectBtn, toggle), bar.el, results);
-  view = { page, filters, status, toggle, results, layout, taxonomy: state.getTaxonomy(), facets: null, main: ctx.main, selectBtn, bar, total: 0 };
+  view = { page, filters, status, toggle, results, layout, taxonomy: state.getTaxonomy(), facets: null, main: ctx.main, selectBtn, bar, total: 0, phone: window.matchMedia(PHONE), filtersButton: null };
+  watchPhone();
   selecting?.abort();
   selecting = null;
   sel.on = !!ctx.query.select;
@@ -376,12 +382,46 @@ function variationSwitch(f) {
   return sw;
 }
 
+/** The label of the menu that holds the tags of no group. */
+const OTHER_TAGS = 'Other tags';
+
 /** Whether the filter row is the menus: at least one tag group is defined. */
 const grouped = () => (view?.taxonomy?.groups || []).length > 0;
 
+/** Where the grouped row becomes the Filters button and its sheet: the phone breakpoint of the app. */
+const PHONE = '(max-width: 599px)';
+/** Stops following the window's width for the filter row of the last show(). */
+let offPhone = null;
+
 function paintFilters(f) {
   view.shownFilters = f;
-  if (grouped()) paintMenus(f); else paintPills(f);
+  if (!grouped()) paintPills(f);
+  else if (view.phone.matches) paintPhone(f);
+  else paintMenus(f);
+}
+
+/**
+ * Follow the width of the window: crossing the phone breakpoint (a phone turned, a window resized)
+ * paints the grouped row in the other form. One listener at a time: the next show() and leaving
+ * Home remove it, and it removes itself once its page is gone.
+ */
+function watchPhone() {
+  offPhone?.();
+  const mq = view.phone;
+  const page = view.page;
+  const onChange = () => {
+    if (!page.isConnected || view?.page !== page) { off(); return; }
+    if (grouped() && view.shownFilters) paintFilters(view.shownFilters);
+  };
+  mq.addEventListener('change', onChange);
+  // leaving Home (not a change of its query) ends it too
+  const offRoute = onRoute((r) => { if (r?.name !== 'home') off(); });
+  const off = () => {
+    mq.removeEventListener('change', onChange);
+    offRoute();
+    if (offPhone === off) offPhone = null;
+  };
+  offPhone = off;
 }
 
 /** The row of pills: All | categories | tags (no tag group is defined). */
@@ -438,15 +478,73 @@ function paintPills(f) {
 }
 
 /**
- * The row of menus: Category | one menu per tag group, then a removable pill for every chosen tag
- * that no menu holds. The row wraps; nothing scrolls sideways.
+ * What each filter menu offers for the filters `f`, with the counts of `facets` (a GET /api/facets
+ * answer for these filters, or null: no counts). Both forms of the grouped row are built from it:
+ * the row of menus and, on a phone, the Filters sheet (views/home-filters.js).
+ *
+ * `menus` are, in order, Category, one per tag group in file order (a group none of whose tags any
+ * recipe uses has none), then "Other tags" for the used tags no group holds. Each has `key`,
+ * `label`, `value` (the chosen option's name as the menu writes it, or null), `options`
+ * (`{ name, count }`, count null without counts) and `changes(name)`: the filter changes that
+ * choose `name` (null: no choice in this menu) and keep the other menus' choices. `loose` are the
+ * chosen tags no menu shows (a second tag of one menu, from a hand-made link).
  */
-function paintMenus(f) {
+function menuModel(f, facets) {
   const { categories = [], tags = [], groups = [] } = view.taxonomy || {};
   const chosen = chosenTags(f);
-  // counts belong to one set of filters: until the answer for these is in, the options show none
-  const facets = view.facets && view.facets.key === filterParams(f).toString() ? view.facets.data : null;
   const countIn = (list, name) => (list ? (list.find((o) => same(o.name, name)) || {}).recipes ?? 0 : null);
+  const menus = [];
+
+  // only what recipes use is offered; a choice from the URL that nothing uses (any more) still shows
+  const usedBy = (list, name) => (list.find((i) => same(i.name, name)) || {}).recipes || 0;
+  const cats = categories.filter((c) => c.recipes > 0).map((c) => c.name).sort((a, b) => a.localeCompare(b));
+  const category = f.category ? cats.find((c) => same(c, f.category)) || f.category : null;
+  if (category && !cats.includes(category)) cats.unshift(category);
+  if (cats.length) {
+    menus.push({ key: 'category', label: 'Category', value: category, options: cats.map((name) => ({ name, count: countIn(facets?.categories, name) })),
+      changes: (name) => ({ category: name }) });
+  }
+
+  const held = []; // the chosen tags a menu shows
+  // a tag menu's choice replaces its own chosen tag and keeps the others, written as the `tags` list
+  const tagChanges = (others) => (name) => ({ tag: null, tags: name ? [...others, name] : others });
+  for (const g of groups) {
+    const mine = chosen.filter((t) => g.tags.some((m) => same(m, t)));
+    const others = chosen.filter((t) => !mine.includes(t));
+    const options = g.tags.filter((t) => usedBy(tags, t) > 0 || same(t, mine[0]));
+    // a group none of whose tags is used by any recipe has nothing to offer: no menu
+    if (!options.length) continue;
+    const value = mine.length ? g.tags.find((t) => same(t, mine[0])) : null;
+    if (mine.length) held.push(mine[0]);
+    const counts = facets ? (facets.groups || []).find((x) => same(x.name, g.name))?.tags || [] : null;
+    menus.push({ key: 'group:' + g.name, label: g.name, value, options: options.map((name) => ({ name, count: countIn(counts, name) })), changes: tagChanges(others) });
+  }
+  // The tags no group holds share one last menu, by name, so that every tag a recipe carries can
+  // be chosen here. One choice, like every menu; a tag of the URL that no recipe has still shows.
+  const inGroup = (t) => groups.some((g) => g.tags.some((m) => same(m, t)));
+  const mine = chosen.filter((t) => !inGroup(t));
+  const others = chosen.filter((t) => !same(t, mine[0]));
+  const rest = tags.filter((t) => t.recipes > 0 && !inGroup(t.name)).map((t) => t.name).sort((a, b) => a.localeCompare(b));
+  if (mine.length && !rest.some((t) => same(t, mine[0]))) rest.unshift(mine[0]);
+  if (rest.length) {
+    const value = mine.length ? rest.find((t) => same(t, mine[0])) : null;
+    if (mine.length) held.push(mine[0]);
+    menus.push({ key: 'other', label: OTHER_TAGS, value, options: rest.map((name) => ({ name, count: countIn(facets?.other, name) })), changes: tagChanges(others) });
+  }
+  return { menus, loose: chosen.filter((t) => !held.includes(t)) };
+}
+
+/** The counts on hand for the filters `f`: the last facets answer when it is for them, else null. */
+const facetsFor = (f) => (view.facets && view.facets.key === filterParams(f).toString() ? view.facets.data : null);
+
+/**
+ * The row of menus: Category | one menu per tag group, "Other tags" for the tags in no group, then
+ * a removable pill for every chosen tag that no menu shows. The row wraps; nothing scrolls sideways.
+ */
+function paintMenus(f) {
+  // counts belong to one set of filters: until the answer for these is in, the options show none
+  const { menus: model, loose: looseTags } = menuModel(f, facetsFor(f));
+  const chosen = chosenTags(f);
   // keep focus and an open menu across the repaint (the counts arrive after the row is painted)
   const active = view.filters.contains(document.activeElement) ? document.activeElement : null;
   const focused = active ? active.closest('[role="menu"]')?.parentElement.querySelector('[data-key]').dataset.key || active.dataset.key : null;
@@ -472,32 +570,11 @@ function paintMenus(f) {
       : null;
     return el('div', { class: ['filter-menu', on && 'is-active'] }, ctl.wrap, remove);
   };
-
-  // only what recipes use is offered; a choice from the URL that nothing uses (any more) still shows
-  const usedBy = (list, name) => (list.find((i) => same(i.name, name)) || {}).recipes || 0;
-  const cats = categories.filter((c) => c.recipes > 0).map((c) => c.name).sort((a, b) => a.localeCompare(b));
-  const category = f.category ? cats.find((c) => same(c, f.category)) || f.category : null;
-  if (category && !cats.includes(category)) cats.unshift(category);
-  const categoryMenu = cats.length
-    ? menuFor('category', 'Category', category, cats.map((name) => ({ name, count: countIn(facets?.categories, name) })), (name) => hrefWith(f, { category: name }))
-    : null;
-
-  const held = []; // the chosen tags a menu shows
-  const menus = [];
-  for (const g of groups) {
-    const mine = chosen.filter((t) => g.tags.some((m) => same(m, t)));
-    const others = chosen.filter((t) => !mine.includes(t));
-    const options = g.tags.filter((t) => usedBy(tags, t) > 0 || same(t, mine[0]));
-    // a group none of whose tags is used by any recipe has nothing to offer: no menu
-    if (!options.length) continue;
-    const value = mine.length ? g.tags.find((t) => same(t, mine[0])) : null;
-    if (mine.length) held.push(mine[0]);
-    const counts = facets ? (facets.groups || []).find((x) => same(x.name, g.name))?.tags || [] : null;
-    menus.push(menuFor('group:' + g.name, g.name, value, options.map((name) => ({ name, count: countIn(counts, name) })),
-      (name) => hrefTags(f, name ? [...others, name] : others)));
-  }
-  // chosen tags without a menu (in no group, an old link, a second tag of one group): removable pills
-  const loose = chosen.filter((t) => !held.includes(t)).map((t) => {
+  const built = model.map((m) => menuFor(m.key, m.label, m.value, m.options, (name) => hrefWith(f, m.changes(name))));
+  const categoryMenu = model[0]?.key === 'category' ? built.shift() : null;
+  const menus = built;
+  // chosen tags no menu shows (a second tag of one menu, from a hand-made link): removable pills
+  const loose = looseTags.map((t) => {
     const p = pill({ label: t, active: true, removable: true, href: hrefTags(f, chosen.filter((c) => c !== t)) });
     p.dataset.key = 'tag:' + t;
     return p;
@@ -520,6 +597,72 @@ function paintMenus(f) {
       || view.filters.querySelector('[data-key]');
     next?.focus({ preventScroll: true });
   }
+}
+
+/** How many filters are chosen: the category, each chosen tag, and Only or Hide of Variations. */
+const chosenCount = (f) => (f.category ? 1 : 0) + chosenTags(f).length + (f.variation ? 1 : 0);
+
+/** The chip of a chosen Variations position. */
+const VARIATION_CHIP = { true: 'Only variations', false: 'Variations hidden' };
+
+/**
+ * The grouped row on a phone: one line with a "Filters" button, which opens every menu in a bottom
+ * sheet (views/home-filters.js), then one removable chip per chosen filter (links to the route
+ * without it). The line wraps when many are chosen; nothing scrolls sideways. The button is kept
+ * across repaints, so the sheet gives focus back to it even when the counts repainted the row
+ * meanwhile.
+ */
+function paintPhone(f) {
+  const { menus } = menuModel(f, null);
+  const offered = menus.length > 0 || !!f.variation || seenVariation;
+  const chosen = chosenTags(f);
+  const n = chosenCount(f);
+  if (!offered && !n) { setKids(view.filters); return; }
+  const focused = view.filters.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+
+  const btn = view.filtersButton ||= el('button', { type: 'button', class: 'pill filter-sheet-btn', 'aria-haspopup': 'dialog', dataset: { key: 'filters' } });
+  btn.onclick = () => openFilters(view.shownFilters);
+  setKids(btn, icon('filter'), el('span', {}, 'Filters'), n ? el('span', { class: 'count' }, String(n)) : null);
+  if (n) btn.setAttribute('aria-label', `Filters, ${n} chosen`); else btn.removeAttribute('aria-label');
+
+  const chip = (key, label, href) => {
+    const p = pill({ label, active: true, removable: true, href });
+    p.dataset.key = 'chip:' + key;
+    return p;
+  };
+  const chips = [
+    f.category ? chip('category', f.category, hrefWith(f, { category: null })) : null,
+    ...chosen.map((t) => chip('tag:' + t, t, hrefTags(f, chosen.filter((c) => c !== t)))),
+    f.variation ? chip('variation', VARIATION_CHIP[f.variation], hrefWith(f, { variation: null })) : null,
+  ];
+  setKids(view.filters, el('nav', { class: 'filter-phone', 'aria-label': 'Filter recipes' },
+    el('div', { class: 'filter-phone-row' }, btn, chips)));
+  // a removed chip takes the focus with it: the Filters button gets it
+  if (focused) (view.filters.querySelector(`[data-key="${CSS.escape(focused)}"]`) || btn).focus({ preventScroll: true });
+}
+
+/** The Filters sheet, loaded on first use. */
+const loadFilters = () => import('./home-filters.js');
+
+/**
+ * Open the Filters sheet for the route's filters `f`. Its choices are staged and applied with one
+ * navigation (the router closes every sheet on navigation, so a choice cannot navigate at once).
+ */
+function openFilters(f) {
+  const page = view.page;
+  return withModule(loadFilters, (mod) => mod.openFilters({
+    filters: { q: f.q, category: f.category, tags: chosenTags(f), variation: f.variation },
+    counts: facetsFor(f),
+    model: (staged, facets) => menuModel(staged, facets).menus,
+    variations: !!f.variation || seenVariation,
+    facetsQuery: (staged) => filterParams({ ...staged, tags: staged.tags.length ? staged.tags : null }).toString(),
+    apply: (staged) => {
+      const to = hrefWith(f, { category: staged.category || null, tag: null, tags: staged.tags, variation: staged.variation || null });
+      if (to === hrefWith(f, { tag: null, tags: chosenTags(f) })) return false;
+      navigate(to);
+      return true;
+    },
+  }), () => view?.page === page && page.isConnected);
 }
 
 /**
