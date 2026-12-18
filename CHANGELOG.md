@@ -12,6 +12,14 @@ running it on existing data. Read the notes of every release you pass.
 
 ### Added
 
+- **Instructions for connecting Home Assistant.** With sign-in on, the "Connect an AI
+  assistant" dialog has a "Home Assistant" entry under "Sign in with your account": the four
+  steps in Home Assistant, with this server's address filled in. A new page,
+  [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md), has the whole set-up: the client at the
+  sign-in provider, Simmer's settings, certificates from a CA of your own (Home Assistant
+  refuses a CA certificate whose Basic Constraints are not marked critical; the page shows how
+  to sign such a certificate again without replacing anything else), and what to do when it
+  does not work. Home Assistant 2026.12 was tried against Simmer with Authelia.
 - **By weight can weigh small spoon amounts too.** A checkbox under the ingredient list,
   "Small spoon amounts too (teaspoons)", off by default and remembered in the browser, also
   turns teaspoons into grams, down to 1/16 tsp. Grams below 10 are then shown to two significant

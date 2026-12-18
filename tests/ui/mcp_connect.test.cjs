@@ -204,7 +204,21 @@ test('administrator, OIDC on with the shared token: the sign-in section, the upp
     assert.equal(await signIn.locator('.mcp-mode').textContent(), 'At most read-write: what an assistant may do also depends on the account that signs in.');
     assert.equal(await signIn.locator('.mcp-provider').textContent(), 'Your assistant sends you to sign in at idp.example.org.');
     assert.match(await signIn.locator('.mcp-client-note').textContent(), /client ID and a client secret\. These come from the sign-in provider, not from Simmer, which does not know them\./);
-    assert.match(await signIn.locator('.mcp-docs').textContent(), /docs\/MCP\.md, section “Sign in with an OIDC provider”/);
+    // the steps in Home Assistant: closed until opened, with this server's address and the provider's name
+    const ha = signIn.locator('details', { has: page.locator('summary', { hasText: 'Home Assistant' }) });
+    assert.equal(await ha.count(), 1);
+    assert.equal(await ha.evaluate((d) => d.open), false, 'closed until asked for');
+    await ha.locator('summary').click();
+    const steps = await ha.locator('.mcp-steps li').allTextContents();
+    assert.equal(steps.length, 4);
+    assert.match(steps[0], /“Add integration”, and choose “Model Context Protocol”/);
+    assert.equal(steps[1], 'Enter this address: https://simmer.example.org/mcp');
+    assert.match(steps[2], /“Set up new credentials”.*client ID and the client secret\. They come from whoever runs idp\.example\.org\./);
+    assert.match(steps[3], /^Sign in at idp\.example\.org as the person whose rights the assistant should have/);
+    assert.match(await ha.textContent(), /Home Assistant connects only by signing in\./);
+    assert.match(await ha.locator('.mcp-docs').textContent(), /docs\/HOME_ASSISTANT\.md/);
+    await ha.getByRole('button', { name: 'Copy address' }).click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'https://simmer.example.org/mcp');
     assert.doesNotMatch(await signIn.textContent(), /OAuth/);
     // the token part is unchanged, the bearer note with it
     const tok = dlg.getByRole('region', { name: 'With the access token' });

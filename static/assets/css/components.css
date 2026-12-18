@@ -497,6 +497,9 @@
 .mcp-section-title { margin: 0; font-size: var(--fs-lg); }
 .mcp-with-token { padding-top: var(--s3); border-top: 1px solid var(--line); }
 .mcp-section p { margin: 0; }
+/* the steps in Home Assistant, inside the sign-in section */
+.mcp-steps { margin: 0; padding-left: 1.4em; display: grid; gap: var(--s2); }
+.mcp-steps code { overflow-wrap: anywhere; user-select: all; }
 .footer { padding: var(--s4) 0 calc(var(--s5) + var(--dock-h)); color: var(--ink-2); font-size: var(--fs-xs); }
 /* Each separator dot travels with the item after it. The line is shifted left by one separator
  * and that strip is clipped, so the dot of an item that starts a wrapped line is cut off: no

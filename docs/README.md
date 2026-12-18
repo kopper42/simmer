@@ -15,7 +15,7 @@ changes most of them later in the web UI under Settings.
 | Where recipes are kept | A git repository in the data directory (the default), or a repository on your own git server over ssh or https | [OPERATIONS.md](OPERATIONS.md#19-recipes-in-a-local-repository), [SETUP_API.md](SETUP_API.md) |
 | Database | SQLite (the default, one file) or PostgreSQL. It holds the search index, which is rebuilt from the recipes, and the accounts | [INSTALL.md](INSTALL.md) |
 | AI features | Off by default. An OpenAI-compatible endpoint and model; smart scaling, questions, drafts and pictures made by AI each have their own switch | [MCP.md](MCP.md#ai-features), [DRAFTS.md](DRAFTS.md), [IMAGES.md](IMAGES.md) |
-| AI assistants (MCP) | Off by default; read-only or read-write, with an access token made in the web UI, or by signing in with an OIDC provider of your own | [MCP.md](MCP.md), [sign-in](MCP.md#sign-in-with-an-oidc-provider) |
+| AI assistants (MCP) | Off by default; read-only or read-write, with an access token made in the web UI, or by signing in with an OIDC provider of your own | [MCP.md](MCP.md), [sign-in](MCP.md#sign-in-with-an-oidc-provider), [Home Assistant](HOME_ASSISTANT.md) |
 | Backup and import | "Export backup" writes one archive; "Import" merges an archive or loose recipe files and never replaces a recipe unless told to | [BACKUP.md](BACKUP.md) |
 | HTTPS | Through a reverse proxy in front of the server | [HTTPS_ROLLOUT.md](HTTPS_ROLLOUT.md) |
 
@@ -45,6 +45,7 @@ lists every key. `simmer check-config` prints what the server understood.
 | Document | What it covers |
 |---|---|
 | [MCP.md](MCP.md) | Connecting an AI assistant; the tools; the API contract for writes (revisions, idempotency keys, outcomes); error codes; the table of every endpoint |
+| [HOME_ASSISTANT.md](HOME_ASSISTANT.md) | Connecting Home Assistant to the recipes, step by step: the client at the sign-in provider, Simmer's settings, Home Assistant, certificates from a CA of your own, what to do when it does not work |
 | [DRAFTS.md](DRAFTS.md) | Drafting a recipe from a web page, pasted text, pictures or a video link |
 | [IMAGES.md](IMAGES.md) | Recipe pictures and pictures made by AI |
 | [TAXONOMY.md](TAXONOMY.md) | Tags, categories, tag groups and the definitions file in the repository |

@@ -44,8 +44,10 @@ Everybody else is told to ask an administrator for the token.
 
 With [sign-in](#sign-in-with-an-oidc-provider) on, the dialog first shows "Sign in with your
 account" to everyone it is shown to: the address, the host name of the sign-in provider, the
-mode as an upper limit ("At most read-write": the account that signs in may allow less), and
-that a client ID and secret some assistants ask for come from the provider, not from Simmer.
+mode as an upper limit ("At most read-write": the account that signs in may allow less),
+that a client ID and secret some assistants ask for come from the provider, not from Simmer,
+and, closed until opened, the steps in Home Assistant with this server's address filled in
+(the whole set-up is in [HOME_ASSISTANT.md](HOME_ASSISTANT.md)).
 The token follows under "With the access token", as above; while the shared token is switched
 off (`mcp.oidc.shared_token = false`) one line says so instead, with no token and no buttons.
 `GET /api/mcp/connection` always carries `"oidc": {"enabled", "issuer", "shared_token"}`
@@ -532,30 +534,23 @@ What was seen with Authelia (sign-in and tokens, with a test client):
 ### Home Assistant
 
 Home Assistant's MCP integration connects by signing in. It has no field for a fixed token when
-a server is added by its address. Sign-in with Home Assistant was tried against Authelia, with
-a test server in place of Simmer; Simmer's own checks are covered by its tests.
+a server is added by its address. The steps, from the client at the provider to the check in
+Simmer, with certificates from a CA of your own and what to do when it does not work, are on a
+page of their own: [HOME_ASSISTANT.md](HOME_ASSISTANT.md). They were tried with Home Assistant
+2026.12 against Simmer and Authelia.
 
-1. At the provider, register a client for Home Assistant: a confidential client with
-   `client_secret_post`, PKCE with `S256`, and the redirect addresses
-   `https://my.home-assistant.io/redirect/oauth` (used when the `my` integration is loaded, as
-   it is by default) and `https://ha.example.org/auth/external/callback` (Home Assistant's own
-   address, used otherwise).
-2. In Home Assistant, under Application Credentials (reached from Settings, Devices & services), add a
-   credential for "Model Context Protocol" with the client ID and the client secret from the
-   provider. Simmer does not know them.
-3. Add the "Model Context Protocol" integration with the address of `/mcp`, for example
-   `https://simmer.example.org/mcp`. It must equal `resource` exactly: Home Assistant compares
-   the address it was given with the `resource` of the metadata document and stops when they
-   differ.
-4. Home Assistant sends you to the provider; sign in and allow access. It asks for every scope
-   in `scopes_advertised`.
+In short:
 
-Things to know:
-
+- The client at the provider is confidential with `client_secret_post` and PKCE `S256`; its
+  redirect addresses are `https://my.home-assistant.io/redirect/oauth` and
+  `https://ha.example.org/auth/external/callback` (Home Assistant's own address).
+- The address typed into Home Assistant must equal `resource` exactly: Home Assistant compares
+  the address it was given with the `resource` of the metadata document and stops when they
+  differ. It then asks the provider for every scope in `scopes_advertised`.
 - Home Assistant must trust the CA that signed Simmer's certificate and the one that signed the
   provider's. It refuses a CA certificate whose Basic Constraints are not marked critical
-  ("Basic Constraints of CA cert not marked critical"); such a CA must be made again with
-  `basicConstraints = critical, CA:true`.
+  ("Basic Constraints of CA cert not marked critical"); such a CA certificate can be signed
+  again with the same key ([how](HOME_ASSISTANT.md#certificates-from-your-own-ca)).
 - A 401 from `/mcp` makes Home Assistant ask for a new sign-in, which someone must do by hand.
   That is why Simmer answers 503, not 401, while it cannot reach the provider.
 - One entry signs in once and records that person for every request ([above](#who-a-change-is-recorded-as)).
@@ -688,8 +683,8 @@ Leave `provider` empty and check that the provider:
 
 ### Which clients
 
-- **Home Assistant**: the sign-in was tried against Authelia (above), not against the other
-  three.
+- **Home Assistant**: tried against Simmer with Authelia ([HOME_ASSISTANT.md](HOME_ASSISTANT.md#what-was-tried)),
+  not with the other three.
 - **Claude Code**: possible with a client registered by hand; not tried.
 - Any other client that follows the MCP authorization standard and has a client registered at
   the provider is expected to work, and was not tried.

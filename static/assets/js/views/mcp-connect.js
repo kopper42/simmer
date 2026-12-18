@@ -11,8 +11,8 @@
 //   "Replace token" later (POST /api/mcp/token/replace; the old one stops working at once). A
 //   token set in the server's settings is fixed: the dialog says so and offers no button.
 // - With sign-in on (OIDC, GET /api/mcp/connection `oidc`, /api/me `mcp.oidc`), everyone first
-//   sees "Sign in with your account": the address, the sign-in provider and the mode as an upper
-//   limit. The token follows under "With the access token", or one line says that the shared
+//   sees "Sign in with your account": the address, the sign-in provider, the mode as an upper
+//   limit and, closed until opened, the steps in Home Assistant. The token follows under "With the access token", or one line says that the shared
 //   token is switched off on this server (`oidc.shared_token: false`).
 import { el, uid } from '../core/dom.js';
 import { api } from '../core/api.js';
@@ -74,6 +74,26 @@ function setup(opts) {
     el('p', { class: 'muted small' }, opts.intro),
     el('pre', { class: 'mcp-json', dataset: { setup: opts.id } }, el('code', {}, opts.text)),
     button({ label: opts.copyLabel, icon: 'copy', size: 'sm', onClick: () => copy(opts.text, opts.copied) }),
+  ] });
+}
+
+/**
+ * The steps in Home Assistant, which connects only by signing in: closed until opened, with this
+ * server's address filled in (docs/HOME_ASSISTANT.md has the whole set-up).
+ * @param {string} url the address of /mcp
+ * @param {string|null} host the sign-in provider's host name, when known
+ */
+function homeAssistantSteps(url, host) {
+  const provider = host ? el('strong', {}, host) : 'the sign-in provider';
+  return disclosure({ summary: 'Home Assistant', body: [
+    el('p', { class: 'muted small' }, 'Home Assistant connects only by signing in.'),
+    el('ol', { class: 'mcp-steps', dataset: { setup: 'home-assistant' } },
+      el('li', {}, 'In Home Assistant, open Settings, “Devices & services”, “Add integration”, and choose “Model Context Protocol”.'),
+      el('li', {}, 'Enter this address: ', el('code', { class: 'mcp-step-url' }, url)),
+      el('li', {}, 'Choose “Set up new credentials” and enter the client ID and the client secret. They come from whoever runs ', provider, '.'),
+      el('li', {}, 'Sign in at ', host ? el('strong', {}, host) : 'the sign-in provider', ' as the person whose rights the assistant should have, and allow access.')),
+    button({ label: 'Copy address', icon: 'copy', size: 'sm', onClick: () => copy(url, 'Server address') }),
+    el('p', { class: 'muted small mcp-docs' }, 'The whole set-up, with the sign-in provider’s side, certificates and what to do when it does not work, is in the documentation: docs/HOME_ASSISTANT.md.'),
   ] });
 }
 
@@ -239,7 +259,7 @@ export function openMcpDialog() {
       modeLine(mode, true),
       host ? el('p', { class: 'mcp-provider' }, 'Your assistant sends you to sign in at ', el('strong', {}, host), '.') : null,
       el('p', { class: 'muted small mcp-client-note' }, 'Some assistants, such as Home Assistant, also ask for a client ID and a client secret. These come from the sign-in provider, not from Simmer, which does not know them. Ask whoever runs the sign-in provider.'),
-      el('p', { class: 'muted small mcp-docs' }, 'The steps for Home Assistant are in the documentation: docs/MCP.md, section “Sign in with an OIDC provider”.'));
+      homeAssistantSteps(url, host));
     const kids = [signIn];
     if (actionError) kids.push(errorBanner(actionError));
     if (error) {

@@ -40,9 +40,10 @@ following with stand-ins only:
 - **MCP clients.** The endpoint is tested by the project's own tests, not with a real
   assistant since the access rules and the token changed.
 - **Sign-in to MCP with an OIDC provider.** Simmer's checks of the tokens are tested with a
-  stand-in provider. The sign-in itself was tried with Home Assistant against Authelia, with a
-  test server in place of Simmer; Home Assistant against Simmer, Claude Code, and the other
-  providers have not been tried.
+  stand-in provider. Home Assistant (2026.12, Container) was tried against Simmer with Authelia:
+  the set-up, the tool list for a reading and a writing person, and the renewal of an expired
+  token ([HOME_ASSISTANT.md](HOME_ASSISTANT.md#what-was-tried)). Not tried: a tool call from a
+  Home Assistant conversation, Home Assistant with the other providers, and Claude Code.
 - **Recipes on a git server over ssh.** The server-side code is tested with local
   repositories; the setup screen's connection test has not been run against a real ssh server.
 - **A hosted git service** (GitHub, GitLab and the like) as the recipe store. It needs ssh
