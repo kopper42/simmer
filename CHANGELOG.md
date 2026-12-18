@@ -10,6 +10,10 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+## [0.1.0-rc.8] - 2026-12-18
+
+A release candidate for 0.1.0: what changed since 0.1.0-rc.7. The database is unchanged.
+
 ### Added
 
 - **Instructions for connecting Home Assistant.** With sign-in on, the "Connect an AI
@@ -203,7 +207,7 @@ running it on existing data. Read the notes of every release you pass.
 - **An eighth and a sixteenth of a spoon are shown as fractions** (1/8 tsp, 1/16 tsp), not as
   0.13 and 0.06.
 
-## [0.1.0] - not released yet (release candidate 0.1.0-rc.7)
+## [0.1.0] - not released yet (release candidates 0.1.0-rc.7 and 0.1.0-rc.8)
 
 The first public release. This entry summarises what exists.
 
