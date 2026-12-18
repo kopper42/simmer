@@ -31,6 +31,7 @@ pub mod mcp;
 pub mod mcp_token;
 pub mod metadata_edit;
 pub mod models;
+pub mod oidc;
 pub mod providers;
 pub mod recipe_lint;
 pub mod recipe_note;

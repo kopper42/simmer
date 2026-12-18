@@ -120,7 +120,7 @@ fn needs_login(ep: &routes::Endpoint) -> bool {
     !ep.rule.decide(&AccessConfig::default(), Visitor::Anonymous).allowed()
 }
 
-const ADMIN_ONLY: [&str; 30] = [
+const ADMIN_ONLY: [&str; 32] = [
     "/api/sessions/revoke",
     "/api/sessions/revoke-all",
     "/api/admin/assign-ids",
@@ -143,6 +143,8 @@ const ADMIN_ONLY: [&str; 30] = [
     "/api/settings/test/store",
     "/api/settings/test/ai",
     "/api/settings/test/ldap",
+    "/api/settings/test/oidc",
+    "/api/mcp/oidc/recent",
     "/api/settings/yt-dlp",
     "/api/settings/yt-dlp/check",
     "/api/settings/yt-dlp/update",

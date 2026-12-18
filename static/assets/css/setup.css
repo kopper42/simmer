@@ -77,6 +77,8 @@ html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: 
 .cfg-source { font-style: italic; }
 .cfg-restart { color: var(--warn); font-weight: 600; }
 .cfg-list { min-height: 0; font-family: var(--font-mono); font-size: 0.9375rem; }
+/* An example in an empty list is prose, not a value: the page's own font, so it fits three rows on a phone. */
+.cfg-list::placeholder { font-family: var(--font-ui); }
 .cfg-check .check { align-self: flex-start; font-weight: 600; }
 .cfg-secret-remove { align-self: flex-start; font-size: var(--fs-sm); }
 .cfg-fixed { padding: var(--s3) var(--s4); border: 1px dashed var(--field-line); border-radius: var(--r); background: var(--surface-2); }
@@ -86,6 +88,41 @@ html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: 
 .cfg-sub { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; padding-left: var(--s4); border-left: 3px solid var(--line); }
 .cfg-sub[hidden], .cfg-fields[hidden] { display: none; }
 .cfg-subhead { font-size: var(--fs-lg); padding-top: var(--s2); }
+/* the MCP panel: sign-in with an OIDC provider */
+.cfg-oidc { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+/* the mark beside the heading of a part that is new and may still change */
+.cfg-experimental {
+  display: inline-block; margin-left: var(--s2); padding: 1px var(--s2); vertical-align: 0.15em;
+  border-radius: var(--r-pill); background: var(--warn-soft); color: var(--warn);
+  font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.02em; white-space: nowrap;
+}
+.cfg-experimental-note { margin: calc(-1 * var(--s2)) 0 0; }
+.cfg-oidc-group { padding: var(--s4); border: 1px solid var(--line); border-radius: var(--r); gap: var(--s3); }
+.cfg-oidc-group > .hint { margin: 0; }
+.cfg-oidc-rules { min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-sm); }
+.cfg-oidc-rules .label { margin: 0 0 var(--s1); }
+.cfg-oidc-rules ul { margin: 0; padding-left: var(--s4); }
+.cfg-test-block[hidden], .cfg-untested[hidden] { display: none; }
+/* the provider: a quiet box with what to set up there, and the line that says what was filled in */
+.cfg-oidc-provider { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.cfg-oidc-provider-said { color: var(--ink-2); overflow-wrap: anywhere; }
+.cfg-oidc-setup { padding: var(--s3) var(--s4); border-radius: var(--r); background: var(--surface-2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.cfg-oidc-setup[hidden], .cfg-oidc [data-setting][hidden], .cfg-oidc-recent[hidden] { display: none; }
+.cfg-oidc-setup-head { margin: 0 0 var(--s1); font-weight: 600; }
+.cfg-oidc-setup ul { margin: 0; padding-left: var(--s4); }
+.cfg-oidc-group { display: flex; flex-direction: column; }
+/* the recent sign-ins: one entry each, its time above what happened */
+.cfg-oidc-recent { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; padding-top: var(--s4); border-top: 1px solid var(--line); }
+.cfg-oidc-recent-head { font-size: var(--fs-md); margin: 0; }
+.cfg-oidc-recent > .hint { margin: 0; }
+.cfg-oidc-events { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--s2); }
+.cfg-oidc-event { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: var(--s2) var(--s3); border-left: 3px solid var(--line); overflow-wrap: anywhere; }
+.cfg-oidc-event[data-outcome="accepted"] { border-left-color: var(--ok); }
+.cfg-oidc-event[data-outcome="no_grant"] { border-left-color: var(--warn); }
+.cfg-oidc-event[data-outcome="refused"] { border-left-color: var(--bad); }
+.cfg-oidc-when { color: var(--ink-2); font-size: var(--fs-sm); }
+.cfg-oidc-advice { color: var(--ink-2); font-size: var(--fs-sm); }
+@media (max-width: 599px) { .cfg-oidc-group { padding: var(--s3); } }
 
 /* a choice: radio buttons, each a row with a name and a sentence */
 .cfg-choice { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: var(--s2); }

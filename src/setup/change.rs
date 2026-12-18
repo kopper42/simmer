@@ -110,6 +110,29 @@ pub const GROUPS: &[GroupDef] = &[
         ],
     },
     GroupDef { name: "mcp", title: "MCP (AI assistants)", applies: Applies::Live, settings: &["MCP_MODE", "MCP_ALLOWED_ORIGINS"] },
+    // the rest of [mcp.oidc] is read at start only (`OidcSettings::live_merge`)
+    GroupDef {
+        name: "mcp_oidc",
+        title: "Sign in with an OIDC provider",
+        applies: Applies::Live,
+        settings: &[
+            "MCP_OIDC_ENABLED",
+            "MCP_OIDC_PROVIDER",
+            "MCP_OIDC_ISSUER",
+            "MCP_OIDC_RESOURCE",
+            "MCP_OIDC_SCOPE_READ",
+            "MCP_OIDC_SCOPE_WRITE",
+            "MCP_OIDC_SCOPES_ADVERTISED",
+            "MCP_OIDC_GROUPS_CLAIM",
+            "MCP_OIDC_GROUP_READ",
+            "MCP_OIDC_GROUP_WRITE",
+            "MCP_OIDC_USERNAME_CLAIM",
+            "MCP_OIDC_SHARED_TOKEN",
+            "MCP_OIDC_AUDIENCE",
+            "MCP_OIDC_REQUIRE_AT_JWT",
+            "MCP_OIDC_TLS_CA",
+        ],
+    },
     GroupDef {
         name: "ldap",
         title: "LDAP directory",
@@ -496,7 +519,7 @@ pub fn by_key(message: &str) -> (String, Vec<&'static str>) {
 }
 
 /// 422 `invalid_settings` from the loader's refusal, with the settings named by key.
-fn invalid(e: impl std::fmt::Display) -> ApiError {
+pub fn invalid(e: impl std::fmt::Display) -> ApiError {
     let (why, keys) = by_key(&e.to_string());
     with_settings(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_settings", format!("these settings are not valid: {why}")), &keys)
 }
@@ -830,8 +853,9 @@ pub fn live_merge(running: &Config, new: &Config) -> Config {
     c.image_gen.base_url = new.image_gen.base_url.clone();
     c.image_gen.model = new.image_gen.model.clone();
     c.image_gen.api_key = new.image_gen.api_key.clone();
-    // MCP
+    // MCP, and the live part of sign-in with an OIDC provider (the service builds a new validator)
     c.mcp = new.mcp.clone();
+    c.mcp_oidc = running.mcp_oidc.live_merge(&new.mcp_oidc);
     // login
     c.ldap_url = new.ldap_url.clone();
     c.ldap_name_pattern = new.ldap_name_pattern.clone();
@@ -879,6 +903,50 @@ mod tests {
         assert_eq!(said("/data/config.toml: access.preset must be a string in quotes. See mcp.mode."), ("/data/config.toml: access.preset must be a string in quotes. See mcp.mode.".to_string(), vec!["access.preset", "mcp.mode"]));
         // words that are no setting stay as they are
         assert_eq!(said("the DN of HTTPS and X_FORWARDED is 3 == 3"), ("the DN of HTTPS and X_FORWARDED is 3 == 3".to_string(), vec![]));
+    }
+
+    #[test]
+    fn a_live_change_takes_the_live_oidc_settings_and_keeps_the_rest() {
+        use crate::oidc::OidcSettings;
+        let mut running = Config::for_tests("sqlite::memory:");
+        running.mcp_oidc = OidcSettings { allowed_algs: vec!["ES256".into()], clock_skew_secs: 5, require_https: false, ..Default::default() };
+        let mut new = running.clone();
+        new.mcp.mode = crate::features::McpMode::ReadOnly;
+        new.mcp_oidc = OidcSettings {
+            enabled: true,
+            provider: Some(crate::oidc::providers::Provider::Keycloak),
+            issuer: "https://idp.example.org/".into(),
+            resource: Some("https://simmer.example.org/mcp".into()),
+            audience: vec!["https://simmer.example.org/mcp".into()],
+            scope_read: Some("simmer:read".into()),
+            shared_token: false,
+            // restart-only: the file says otherwise, the process keeps what it started with
+            allowed_algs: vec!["RS256".into()],
+            clock_skew_secs: 60,
+            require_https: true,
+            ..Default::default()
+        };
+        let merged = live_merge(&running, &new);
+        assert_eq!(merged.mcp.mode, crate::features::McpMode::ReadOnly, "mcp.mode stays live");
+        let o = &merged.mcp_oidc;
+        assert_eq!((o.enabled, o.issuer.as_str(), o.resource.as_deref(), o.shared_token), (true, "https://idp.example.org/", Some("https://simmer.example.org/mcp"), false));
+        assert_eq!(o.provider, Some(crate::oidc::providers::Provider::Keycloak));
+        assert_eq!((o.audience.clone(), o.scope_read.as_deref()), (vec!["https://simmer.example.org/mcp".to_string()], Some("simmer:read")));
+        assert_eq!((o.allowed_algs.clone(), o.clock_skew_secs, o.require_https), (vec!["ES256".to_string()], 5, false));
+    }
+
+    #[test]
+    fn the_oidc_group_holds_the_live_oidc_settings_only() {
+        let live = ["enabled", "provider", "issuer", "resource", "scope_read", "scope_write", "scopes_advertised", "groups_claim", "group_read", "group_write", "username_claim", "shared_token", "audience", "require_at_jwt", "tls_ca"];
+        let g = GROUPS.iter().find(|g| g.name == "mcp_oidc").unwrap();
+        assert_eq!(g.applies, Applies::Live);
+        let keys: Vec<&str> = g.settings.iter().map(|n| settings::by_name(n).unwrap().key).collect();
+        assert_eq!(keys, live.iter().map(|k| format!("mcp.oidc.{k}")).collect::<Vec<_>>());
+        for s in SETTINGS.iter().filter(|s| s.key.starts_with("mcp.oidc.")) {
+            let is_live = live.contains(&&s.key["mcp.oidc.".len()..]);
+            assert_eq!(applies(s.name) == Applies::Live, is_live, "{}", s.key);
+            assert!(!s.secret, "{}", s.key);
+        }
     }
 
     #[test]

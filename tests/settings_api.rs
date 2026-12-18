@@ -163,6 +163,8 @@ async fn only_a_real_administrator_reaches_the_settings_whatever_the_admin_level
         ("POST", "/api/settings/test/store"),
         ("POST", "/api/settings/test/ai"),
         ("POST", "/api/settings/test/ldap"),
+        ("POST", "/api/settings/test/oidc"),
+        ("GET", "/api/mcp/oidc/recent"),
     ];
     let before = s.config_text();
     for level in ["admin", "user", "off"] {
@@ -212,7 +214,7 @@ async fn the_settings_are_shown_with_their_source_what_is_locked_and_never_a_sec
     assert_eq!(v["config_found"], true);
     assert_eq!(v["restart_pending"], json!([]));
     let groups: Vec<&str> = v["groups"].as_object().unwrap().keys().map(String::as_str).collect();
-    for g in ["reach", "access", "database", "store", "ai", "mcp", "ldap", "local_accounts", "video_tools"] {
+    for g in ["reach", "access", "database", "store", "ai", "mcp", "mcp_oidc", "ldap", "local_accounts", "video_tools"] {
         assert!(groups.contains(&g), "{g} in {groups:?}");
         assert!(v["groups"][g]["title"].is_string());
     }
@@ -744,11 +746,16 @@ async fn the_mcp_mode_and_its_allowed_origins_apply_with_the_next_request() {
     let s = Server::new(&[], json!({})).await;
     let token_file = s.data().join("secrets/mcp-token");
     assert!(!token_file.exists(), "MCP is off after setup: no token");
-    assert_eq!(s.me(&s.admin).await["mcp"], json!({ "mode": "off", "token": false, "connect": false }));
+    assert_eq!(s.me(&s.admin).await["mcp"], json!({ "mode": "off", "token": false, "connect": false, "oidc": false }));
 
     // read-only: a token is generated, and the read tools are offered
     let v = s.change(json!({ "set": { "mcp.mode": "read-only" } })).await;
-    assert_eq!((&v["mcp_token_generated"], &v["state"]["mcp"]), (&json!(true), &json!({ "mode": "read-only", "token_set": true, "token_fixed": false })));
+    assert_eq!((&v["mcp_token_generated"], &v["state"]["mcp"]), (&json!(true), &json!({ "mode": "read-only", "token_set": true, "token_fixed": false, "oidc": {
+        "enabled": false, "issuer": null, "resource": null, "audience": [], "scope_read": null, "scope_write": null, "scopes_advertised": [],
+        "groups_claim": null, "group_read": "simmer-reader", "group_write": "simmer-writer", "username_claim": null, "allowed_clients": [],
+        "require_at_jwt": false, "require_https": true, "allow_insecure_provider": false, "shared_token": true,
+        "provider": null, "providers": simmer::oidc::OidcSettings::default().state_json(simmer::features::McpMode::ReadOnly)["providers"].clone(),
+    } })));
     let token = std::fs::read_to_string(&token_file).unwrap().trim().to_string();
     assert_eq!(mode(&token_file), 0o600);
     assert!(!v.to_string().contains(&token), "the token is shown in the connection dialog, not here");

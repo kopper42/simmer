@@ -40,6 +40,9 @@ pub struct Config {
     pub mcp_token: Option<String>,
     /// `[mcp] mode` and `allowed_origins` (see [`crate::features::McpSettings`]).
     pub mcp: crate::features::McpSettings,
+    /// `[mcp.oidc]`: sign-in for `/mcp` with an OIDC provider. Most of it is live, a few
+    /// settings are read at start only ([`crate::oidc::OidcSettings::live_merge`]).
+    pub mcp_oidc: crate::oidc::OidcSettings,
     pub webhook_secret: Option<String>,
     pub author_name: String,
     pub author_email: String,
@@ -144,6 +147,9 @@ impl Config {
         let access = crate::access::AccessConfig::from_lookup(get)?;
         let mut warnings = security.warnings();
         warnings.extend(access.warnings(security.public_origin.as_deref()));
+        let oidc = crate::oidc::OidcSettings::from_lookup(get, security.public_origin.as_deref())?;
+        oidc.validate()?;
+        warnings.extend(oidc.warnings());
         if drafts.url_allow_private {
             warnings.push("DRAFT_URL_ALLOW_PRIVATE is on: recipe drafts may fetch pages from private, loopback and link-local addresses".to_string());
         }
@@ -177,6 +183,7 @@ impl Config {
                     .map(|o| normalize_origin(o).map_err(|e| anyhow::anyhow!("MCP_ALLOWED_ORIGINS: {}", e.replace("PUBLIC_ORIGIN ", ""))))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             },
+            mcp_oidc: oidc,
             webhook_secret: get("WEBHOOK_SECRET"),
             author_name: get("GIT_AUTHOR_NAME").unwrap_or_else(|| crate::git::DEFAULT_AUTHOR_NAME.into()),
             author_email: get("GIT_AUTHOR_EMAIL").unwrap_or_else(|| DEFAULT_AUTHOR_EMAIL.into()),
@@ -347,12 +354,21 @@ impl Config {
         let mcp_on = self.mcp.mode != McpMode::Off;
         // configured, or generated from the "Connect an AI assistant" dialog (src/mcp_token.rs)
         let mcp_token = crate::mcp_token::McpTokenStore::open(self).is_set();
+        // the shared token counts only while mcp.oidc.shared_token allows it; OIDC is a way in too
+        let shared_on = self.mcp_oidc.shared_token_on();
+        let token = shared_on && mcp_token;
+        let oidc = self.mcp_oidc.enabled;
         vec![
             ("local recipe repository", local, "storage.repo_url names a git server"),
             ("login (local accounts)", self.auth_local_enabled, "auth.local.enabled is false"),
             ("login (LDAP)", ldap, "auth.ldap.url is unset, or neither auth.ldap.name_pattern nor auth.ldap.bind_password_file is set"),
-            ("access token (MCP)", mcp_token, "mcp.token_file is unset and none was generated in the web UI"),
-            ("MCP over HTTP (/mcp)", mcp_on && mcp_token, if mcp_on { "no token: mcp.token_file is unset and none was generated in the web UI" } else { "mcp.mode is off" }),
+            ("access token (MCP)", token, if shared_on { "mcp.token_file is unset and none was generated in the web UI" } else { "switched off by mcp.oidc.shared_token while OIDC sign-in is on" }),
+            ("sign-in with an OIDC provider (MCP)", oidc, "mcp.oidc.enabled is false"),
+            (
+                "MCP over HTTP (/mcp)",
+                mcp_on && (token || oidc),
+                if !mcp_on { "mcp.mode is off" } else { "no token and no OIDC sign-in: mcp.token_file is unset, none was generated in the web UI, and mcp.oidc.enabled is false" },
+            ),
             ("MCP tools that change recipes", self.mcp.mode == McpMode::ReadWrite, "mcp.mode is not read-write"),
             ("push webhook", self.webhook_secret.is_some() && !self.repo_full_name.is_empty(), "storage.webhook_secret_file or storage.repo_full_name is unset"),
             ("AI text (Ask, scaling, drafts)", self.ai.enabled && self.ai_configured(), if self.ai.enabled { "ai.base_url or ai.model is unset" } else { "ai.enabled is false" }),
@@ -432,6 +448,7 @@ impl Config {
             sync_interval_secs: 300,
             mcp_token: Some("test-token".into()),
             mcp: Default::default(),
+            mcp_oidc: Default::default(),
             webhook_secret: Some("test-secret".into()),
             author_name: crate::git::DEFAULT_AUTHOR_NAME.into(),
             author_email: "simmer@example.org".into(),
@@ -1083,7 +1100,7 @@ impl Default for SecurityConfig {
     }
 }
 
-fn parse_bool(name: &str, v: Option<String>) -> anyhow::Result<bool> {
+pub(crate) fn parse_bool(name: &str, v: Option<String>) -> anyhow::Result<bool> {
     match v.map(|v| v.trim().to_ascii_lowercase()) {
         None => Ok(false),
         Some(v) if matches!(v.as_str(), "1" | "true" | "yes" | "on") => Ok(true),
@@ -1092,11 +1109,11 @@ fn parse_bool(name: &str, v: Option<String>) -> anyhow::Result<bool> {
     }
 }
 
-fn parse_list(v: Option<String>) -> Vec<String> {
+pub(crate) fn parse_list(v: Option<String>) -> Vec<String> {
     v.unwrap_or_default().split([',', ' ', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
 }
 
-fn parse_num<T: std::str::FromStr>(name: &str, v: Option<String>, default: T) -> anyhow::Result<T> {
+pub(crate) fn parse_num<T: std::str::FromStr>(name: &str, v: Option<String>, default: T) -> anyhow::Result<T> {
     match v {
         None => Ok(default),
         Some(v) => v.trim().parse().map_err(|_| anyhow::anyhow!("{name}={v:?} is not a number")),

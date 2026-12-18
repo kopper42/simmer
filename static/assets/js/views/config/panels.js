@@ -11,10 +11,12 @@
 // shown under "More settings" with the server's own description.
 
 import { el, setKids, uid } from '../../core/dom.js';
-import { banner, button, select } from '../../core/ui.js';
+import { banner, button, select, confirmDialog, disclosure, setBusy } from '../../core/ui.js';
 import { icon } from '../../core/icons.js';
-import { LEVELS, PRESETS, levelLabel, labelOf, mergeChanges } from './model.js';
-import { settingField, fixedField, more, choice, testBlock, openAround } from './controls.js';
+import { api, describeError } from '../../core/api.js';
+import { fmtDateTime } from '../../core/format.js';
+import { LEVELS, PRESETS, SPECS, levelLabel, labelOf, mergeChanges, settingOf } from './model.js';
+import { settingField, fixedField, more, choice, testBlock, openAround, say } from './controls.js';
 import { providersOf, providerPicker, providerFileProblem, sameAddress } from './providers.js';
 import { modelList } from './models.js';
 import { fieldTest, testQueue } from './fieldtest.js';
@@ -584,17 +586,416 @@ export function mcpPanel(ctx) {
     : choice({ legend: 'What may AI assistants do?', name: 'mcp-mode', value, options, onChange: (v) => model.set(M, v) });
   if (picker && picker.focusChoice) model.register(M, { isConnected: () => picker.isConnected, setError: () => {}, focus: () => picker.focusChoice() });
   const now = (info.state && info.state.mcp) || null;
+  // sign-in with an OIDC provider: the settings page only, on a server that has the settings
+  const running = now && now.oidc && typeof now.oidc === 'object' ? now.oidc : null;
+  const signIn = phase === 'settings' && model.keysOf(OIDC_GROUP).length ? oidcPart(ctx, running || {}) : null;
+  // the note about the access token follows what the server does now, not the form
+  const on = !!(phase === 'settings' && running && running.enabled);
+  const tokenOff = on && running.shared_token === false;
   const box = el('div', { class: 'cfg-panel cfg-mcp' },
     lead('MCP lets an AI assistant, such as a chat program on your computer, use this collection of recipes.'),
     picker,
-    note('An assistant connects with an access token. Simmer makes the token when this is switched on. An administrator finds it, with set-up to copy, in the menu under "Connect an AI assistant".',
-      phase === 'settings' && now ? (now.token_set ? ' A token exists.' : ' No token exists yet.') : null),
-    more(model, others, { summary: 'More settings' }));
+    tokenOff
+      ? note('Assistants connect only by signing in: the shared access token is switched off on this server (mcp.oidc.shared_token).')
+      : note(on ? 'An assistant connects by signing in (below) or with an access token. ' : 'An assistant connects with an access token. ',
+        'Simmer makes the token when this is switched on. An administrator finds it, with set-up to copy, in the menu under "Connect an AI assistant".',
+        phase === 'settings' && now ? (now.token_set ? ' A token exists.' : ' No token exists yet.') : null),
+    more(model, others, { summary: 'More settings' }),
+    signIn ? signIn.el : null);
   return {
     el: box,
-    change: () => model.change([M, ...others], phase === 'setup' ? [M] : []),
-    validate: () => true,
-    summary: () => [`${(options.find((c) => c.value === model.get(M)) || { label: model.get(M) }).label}.`],
+    change: () => mergeChanges(model.change([M, ...others], phase === 'setup' ? [M] : []), signIn ? signIn.change() : { set: {}, unset: [], secrets: {} }),
+    validate: () => (signIn ? signIn.validate() : true),
+    beforeSave: signIn ? (change) => signIn.beforeSave(change) : undefined,
+    summary: () => [`${(options.find((c) => c.value === model.get(M)) || { label: model.get(M) }).label}.`, ...(signIn ? signIn.summary() : [])],
+  };
+}
+
+const OIDC_GROUP = 'mcp_oidc';
+const OIDC_EXPERIMENTAL = 'New and little used so far: expect rough edges, and these settings may still change.';
+const OIDC_SWITCH = 'Let assistants sign in this way';
+const OIDC_DOCS = 'The documentation explains them: docs/MCP.md, section “Sign in with an OIDC provider”.';
+const warnLine = (cls, message) => { const b = banner({ kind: 'warn', role: null, message }); b.classList.add(cls); return b; };
+const AT_JWT = '“Accept only tokens marked as access tokens”';
+
+/**
+ * The permission rules of sign-in in plain words (docs/MCP.md "Who may do what"): scopes,
+ * groups, and how they combine.
+ * @param {{ scope_read?: string, scope_write?: string, groups_claim?: string, group_read?: string, group_write?: string }} o
+ */
+function oidcRules(o) {
+  const lines = [];
+  const read = o.scope_read || null, write = o.scope_write || null;
+  if (read || write) {
+    lines.push(`Scopes: ${[write ? `${write} allows reading and changing` : null, read ? `${read} allows reading` : null].filter(Boolean).join('; ')}.`);
+  } else lines.push('Scopes: none.');
+  if (o.groups_claim) {
+    lines.push(`Groups, from the claim ${o.groups_claim}: members of ${o.group_write || 'simmer-writer'} may read and change, members of ${o.group_read || 'simmer-reader'} may read.`);
+  } else lines.push('Groups: off.');
+  if ((read || write) && o.groups_claim) lines.push('An assistant gets the lower of the two.');
+  if (!read && !write && !o.groups_claim) lines.push('With neither, nobody can sign in: name a scope or the claim with the groups.');
+  return lines;
+}
+
+/** "Who decides what an assistant may do?": not a setting, it is read from the values. */
+const RULE_CHOICES = [
+  { value: 'groups', label: 'The person\'s groups (recommended)', text: 'Each person gets their own rights from their groups at the provider, whichever assistant they use.' },
+  { value: 'scopes', label: 'The scopes the provider gives the app', text: 'Each app gets its own rights, and everyone who can sign in through that app gets the same.' },
+  { value: 'both', label: 'Both; the lower of the two counts', text: 'For example, a person who may change recipes can only read through an app that was given the read scope alone.' },
+];
+/** The rule the values say: a groups claim alone is groups, scope names alone scopes, both both, neither groups. */
+const ruleOf = (scopes, claim) => (scopes && claim ? 'both' : scopes ? 'scopes' : 'groups');
+
+const word = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+/**
+ * `providers` of `state.mcp.oidc` (the provider table of the server), checked; null when the
+ * server sends none (a server from before it).
+ * @param {object} o
+ */
+function oidcProviders(o) {
+  if (!Array.isArray(o.providers)) return null;
+  const seen = new Set();
+  const texts = (a) => (Array.isArray(a) ? a.filter((x) => typeof x === 'string' && x.trim()) : []);
+  return o.providers.filter((p) => p && word(p.id) && word(p.name) && !seen.has(p.id) && seen.add(p.id)).map((p) => ({
+    id: p.id, name: word(p.name), issuer_example: word(p.issuer_example), issuer_hint: word(p.issuer_hint),
+    at_jwt: p.at_jwt === true, scopes: texts(p.scopes), audience: p.audience === 'client_id' ? 'client_id' : 'resource',
+    groups_claim: word(p.groups_claim), username_claim: word(p.username_claim), setup: texts(p.setup),
+  }));
+}
+
+/** A list in words: "a", "a and b", "a, b and c". */
+const andList = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
+const groupsWords = (g) => (Array.isArray(g) && g.length ? `the groups ${andList(g)}` : 'no groups');
+const scopesWords = (s) => (Array.isArray(s) && s.length ? `the scopes ${andList(s)}` : 'no scopes');
+
+/**
+ * What to do about a refused sign-in or one that got no rights, from the server's reason; null
+ * for a reason without advice. `o` is what the server does now: the names it looks for.
+ * @param {{ reason?: string|null, groups?: string[]|null, scopes?: string[] }} e
+ * @param {object} o
+ */
+function oidcAdvice(e, o) {
+  const r = String(e.reason || '').trim();
+  if (!r) return null;
+  if (/^wrong audience/i.test(r)) {
+    // the server names the token's audience when it could read it: "wrong audience (the token is for: a, b)"
+    const named = r.match(/\(the token is for: (.+)\)$/);
+    const accepted = Array.isArray(o.audience) ? o.audience.filter((x) => typeof x === 'string' && x) : [];
+    return `${named ? `The token is for ${named[1]}` : 'The token is for another audience'}, and this server accepts ${accepted.length ? accepted.join(', ') : 'another'}. Put the token's audience into “Audiences a token may carry”, or make the provider issue tokens for the address of /mcp.`;
+  }
+  if (/no matching group/i.test(r)) {
+    return `The token carried ${groupsWords(e.groups)}. Simmer looks in the claim ${o.groups_claim || 'groups'} for ${o.group_write || 'simmer-writer'} or ${o.group_read || 'simmer-reader'}, compared exactly, capitals included.`;
+  }
+  if (/no matching scope/i.test(r)) {
+    const names = [o.scope_write, o.scope_read].filter(Boolean);
+    return `The token carried ${scopesWords(e.scopes)}. Simmer looks in the claim scope for ${names.length ? names.join(' or ') : 'the scope names set above'}, compared exactly, capitals included.`;
+  }
+  if (/^(typ is not at\+jwt|no typ)/i.test(r)) return `The provider does not mark its tokens as at+jwt. Switch ${AT_JWT} off, under “More sign-in settings”.`;
+  if (/^(an ID token|not marked as an access token)/i.test(r)) return 'The assistant sent an ID token, or a token without a scope claim. Simmer takes access tokens only.';
+  if (/^wrong issuer/i.test(r)) return 'The token names another issuer than the address of the provider above. The two must be equal to the letter, a slash at the end included.';
+  if (/^not a JWT/i.test(r)) return 'The provider issues opaque tokens. Simmer needs JWT access tokens.';
+  if (/^alg none and HMAC/i.test(r)) return 'The provider signs with a shared secret. Choose a signing key at the provider.';
+  return null;
+}
+
+/** One sign-in of GET /api/mcp/oidc/recent in words, with advice where the reason is known. */
+function oidcEvent(e, o) {
+  const who = word(e.name) || word(e.principal) || 'Someone';
+  const reason = word(e.reason);
+  let text;
+  if (e.outcome === 'accepted') text = `${who} signed in and may ${e.grant === 'read-write' ? 'read and change' : 'read'} recipes.`;
+  else if (e.outcome === 'no_grant') text = `${who} signed in, but was given no rights. The token carried ${groupsWords(e.groups)} and ${scopesWords(e.scopes)}.`;
+  else text = reason ? `Refused: ${reason}${/[.!?]$/.test(reason) ? '' : '.'}` : 'Refused. The server gave no reason.';
+  const advice = e.outcome === 'accepted' ? null : oidcAdvice(e, o);
+  const when = fmtDateTime(e.at);
+  return el('li', { class: 'cfg-oidc-event', dataset: { outcome: e.outcome === 'accepted' || e.outcome === 'no_grant' ? e.outcome : 'refused' } },
+    when ? el('time', { class: 'cfg-oidc-when', datetime: e.at }, when) : null,
+    el('span', { class: 'cfg-oidc-what' }, text),
+    advice ? el('span', { class: 'cfg-oidc-advice' }, advice) : null);
+}
+
+/**
+ * "Recent sign-ins" (GET /api/mcp/oidc/recent): the last sign-in tokens the server judged, with a
+ * Refresh button. Null while sign-in is off on the server; hidden by a server without the call.
+ * @param {object} o `state.mcp.oidc`
+ */
+function oidcRecent(o) {
+  if (!o.enabled) return null;
+  const id = uid('recent');
+  const list = el('div', { class: 'cfg-oidc-recent-list' });
+  const refresh = button({ label: 'Refresh', icon: 'refresh', size: 'sm', class: 'cfg-oidc-refresh' });
+  const box = el('section', { class: 'cfg-oidc-recent', 'aria-labelledby': id },
+    el('h4', { class: 'cfg-oidc-recent-head', id }, 'Recent sign-ins'),
+    el('p', { class: 'hint' }, 'What the server made of the last tokens assistants signed in with, newest first.'),
+    list, el('div', { class: 'btn-row' }, refresh));
+  const paint = (r) => {
+    const events = Array.isArray(r && r.events) ? r.events.filter((e) => e && typeof e === 'object') : [];
+    setKids(list, events.length
+      ? el('ul', { class: 'cfg-oidc-events' }, events.map((e) => oidcEvent(e, o)))
+      : el('p', { class: 'cfg-note muted cfg-oidc-none' }, 'No assistant has tried to sign in since these settings were saved or the server started.'));
+  };
+  const load = async () => {
+    setBusy(refresh, true, 'Refreshing…');
+    try {
+      paint(await api('/api/mcp/oidc/recent'));
+    } catch (e) {
+      if (e && e.aborted) return;
+      // a server from before the call
+      if (e && e.status === 404) { box.hidden = true; return; }
+      setKids(list, el('p', { class: 'cfg-note cfg-oidc-recent-error' }, 'The recent sign-ins could not be loaded: ', say(describeError(e || {}))));
+    } finally {
+      setBusy(refresh, false);
+    }
+  };
+  refresh.addEventListener('click', load);
+  load();
+  return box;
+}
+
+/**
+ * The settings page's form for sign-in with an OIDC provider (the group mcp_oidc, docs/MCP.md
+ * "Sign in with an OIDC provider"): a switch; under it the provider (from the server's table,
+ * which shows what to set up there and fills in what it knows), its address, who decides what
+ * an assistant may do (groups, scopes or both), and the rest; a Test of the values in the form
+ * before they are saved (POST /api/settings/test/oidc, with the same change a save would send);
+ * and the recent sign-ins. The last test is kept with the values it tried: a save that switches
+ * the shared token off asks first unless the test passed for these values.
+ * @param {PanelCtx} ctx
+ * @param {object} o `state.mcp.oidc`: what the server does now
+ */
+function oidcPart(ctx, o) {
+  const { model } = ctx;
+  const P = 'mcp.oidc.';
+  const E = P + 'enabled', I = P + 'issuer', R = P + 'resource', ST = P + 'shared_token', PV = P + 'provider';
+  const AUD = P + 'audience', ADV = P + 'scopes_advertised', JWT = P + 'require_at_jwt', UN = P + 'username_claim', GC = P + 'groups_claim';
+  const keys = model.keysOf(OIDC_GROUP);
+  const scopeKeys = [P + 'scope_read', P + 'scope_write'];
+  const groupKeys = [GC, P + 'group_read', P + 'group_write'];
+  const ruleKeys = [...scopeKeys, ...groupKeys];
+  const extraKeys = [AUD, P + 'tls_ca', JWT];
+  const placed = [E, PV, I, R, ...ruleKeys, ADV, UN, ST, ...extraKeys];
+  const on = () => model.get(E) === true;
+  const text = (k) => String(model.get(k) ?? '').trim();
+  const editable = (k) => !!model.field(k) && model.canEdit(k);
+  // what a save would send of this group: everything while sign-in is on, else the switch
+  // alone (the fields under it are hidden then, as in the AI section)
+  const sent = () => model.change(on() ? keys : [E]);
+  const need = () => {
+    if (!on() || text(I)) return true;
+    model.setError(I, 'Enter the address of the OIDC provider, or switch sign-in off.');
+    return false;
+  };
+
+  // ---- the provider: offered when the server has the setting and the table
+  const providers = model.field(PV) ? oidcProviders(o) : null;
+  const current = () => (providers && providers.find((p) => p.id === text(PV))) || null;
+
+  // the address of /mcp that an empty field stands for
+  const origin = String(model.get('server.public_origin') || '').trim().replace(/\/+$/, '');
+  const auto = origin ? origin + '/mcp' : !text(R) && o.resource ? o.resource : '';
+
+  // ---- the fields, with the hints that follow the provider and the rule
+  const issuerHint = el('span', {});
+  const audHint = el('span', {});
+  const advHint = el('span', {});
+  const said = el('p', { class: 'cfg-note cfg-oidc-provider-said', role: 'status' });
+  const setupBox = el('div', { class: 'cfg-oidc-setup', hidden: true });
+  const providerField = providers ? settingField(model, PV, {
+    options: [...providers.map((p) => ({ value: p.id, label: p.name })), { value: '', label: 'Another provider' }],
+    hint: 'Choosing one shows what to set up there and fills in what Simmer knows about it.',
+  }) : null;
+  const issuerField = settingField(model, I, { hint: issuerHint });
+  const resourceField = settingField(model, R, {
+    placeholder: auto || null,
+    hint: auto ? `The address assistants connect to, and the one the provider's tokens are issued for. Empty: ${auto}, the server's public address with /mcp.`
+      : 'The address assistants connect to, and the one the provider\'s tokens are issued for. Empty: the server\'s public address with /mcp. This server has no public address set, so enter it here.',
+  });
+  const audField = settingField(model, AUD, { hint: audHint });
+  const advField = settingField(model, ADV, { hint: advHint });
+  const ruleFields = Object.fromEntries([
+    [P + 'scope_read', 'A token with this scope may read.'],
+    [P + 'scope_write', 'A token with this scope may read and change.'],
+    [GC, 'The claim in the token that lists the groups of the account, for example groups.'],
+    [P + 'group_read', 'Members of this group may read. The name is compared exactly, capitals included.'],
+    [P + 'group_write', 'Members of this group may read and change.'],
+  ].map(([k, hint]) => [k, settingField(model, k, { hint })]));
+
+  const mainFields = el('div', { class: 'cfg-fields' }, issuerField, resourceField);
+  const moreFields = el('div', { class: 'cfg-fields' }, advField, audField,
+    extraKeys.slice(1).map((k) => settingField(model, k, {
+      [P + 'tls_ca']: { hint: 'A certificate file on the server, for a provider whose certificate comes from your own CA. Empty: the system\'s trusted certificates.' },
+      [JWT]: { hint: 'For providers that mark their access tokens as at+jwt (RFC 9068), such as Authelia.' },
+    }[k])),
+    rest(model, OIDC_GROUP, placed).map((k) => settingField(model, k)));
+  const audMain = () => !!current() && current().audience === 'client_id';
+
+  const paintProvider = () => {
+    const p = current();
+    setKids(setupBox, p && p.setup.length ? [el('p', { class: 'cfg-oidc-setup-head' }, `Set up at ${p.name}:`), el('ul', {}, p.setup.map((s) => el('li', {}, s)))] : null);
+    setupBox.hidden = !(p && p.setup.length);
+    setKids(issuerHint, (p && p.issuer_hint) || 'Exactly the issuer the provider names for itself, a trailing slash included.');
+    if (issuerField && issuerField.input) issuerField.input.placeholder = p && p.issuer_example ? `Example: ${p.issuer_example}` : SPECS[I].placeholder;
+    // a provider that puts its Client ID into the audience: the field belongs to the main part
+    setKids(audHint, audMain()
+      ? `For ${p.name} this is the Client ID of the application made for assistants, because ${p.name} puts that into its tokens instead of the address of /mcp.`
+      : 'What the provider puts into a token\'s audience (aud). Empty: the address of /mcp.');
+    if (audField) {
+      if (audMain() && audField.parentNode !== mainFields) mainFields.append(audField);
+      else if (!audMain() && audField.parentNode !== moreFields) moreFields.insertBefore(audField, advField ? advField.nextSibling : moreFields.firstChild);
+    }
+    paintAdvertised();
+  };
+  /** What an empty "Scopes assistants ask for" means now: the scope names above, then the provider's. */
+  const paintAdvertised = () => {
+    const p = current();
+    const names = scopeKeys.map(text).filter(Boolean);
+    const empty = names.length && p && p.scopes.length ? `the scope names above (${andList(names)}), then the scopes of ${p.name} (${andList(p.scopes)})`
+      : names.length ? `the scope names above (${andList(names)})`
+      : p && p.scopes.length ? `the scopes of ${p.name} (${andList(p.scopes)})`
+      : 'none are named, so assistants are told no scopes';
+    setKids(advHint, 'What assistants are told to ask for. ',
+      p ? null : 'Some providers put the groups and the name into a token only when the scopes groups and profile are asked for, and hand out a refresh token only for offline_access. ',
+      `Empty: ${empty}.`, p && p.id === 'keycloak' ? ' Keycloak refuses a sign-in that asks for a scope it does not know.' : null);
+    // the example names only scopes the chosen provider knows
+    if (advField && advField.input) {
+      advField.input.placeholder = p ? `Example: ${[...(names.length ? names : ['simmer:read', 'simmer:write']), ...p.scopes].join(' ')}` : SPECS[ADV].placeholder;
+    }
+  };
+
+  // ---- who decides what an assistant may do
+  const rules = el('div', { class: 'cfg-oidc-rules' });
+  const paintRules = () => setKids(rules, el('p', { class: 'label' }, 'In short'),
+    el('ul', {}, oidcRules(Object.fromEntries(ruleKeys.map((k) => [k.slice(P.length), text(k)]))).map((t) => el('li', {}, t))));
+  let rule = ruleOf(scopeKeys.some((k) => text(k)), !!text(GC));
+  const groupsCount = () => rule !== 'scopes';
+  const kept = {};   // what the fields of a rule left out held, to be restored when it is chosen again
+  const paintRule = () => {
+    for (const k of scopeKeys) if (ruleFields[k]) ruleFields[k].hidden = rule === 'groups';
+    for (const k of groupKeys) if (ruleFields[k]) ruleFields[k].hidden = rule === 'scopes';
+  };
+  const setRule = (v) => {
+    rule = v;
+    // of the group rule only the claim is emptied: it is the switch, and the two names keep their values
+    const out = v === 'groups' ? scopeKeys : v === 'scopes' ? [GC] : [];
+    for (const k of out) if (editable(k) && text(k)) { kept[k] = model.get(k); model.set(k, ''); }
+    for (const k of ruleKeys) if (!out.includes(k) && k in kept) { if (!text(k)) model.set(k, kept[k]); delete kept[k]; }
+    if (groupsCount() && !text(GC)) model.set(GC, (current() && current().groups_claim) || 'groups');
+    paintRule();
+  };
+  const ruleChoice = choice({ legend: 'Who decides what an assistant may do?', name: 'mcp-oidc-rule', value: rule, options: RULE_CHOICES, class: 'cfg-oidc-rule', onChange: setRule });
+  paintRule();
+  paintRules();
+
+  // ---- a provider chosen by the person (not when the page loads): fill in what it is known for
+  const chosen = () => {
+    const p = current();
+    paintProvider();
+    if (!p) { setKids(said); return; }
+    const done = [];
+    if (editable(JWT)) {
+      model.set(JWT, p.at_jwt);
+      done.push(`${AT_JWT} is ${p.at_jwt ? 'on' : 'off'}, because ${p.name} ${p.at_jwt ? 'marks' : 'does not mark'} its tokens that way`);
+    }
+    if (p.username_claim && editable(UN) && !text(UN)) {
+      model.set(UN, p.username_claim);
+      done.push(`the name for the history comes from the claim ${p.username_claim}`);
+    }
+    if (groupsCount() && p.groups_claim && editable(GC) && !text(GC)) {
+      model.set(GC, p.groups_claim);
+      done.push(`the groups come from the claim ${p.groups_claim}`);
+    }
+    setKids(said, done.length ? `Set for ${p.name}: ${done.join('; ')}. Nothing else was changed.` : `Nothing needed changing for ${p.name}.`);
+  };
+
+  // ---- the test: kept with the values it tried
+  let last = null;   // { values, ok }
+  const values = () => JSON.stringify(sent());
+  const passed = () => !!last && last.ok && last.values === values();
+  const stale = el('p', { class: 'cfg-note cfg-untested', hidden: true }, 'Not tested since the change.');
+  const paintStale = () => { stale.hidden = !last || last.values === values(); };
+  const tryable = () => text(I) !== '' || !!o.issuer || o.enabled === true;
+  const test = testBlock({
+    label: 'Test the sign-in provider',
+    class: 'cfg-oidc-test',
+    before: el('p', { class: 'hint' }, 'Tries these settings without saving them, also while sign-in is off. One test every 10 seconds.'),
+    run: async () => {
+      if (!need()) return null;
+      const body = sent();
+      const tried = JSON.stringify(body);
+      let r;
+      try { r = await ctx.test('oidc', body); }
+      catch (e) {
+        // what a save would refuse: said at the field it names, where that field is on the page
+        const key = e && (e.status === 400 || e.status === 422) ? settingOf(e, keys) : null;
+        if (key && model.setError(key, say(e.message))) return null;
+        throw e;
+      }
+      // "wait a moment" says nothing about the settings
+      const checks = r && Array.isArray(r.checks) ? r.checks : [];
+      if (r && !(checks.length === 1 && checks[0].id === 'wait')) last = { values: tried, ok: r.ok === true };
+      paintStale();
+      return r;
+    },
+  });
+  test.append(stale);
+  const paintTest = () => { test.hidden = !tryable(); };
+  paintTest();
+  paintProvider();
+
+  const moreOpen = [ADV, ...extraKeys].some((k) => model.field(k) && model.field(k).source !== 'default' && !(k === AUD && audMain()));
+  const inner = el('div', { class: 'cfg-sub', hidden: !on() },
+    providerField ? el('div', { class: 'cfg-oidc-provider' }, providerField, said, setupBox) : null,
+    mainFields,
+    el('div', { class: 'cfg-oidc-group' },
+      ruleChoice,
+      el('p', { class: 'hint' }, '"What may AI assistants do?" above stays the upper limit.'),
+      el('div', { class: 'cfg-fields' }, ruleKeys.map((k) => ruleFields[k])),
+      rules),
+    el('div', { class: 'cfg-fields' },
+      settingField(model, UN, { hint: 'The claim that names the person in the history, for example preferred_username. Choose one people cannot change themselves at the provider. Empty: the provider\'s fixed id of the account.' }),
+      settingField(model, ST, { hint: 'On: the access token keeps working beside sign-in. Off: only assistants that sign in can connect, and the token is no longer shown or made.' })),
+    moreFields.children.length ? disclosure({ summary: 'More sign-in settings', open: moreOpen, body: moreFields }) : null,
+    o.require_https === false ? warnLine('cfg-oidc-http', 'HTTPS is not required (mcp.oidc.require_https), so sign-in tokens travel unencrypted on this network.') : null,
+    o.allow_insecure_provider === true ? warnLine('cfg-oidc-insecure', 'The OIDC provider may be reached over plain HTTP (mcp.oidc.allow_insecure_provider), so what it answers can be changed on the way.') : null,
+    note('A few further settings are changed in the config file and apply after a restart; they are listed under “Other settings”. ', OIDC_DOCS));
+  model.onChange((k) => {
+    if (k === E) inner.hidden = !on();
+    if (k === I) paintTest();
+    if (k === PV) chosen();
+    if (ruleKeys.includes(k)) paintRules();
+    if (scopeKeys.includes(k)) paintAdvertised();
+    if (keys.includes(k)) paintStale();
+  });
+
+  const issuerNow = o.enabled && o.issuer ? o.issuer : null;
+  const part = el('div', { class: 'cfg-oidc' },
+    // the mark is part of the heading, so that a screen reader says it with the name
+    el('h3', { class: 'cfg-subhead' }, 'Sign in with an OIDC provider', ' ', el('span', { class: 'cfg-experimental' }, 'Experimental')),
+    el('p', { class: 'cfg-note muted cfg-experimental-note' }, OIDC_EXPERIMENTAL),
+    // while it is off the empty box under the heading says so: no line that repeats it
+    issuerNow ? lead(o.shared_token === false ? `Sign-in is on: assistants connect by signing in at ${issuerNow}. The access token is switched off.` : `Sign-in is on: assistants can also connect by signing in at ${issuerNow}.`) : null,
+    // the heading names the subject, so the box does not repeat it (the long label stays for "Saved: …")
+    settingField(model, E, { label: OIDC_SWITCH, hint: 'Assistants can then connect by signing in with an account at your OIDC provider (Authelia, Authentik, Keycloak and the like). Simmer runs no sign-in of its own: it only checks the tokens that provider issues. Off: nothing about /mcp changes.' }),
+    inner,
+    test,
+    oidcRecent(o));
+  return {
+    el: part,
+    change: sent,
+    validate: need,
+    /** A save that switches the shared token off asks first, unless the provider passed the test with these values. */
+    async beforeSave() {
+      const tokenNow = !o.enabled || o.shared_token !== false;
+      if (!on() || model.get(ST) !== false || !tokenNow || passed()) return true;
+      return confirmDialog({
+        title: 'Switch the access token off without a test?',
+        message: 'Assistants that connect with the access token will stop working. The sign-in provider has not been tested with these settings, so nobody may be able to connect until they are fixed here.',
+        confirmLabel: 'Save anyway', cancelLabel: 'Go back', danger: true,
+      });
+    },
+    summary: () => (on()
+      ? [`Sign-in with an OIDC provider is on: ${text(I)}.`, model.get(ST) === false ? 'Only assistants that sign in can connect.' : 'The access token works as well.']
+      : ['Sign-in with an OIDC provider is off.']),
   };
 }
 

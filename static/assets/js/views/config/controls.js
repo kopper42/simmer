@@ -145,7 +145,7 @@ export function settingField(model, key, opts = {}) {
       const now = model.get(key);
       target = select({ name: key }, options.some((o) => o.value === now) ? options : [...options, { value: now, label: now || 'Not set' }], now);
     } else if (isList(d)) {
-      target = textarea({ ...common, rows: '3', class: 'cfg-list' });
+      target = textarea({ ...common, rows: '3', class: 'cfg-list', placeholder: opts.placeholder || spec.placeholder || null });
     } else if (d.kind === 'number') {
       target = input({ ...common, type: 'number', min: '0', step: '1', inputmode: 'numeric' });
     } else {
@@ -232,8 +232,9 @@ export function testResult(r, extra = [], opts = {}) {
  * or to null when the values could not be sent (it has then said why next to a field).
  * `onResult(answer)` may return extra lines for the result.
  * `waiting` is said while the answer is awaited; `busyLabel` replaces "Testing…" on the button;
- * `before` is shown above the button.
- * @param {{ label?: string, icon?: string, busyLabel?: string, waiting?: string, before?: any, class?: string, run: () => Promise<object|null>, onResult?: (r: object) => any[]|void }} opts
+ * `before` is shown above the button; `advice: false` leaves out "Correct the values above" (for
+ * settings that are not changed on the page).
+ * @param {{ label?: string, icon?: string, busyLabel?: string, waiting?: string, before?: any, class?: string, advice?: boolean, run: () => Promise<object|null>, onResult?: (r: object) => any[]|void }} opts
  */
 export function testBlock(opts) {
   const out = el('div', { class: 'cfg-test-result' });
@@ -245,7 +246,7 @@ export function testBlock(opts) {
       const r = await opts.run();
       if (!btn.isConnected) return;
       if (!r) { setKids(out); return; }
-      setKids(out, testResult(r, (opts.onResult && opts.onResult(r)) || []));
+      setKids(out, testResult(r, (opts.onResult && opts.onResult(r)) || [], { advice: opts.advice }));
     } catch (e) {
       if (e && e.handled) return;
       if (!btn.isConnected) return;

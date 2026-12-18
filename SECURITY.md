@@ -30,7 +30,9 @@ Simmer is maintained by one person, and only the newest release gets fixes.
   a one-time code from the server's log. [docs/SETUP_API.md](docs/SETUP_API.md).
 - **The MCP endpoint is off by default.** When on, it needs an access token, which works on
   `/mcp` only and gives full access to the collection within the chosen mode (read-only or
-  read-write). All MCP clients share that one token. [docs/MCP.md](docs/MCP.md).
+  read-write). All MCP clients that use it share that one token. Optionally, people can sign
+  in with an OIDC provider of your own as well, each with their own rights.
+  [docs/MCP.md](docs/MCP.md#sign-in-with-an-oidc-provider).
 - **Secrets** are never written into the config file; it names files that hold them.
   `simmer check-config` hides them.
 - **Fetching web pages for drafts** refuses private, loopback and link-local addresses unless

@@ -7,7 +7,11 @@
 //! * `PUT /api/settings`: change the named settings and keep the rest. The change is checked
 //!   as a whole with the loader `check-config` uses, written to the config file atomically,
 //!   and applied at once ([`crate::service::live`]): the next request sees it.
-//! * `POST /api/settings/test/{database,store,ai,ldap}`: the Test calls of [`super::probe`].
+//! * `POST /api/settings/test/{database,store,ai,ldap}`: the Test calls of [`super::probe`];
+//!   `POST /api/settings/test/oidc`: the Test button of `[mcp.oidc]` ([`crate::oidc::Validator::probe`]),
+//!   with the settings in use or with the values of the form before they are saved.
+//! * `GET /api/mcp/oidc/recent`: the last sign-in tokens `/mcp` checked and what became of
+//!   them ([`crate::oidc::Validator::recent`]).
 //!
 //! The routes need a session ([`crate::access::Rule::Account`], with the CSRF token for a
 //! change), and every handler asks for an administrator itself. That holds whatever the
@@ -28,6 +32,7 @@ use crate::features::McpMode;
 use crate::ldap::LdapMethod;
 use crate::routes::CurrentUser;
 use crate::service::live::{Boot, Live};
+use crate::service::AppService;
 
 /// The administrator asking. An extractor, placed before the body in every handler, so that
 /// nobody else gets as far as having their request body read: no session is 401, a session
@@ -76,7 +81,8 @@ fn state_of(live: &Live) -> Value {
         "database": { "kind": if crate::db::Backend::of_url(&cfg.database_url) == crate::db::Backend::Sqlite { "sqlite" } else { "postgres" } },
         "store": { "kind": if crate::git::local_remote_path(&cfg.repo_url).is_some() { "local" } else { "git" }, "branch": cfg.repo_branch },
         "ai": { "enabled": cfg.ai.enabled, "configured": cfg.ai_configured(), "features": features },
-        "mcp": { "mode": cfg.mcp.mode.as_str(), "token_set": svc.mcp_tokens.is_set(), "token_fixed": svc.mcp_tokens.is_fixed() },
+        // `oidc`: the sign-in settings in use, with `resource` and `audience` as the server works them out
+        "mcp": { "mode": cfg.mcp.mode.as_str(), "token_set": svc.mcp_tokens.is_set(), "token_fixed": svc.mcp_tokens.is_fixed(), "oidc": cfg.mcp_oidc.state_json(cfg.mcp.mode) },
         "ldap": { "method": cfg.ldap_method().name() },
         "login": { "local": secret && svc.auth.local.is_some(), "ldap": secret && svc.auth.ldap.is_on() },
     })
@@ -143,6 +149,37 @@ fn lock_out(cfg: &Config, host: Option<&str>) -> Option<(String, &'static [&'sta
     None
 }
 
+/// A change checked exactly as `PUT /api/settings` checks it, with nothing written: the
+/// parsed change, the plan (the files it would write) and the settings the server would run
+/// with ([`change::live_merge`]). Every refusal of the PUT comes from here.
+fn prepare(live: &Live, boot: &Boot, body: &ChangeBody, host: Option<&str>) -> Result<(change::Change, change::Plan, Config), ApiError> {
+    let change = change::parse(body, Phase::Running)?;
+    let plan = change::plan(&boot.opts, &boot.env, &change)?;
+    let running = live.cfg();
+    let merged = change::live_merge(&running, &plan.config);
+    // The loader refused an incomplete [mcp.oidc] on disk already; the running settings mix the
+    // new live values with the restart-only ones the process started with, so check the mix.
+    merged.mcp_oidc.validate().map_err(change::invalid)?;
+    if let Some((why, deciding)) = lock_out(&merged, host) {
+        // of the settings that decide it, the ones this change names
+        let named: Vec<&str> = change.names().into_iter().filter(|n| deciding.contains(n)).collect();
+        let e = ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "would_lock_out", format!("this change is refused: {why}"));
+        return Err(change::with_settings(e, &change::keys_in_order(&named)));
+    }
+    Ok((change, plan, merged))
+}
+
+/// The remark for a change that leaves sign-in on and the shared token off, when the shared
+/// token opened `/mcp` before it.
+fn shared_token_ends(before: &AppService, after: &Config) -> Option<String> {
+    let was = before.cfg.mcp.mode != McpMode::Off && before.cfg.mcp_oidc.shared_token_on() && before.mcp_tokens.is_set();
+    (was && !after.mcp_oidc.shared_token_on()).then(|| {
+        "The shared access token no longer opens /mcp (mcp.oidc.enabled is on and mcp.oidc.shared_token is off): \
+         assistants that connect with it stop working now and must sign in with the OIDC provider"
+            .to_string()
+    })
+}
+
 /// `PUT /api/settings`: change the named settings (others are kept) and apply them at once.
 pub async fn put_settings(State(live): State<Live>, admin: Admin, headers: HeaderMap, Body(body): Body<ChangeBody>) -> Result<Json<Value>, ApiError> {
     let who = admin.0.uid.clone();
@@ -151,22 +188,17 @@ pub async fn put_settings(State(live): State<Live>, admin: Admin, headers: Heade
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_request", "nothing to change: send \"set\", \"unset\" or \"secrets\""));
     }
     let _one = live.lock_changes().await;
-    let change = change::parse(&body, Phase::Running)?;
-    let plan = change::plan(&boot.opts, &boot.env, &change)?;
-    let running = live.cfg();
-    let merged = change::live_merge(&running, &plan.config);
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    if let Some((why, deciding)) = lock_out(&merged, host) {
-        // of the settings that decide it, the ones this change names
-        let named: Vec<&str> = change.names().into_iter().filter(|n| deciding.contains(n)).collect();
-        let e = ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "would_lock_out", format!("this change is refused: {why}"));
-        return Err(change::with_settings(e, &change::keys_in_order(&named)));
-    }
+    let (change, plan, merged) = prepare(&live, &boot, &body, host)?;
+    let before = live.current();
     plan.commit()?;
     let svc = live.apply(merged);
-    // MCP switched on with no token yet: make one, as setup does
+    let mut warnings = plan.warnings.clone();
+    warnings.extend(shared_token_ends(&before, &svc.cfg));
+    // MCP switched on with no token yet: make one, as setup does. Not while mcp.oidc.shared_token
+    // switches the shared token off: assistants sign in then.
     let mut token_generated = false;
-    if svc.cfg.mcp.mode != McpMode::Off && !svc.mcp_tokens.is_set() && !svc.mcp_tokens.is_fixed() {
+    if svc.cfg.mcp.mode != McpMode::Off && svc.cfg.mcp_oidc.shared_token_on() && !svc.mcp_tokens.is_set() && !svc.mcp_tokens.is_fixed() {
         match svc.mcp_tokens.generate(false) {
             Ok(_) => token_generated = true,
             Err(e) => tracing::warn!(error = %e, "MCP was switched on, but a token could not be generated; generate one in \"Connect an AI assistant\""),
@@ -177,7 +209,7 @@ pub async fn put_settings(State(live): State<Live>, admin: Admin, headers: Heade
     tracing::info!(target: "simmer::settings", uid = %who, changed = ?keys, generation = live.generation(), "settings changed and applied");
     let mut out = answer(&live, &boot, &plan.resolved);
     out["changed"] = json!(keys);
-    out["warnings"] = json!(plan.warnings);
+    out["warnings"] = json!(warnings);
     out["mcp_token_generated"] = json!(token_generated);
     Ok(Json(out))
 }
@@ -206,4 +238,31 @@ pub async fn test_ldap(State(live): State<Live>, _admin: Admin, Body(req): Body<
     let name = req.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "bad_request", "name is required: the user name to try"))?;
     let dir = live.directory_for(&cfg);
     Ok(Json(probe::test_ldap(&cfg, dir.as_ref(), name, req.password.as_deref()).await.to_json()))
+}
+
+/// `POST /api/settings/test/oidc`: the Test button of `[mcp.oidc]`, also while `enabled` is
+/// false. The body is a change as `PUT /api/settings` takes it: empty (`{}`), the settings in
+/// use are tested; otherwise the settings the change would lead to, worked out exactly as the
+/// PUT works them out (and refused as the PUT refuses them), with a validator built for the
+/// purpose. Nothing is written and nothing is applied. One fetch every 10 seconds per server,
+/// saved values or not ([`crate::oidc::Validator::rebuilt`] shares the wait).
+pub async fn test_oidc(State(live): State<Live>, _admin: Admin, headers: HeaderMap, Body(body): Body<ChangeBody>) -> Result<Json<Value>, ApiError> {
+    let svc = live.current();
+    if body.is_empty() {
+        return Ok(Json(svc.oidc.probe(svc.cfg.mcp.mode).await.to_json()));
+    }
+    let boot = boot(&live)?;
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let (_, _, merged) = prepare(&live, &boot, &body, host)?;
+    let validator = svc.oidc.rebuilt(merged.mcp_oidc.clone());
+    Ok(Json(validator.probe(merged.mcp.mode).await.to_json()))
+}
+
+/// `GET /api/mcp/oidc/recent`: the last sign-in tokens `/mcp` checked (at most 8, newest
+/// first), with the reason of a refusal, and whether sign-in is on. Kept in memory only; a
+/// change of `[mcp.oidc]` empties it.
+pub async fn oidc_recent(State(live): State<Live>, _admin: Admin) -> Json<Value> {
+    let svc = live.current();
+    let events: Vec<Value> = svc.oidc.recent().iter().map(|e| e.to_json()).collect();
+    Json(json!({ "enabled": svc.cfg.mcp_oidc.enabled, "events": events }))
 }

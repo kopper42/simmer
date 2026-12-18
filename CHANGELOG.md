@@ -30,6 +30,34 @@ running it on existing data. Read the notes of every release you pass.
   group holds could only be found through search. Those tags now share a last menu, "Other
   tags", in name order, with the same counts as the other menus. `GET /api/facets` carries them
   as `other`.
+- **Assistants can sign in with a person's account (experimental).** Sign-in is new and little
+  used so far, and is marked "Experimental" on the settings page: expect rough edges, and its
+  settings may still change. Besides the shared access token, `/mcp`
+  can accept access tokens from an OIDC provider of your own (Authelia, Authentik, Keycloak and
+  the like): what an assistant may do then depends on the person who signed in (by scopes and
+  by the person's groups, never more than `mcp.mode`), and changes are recorded under that
+  person (`oidc:<sub>`, or a name claim) instead of `bearer`. This is what Home Assistant's MCP
+  integration needs. Simmer runs no sign-in and stores no tokens; it checks the provider's JWT
+  access tokens and publishes where to sign in (`/.well-known/oauth-protected-resource/mcp`).
+  New settings `[mcp.oidc]`, off by default; with them off nothing changes. An administrator
+  switches sign-in on and names the provider on the settings page, in "Sign in with an OIDC
+  provider", without a restart; a few settings for special cases (`discovery_url`, `jwks_url`,
+  `allowed_algs`, the key cache times, `clock_skew_secs`, `allowed_clients`, `require_https`,
+  `allow_insecure_provider`) are read at start only and changed in the config file.
+  `mcp.oidc.audience` defaults to the address of `/mcp`. The Test button tries the values of
+  the form before they are saved, and its empty fields show an example.
+  `mcp.oidc.shared_token = false` switches the shared token
+  off while sign-in is on. The "Connect an AI assistant" dialog shows the sign-in.
+  The form asks which provider is used (`mcp.oidc.provider`: Authelia, Authentik, Keycloak or
+  Pocket ID, or another one), shows what to set up there, and fits its examples, the default of
+  `mcp.oidc.scopes_advertised` and the notes of the Test to that provider; the choice does not
+  change how a token is checked. It asks "Who decides what an assistant may do?": the person's
+  groups (recommended), the scopes the provider gives the app, or both. Under "Recent sign-ins"
+  it lists the last sign-in tokens the server judged, with the reason of a refusal
+  (`GET /api/mcp/oidc/recent`, for an administrator). Only access tokens open `/mcp`: a token
+  that is not marked `at+jwt` must carry a `scope` claim, so an ID token is refused. Set-up,
+  with Authelia, Authentik, Keycloak, Pocket ID and Home Assistant:
+  [docs/MCP.md](docs/MCP.md#sign-in-with-an-oidc-provider).
 
 ### Changed
 

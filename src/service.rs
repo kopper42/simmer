@@ -105,6 +105,10 @@ pub struct AppService {
     pub picture_jobs: Arc<picture_jobs::PictureJobs>,
     /// The live access token of `/mcp` (configured, or generated in the dialog).
     pub mcp_tokens: Arc<crate::mcp_token::McpTokenStore>,
+    /// The OIDC token validator of `/mcp` and its key cache, built from `cfg.mcp_oidc`: a
+    /// settings change that alters `[mcp.oidc]` gives the next snapshot a new one
+    /// ([`crate::service::live`]), other changes keep it.
+    pub oidc: Arc<crate::oidc::Validator>,
     /// How long recent AI calls took, for the wait-time estimate (kept across settings changes).
     pub ai_timing: Arc<crate::ai_timing::AiTiming>,
     /// Persistent `git cat-file` readers and the picture byte cache (service/blobs.rs).
@@ -1138,6 +1142,7 @@ impl AppService {
         let imagegen = Arc::new(crate::imagegen::ImageGenClient::for_config(&cfg));
         let video_cache = Arc::new(draft::VideoCache::new(cfg.drafts.video_max_concurrent));
         let mcp_tokens = Arc::new(crate::mcp_token::McpTokenStore::open(&cfg));
+        let oidc = Arc::new(crate::oidc::Validator::new(cfg.mcp_oidc.clone()));
         let blobs = Arc::new(blobs::BlobPool::new(&cfg.repo_dir, cfg.images.readers, cfg.images.cache_bytes));
         let ytdlp = Arc::new(crate::ytdlp::YtdlpManager::open(&cfg.data_dir, cfg.drafts.video_ytdlp_updates));
         Self {
@@ -1154,6 +1159,7 @@ impl AppService {
             url_jobs: Arc::default(),
             picture_jobs: Arc::default(),
             mcp_tokens,
+            oidc,
             ai_timing: Arc::new(crate::ai_timing::AiTiming::new()),
             blobs,
             ytdlp,

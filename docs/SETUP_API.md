@@ -152,6 +152,7 @@ in the config file by hand and needs a restart; the settings API lists those und
 | `store` | `storage.repo_url`, `storage.repo_branch`, `storage.ssh_key`, `storage.known_hosts`, `storage.recipes_subdir`, `storage.author_name`, `storage.author_email` | at setup only |
 | `ai` | `ai.enabled`, `ai.base_url`, `ai.base_url_fallback`, `ai.model`, `ai.vision_model`, `ai.api_key` (secret), `ai.features.ask`, `ai.features.smart_scale`, `ai.features.drafts`, `ai.features.picture_gen`, `ai.features.shopping`, `ai.picture_gen.base_url`, `ai.picture_gen.model`, `ai.picture_gen.api_key` (secret) | at setup and later, live |
 | `mcp` | `mcp.mode`, `mcp.allowed_origins` | at setup and later, live |
+| `mcp_oidc` | `mcp.oidc.enabled`, `mcp.oidc.provider`, `mcp.oidc.issuer`, `mcp.oidc.resource`, `mcp.oidc.scope_read`, `mcp.oidc.scope_write`, `mcp.oidc.scopes_advertised`, `mcp.oidc.groups_claim`, `mcp.oidc.group_read`, `mcp.oidc.group_write`, `mcp.oidc.username_claim`, `mcp.oidc.shared_token`, `mcp.oidc.audience`, `mcp.oidc.require_at_jwt`, `mcp.oidc.tls_ca` | at setup and later, live; the other `mcp.oidc.*` keys are in no group ([MCP.md](MCP.md#sign-in-with-an-oidc-provider)) |
 | `ldap` | `auth.ldap.url`, `auth.ldap.name_pattern`, `auth.ldap.bind_dn`, `auth.ldap.bind_password` (secret), `auth.ldap.user_base`, `auth.ldap.user_filter`, `auth.ldap.allowed_group`, `auth.ldap.allowed_users`, `auth.ldap.admin_group`, `auth.admin_users`, `auth.ldap.tls_ca`, `auth.recheck_secs` | at setup and later, live |
 | `local_accounts` | `auth.local.enabled` | at setup and later, live |
 | `video_tools` | `drafts.video_ytdlp_check` | at setup and later, live; shown in Settings, Video import tools |
@@ -424,7 +425,8 @@ there; they are harmless and are used by the next attempt.
 Each tries one service with values that are not saved yet. In setup mode they are
 `POST /api/setup/test/<name>` with the setup code; on a running server
 `POST /api/settings/test/<name>` for a logged-in administrator (session cookie and
-`X-CSRF-Token`). Request and answer are the same in both places. Without the code or an
+`X-CSRF-Token`). Request and answer are the same in both places. `oidc` is on a running
+server only ([below](#oidc)) and takes a change, not fields of its own. Without the code or an
 administrator's session nothing is contacted, so the calls cannot be used by a stranger to
 reach addresses from the server.
 
@@ -617,6 +619,59 @@ Fields: `url`, `name_pattern`, `bind_dn`, `bind_password`, `user_base`, `user_fi
   `found`, `dn`, `allowed`, `admin`. No password is needed to learn whether a name is
   found, allowed and an administrator.
 
+### `oidc`
+
+`POST /api/settings/test/oidc` tries the OIDC provider of sign-in for `/mcp`
+([MCP.md](MCP.md#sign-in-with-an-oidc-provider)), also while `mcp.oidc.enabled` is false.
+
+Request: a change as `PUT /api/settings` takes it (section 4), usually the `mcp.oidc.*`
+values of the form:
+
+```json
+{"set": {"mcp.oidc.issuer": "https://idp.example.org", "mcp.oidc.scope_read": "simmer:read"}, "unset": ["mcp.oidc.audience"]}
+```
+
+The server works out the settings this change would lead to exactly as the PUT does (the
+settings on disk with the change in them, checked as a whole, and the settings that are read
+at start only as the process started with them) and tests those, with nothing written and
+nothing applied. A change the PUT would refuse is refused here with the same answer (section
+7: `setting_not_editable` for `mcp.oidc.allowed_algs` and the other keys in no group,
+`invalid_settings` for `mcp.oidc.enabled = true` with settings that cannot work, and so on).
+`{}` tests the settings in use.
+
+Checks: `settings` (the settings are complete; the message lists what is missing), `tls_ca`
+(only when it is set: the CA file can be read), `discovery` (the discovery document can be
+fetched), `issuer` (its `issuer` equals `mcp.oidc.issuer` exactly), `keys` (the key set can be
+fetched and at least one key fits `mcp.oidc.allowed_algs`), `resource` (the address of `/mcp`).
+Extra fields: `rules` (the permission rules in one sentence), `provider` (the id of
+`mcp.oidc.provider`, or null) and `keys`, a list of `{"kid", "alg", "type", "usable"}`. `notes`
+holds hints that never fail the test; with a provider chosen they fit that provider, and the
+last one says what the test cannot see.
+
+At most one test every 10 seconds on a server, whatever it tests: a second press within that
+time contacts nobody and answers with the single check `wait`
+(`{"ok": false, "summary": "the test ran less than 10 seconds ago; wait 7 s and press it again", "checks": [{"id": "wait", "ok": false, "message": "..."}]}`).
+
+`GET /api/mcp/oidc/recent` shows the last sign-in tokens `/mcp` checked, so that an
+administrator can see why a token was refused without reading the server log. Same guard as
+the Test (a logged-in administrator). The server keeps the last 8, newest first, one event per
+token (a token sent again is not repeated), in memory only; a change of `mcp.oidc.*` empties
+the list. A token refused because the provider's keys could not be fetched (503) is not in
+it. Never the token itself.
+
+```json
+{"enabled": true, "events": [
+  {"at": "2026-12-17T20:01:02Z", "outcome": "refused", "reason": "wrong audience (the token is for: ha)", "principal": null, "name": null, "client": null, "scopes": [], "groups": null, "grant": null},
+  {"at": "2026-12-17T20:00:41Z", "outcome": "accepted", "reason": null, "principal": "oidc:wanda", "name": "wanda", "client": "ha", "scopes": ["openid", "simmer:read", "simmer:write"], "groups": ["simmer-writer"], "grant": "read-write"}
+]}
+```
+
+`enabled` is `mcp.oidc.enabled` of the running settings. `outcome` is `accepted`, `refused`
+(401) or `no_grant` (403: a valid token whose scopes and groups give no grant). `reason` is
+the text of the server's log line (`null` when accepted). A token refused before its signature
+and issuer checked out has a reason and nothing else. `groups` is `null` while the group rule
+is off; `grant` is `read-only` or `read-write` for an accepted token.
+
 ## 7. Settings API
 
 For a logged-in administrator on a running server. The routes need a session; `PUT` and
@@ -687,7 +742,7 @@ ordinary users, and `access.admin = off` does not close them.
 ### `PUT /api/settings`
 
 A change as in section 4. Only keys of the live groups (`reach`, `access`, `ai`, `mcp`,
-`ldap`, `local_accounts`, `video_tools`, `shopping`) are accepted. The settings that are not named are kept; the call
+`mcp_oidc`, `ldap`, `local_accounts`, `video_tools`, `shopping`) are accepted. The settings that are not named are kept; the call
 changes, it does not replace.
 
 ```json
@@ -704,10 +759,12 @@ answer of `GET /api/settings` after the change, with three more fields:
 ```
 
 - `changed`: the keys the request named, in the order `GET /api/settings` lists them (the
-  groups `reach`, `access`, `ai`, `mcp`, `ldap`, `local_accounts`, `video_tools`, `shopping`, and each group's keys
+  groups `reach`, `access`, `ai`, `mcp`, `mcp_oidc`, `ldap`, `local_accounts`, `video_tools`, `shopping`, and each group's keys
   in its own order).
 - `warnings`: remarks about the settings as they are now, as in the answer of finish
-  (section 5).
+  (section 5). One more is about the change itself: when it leaves sign-in on with
+  `mcp.oidc.shared_token` off while the shared token opened `/mcp` before, a sentence says
+  that assistants that connect with the access token stop working now and must sign in.
 - `mcp_token_generated`: MCP was switched on and the server had no token, so one was made.
 
 Refused, with nothing changed:
@@ -718,7 +775,7 @@ Refused, with nothing changed:
 | 409 | `setting_fixed` | the setting is given by a variable (`setting`, `variable` say which) |
 | 409 | `setting_locked` | a `database` or `store` setting |
 | 409 | `setting_not_editable` | a setting that is in no group |
-| 422 | `invalid_settings` | the settings together are not valid; `setting` or `settings` say which |
+| 422 | `invalid_settings` | the settings together are not valid; `setting` or `settings` say which. For `[mcp.oidc]` this includes the settings that are read at start only: with `mcp.oidc.enabled = true` the new values together with those must be complete |
 | 422 | `would_lock_out` | the change would leave no login method or no administrator, or would make the server stop answering to the address this request came in on; `setting` or `settings` say which of the settings in the request cause it |
 
 **Which setting an error is about.** Every error of finish and of `PUT /api/settings` that
@@ -822,6 +879,7 @@ Live (a change through `PUT /api/settings` applies with the next request):
 | `ai.base_url`, `ai.base_url_fallback`, `ai.model`, `ai.vision_model`, `ai.api_key` | the text-model client, rebuilt when one of them changes |
 | `ai.picture_gen.base_url`, `.model`, `.api_key` | the picture-model client, rebuilt when one of them changes |
 | `mcp.mode`, `mcp.allowed_origins` | the guard of `/mcp` and the tools offered; `mcp` of `GET /api/me`; the connection dialog |
+| the keys of `mcp_oidc` | the gate of `/mcp`, the metadata documents, the connection dialog, `mcp` of `GET /api/me`, the token endpoints. The token validator is rebuilt when one of them changes: its key cache and its memory of tokens seen start empty |
 | `auth.ldap.*`, `auth.admin_users`, `auth.recheck_secs` | the login and the session checks. The directory client and the policy are rebuilt; every open session is checked again with the new settings on its next request |
 | `auth.local.enabled` | the login, the accounts API, `login` of `GET /api/me` |
 | `server.public_origin`, `server.allowed_hosts` | the Host check, the origin checks, the address in the connection dialog |
@@ -837,7 +895,8 @@ Need a restart (edit the config file, restart): `server.bind`, `server.cors_allo
 `auth.session_secret`, `storage.sync_interval_secs`, `storage.webhook_secret`,
 `storage.repo_full_name`, `storage.repo_dir`, `storage.index_max_file_bytes`,
 `ai.timeout_secs`, the `ai.max_*` limits, `ai.picture_gen.size`, `.timeout_secs` and
-`.max_concurrent`, and everything in `[drafts]`, `[images]`, `[import]` and `[recipes]`.
+`.max_concurrent`, the `mcp.oidc.*` keys that are not in the group `mcp_oidc`, and
+everything in `[drafts]`, `[images]`, `[import]` and `[recipes]`.
 The API reports each of them with `applies: "restart"`.
 
 Locked after setup (`applies: "locked"`): `database.url` and the `store` group. See

@@ -441,7 +441,7 @@ async fn the_connection_answer_carries_the_mode_and_keeps_its_fields() {
         let resp = app.oneshot(Request::builder().uri("/api/mcp/connection").header("host", "recipes.example").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let v: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(v, json!({"url": "https://recipes.example/mcp", "token": "test-token", "mode": text, "token_fixed": true, "token_admin": true}));
+        assert_eq!(v, json!({"url": "https://recipes.example/mcp", "token": "test-token", "mode": text, "token_fixed": true, "token_admin": true, "oidc": {"enabled": false, "issuer": null, "shared_token": true}}));
     }
 }
 

@@ -545,12 +545,30 @@ class Stub {
   mcpMode() { return this.opts.mcpMode || 'read-write'; }
   mcpToken() { return this.opts.mcpToken === undefined ? 'stub-mcp-token' : this.opts.mcpToken; }
   /**
+   * The OIDC settings of /mcp as the settings page's state shows them (src/oidc/settings.rs,
+   * docs/MCP.md "Sign in with an OIDC provider"): `opts.oidc` over the defaults, which are off
+   * with no issuer. `opts.oidc: null` is a server from before OIDC: the fields are left out of
+   * GET /api/mcp/connection, GET /api/me `mcp` and the settings state. Switched by the tests:
+   * `{ enabled: true, issuer: 'https://idp.example.org/' }`, plus `shared_token: false`.
+   */
+  oidc() {
+    if (this.opts.oidc === null) return null;
+    // the settings of the group mcp_oidc come from the stub's config file (stub-setup.cjs init
+    // puts `opts.oidc` there), so a save on the settings page changes what runs at once
+    const o = SETUP.oidcRunning(this);
+    // the shared token can be switched off only together with OIDC (src/oidc/settings.rs)
+    if (!o.enabled) o.shared_token = true;
+    return o;
+  }
+  /** The shared token is switched off: not accepted, not generated, not shown (mcp.oidc.shared_token = false). */
+  mcpTokenOff() { const o = this.oidc(); return !!o && o.enabled && o.shared_token === false; }
+  /**
    * The rule of a route (src/routes.rs table): 'always', 'account', or { all: [groups] } /
    * { any: [groups] }.
    */
   ruleOf(method, p, body) {
     const g = (...all) => ({ all });
-    if (['/api/login', '/api/logout', '/api/me', '/api/version', '/health', '/ready', '/api/webhooks/forgejo'].includes(p)) return 'always';
+    if (['/api/login', '/api/logout', '/api/me', '/api/version', '/health', '/ready', '/api/webhooks/forgejo', '/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'].includes(p)) return 'always';
     if (p === '/api/me/password') return 'account';
     // the settings: any account passes the gate, the handler asks for an administrator
     if (p === '/api/settings' || p.startsWith('/api/settings/')) return 'account';
@@ -853,7 +871,8 @@ class Stub {
         me.can = Object.fromEntries(GROUPS.map((g) => [g, allows(levels[g], visitor)]));
         me.login = { local: this.localOn(), ldap: (this.opts.access || {}).login !== false };
         me.access = { preset: (this.opts.access || {}).preset || 'shared', login: (this.opts.access || {}).login !== false, levels };
-        me.mcp = { mode: this.mcpMode(), token: this.mcpToken() != null, connect: this.mcpMode() !== 'off' && visitor !== 'anonymous' };
+        me.mcp = { mode: this.mcpMode(), token: this.mcpToken() != null && !this.mcpTokenOff(), connect: this.mcpMode() !== 'off' && visitor !== 'anonymous' };
+        if (this.oidc()) me.mcp.oidc = this.oidc().enabled;
         // the newer yt-dlp the last check found, for the marker on Settings (administrators only)
         if (me.admin) me.ytdlp_update = YTDLP.known(this);
       }
@@ -888,17 +907,39 @@ class Stub {
     // src/mcp_token.rs): group admin (the gate above); the token only for administrators.
     // `opts.mcpToken` (default 'stub-mcp-token'; null = the server has no token),
     // `opts.mcpTokenFixed` (the token is set in the server's settings), `opts.mcpMode`.
+    // `opts.oidc` (see oidc()): `oidc` {enabled, issuer, shared_token}; with OIDC on, `url` is the
+    // configured address of /mcp (`resource`); with the shared token off, `token` is null and both
+    // POSTs answer 409.
     if (p === '/api/mcp/connection' || p === '/api/mcp/token' || p === '/api/mcp/token/replace') {
       const admin = this.isAdmin(actor, sess);
-      const answer = () => ({ status: 200, body: { url: this.url + '/mcp', token: admin ? this.mcpToken() : null, mode: this.mcpMode(), token_fixed: !!this.opts.mcpTokenFixed && this.mcpToken() != null, token_admin: admin } });
+      const o = this.oidc();
+      const off = this.mcpTokenOff();
+      const answer = () => ({ status: 200, body: {
+        url: o && o.enabled && o.resource ? o.resource : this.url + '/mcp',
+        token: admin && !off ? this.mcpToken() : null, mode: this.mcpMode(),
+        token_fixed: !off && !!this.opts.mcpTokenFixed && this.mcpToken() != null, token_admin: admin,
+        ...(o ? { oidc: { enabled: o.enabled, issuer: o.enabled ? o.issuer : null, shared_token: o.shared_token } } : {}),
+      } });
       if (method === 'GET' && p === '/api/mcp/connection') return answer();
       if (method === 'POST' && p !== '/api/mcp/connection') {
         if (!admin) return err(403, 'forbidden', 'only an administrator may create or replace the MCP token');
+        if (off) return err(409, 'conflict', 'the shared MCP token is switched off on this server (mcp.oidc.shared_token = false), so none is created or replaced here; assistants connect by signing in');
         if (this.opts.mcpTokenFixed && this.mcpToken() != null) return err(409, 'conflict', 'the MCP token is set in the server\'s settings (mcp.token_file or SIMMER_MCP_TOKEN) and cannot be replaced here; change the setting and restart, or remove it to manage the token here');
         if (p === '/api/mcp/token' && this.mcpToken() != null) return err(409, 'conflict', 'this server has an MCP token already; replace it to get a new one');
         this.opts.mcpToken = crypto.randomBytes(32).toString('base64url');
         return answer();
       }
+    }
+    // GET /api/mcp/oidc/recent (src/oidc/recent.rs): the last sign-in tokens the server judged,
+    // newest first, at most 8; group admin (the gate above). `opts.oidcRecent` is that list
+    // (default empty; a test may change it between calls); a save that names a setting of the
+    // group mcp_oidc empties it, as on the server. `opts.oidcRecent: null`, or a server from
+    // before OIDC or before the provider table, answers 404, as a server from before the call.
+    if (p === '/api/mcp/oidc/recent') {
+      const o = this.oidc();
+      if (!o || this.opts.oidcRecent === null || this.opts.oidcProviders === null) return err(404, 'not_found', 'no such route');
+      if (method !== 'GET') return err(405, 'method_not_allowed', 'method not allowed');
+      return { status: 200, body: { enabled: o.enabled, events: (this.opts.oidcRecent || []).slice(0, 8) } };
     }
     // POST /api/sessions/revoke {uid} and /api/sessions/revoke-all (src/routes.rs revoke_user /
     // revoke_all): admin session only; uid is trimmed and lowercased, an invalid one is a 400.
@@ -916,6 +957,13 @@ class Stub {
       return { status: 200, body: { revoked: key, epoch: this.revokeEpoch } };
     }
     if (method === 'GET' && p === '/health') return { status: 200, body: DUMP.health };
+    // the RFC 9728 document of /mcp (src/oidc/settings.rs `metadata`): public, and 404 with a
+    // body while OIDC is off
+    if (method === 'GET' && (p === '/.well-known/oauth-protected-resource' || p === '/.well-known/oauth-protected-resource/mcp')) {
+      const o = this.oidc();
+      if (!o || !o.enabled) return err(404, 'not_found', 'sign-in with an OIDC provider is not switched on for /mcp');
+      return { status: 200, body: { resource: o.resource || this.url + '/mcp', authorization_servers: [o.issuer], scopes_supported: o.scopes_advertised || [], bearer_methods_supported: ['header'], resource_name: 'Simmer' } };
+    }
     if (method === 'GET' && p === '/ready') return { status: 200, body: DUMP.ready };
     if (method === 'GET' && (p === '/api/tags' || p === '/api/categories')) {
       const kind = p === '/api/tags' ? 'tags' : 'categories';

@@ -1,9 +1,11 @@
 //! MCP server (rmcp). Every tool is a thin wrapper over [`AppService`], the same
 //! service layer the REST handlers use: write tools run the same flow (revision
 //! preconditions, idempotency replay, outcome reporting) and return the same result and
-//! error objects as HTTP. The caller is fixed per transport: `bearer` for `/mcp` (the
-//! shared token) and `AppService::stdio_actor()` (`MCP_STDIO_ACTOR`, default
-//! `stdio:<unix user>`) for `simmer mcp-stdio`.
+//! error objects as HTTP. Over `/mcp` every request runs as the identity the gate attached
+//! to it ([`crate::oidc::McpIdentity`]): `bearer` for the shared token, `oidc:<name>` for a
+//! sign-in token, in the lower of the token's grant and the server's mode
+//! ([`RecipeMcp::for_request`]). `simmer mcp-stdio` runs as `AppService::stdio_actor()`
+//! (`MCP_STDIO_ACTOR`, default `stdio:<unix user>`) in the server's mode.
 //!
 //! `[mcp] mode` ([`McpMode`]) applies to both transports. `off`: `/mcp` answers 403 `mcp_off`
 //! and the stdio command does not start. `read-only`: only the tools whose `read_only_hint`
@@ -68,6 +70,13 @@ pub struct RecipeMcp {
     /// The live settings over `/mcp` ([`RecipeMcp::following`]); `None` for stdio and tests,
     /// which keep the settings of `svc`.
     live: Option<Live>,
+    /// Over `/mcp` ([`http_router`]): every list and call must carry the identity the gate
+    /// attached, and runs on a copy made for it ([`RecipeMcp::for_request`]). False for stdio
+    /// and tests, and for that copy itself.
+    needs_identity: bool,
+    /// This copy is read-only because of the token's grant, not because of `mcp.mode`: the
+    /// refusals then say that this sign-in may only read, not which setting to change.
+    limited_by_grant: bool,
 }
 
 /// The tools of one MCP mode, built on first use and kept for the life of the process: the
@@ -530,7 +539,50 @@ impl RecipeMcp {
     /// built once per mode ([`Self::mode_tools`]).
     pub fn new(svc: AppService) -> Self {
         let mode = svc.cfg.mcp.mode;
-        Self { svc, tools: &Self::mode_tools(mode).router, mode, live: None }
+        Self { svc, tools: &Self::mode_tools(mode).router, mode, live: None, needs_identity: false, limited_by_grant: false }
+    }
+
+    /// The server of `/mcp`: it serves no list and no call without the identity the gate
+    /// attached to the HTTP request ([`Self::for_request`]).
+    fn expecting_identity(mut self) -> Self {
+        self.needs_identity = true;
+        self
+    }
+
+    /// The server one request runs on. Over `/mcp`: a copy as the identity the gate attached
+    /// to the HTTP request (rmcp puts the request's `http::request::Parts` into the context's
+    /// extensions), with that caller and the lower of its grant and this server's mode (the
+    /// mode of the live settings when the request arrived), and that mode's tools. Every
+    /// `self.svc`, `self.current()` and `self.mode` of a tool then reads the copy. A request
+    /// without an identity is refused, never run as `bearer` in the server's mode. Elsewhere
+    /// (stdio, tests): this server itself.
+    fn for_request(&self, context: &rmcp::service::RequestContext<rmcp::RoleServer>) -> Result<Self, McpError> {
+        if !self.needs_identity {
+            return Ok(self.clone());
+        }
+        let identity = context.extensions.get::<axum::http::request::Parts>().and_then(|p| p.extensions.get::<crate::oidc::McpIdentity>());
+        let Some(identity) = identity else {
+            tracing::warn!("request to /mcp without an identity refused (it did not pass the gate)");
+            return Err(McpError::invalid_request("this request carries no checked token, so it was refused", None));
+        };
+        let mode = identity.grant.effective(self.mode);
+        Ok(Self {
+            svc: self.svc.as_caller(identity.caller.clone()),
+            tools: &Self::mode_tools(mode).router,
+            mode,
+            live: self.live.clone(),
+            needs_identity: false,
+            limited_by_grant: mode != self.mode,
+        })
+    }
+
+    /// Why this server does not write: `mcp.mode`, or the token's grant.
+    fn read_only_reason(&self) -> &'static str {
+        if self.limited_by_grant {
+            "This sign-in may only read on this server (its token gives no write permission)"
+        } else {
+            "MCP is read-only on this server (setting mcp.mode)"
+        }
     }
 
     /// The same server, reading the settings that can change while a session is open (today:
@@ -712,7 +764,7 @@ impl RecipeMcp {
         if p.lookup && self.mode != McpMode::ReadWrite {
             return ok::<()>(Err(AppError::SwitchedOff {
                 code: "mcp_read_only",
-                message: "MCP is read-only on this server (setting mcp.mode), and `lookup` stores what it learns on the server, so it is not available; nothing was changed. Call recipes_scale again without `lookup`".into(),
+                message: format!("{}, and `lookup` stores what it learns on the server, so it is not available; nothing was changed. Call recipes_scale again without `lookup`", self.read_only_reason()),
                 feature: None,
             }));
         }
@@ -969,19 +1021,23 @@ Shopping lists, when switched on (kept by the server, not in Git): shopping_list
 The server may be read-only: then only the tools that change nothing are listed, and the others answer mcp_read_only."
 )]
 impl ServerHandler for RecipeMcp {
-    /// The tools of this server's mode, without the shopping tools while shopping lists are
-    /// switched off (read now: the switch is live).
+    /// The tools of this request's mode (over `/mcp` the lower of the token's grant and the
+    /// server's mode), without the shopping tools while shopping lists are switched off (read
+    /// now: the switch is live).
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, McpError> {
-        let mut tools = self.tools.list_all();
-        if !self.shopping_on() {
+        let this = self.for_request(&context)?;
+        let mut tools = this.tools.list_all();
+        if !this.shopping_on() {
             tools.retain(|t| !Self::is_shopping_tool(&t.name));
         }
         // as the generated method does: newer clients may cache the list, but not for long,
-        // since the mode and the shopping switch can change it
+        // since the mode and the shopping switch can change it. Over `/mcp` the list depends
+        // on the token as well, so a shared cache must not keep it.
+        let scope = if self.needs_identity { rmcp::model::CacheScope::Private } else { rmcp::model::CacheScope::Public };
         let supports_cache_hints = context.protocol_version().is_some_and(|v| v >= rmcp::model::ProtocolVersion::V_2026_07_28);
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
@@ -989,10 +1045,13 @@ impl ServerHandler for RecipeMcp {
             meta: None,
             next_cursor: None,
             ttl_ms: supports_cache_hints.then_some(0),
-            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+            cache_scope: supports_cache_hints.then_some(scope),
         })
     }
 
+    // rmcp asks this without a request context (to check the request's headers against the
+    // tool's schema), so it answers for the server's mode, not for the token's grant. That is
+    // harmless: call_tool decides with the request's identity and refuses what it does not allow.
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
         if Self::is_shopping_tool(name) && !self.shopping_on() {
             return None;
@@ -1005,28 +1064,31 @@ impl ServerHandler for RecipeMcp {
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        // the tool runs on the copy for this request: its caller, its mode, its tools
+        let this = self.for_request(&context)?;
         // a shopping tool while shopping lists are off: not listed, and refused before it runs
-        if Self::is_shopping_tool(&request.name) && !self.shopping_on() {
+        if Self::is_shopping_tool(&request.name) && !this.shopping_on() {
             return Ok(CallToolResult::structured_error(crate::features::shopping_off().to_json()).into());
         }
         // a tool that exists but is not offered in this mode: say why, do not run it
-        if !self.tools.has_route(&request.name) && Self::mode_tools(McpMode::ReadWrite).router.has_route(&request.name) {
-            let e = match self.mode {
+        if !this.tools.has_route(&request.name) && Self::mode_tools(McpMode::ReadWrite).router.has_route(&request.name) {
+            let e = match this.mode {
                 McpMode::Off => mcp_off(),
                 _ => AppError::SwitchedOff {
                     code: "mcp_read_only",
                     message: format!(
-                        "MCP is read-only on this server (setting mcp.mode), and {} is not a read-only tool; nothing was changed. The tools available are: {}",
+                        "{}, and {} is not a read-only tool; nothing was changed. The tools available are: {}",
+                        this.read_only_reason(),
                         request.name,
-                        self.offered().join(", ")
+                        this.offered().join(", ")
                     ),
                     feature: None,
                 },
             };
             return Ok(CallToolResult::structured_error(e.to_json()).into());
         }
-        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tools.call(tcc).await
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(&this, request, context);
+        this.tools.call(tcc).await
     }
 }
 
@@ -1087,20 +1149,26 @@ async fn http_guard(State(live): State<Live>, req: Request, next: Next) -> Respo
     next.run(req).await
 }
 
-/// `/mcp` Streamable HTTP endpoint. The bearer token is checked by the app-level layer, in
-/// every mode; [`http_guard`] then answers 403 `mcp_off` when MCP is switched off and
-/// checks the request's `Origin`.
+/// `/mcp` Streamable HTTP endpoint. The token is checked by the app-level gate
+/// (`mcp_auth` in src/routes.rs), in every mode, which attaches the request's identity;
+/// [`http_guard`] then answers 403 `mcp_off` when MCP is switched off and checks the
+/// request's `Origin`. The handler refuses every list and call that has no identity, so this
+/// router is only of use behind that gate.
 ///
 /// The settings are read per request ([`Live`]): the guard and the tool server of a request
 /// each take the current snapshot, so the MCP mode and the allowed origins change live.
 pub fn http_router(live: Live) -> Router {
     let config = StreamableHttpServerConfig::default()
         .disable_allowed_hosts() // Host is checked by the app (PUBLIC_ORIGIN / ALLOWED_HOSTS), Origin by http_guard
+        // No sessions: a new handler for every request, which reads the identity of that one
+        // request. With sessions, a session begun with one person's token could be continued
+        // with another's, and run as the first. Keep it off.
         .with_legacy_session_mode(false)
         .with_json_response(true);
-    // `/mcp` is only reachable with the shared bearer token, so every tool call is the `bearer` principal
+    // the caller and the mode of each list and call come from the request's identity
+    // (RecipeMcp::for_request), not from this handler
     let current = live.clone();
-    let service = StreamableHttpService::new(move || Ok(RecipeMcp::new(current.current().as_caller(Caller::bearer())).following(current.clone())), LocalSessionManager::default().into(), config);
+    let service = StreamableHttpService::new(move || Ok(RecipeMcp::new(current.current()).following(current.clone()).expecting_identity()), LocalSessionManager::default().into(), config);
     // route_layer: the guard is for `/mcp` only. As a plain layer it would also wrap this router's
     // fallback, and an unknown path anywhere on the server would answer 403 `mcp_off` while MCP is off.
     Router::new().route_service("/mcp", service).route_layer(axum::middleware::from_fn_with_state(live, http_guard))

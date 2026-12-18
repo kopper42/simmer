@@ -764,7 +764,8 @@ impl SetupState {
                 crate::accounts::set_admin_password(&svc.pool, p).await?;
             }
             let mut token_generated = false;
-            if svc.cfg.mcp.mode != crate::features::McpMode::Off && !svc.mcp_tokens.is_set() {
+            // not while mcp.oidc.shared_token switches the shared token off: assistants sign in then
+            if svc.cfg.mcp.mode != crate::features::McpMode::Off && svc.cfg.mcp_oidc.shared_token_on() && !svc.mcp_tokens.is_set() {
                 svc.mcp_tokens.generate(false)?;
                 token_generated = true;
             }

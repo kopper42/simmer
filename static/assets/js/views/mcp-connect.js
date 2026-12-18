@@ -10,7 +10,11 @@
 // - The token is made here: "Generate a token" when the server has none (POST /api/mcp/token),
 //   "Replace token" later (POST /api/mcp/token/replace; the old one stops working at once). A
 //   token set in the server's settings is fixed: the dialog says so and offers no button.
-import { el } from '../core/dom.js';
+// - With sign-in on (OIDC, GET /api/mcp/connection `oidc`, /api/me `mcp.oidc`), everyone first
+//   sees "Sign in with your account": the address, the sign-in provider and the mode as an upper
+//   limit. The token follows under "With the access token", or one line says that the shared
+//   token is switched off on this server (`oidc.shared_token: false`).
+import { el, uid } from '../core/dom.js';
 import { api } from '../core/api.js';
 import * as state from '../core/state.js';
 import { button, dialog, confirmDialog, banner, errorBanner, spinner, toast, disclosure, setBusy } from '../core/ui.js';
@@ -78,6 +82,34 @@ const MODE_LINE = Object.freeze({
   'read-write': ['Read-write: ', 'assistants can search, read, add, change and delete recipes here.'],
 });
 
+/** The mode with sign-in on: the most an assistant may do; the account that signs in may allow less. */
+const SIGNIN_MODE_LINE = Object.freeze({
+  'read-only': ['At most read-only: ', 'assistants can search and read the recipes here, and cannot change anything. Whether they may read also depends on the account that signs in.'],
+  'read-write': ['At most read-write: ', 'what an assistant may do also depends on the account that signs in.'],
+});
+
+/** The host name of the sign-in provider's address, or null when it is not one. */
+function hostOf(issuer) {
+  try { return typeof issuer === 'string' && issuer ? new URL(issuer).host || null : null; } catch { return null; }
+}
+
+/**
+ * The address of /mcp and the sign-in provider, from the document the server publishes for
+ * assistants (RFC 9728, no login needed). Null when it cannot be read; the dialog then shows the
+ * address this page was opened with and no provider.
+ * @returns {Promise<{ url: string, issuer: string|null }|null>}
+ */
+async function signInFacts() {
+  try {
+    const r = await fetch('/.well-known/oauth-protected-resource/mcp', { credentials: 'same-origin', headers: { accept: 'application/json' } });
+    if (!r.ok) return null;
+    const doc = await r.json();
+    if (!doc || typeof doc.resource !== 'string' || !doc.resource) return null;
+    const first = Array.isArray(doc.authorization_servers) ? doc.authorization_servers[0] : null;
+    return { url: doc.resource, issuer: typeof first === 'string' ? first : null };
+  } catch { return null; }
+}
+
 /**
  * Open the "Connect an AI assistant" dialog. The address and the mode are shown to everyone; an
  * administrator also gets the token, the set-up texts and the buttons that make or replace it.
@@ -114,18 +146,66 @@ export function openMcpDialog() {
     }
   }
 
+  /** "Generate a token": the server has none. With sign-in on, assistants that sign in can connect without it. */
+  function generateBlock(oidc) {
+    const gen = button({ label: 'Generate a token', icon: 'plus', variant: 'primary', class: 'mcp-generate',
+      onClick: () => newToken(gen, '/api/mcp/token', 'Generating…', 'Token generated. Assistants can connect with it now.') });
+    return el('div', { class: 'mcp-token mcp-no-token stack-sm' },
+      el('p', { class: 'mcp-note' }, oidc
+        ? 'This server has no access token yet, so only assistants that can sign in can connect. Generate one for the others; it is stored on the server and works at once.'
+        : 'This server has no access token yet, so assistants cannot connect. Generate one; it is stored on the server and works at once.'),
+      el('div', { class: 'btn-row' }, gen));
+  }
+
+  /** The token, Replace, and the copy-ready set-up for an administrator. `level` is the heading of the set-ups. */
+  function tokenBlocks(info, url, level) {
+    const token = info.token;
+    const replace = info.token_fixed ? null : button({ label: 'Replace token', icon: 'refresh', size: 'sm', class: 'mcp-replace', onClick: async () => {
+      const ok = await confirmDialog({
+        title: 'Replace the access token?',
+        message: 'The current token stops working at once. Every assistant that uses it must be set up again with the new token.',
+        confirmLabel: 'Replace token', danger: true,
+      });
+      if (!ok || !ctl.isOpen()) return;
+      newToken(replace, '/api/mcp/token/replace', 'Replacing…', 'New token made. The old one no longer works.');
+    } });
+    return [
+      el('div', { class: 'mcp-token stack-sm' },
+        valueRow({ label: 'Access token', value: token, secret: true }),
+        el('p', { class: 'muted small mcp-note' }, 'Keep the token private: anyone who has it can use every recipe as an assistant can. The assistant’s edits are recorded as made by the shared “bearer” client, not by you.'),
+        info.token_fixed
+          ? el('p', { class: 'muted small mcp-fixed' }, 'This token is set in the server’s settings (mcp.token_file or SIMMER_MCP_TOKEN), so it cannot be replaced here. To change it, change the setting and restart the server.')
+          : el('div', { class: 'btn-row' }, replace, el('span', { class: 'muted small' }, 'Makes a new token; the current one stops working at once.'))),
+      el('div', { class: 'mcp-setups stack-sm' },
+        el(level, { class: 'mcp-setups-title' }, 'Set up your assistant'),
+        // closed until asked for: each text shows the token in clear
+        el('p', { class: 'muted small' }, 'Each of these is complete, with the address and the token. Open the one for your assistant and copy it.'),
+        setup({ id: 'claude-code', summary: 'Claude Code', intro: 'Run this command in a terminal.', text: claudeCodeCommand(url, token), copyLabel: 'Copy command', copied: 'Command' }),
+        setup({ id: 'json', summary: 'Claude Desktop, Cursor and similar', intro: 'Paste this into your assistant’s MCP server settings.', text: configJson(url, token), copyLabel: 'Copy configuration', copied: 'Configuration' }),
+        setup({ id: 'bridge', summary: 'An assistant without HTTP support', intro: 'These assistants start a local program. This uses mcp-remote (it needs Node.js) as a bridge to this server.', text: bridgeJson(url, token), copyLabel: 'Copy bridge configuration', copied: 'Bridge configuration' })),
+    ];
+  }
+
+  /** The mode: a banner when MCP is off, else one line; with sign-in it is an upper limit. */
+  function modeLine(mode, oidc) {
+    if (mode === 'off') return banner({ kind: 'warn', role: null, message: 'MCP is switched off on this server (setting mcp.mode), so assistants cannot connect now.' });
+    const line = (oidc ? SIGNIN_MODE_LINE : MODE_LINE)[mode];
+    return line ? el('p', { class: 'mcp-mode', dataset: { mode } }, el('strong', {}, line[0]), line[1]) : null;
+  }
+
   let last = null;
+  // what the server's public metadata document says (signInFacts); only asked for someone who
+  // may not ask /api/mcp/connection
+  let facts = null;
   const render = (info, error, actionError) => {
     last = info;
     const known = state.mcp();
-    const url = info?.url || localUrl();
+    const url = info?.url || facts?.url || localUrl();
     const mode = info?.mode || known.mode;
-    const kids = [valueRow({ label: 'Server address', value: url })];
-    if (mode === 'off') {
-      kids.push(banner({ kind: 'warn', role: null, message: 'MCP is switched off on this server (setting mcp.mode), so assistants cannot connect now.' }));
-    } else if (MODE_LINE[mode]) {
-      kids.push(el('p', { class: 'mcp-mode', dataset: { mode } }, el('strong', {}, MODE_LINE[mode][0]), MODE_LINE[mode][1]));
-    }
+    // sign-in with an account (OIDC): the connection answer says so for an administrator, /api/me for everyone
+    const oidc = info ? !!(info.oidc && info.oidc.enabled) : known.oidc === true;
+    if (oidc) { renderSignIn(info, error, actionError, { known, url, mode }); return; }
+    const kids = [valueRow({ label: 'Server address', value: url }), modeLine(mode, false)];
     if (actionError) kids.push(errorBanner(actionError));
     if (error) {
       kids.push(errorBanner(error));
@@ -136,40 +216,54 @@ export function openMcpDialog() {
         ? 'Connecting also needs the access token, which only an administrator can see. Ask one for it.'
         : 'This server has no access token yet, so assistants cannot connect. Ask the administrator to generate one here.'));
     } else if (info.token == null) {
-      const gen = button({ label: 'Generate a token', icon: 'plus', variant: 'primary', class: 'mcp-generate',
-        onClick: () => newToken(gen, '/api/mcp/token', 'Generating…', 'Token generated. Assistants can connect with it now.') });
-      kids.push(el('div', { class: 'mcp-token mcp-no-token stack-sm' },
-        el('p', { class: 'mcp-note' }, 'This server has no access token yet, so assistants cannot connect. Generate one; it is stored on the server and works at once.'),
-        el('div', { class: 'btn-row' }, gen)));
+      kids.push(generateBlock(false));
     } else {
-      const token = info.token;
-      const replace = info.token_fixed ? null : button({ label: 'Replace token', icon: 'refresh', size: 'sm', class: 'mcp-replace', onClick: async () => {
-        const ok = await confirmDialog({
-          title: 'Replace the access token?',
-          message: 'The current token stops working at once. Every assistant that uses it must be set up again with the new token.',
-          confirmLabel: 'Replace token', danger: true,
-        });
-        if (!ok || !ctl.isOpen()) return;
-        newToken(replace, '/api/mcp/token/replace', 'Replacing…', 'New token made. The old one no longer works.');
-      } });
-      kids.push(el('div', { class: 'mcp-token stack-sm' },
-        valueRow({ label: 'Access token', value: token, secret: true }),
-        el('p', { class: 'muted small mcp-note' }, 'Keep the token private: anyone who has it can use every recipe as an assistant can. The assistant’s edits are recorded as made by the shared “bearer” client, not by you.'),
-        info.token_fixed
-          ? el('p', { class: 'muted small mcp-fixed' }, 'This token is set in the server’s settings (mcp.token_file or SIMMER_MCP_TOKEN), so it cannot be replaced here. To change it, change the setting and restart the server.')
-          : el('div', { class: 'btn-row' }, replace, el('span', { class: 'muted small' }, 'Makes a new token; the current one stops working at once.'))));
-      kids.push(el('div', { class: 'mcp-setups stack-sm' },
-        el('h3', { class: 'mcp-setups-title' }, 'Set up your assistant'),
-        // closed until asked for: each text shows the token in clear
-        el('p', { class: 'muted small' }, 'Each of these is complete, with the address and the token. Open the one for your assistant and copy it.'),
-        setup({ id: 'claude-code', summary: 'Claude Code', intro: 'Run this command in a terminal.', text: claudeCodeCommand(url, token), copyLabel: 'Copy command', copied: 'Command' }),
-        setup({ id: 'json', summary: 'Claude Desktop, Cursor and similar', intro: 'Paste this into your assistant’s MCP server settings.', text: configJson(url, token), copyLabel: 'Copy configuration', copied: 'Configuration' }),
-        setup({ id: 'bridge', summary: 'An assistant without HTTP support', intro: 'These assistants start a local program. This uses mcp-remote (it needs Node.js) as a bridge to this server.', text: bridgeJson(url, token), copyLabel: 'Copy bridge configuration', copied: 'Bridge configuration' })));
+      kids.push(...tokenBlocks(info, url, 'h3'));
     }
     details.replaceChildren(...kids);
   };
 
-  if (!ask) { render(null); return ctl; }
+  /**
+   * With sign-in on: a "Sign in with your account" section for everyone, then the access token
+   * under its own heading, or one line when the shared token is switched off on this server.
+   */
+  function renderSignIn(info, error, actionError, { known, url, mode }) {
+    const admin = !!(info && info.token_admin);
+    // an administrator is told by the connection answer; anyone else only knows whether a token is accepted
+    const shared = info && info.oidc ? info.oidc.shared_token !== false : known.token;
+    const host = hostOf(info && info.oidc ? info.oidc.issuer : facts?.issuer);
+    const ids = { signIn: uid('mcp'), token: uid('mcp') };
+    const signIn = el('section', { class: 'mcp-section mcp-signin stack-sm', 'aria-labelledby': ids.signIn },
+      el('h3', { class: 'mcp-section-title', id: ids.signIn }, 'Sign in with your account'),
+      valueRow({ label: 'Server address', value: url }),
+      modeLine(mode, true),
+      host ? el('p', { class: 'mcp-provider' }, 'Your assistant sends you to sign in at ', el('strong', {}, host), '.') : null,
+      el('p', { class: 'muted small mcp-client-note' }, 'Some assistants, such as Home Assistant, also ask for a client ID and a client secret. These come from the sign-in provider, not from Simmer, which does not know them. Ask whoever runs the sign-in provider.'),
+      el('p', { class: 'muted small mcp-docs' }, 'The steps for Home Assistant are in the documentation: docs/MCP.md, section “Sign in with an OIDC provider”.'));
+    const kids = [signIn];
+    if (actionError) kids.push(errorBanner(actionError));
+    if (error) {
+      kids.push(errorBanner(error));
+    } else if (!shared) {
+      // a non-administrator cannot tell a switched-off token from one not made yet: say nothing about it
+      if (admin) kids.push(el('p', { class: 'muted small mcp-token-off' }, 'The shared access token is switched off on this server, so only assistants that can sign in can connect.'));
+    } else {
+      const token = el('section', { class: 'mcp-section mcp-with-token stack-sm', 'aria-labelledby': ids.token },
+        el('h3', { class: 'mcp-section-title', id: ids.token }, 'With the access token'));
+      if (!admin) token.append(el('p', { class: 'muted small mcp-note' }, 'Assistants that cannot sign in connect with the access token, which only an administrator can see. Ask one for it.'));
+      else if (info.token == null) token.append(generateBlock(true));
+      else token.append(...tokenBlocks(info, url, 'h4'));
+      kids.push(token);
+    }
+    details.replaceChildren(...kids);
+  }
+
+  if (!ask) {
+    render(null);
+    // the address of /mcp and the sign-in provider are public: the same for everyone who sees the dialog
+    if (state.mcp().oidc) signInFacts().then((f) => { if (f && ctl.isOpen()) { facts = f; render(null); } });
+    return ctl;
+  }
   details.replaceChildren(el('div', { class: 'busy-line', role: 'status' }, spinner(), el('span', {}, 'Loading the connection details…')));
   api('/api/mcp/connection').then((info) => { if (info.token_admin) state.setMcpToken(info.token != null); if (ctl.isOpen()) render(info); }, (e) => { if (ctl.isOpen()) render(null, e); });
   return ctl;

@@ -256,6 +256,7 @@ pub struct RecipeDetail {
 /// |---|---|---|
 /// | web session | `user:<uid>` (lowercased) | `<uid>` |
 /// | HTTP bearer token (REST and `/mcp`) | `bearer` | none |
+/// | OIDC access token at `/mcp` | `oidc:<sub>`, or `oidc:<username_claim>` ([`Caller::oidc`]) | none |
 /// | `simmer mcp-stdio` | `MCP_STDIO_ACTOR`, default `stdio:<unix user>` | none |
 /// | CLI subcommands (`import-dir`, ...) | `cli:<unix user>` | none |
 /// | library callers that pass none (tests) | `internal` | none |
@@ -280,6 +281,18 @@ impl Caller {
     pub fn stdio(actor: &str) -> Self {
         let a = clean_principal(actor);
         Self { principal: if a.is_empty() { "stdio".into() } else { a }, uid: None }
+    }
+    /// The holder of an OIDC access token at `/mcp`: `oidc:<name>`, where `name` is the
+    /// token's `sub` or the claim named by `mcp.oidc.username_claim`.
+    ///
+    /// `None` when the cleaning rules of the other principals would change `name` (control
+    /// characters, runs of whitespace, whitespace at either end, an empty name) or when the
+    /// whole principal is longer than 200 bytes. The name is refused rather than cleaned:
+    /// idempotency keys and jobs belong to the principal, so two different subjects must
+    /// never end up with the same one.
+    pub fn oidc(name: &str) -> Option<Self> {
+        let principal = format!("oidc:{name}");
+        (!name.is_empty() && principal.len() <= 200 && clean_principal(name) == name).then_some(Self { principal, uid: None })
     }
     /// A CLI subcommand run by the effective unix user: `cli:<user>`.
     pub fn cli() -> Self {
@@ -1681,4 +1694,36 @@ pub struct AiStatus {
 pub struct AskResponse {
     pub answer: String,
     pub model: String,
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::Caller;
+
+    #[test]
+    fn an_oidc_name_becomes_the_principal_unchanged() {
+        let c = Caller::oidc("3f0e9a52-1c1b-4d6e-9b7a-0c2d4e6f8a10").unwrap();
+        assert_eq!(c.principal, "oidc:3f0e9a52-1c1b-4d6e-9b7a-0c2d4e6f8a10");
+        assert_eq!(c.uid, None);
+        // Case and inner single spaces are kept: they may tell two subjects apart.
+        assert_eq!(Caller::oidc("Jane Doe").unwrap().principal, "oidc:Jane Doe");
+        assert_ne!(Caller::oidc("jane").unwrap(), Caller::oidc("Jane").unwrap());
+    }
+
+    #[test]
+    fn an_oidc_name_that_cleaning_would_change_is_refused() {
+        for bad in ["", " ", " jane", "jane ", "jane  doe", "jane\tdoe", "jane\ndoe", "jane\u{7f}", "jane\u{2028}doe", "\u{0}"] {
+            assert_eq!(Caller::oidc(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_oidc_principal_is_at_most_200_bytes_with_its_prefix() {
+        let fits = "a".repeat(195);
+        assert_eq!(Caller::oidc(&fits).unwrap().principal.len(), 200);
+        assert_eq!(Caller::oidc(&"a".repeat(196)), None);
+        // Counted in bytes, not characters.
+        assert_eq!(Caller::oidc(&"é".repeat(98)), None);
+        assert!(Caller::oidc(&"é".repeat(97)).is_some());
+    }
 }

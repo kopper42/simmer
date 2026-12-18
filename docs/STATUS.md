@@ -11,7 +11,9 @@ Limits by design:
 - The server does not speak HTTPS itself; a proxy does that.
 - Nothing updates itself, and the server never asks the internet whether a newer version exists.
 - One collection per server, and one server process per collection.
-- All MCP clients share one access token.
+- All MCP clients that use the access token share it. Per-person access needs sign-in with an
+  OIDC provider, which is optional and needs a provider of your own
+  ([MCP.md](MCP.md#sign-in-with-an-oidc-provider)).
 - An archive from "Export backup" holds the recipes as they are now, not their history. The
   git repository holds the history.
 - A recipe file without an `id:` line has an id made from its path. Moving it outside Simmer
@@ -37,6 +39,10 @@ following with stand-ins only:
   LDAP server.
 - **MCP clients.** The endpoint is tested by the project's own tests, not with a real
   assistant since the access rules and the token changed.
+- **Sign-in to MCP with an OIDC provider.** Simmer's checks of the tokens are tested with a
+  stand-in provider. The sign-in itself was tried with Home Assistant against Authelia, with a
+  test server in place of Simmer; Home Assistant against Simmer, Claude Code, and the other
+  providers have not been tried.
 - **Recipes on a git server over ssh.** The server-side code is tested with local
   repositories; the setup screen's connection test has not been run against a real ssh server.
 - **A hosted git service** (GitHub, GitLab and the like) as the recipe store. It needs ssh

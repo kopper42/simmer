@@ -269,7 +269,9 @@ fn an_old_variable_name_still_works_and_is_reported_once() {
         let new_in_m5 = matches!(s.name, "LDAP_NAME_PATTERN" | "AUTH_LOCAL_ENABLED" | "ADMIN_PASSWORD");
         // (shopping lists)
         let shopping = s.name.starts_with("SHOPPING_");
-        assert_eq!(s.legacy == Legacy::None, matches!(s.name, "DATA_DIR" | "CONFIG") || new_in_m4b || new_in_m5 || shopping || s.name.starts_with("ACCESS_"), "{}", s.name);
+        // (sign-in to /mcp with an OIDC provider)
+        let oidc = s.name.starts_with("MCP_OIDC_");
+        assert_eq!(s.legacy == Legacy::None, matches!(s.name, "DATA_DIR" | "CONFIG") || new_in_m4b || new_in_m5 || shopping || oidc || s.name.starts_with("ACCESS_"), "{}", s.name);
     }
     // a variable with the prefix that is no setting is pointed out, not silently ignored
     let l = load(dir.path(), &[("DATABASE_URL", DB), ("SIMMER_BNID", "x"), ("SIMMER_ENV_FILE", "/etc/simmer/env")]).unwrap();
@@ -687,6 +689,111 @@ fn the_settings_table_is_consistent() {
     for word in [concat!("home", ".arpa"), ".internal", "Qwen", "10.0.", "172.16.", "192.168.", "forgejo"] {
         assert!(!text.to_lowercase().contains(&word.to_lowercase()), "{word}");
     }
+}
+
+// ----- [mcp.oidc] ------------------------------------------------------------------------------
+
+const OIDC_ON: &str = "version = 1\n[server]\npublic_origin = \"https://recipes.example.org\"\n\
+    [mcp.oidc]\nenabled = true\nissuer = \"https://idp.example.org/o/simmer/\"\naudience = [\"https://recipes.example.org/mcp\"]\nscope_read = \"simmer:read\"\n";
+
+#[test]
+fn mcp_oidc_is_read_from_the_file_and_from_variables() {
+    let dir = data_dir(&format!(
+        "{OIDC_ON}scope_write = \"simmer:write\"\nallowed_algs = [\"RS256\", \"PS256\"]\nclock_skew_secs = 30\ngroups_claim = \"groups\"\n\
+         group_read = \"Recipe readers\"\nallowed_clients = [\"a\", \"b\"]\ntls_ca = \"/data/idp-ca.crt\"\nshared_token = false\n"
+    ));
+    let l = load(dir.path(), &[]).unwrap();
+    let o = &l.config.mcp_oidc;
+    assert!(o.enabled);
+    assert_eq!(o.issuer, "https://idp.example.org/o/simmer/", "kept byte for byte");
+    assert_eq!(o.audience, ["https://recipes.example.org/mcp"]);
+    assert_eq!(o.resource.as_deref(), Some("https://recipes.example.org/mcp"), "from PUBLIC_ORIGIN");
+    assert_eq!((o.scope_read.as_deref(), o.scope_write.as_deref()), (Some("simmer:read"), Some("simmer:write")));
+    assert_eq!(o.allowed_algs, ["RS256", "PS256"]);
+    assert_eq!((o.clock_skew_secs, o.jwks_cache_ttl_secs, o.jwks_min_refresh_secs), (30, 3600, 60));
+    assert_eq!((o.groups_claim.as_deref(), o.group_read.as_str(), o.group_write.as_str()), (Some("groups"), "Recipe readers", "simmer-writer"));
+    assert_eq!(o.allowed_clients, ["a", "b"]);
+    assert_eq!(o.tls_ca.as_deref(), Some(Path::new("/data/idp-ca.crt")));
+    assert!(o.require_https && !o.allow_insecure_provider && !o.shared_token && !o.shared_token_on());
+    assert_eq!(source(&l, "MCP_OIDC_ISSUER"), Source::File(dir.path().join("config.toml")));
+    // a variable wins over the file; an explicit resource wins over PUBLIC_ORIGIN
+    let l = load(
+        dir.path(),
+        &[("SIMMER_MCP_OIDC_SHARED_TOKEN", "true"), ("SIMMER_MCP_OIDC_RESOURCE", "https://other.example.org/mcp"), ("SIMMER_MCP_OIDC_AUDIENCE", "x, y")],
+    )
+    .unwrap();
+    assert!(l.config.mcp_oidc.shared_token_on());
+    assert_eq!(l.config.mcp_oidc.resource.as_deref(), Some("https://other.example.org/mcp"));
+    assert_eq!(l.config.mcp_oidc.audience, ["x", "y"]);
+    assert_eq!(source(&l, "MCP_OIDC_AUDIENCE"), Source::Env("SIMMER_MCP_OIDC_AUDIENCE".into()));
+    // nothing configured: the defaults, no resource
+    let empty = data_dir("version = 1\n");
+    let c = load(empty.path(), &[]).unwrap().config;
+    assert_eq!(c.mcp_oidc, simmer::oidc::OidcSettings::default());
+}
+
+#[test]
+fn mcp_oidc_on_is_checked_at_start_and_off_is_not() {
+    // half filled and off: it loads (the Test button can try it)
+    let dir = data_dir("version = 1\n[mcp.oidc]\nissuer = \"http://idp.example.org\"\nallowed_algs = [\"HS256\"]\nshared_token = false\n");
+    let l = load(dir.path(), &[]).unwrap();
+    assert!(!l.config.mcp_oidc.enabled && l.config.mcp_oidc.shared_token_on());
+    assert!(!l.warnings.iter().any(|w| w.contains("mcp.oidc")), "{:?}", l.warnings);
+    // on: the same settings are refused, by the server and by check-config
+    let e = load_err("version = 1\n[mcp.oidc]\nenabled = true\nissuer = \"http://idp.example.org\"\nallowed_algs = [\"HS256\"]\n", &[]);
+    for part in ["mcp.oidc.resource", "PUBLIC_ORIGIN", "mcp.oidc.allow_insecure_provider = true", "no permission rule", "symmetric", "(mcp.oidc.enabled is true)"] {
+        assert!(e.contains(part), "{part}: {e}");
+    }
+    // an unset audience is the address of /mcp: with neither known, only the address is asked for
+    assert!(!e.contains("mcp.oidc.audience"), "{e}");
+    let e = load_err(&OIDC_ON.replace("https://recipes.example.org\"", "http://recipes.example.org\""), &[]);
+    assert!(e.contains("mcp.oidc.require_https = false"), "{e}");
+    // the waiver loads, with a warning
+    let dir = data_dir(&format!("{}require_https = false\n", OIDC_ON.replace("https://recipes.example.org\"", "http://recipes.example.org\"")));
+    let l = load(dir.path(), &[]).unwrap();
+    assert!(l.warnings.iter().any(|w| w.contains("unencrypted")), "{:?}", l.warnings);
+    let (out, ok) = doc::check(&at(dir.path()), &env(&[]));
+    assert!(ok, "{out}");
+    let bad = data_dir(&format!("{OIDC_ON}allowed_algs = [\"none\"]\n"));
+    let (out, ok) = doc::check(&at(bad.path()), &env(&[]));
+    assert!(!ok && out.contains("unsigned"), "{out}");
+}
+
+#[test]
+fn feature_summary_counts_oidc_as_a_way_into_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let summary = |token: bool, oidc: bool, shared: bool| {
+        let mut c = Config::for_tests("sqlite::memory:");
+        c.data_dir = dir.path().to_path_buf();
+        c.mcp_token = token.then(|| "tok".to_string());
+        c.mcp_oidc = simmer::oidc::OidcSettings { enabled: oidc, shared_token: shared, ..Default::default() };
+        let rows = c.feature_summary();
+        let get = |what: &str| rows.iter().find(|(w, ..)| *w == what).map(|(_, on, why)| (*on, *why)).unwrap();
+        (get("access token (MCP)"), get("sign-in with an OIDC provider (MCP)"), get("MCP over HTTP (/mcp)"))
+    };
+    // OIDC off: as before, the switch does not count
+    for shared in [true, false] {
+        let (token, oidc, http) = summary(true, false, shared);
+        assert!(token.0 && !oidc.0 && http.0);
+        let (token, _, http) = summary(false, false, shared);
+        assert!(!token.0 && !http.0);
+        assert!(http.1.contains("no token"));
+    }
+    // OIDC on, shared token on
+    let (token, oidc, http) = summary(true, true, true);
+    assert!(token.0 && oidc.0 && http.0);
+    let (token, _, http) = summary(false, true, true);
+    assert!(!token.0 && http.0, "OIDC alone opens /mcp");
+    // OIDC on, shared token switched off: a configured token does not count
+    let (token, oidc, http) = summary(true, true, false);
+    assert!(!token.0 && oidc.0 && http.0);
+    assert!(token.1.contains("mcp.oidc.shared_token"), "{}", token.1);
+    // mode off: nothing gets in
+    let mut c = Config::for_tests("sqlite::memory:");
+    c.data_dir = dir.path().to_path_buf();
+    c.mcp_oidc.enabled = true;
+    c.mcp.mode = simmer::features::McpMode::Off;
+    assert!(c.feature_summary().iter().any(|(w, on, why)| *w == "MCP over HTTP (/mcp)" && !on && *why == "mcp.mode is off"));
 }
 
 /// The deploy examples name settings by their variables: each must exist.

@@ -382,7 +382,8 @@ session. A group that is `off` answers `switched_off`, as everywhere.
 The destination, its secrets and the list mapping (section 6) are administration.
 
 These levels govern the web API. `/mcp` and `simmer mcp-stdio` are not governed by `[access]`:
-there the token, the feature switch and `[mcp] mode` decide (section 7).
+there the token (or a sign-in token, [MCP.md](MCP.md#sign-in-with-an-oidc-provider)), the
+feature switch and `[mcp] mode` decide (section 7).
 
 **The AI at add time** is a fifth AI feature, `[ai.features] shopping`, under the master switch
 `[ai] enabled`. It guesses the aisle of a new food and suggests results for merges that are

@@ -15,7 +15,9 @@ check, revision check against Git, write the file, commit with operation trailer
 index. See [Writes](#writes-revisions-idempotency-outcomes).
 
 * **Streamable HTTP**: `http://simmer.example.org:8080/mcp`, with `Authorization: Bearer <token>`. MCP is off on a new
-  server: an administrator switches it on (`mcp.mode`, below) and makes the token in the web UI.
+  server: an administrator switches it on (`mcp.mode`, below) and makes the token in the web UI. Optionally, assistants
+  can also connect by signing in with a person's account at an OIDC provider
+  ([Sign in with an OIDC provider](#sign-in-with-an-oidc-provider)).
 * **stdio**: `simmer mcp-stdio`, started on the server itself by the user who owns its data. It opens the same
   repository and database as the running server and needs no token. Under systemd use the wrapper
   `/usr/local/bin/simmer-mcp-stdio` (as root; it loads the service's settings and switches to the service user;
@@ -40,6 +42,17 @@ not `off`. The dialog shows:
 
 Everybody else is told to ask an administrator for the token.
 
+With [sign-in](#sign-in-with-an-oidc-provider) on, the dialog first shows "Sign in with your
+account" to everyone it is shown to: the address, the host name of the sign-in provider, the
+mode as an upper limit ("At most read-write": the account that signs in may allow less), and
+that a client ID and secret some assistants ask for come from the provider, not from Simmer.
+The token follows under "With the access token", as above; while the shared token is switched
+off (`mcp.oidc.shared_token = false`) one line says so instead, with no token and no buttons.
+`GET /api/mcp/connection` always carries `"oidc": {"enabled", "issuer", "shared_token"}`
+(`issuer` is null while sign-in is off), and the `mcp` field of `GET /api/me` carries
+`"oidc": true|false`. With sign-in on, `url` is the configured `mcp.oidc.resource`; while the
+shared token is switched off, `token` is null and the `token` of `/api/me` is false.
+
 **Where the token comes from.**
 
 - *Set in the settings* (`mcp.token_file` or `SIMMER_MCP_TOKEN`): the token is fixed. The
@@ -60,8 +73,8 @@ The endpoints behind the dialog (administrators' sessions; the token itself is n
 | Endpoint | Answer |
 |---|---|
 | `GET /api/mcp/connection` | `{"url", "mode", "token", "token_fixed", "token_admin"}`: `token` is null when there is none or the caller is not an administrator; `token_fixed` is true when the token is set in the settings; `token_admin` is true when the caller may see and replace the token |
-| `POST /api/mcp/token` | makes the first token and answers like the GET; 409 `conflict` when a token exists already or the token is set in the settings |
-| `POST /api/mcp/token/replace` | makes a new token in place of the current one and answers like the GET; 409 `conflict` when the token is set in the settings |
+| `POST /api/mcp/token` | makes the first token and answers like the GET; 409 `conflict` when a token exists already, the token is set in the settings, or the shared token is switched off (`mcp.oidc.shared_token = false`) |
+| `POST /api/mcp/token/replace` | makes a new token in place of the current one and answers like the GET; 409 `conflict` when the token is set in the settings or the shared token is switched off |
 
 `GET /api/me` carries `"mcp": {"mode", "token", "connect"}` for the menu: the mode, whether a
 token exists (never the token) and whether this visitor is shown "Connect an AI assistant".
@@ -112,6 +125,605 @@ npx @modelcontextprotocol/inspector --cli http://simmer.example.org:8080/mcp --t
 npx @modelcontextprotocol/inspector --cli http://simmer.example.org:8080/mcp --transport http \
   --header "Authorization: Bearer $TOKEN" --method tools/call --tool-name recipes_search --tool-arg q=garlic
 ```
+
+## Sign in with an OIDC provider
+
+> **Experimental.** Sign-in is new and has seen little real use. Expect rough edges, and its
+> settings may still change between versions; the settings page marks it "Experimental" too.
+> The shared access token is the tried way to connect.
+
+The shared access token above is one key for everybody: every assistant that holds it may do
+the same, and every change it makes is recorded as `bearer`. As a second way in, `/mcp` can
+accept a **sign-in token** from an OIDC provider instead. OIDC (OpenID Connect) is the standard
+behind "sign in with your account": a separate program, the provider (Authelia, Authentik,
+Keycloak, Pocket ID and others), keeps the accounts and lets people sign in. An assistant that
+supports it sends its user to the provider, gets a token back, and sends that token to `/mcp`.
+
+What this gives you:
+
+- **Per-person access.** What an assistant may do depends on the person who signed in: one
+  person may only read, another may also change recipes.
+- **Per-person records.** A change is recorded under the person who signed in, not as `bearer`.
+- **Home Assistant.** Its MCP integration cannot send a fixed token for a server added by its
+  address; it connects only by signing in. So Home Assistant needs this.
+
+It is **off by default**. With `mcp.oidc.enabled = false` nothing about `/mcp` changes.
+
+What Simmer does and does not do: it runs no sign-in of its own, never sees a password, and
+stores no tokens. It only checks the tokens the provider issued (the signature against the
+provider's published keys, the issuer, the audience, the times) and decides what the token
+allows. In OAuth terms Simmer is a *resource server*; the provider is the *authorization
+server*.
+
+What the provider must do:
+
+- issue access tokens as **JWT** (JSON Web Token, a signed token Simmer can check by itself),
+  not opaque tokens (a random string only the provider can look up);
+- put the address of `/mcp` (or another value you set as `audience`) into the token's
+  audience claim `aud`;
+- let the client of each assistant be registered with it, with a client ID and a secret.
+
+### Setting it up
+
+1. Choose the provider. Simmer was tried with four: Authelia, Authentik, Keycloak and Pocket ID
+   (`provider = "authelia"`, `"authentik"`, `"keycloak"` or `"pocket-id"`; empty for another
+   one). The choice does three things: it adds the scopes that provider needs to the default of
+   `scopes_advertised`, it makes the Test button's notes fit that provider, and it makes the
+   settings page show what to set up there and examples of the values. It does not change how a
+   token is checked: a token that passes with one choice passes with any other.
+2. Register a client for each kind of assistant at the provider, as the section of that
+   provider below says ([Authelia](#authelia), [Authentik](#authentik),
+   [Keycloak](#keycloak), [Pocket ID](#pocket-id)). Note the issuer address the provider uses.
+3. Fill in the settings. An administrator does it on the settings page, under "MCP (AI
+   assistants)", in "Sign in with an OIDC provider". The page first asks which provider is used
+   and shows what to set up there. Then it asks for the issuer and the address of `/mcp`, and
+   "Who decides what an assistant may do?", with three answers: the person's groups
+   (recommended), the scopes the provider gives the app, or both (the lower counts). The rest,
+   such as "Scopes assistants ask for" (`scopes_advertised`), is under "More sign-in
+   settings". A change there is checked as a whole, saved to the config file and used from the
+   next request on, without a restart. The same settings can be written into the config file
+   (`config.toml` in the data directory) by hand, for example:
+
+   ```toml
+   [mcp.oidc]
+   enabled = true
+   provider = "authelia"                        # or authentik, keycloak, pocket-id; unset for another
+   issuer = "https://idp.example.org"           # exactly as the provider writes it into its tokens
+   # audience = ["https://simmer.example.org/mcp"] # what the provider puts into "aud"; default: resource
+   # resource = "https://simmer.example.org/mcp" # default: server.public_origin with /mcp
+   scope_read = "simmer:read"
+   scope_write = "simmer:write"
+   groups_claim = "groups"                      # switches the group rule on
+   # group_read = "simmer-reader"               # the default
+   # group_write = "simmer-writer"              # the default
+   # scopes_advertised = ["simmer:read", "simmer:write", "offline_access", "groups", "profile"]
+   #                                            # the default with provider = "authelia"
+   # username_claim = "preferred_username"      # unset: changes are recorded as oidc:<sub>
+   # tls_ca = "/etc/simmer/idp-ca.pem"          # when the provider's certificate is from a private CA
+   ```
+
+   `resource` is the address of `/mcp` as people type it into their assistant. It comes from
+   the settings only, never from the request: `mcp.oidc.resource`, else
+   `server.public_origin` with `/mcp`. One of the two must be set. `audience` defaults to that
+   address alone; set it only when the provider puts something else into `aud`.
+4. Before saving, press the Test button ([below](#testing-a-set-up)): it tries the values in
+   the form, also while the switch is still off. With `enabled = true` the settings page and
+   `simmer check-config` refuse settings that cannot work and name the setting: no issuer, no
+   audience and no address of `/mcp`, no permission rule (a scope name or `groups_claim`), an
+   unknown signature algorithm, an `http://` address where HTTPS is required. They do not
+   contact the provider; the Test button does.
+5. Switch it on and save, then connect one assistant. A settings change that alters the sign-in
+   settings starts with an empty key cache: the provider's keys are fetched again with the
+   first token, and every token is logged once more. After a change by hand in the config file,
+   restart the server. Whether the provider's tokens carry the right audience and groups shows
+   only now: the settings page lists the recent sign-ins, with the reason of a refusal
+   ([below](#testing-a-set-up)).
+
+**What is changed where.** On the settings page (and with `PUT /api/settings`): `enabled`,
+`provider`, `issuer`, `resource`, `audience`, `scope_read`, `scope_write`, `scopes_advertised`,
+`groups_claim`, `group_read`, `group_write`, `username_claim`, `shared_token`,
+`require_at_jwt` and `tls_ca`. In the config file only, read at start, so a change needs a
+restart: `discovery_url`, `jwks_url`, `allowed_algs`, `jwks_cache_ttl_secs`,
+`jwks_min_refresh_secs`, `clock_skew_secs`, `allowed_clients`, `require_https` and
+`allow_insecure_provider`. A setting given by a variable (`SIMMER_MCP_OIDC_...`) is shown and
+cannot be changed on the page.
+
+Every key, with its variable and default, is in
+[SETTINGS.md](SETTINGS.md#mcpoidc-sign-in-to-mcp-with-an-oidc-provider). The ones not shown
+above are for special cases: `discovery_url` and `jwks_url` when the server reaches the provider
+by another address than the one the provider names; `allowed_algs`; `require_at_jwt` for
+providers that mark access tokens as `at+jwt` (RFC 9068; Authelia and Pocket ID do); `allowed_clients` to
+accept tokens of named clients only; the key cache times and `clock_skew_secs`.
+
+### Who may do what
+
+Two rules can give a token its rights:
+
+- **Scopes** say what the *client* was given. A scope is a name the assistant asks for when it
+  sends its user to sign in. `scope_read` and `scope_write` name the scopes that count; they have
+  no default.
+- **Groups** say what the *person* may do. They count only when `groups_claim` names the claim
+  in the token that lists the person's groups (for example `groups`); without it, groups in a
+  token are ignored. The group names are `simmer-reader` and `simmer-writer` unless you set
+  `group_read` and `group_write` to other names. Each is one name, compared exactly, upper and
+  lower case included. A member of the write group need not also be in the read group.
+
+At least one rule must be set. The token's grant:
+
+| Rules set | The token may |
+|---|---|
+| scopes only | read and change with the write scope; else read with the read scope; else nothing |
+| groups only | read and change as a member of the write group; else read as a member of the read group; else nothing |
+| both | the lower of the two; nothing when either gives nothing |
+
+There is no fallback: a valid token that matches no rule is refused with 403. Why the lower of
+the two: a scope is asked for by the client, not earned by the person. Home Assistant asks for
+every scope it is told about, and most providers grant any scope that is set up for the client,
+whoever signs in. All four providers that were tried give scopes per client, not per person.
+So **with scopes only, read versus write is decided per client, not per person**, and every
+person who can sign in gets the rights of the app. Read-only access for some people needs
+groups. That is why the settings page recommends the groups.
+
+The result is never more than `mcp.mode` allows:
+
+| Token | `mcp.mode = off` | `read-only` | `read-write` |
+|---|---|---|---|
+| shared token | 403 `mcp_off` | read-only | read-write |
+| sign-in token, may read and change | 403 `mcp_off` | read-only | read-write |
+| sign-in token, may read | 403 `mcp_off` | read-only | read-only |
+| sign-in token, may do nothing | 403 `mcp_off` | 403 `insufficient_scope` | 403 `insufficient_scope` |
+| missing or invalid token | 401 | 401 | 401 |
+
+A read-only grant works like the server-wide read-only mode: the assistant is offered only the
+read-only tools, and the others answer `mcp_read_only`.
+
+These rights are separate from the web access levels ([ACCESS.md](ACCESS.md#6-the-access-token-is-for-mcp-only)):
+a person who may change recipes over MCP may use every write tool, whatever `[access]` says
+for that person on the web.
+
+### Who a change is recorded as
+
+Every change a sign-in token makes carries `Recipe-Server-Caller: oidc:<sub>` in its commit
+([Callers](#writes-revisions-idempotency-outcomes)). `sub` is the token's subject: the
+provider's id of the person, the only claim OIDC promises is stable and unique. At many
+providers it is an opaque id, such as a UUID.
+
+- `username_claim` (for example `preferred_username`) records a readable name instead:
+  `oidc:<name>`. Choose only a claim people cannot change themselves at the provider, or someone
+  could write under another person's name and reuse their retry keys. Choose it before the first
+  change: switching it later records the same person under a new name. A token without that
+  claim is recorded as `oidc:<sub>`, so make sure the provider always sends it (at Authelia, the
+  `profile` scope must be in `scopes_advertised`). A value that would have to be cleaned up to
+  fit (control characters, extra spaces, more than 200 bytes in all) is refused, not changed.
+- A new `issuer` is a new set of names: the same `sub` at another provider is another person. If
+  the provider loses its records and gives everybody a new `sub`, everybody is a new caller too.
+- A Home Assistant entry holds one sign-in and uses it for every request, whoever speaks to the
+  assistant. Everything that entry does is recorded as the person who set it up.
+- The shared token still records `bearer`.
+- The history view of the web UI names the person only for changes made through a web login
+  (the `Created-by` trailer). For a change through an assistant the name is in the
+  `Recipe-Server-Caller` trailer of the commit.
+
+### The shared token beside sign-in
+
+By default both ways in work: the shared token as before, and sign-in tokens.
+`mcp.oidc.shared_token = false` switches the shared token off while sign-in is on. It is then
+not accepted, not generated and not shown in the "Connect an AI assistant" dialog, and the
+dialog offers no Generate or Replace button. The switch takes effect with the next request:
+when a change on the settings page leaves the shared token off while it worked before, the
+answer warns that assistants that connect with it stop working now and must sign in. A token
+that is already stored is not deleted: set the switch back to `true` and that token works
+again.
+
+### HTTPS
+
+A sign-in token lets its holder act as that person until it expires, so it should not travel
+unencrypted.
+
+- `require_https` (default `true`): sign-in cannot be switched on unless the address of `/mcp`
+  (`resource`) starts with `https://`. When `server.trusted_proxies` is set, a sign-in token on a
+  request that the proxy did not mark as HTTPS is refused with 403. Without a trusted proxy the
+  server cannot tell how a request arrived, so there is no check per request.
+  `require_https = false` waives both, for an install on a private network without HTTPS; sign-in
+  tokens then travel unencrypted, and the start-up log and the Test button say so. The shared
+  token is not affected by this setting.
+- `allow_insecure_provider` (default `false`): the issuer, discovery and key addresses must be
+  `https://`, except on `localhost`. `true` allows `http://` for a provider on a trusted network.
+  Keys fetched without TLS can be swapped by anyone on the way, who could then make tokens of
+  their own; keep it off where you can.
+- `tls_ca`: the CA certificate (PEM) that signed the provider's certificate, when it comes from
+  a private CA. Unset, the system's trusted certificates are used.
+
+### What clients see
+
+For people who debug a client. Nothing here is a secret.
+
+- **A request without a valid token** gets 401 with, for example:
+
+  ```
+  WWW-Authenticate: Bearer realm="simmer", resource_metadata="https://simmer.example.org/.well-known/oauth-protected-resource/mcp", scope="simmer:read simmer:write"
+  ```
+
+  `scope` is `scopes_advertised` (default: the read scope, and the write scope while `mcp.mode`
+  is `read-write`, followed by the scopes the chosen `provider` needs), left out when the list
+  is empty. A token that was sent and refused adds
+  `error="invalid_token"`. While sign-in is off, or `mcp.mode` is `off`, the header is the bare
+  `Bearer` as before.
+- **The metadata document** (RFC 9728, OAuth Protected Resource Metadata) tells a client where
+  to sign in. It is served without a login at `/.well-known/oauth-protected-resource/mcp` and
+  at `/.well-known/oauth-protected-resource`:
+
+  ```json
+  {
+    "resource": "https://simmer.example.org/mcp",
+    "authorization_servers": ["https://idp.example.org"],
+    "scopes_supported": ["simmer:read", "simmer:write", "offline_access", "groups", "profile"],
+    "bearer_methods_supported": ["header"],
+    "resource_name": "Simmer"
+  }
+  ```
+
+  Both addresses answer 404 while sign-in is off. They keep answering while `mcp.mode` is `off`,
+  since they only repeat the settings.
+- **Which tokens are access tokens.** Only an access token opens `/mcp`. A token with an
+  `at_hash` or `c_hash` claim, or a payload `typ` of `ID`, is an ID token and is refused. A
+  token whose header `typ` is `at+jwt` is an access token. Any other token must carry a `scope`
+  or `scp` claim, else it is refused with the reason `not marked as an access token (no at+jwt
+  type and no scope claim): an ID token?`. A `nonce` claim is no reason to refuse (Authentik
+  copies it into access tokens).
+- **A token for another audience** is refused with a reason that names the audience it
+  carries: `wrong audience (the token is for: ...)`.
+- **A valid token that may do nothing** gets 403 with `error="insufficient_scope"` in the same
+  header.
+- **While the provider's keys cannot be fetched** (the provider is down or unreachable, or its
+  certificate is not trusted), a sign-in token gets **503 with `Retry-After`**, not 401: the
+  token may be fine, and a 401 would make Home Assistant ask its user to sign in again. Keys are
+  fetched when the first token arrives and kept for `jwks_cache_ttl_secs`, so a provider that
+  starts after Simmer needs no restart of Simmer. The shared token keeps working meanwhile.
+- **While `mcp.mode` is `off`**: 403 `mcp_off`, as for the shared token.
+
+### Testing a set-up
+
+**The Test button** ("Test the sign-in provider", on the settings page beside the sign-in
+settings, administrators only) tests the values in the form before they are saved, together
+with the settings that are read at start only; with nothing changed in the form it tests the
+settings in use. It works also while sign-in is still off, and nothing is saved or applied by
+it. A value the settings page would refuse on saving is refused by the test in the same words.
+It checks that the provider's discovery document can be fetched over verified TLS
+(a certificate that does not verify is named, with a hint to `tls_ca`), that its `issuer`
+equals the configured one exactly, that the keys can be fetched and at least one fits
+`allowed_algs`, and that `resource` is an `https://` address. It also gives notes that do not
+fail the test: the provider does not offer `client_secret_post` or PKCE with `S256` (Home
+Assistant needs both); `scopes_advertised` lacks `offline_access` (not for Keycloak, which gave
+a refresh token without it); HTTPS is waived. About groups it does not guess: with no provider
+chosen it gives a note only when the provider's discovery document lists a scope with "group"
+in its name and `scopes_advertised` holds none of them. With a provider chosen the notes come
+from what was seen with it:
+
+- `require_at_jwt` is on, but the provider does not mark its tokens `at+jwt` (Authentik,
+  Keycloak): every token will be refused. Or it is off, and the provider does mark them
+  (Authelia, Pocket ID): it can be switched on.
+- Authentik, with `audience` holding only the address of `/mcp`: every token will be refused as
+  "wrong audience" until the Client ID is entered in `audience`.
+- Keycloak, when an advertised scope is not in its discovery document's `scopes_supported`:
+  Keycloak refuses a sign-in that asks for a scope it does not know. The note names them.
+- Authentik, when no published key can be used: a signing key must be chosen on the provider.
+- With the group rule on, how the groups reach the access token at that provider: the scope
+  `groups` (Authelia) or `profile` (Authentik) among the advertised scopes, the "Group
+  Membership" mapper with the full path off (Keycloak), the claim mapping (Pocket ID).
+
+The last note always says what the test cannot see: it reads the provider's documents and sees
+no token. Whether tokens carry the audience and the groups Simmer looks for shows only when an
+assistant signs in. The answer also names the `provider` and states the rules in force. One
+test every 10 seconds on the server, whatever is tested.
+
+**One person's rights.** Groups exist only in the token of someone who has signed in, so no
+button can test them. Instead the server writes one log line for each new token it sees at
+`/mcp` (not one per request): for an accepted token the caller, the client, the scopes and
+groups seen and the grant; for a refused one the reason, such as "no matching group", with the
+groups seen. To check a person, connect an assistant as that person and read the line under
+Settings, Logs ("OIDC token accepted at /mcp" or "OIDC token refused at /mcp"). Tokens and headers are never logged, and claims only from tokens whose signature
+and issuer checked out.
+
+**Recent sign-ins.** The server also keeps the last 8 sign-in tokens it judged, in memory: the
+time, whether the token was accepted, refused or gave no rights, the reason, and the name,
+client, scopes and groups as in the log line, never the token. They are kept until the sign-in
+settings change or the server restarts. The settings page shows them under "Recent sign-ins";
+an administrator reads them at `GET /api/mcp/oidc/recent`. After a refused sign-in, look there
+first.
+
+### Authelia
+
+Simmer's sign-in was built and tried with Authelia (4.39). Authelia gives opaque access tokens
+unless the client asks for JWT, so the client needs `access_token_signed_response_alg`.
+
+Define the two scopes and a claims policy that copies the name and the groups into the access
+token, then the client. The names below are made up:
+
+```yaml
+identity_providers:
+  oidc:
+    scopes:
+      'simmer:read':
+        claims: []
+      'simmer:write':
+        claims: []
+    claims_policies:
+      'simmer-resource':
+        access_token: ['preferred_username', 'groups']
+    authorization_policies:
+      'simmer-users':                 # who may sign in at all
+        default_policy: 'deny'
+        rules:
+          - policy: 'one_factor'
+            subject: 'group:simmer-writer'
+          - policy: 'one_factor'
+            subject: 'group:simmer-reader'
+    clients:
+      - client_id: 'simmer-home-assistant'
+        client_name: 'Simmer (Home Assistant)'
+        client_secret: '<the digest from: authelia crypto hash generate>'
+        public: false
+        authorization_policy: 'simmer-users'
+        claims_policy: 'simmer-resource'
+        require_pkce: true
+        pkce_challenge_method: 'S256'
+        redirect_uris:
+          - 'https://my.home-assistant.io/redirect/oauth'
+          - 'https://ha.example.org/auth/external/callback'
+        audience:
+          - 'https://simmer.example.org/mcp'   # equal to Simmer's resource
+        requested_audience_mode: 'implicit'
+        scopes: ['offline_access', 'profile', 'groups', 'simmer:read', 'simmer:write']
+        grant_types: ['authorization_code', 'refresh_token']
+        response_types: ['code']
+        token_endpoint_auth_method: 'client_secret_post'
+        access_token_signed_response_alg: 'RS256'   # JWT access tokens; the default 'none' gives opaque ones
+```
+
+The scopes: `offline_access` gives the assistant a refresh token, so that it can get new tokens
+without a new sign-in; `groups` and `profile` put the `groups` and `preferred_username` claims
+into the access token. `openid` is not needed; without it Authelia issues no ID token. (An ID token is the wrong kind
+of token for `/mcp`, and Simmer refuses one.) List the same scopes in `scopes_advertised`: Home Assistant
+asks for exactly those, and Authelia refuses a sign-in that asks for a scope not on the client
+(`invalid_scope`).
+
+The matching settings:
+
+```toml
+[mcp.oidc]
+enabled = true
+provider = "authelia"
+issuer = "https://idp.example.org"        # Authelia's address, no trailing slash
+audience = ["https://simmer.example.org/mcp"]
+scope_read = "simmer:read"
+scope_write = "simmer:write"
+groups_claim = "groups"
+# scopes_advertised: with provider = "authelia" the default is the two scopes above, then
+# offline_access, groups and profile
+username_claim = "preferred_username"     # only if people cannot change it in your directory
+require_at_jwt = true
+# tls_ca = "/etc/simmer/idp-ca.pem"
+```
+
+What was seen with Authelia (sign-in and tokens, with a test client):
+
+- The access token is a JWT with `typ` `at+jwt`, so `require_at_jwt = true` works.
+- The scopes arrive in `scp`, as a list; there is no `scope` claim. The client is in
+  `client_id`; there is no `azp`.
+- Authelia puts the address Home Assistant sends as `resource` into `aud`, if it is on the
+  client's `audience` list; another address is refused with `invalid_target`.
+- `groups` is `null` for a person in no group. Simmer reads that as "no groups".
+- `groups` is in the token only when the `groups` scope was asked for, `preferred_username`
+  only with `profile`. With the group rule on and `groups` missing from `scopes_advertised`,
+  every token arrives without groups and is refused.
+- Without `offline_access` there is no refresh token.
+- **Authelia grants every scope listed on the client to every person it lets sign in.** So
+  read versus write per person needs the group rule.
+- The `sub` is an opaque id kept in Authelia's database. Back that database up: if it is lost,
+  everybody gets a new `sub`, and so a new caller name in Simmer.
+- Authorization codes live one minute. If the hand-off back to the assistant is slow, the
+  sign-in fails with `invalid_grant`; start it again.
+- Each refresh gives a refresh token with a full new lifetime. An assistant stays signed in as
+  long as it refreshes at least once within that lifetime (Authelia's default is 90 minutes);
+  if it is off for longer, someone must sign in again. Lifetimes are set under
+  `identity_providers.oidc.lifespans`.
+
+### Home Assistant
+
+Home Assistant's MCP integration connects by signing in. It has no field for a fixed token when
+a server is added by its address. Sign-in with Home Assistant was tried against Authelia, with
+a test server in place of Simmer; Simmer's own checks are covered by its tests.
+
+1. At the provider, register a client for Home Assistant: a confidential client with
+   `client_secret_post`, PKCE with `S256`, and the redirect addresses
+   `https://my.home-assistant.io/redirect/oauth` (used when the `my` integration is loaded, as
+   it is by default) and `https://ha.example.org/auth/external/callback` (Home Assistant's own
+   address, used otherwise).
+2. In Home Assistant, under Application Credentials (reached from Settings, Devices & services), add a
+   credential for "Model Context Protocol" with the client ID and the client secret from the
+   provider. Simmer does not know them.
+3. Add the "Model Context Protocol" integration with the address of `/mcp`, for example
+   `https://simmer.example.org/mcp`. It must equal `resource` exactly: Home Assistant compares
+   the address it was given with the `resource` of the metadata document and stops when they
+   differ.
+4. Home Assistant sends you to the provider; sign in and allow access. It asks for every scope
+   in `scopes_advertised`.
+
+Things to know:
+
+- Home Assistant must trust the CA that signed Simmer's certificate and the one that signed the
+  provider's. It refuses a CA certificate whose Basic Constraints are not marked critical
+  ("Basic Constraints of CA cert not marked critical"); such a CA must be made again with
+  `basicConstraints = critical, CA:true`.
+- A 401 from `/mcp` makes Home Assistant ask for a new sign-in, which someone must do by hand.
+  That is why Simmer answers 503, not 401, while it cannot reach the provider.
+- One entry signs in once and records that person for every request ([above](#who-a-change-is-recorded-as)).
+
+### Claude Code
+
+Claude Code can sign in with a client registered by hand at the provider:
+
+```bash
+claude mcp add --transport http simmer https://simmer.example.org/mcp \
+  --client-id simmer-claude-code --client-secret --callback-port 33418
+```
+
+`--client-secret` asks for the secret; `--callback-port` fixes the local port Claude Code
+receives the sign-in on, so that its redirect address can be registered at the provider. This
+was **not tried** against a provider yet, and which redirect address Claude Code sends was not
+checked.
+
+### Authentik, Keycloak and Pocket ID
+
+Authentik 2026.11.1, Keycloak 26.8.3 and Pocket ID 3.2.0 were tried in December 2026, with
+scripted sign-ins (authorization code with PKCE) for a writer, a reader and a person in neither
+group, all on one machine over plain HTTP, set up through the providers' APIs. No real assistant
+(Home Assistant, Claude Code) and no HTTPS were tried with these three. All three work; the
+values differ per provider. The settings page shows the same set-up steps once the provider is
+chosen.
+
+In all four providers scopes are given per client, not per person: with the scope rule alone
+every person who can sign in gets the rights of the app. Groups are the per-person rule.
+
+### Authentik
+
+The values for Simmer:
+
+```toml
+[mcp.oidc]
+enabled = true
+provider = "authentik"
+issuer = "https://auth.example.org/application/o/simmer/"   # one per application, slash at the end
+audience = ["simmer-home-assistant"]       # the Client ID: Authentik puts it into aud
+groups_claim = "groups"
+username_claim = "preferred_username"
+# scopes_advertised: by default the rule's scopes, then openid, profile and offline_access
+```
+
+What to set up at Authentik:
+
+- Choose a signing key on the OAuth2 provider. Without one Authentik signs with a shared secret
+  (HS256), which Simmer refuses; the Test button then finds no usable key.
+- Authentik puts the client ID into a token's audience and ignores the `resource` parameter.
+  Enter the Client ID in "Audiences a token may carry" (`audience`).
+- The groups (plain names) and the user name come with the scope `profile`. There is no
+  `groups` scope, and scopes Authentik does not know are silently dropped.
+- A refresh token is given only when `offline_access` is asked for.
+- Custom scopes, such as `simmer:read`, are scope mappings on the provider, and every person
+  gets them.
+- The issuer is one address per application, with the slash at the end. Authentik builds it
+  from the host name of each request, so use the host name assistants reach it by.
+
+What was seen: the header `typ` is `JWT`, the token lives 3600 seconds, it is signed with RS256
+once a signing key is chosen, and `groups` is `[]` for a person in no group. Authentik copies the
+`nonce` of the sign-in into the access token.
+
+### Keycloak
+
+The values for Simmer:
+
+```toml
+[mcp.oidc]
+enabled = true
+provider = "keycloak"
+issuer = "https://auth.example.org/realms/home"   # the realm's address, no slash at the end
+# audience: the default, the address of /mcp, put there by the "Audience" mapper
+groups_claim = "groups"
+username_claim = "preferred_username"
+# scopes_advertised: by default the rule's scopes, then openid and profile; only scopes of the realm
+```
+
+What to set up at Keycloak:
+
+- An "Audience" mapper on the client, with the address of `/mcp` as a custom audience. Without
+  it tokens are for `account` and are refused; Keycloak ignores the `resource` parameter.
+- A "Group Membership" mapper on the client: claim name `groups`, in the access token, full
+  group path off. With it on, names arrive as `/simmer-writer` and do not match.
+- A sign-in that asks for a scope Keycloak does not know fails altogether (`invalid_scope`), so
+  "Scopes assistants ask for" may hold only scopes of the realm. Custom scopes, such as
+  `simmer:read`, are client scopes, given to the client as optional scopes. The Test button
+  names advertised scopes the realm does not list.
+
+What was seen: the header `typ` is `JWT`, the token lives 300 seconds, and Keycloak gave a
+refresh token also without `offline_access`.
+
+### Pocket ID
+
+The values for Simmer:
+
+```toml
+[mcp.oidc]
+enabled = true
+provider = "pocket-id"
+issuer = "https://id.example.org"           # its own address, no slash at the end
+# audience: the default, the address of /mcp, given by the API below
+groups_claim = "groups"
+username_claim = "preferred_username"
+require_at_jwt = true
+# scopes_advertised: by default the rule's scopes, then offline_access, groups and profile
+```
+
+What to set up at Pocket ID:
+
+- The feature "Claim mappings": a policy that includes `groups` and `preferred_username` in the
+  access token, assigned to the client.
+- The feature "APIs": an API whose resource address is the address of `/mcp`, with the client
+  allowed to use it on behalf of people (with permissions such as `simmer:read` and
+  `simmer:write` when the scope rule is used). Without it tokens are for the client ID and are
+  refused, and a sign-in that sends a `resource` Pocket ID does not know is refused.
+
+What was seen: the header `typ` is `at+jwt`, the token is signed with RS256 and lives 3600
+seconds. Pocket ID offers no dynamic client registration, so each assistant needs a client
+registered by hand. People sign in with a passkey.
+
+### Other providers (not tried)
+
+Other providers are expected to work if they can do what is listed at the top of this section.
+Leave `provider` empty and check that the provider:
+
+- issues JWT access tokens, not opaque ones;
+- can put the address of `/mcp` (or a value you set as `audience`) into `aud`;
+- offers a flat claim with the groups, if you use the group rule.
+
+### Which clients
+
+- **Home Assistant**: the sign-in was tried against Authelia (above), not against the other
+  three.
+- **Claude Code**: possible with a client registered by hand; not tried.
+- Any other client that follows the MCP authorization standard and has a client registered at
+  the provider is expected to work, and was not tried.
+- Clients that depend on dynamic client registration (registering themselves at the provider)
+  need a provider that offers it; Simmer has no part in it.
+- Clients that run in a web browser are not supported in this version.
+
+### Limits
+
+- **No revocation.** A token stays valid until it expires: switching a person off at the
+  provider does not stop a token already issued. Set short access-token lifetimes at the
+  provider, 5 to 15 minutes; assistants with a refresh token get new ones by themselves.
+- **Opaque access tokens are not supported.**
+- **Clocks.** The times in a token are checked against the server's clock, with
+  `clock_skew_secs` (default 60) of leeway. Keep the clocks of the server and the provider set
+  by NTP.
+
+### Troubleshooting
+
+| What you see | Why | What to do |
+|---|---|---|
+| Every sign-in token is refused (401); the log says `wrong audience (the token is for: ...)` | `audience` (by default the address of `/mcp`) is not what the provider puts into `aud`; the reason names what it does put there | Authentik: enter the Client ID in `audience`. Keycloak: add the "Audience" mapper (a token for `account` lacks it). Pocket ID: add the API for the address of `/mcp` (a token for the client ID lacks it). Otherwise set `audience` to the value the provider uses |
+| Every sign-in token is refused (401); the log says `ID token` or `not marked as an access token` | The assistant sends the ID token, or the provider's access token has neither the type `at+jwt` nor a `scope` or `scp` claim | Make the assistant send the access token; make the provider put the scopes into its access tokens |
+| Every sign-in token is refused (401); the log says `wrong issuer` | `issuer` differs from the token's `iss`, often by a trailing slash | Write `issuer` exactly as the provider does; the Test button compares it with the discovery document |
+| Every sign-in token is refused (401); the log says `not a JWT` | The provider issues opaque tokens | Make it issue JWT access tokens (Authelia: `access_token_signed_response_alg`) |
+| 403 for everybody with the group rule on; the log says `no matching group` and shows no groups | The provider does not put the groups into the access token | Authelia: `groups` in `scopes_advertised`. Authentik: `profile` there (it has no `groups` scope). Keycloak: the "Group Membership" mapper (do not add a `groups` scope: an unknown scope makes every sign-in fail). Pocket ID: the claim mapping. Choosing the provider sets the scopes and makes the Test button say this |
+| 403 for everybody with the group rule on; the log shows groups such as `/simmer-writer` | Keycloak sends the full group path | Switch "full group path" off in the "Group Membership" mapper |
+| 403 for everybody with the group rule on | The group names differ from `group_read` and `group_write`, or `groups_claim` names another claim | Compare with the groups the log line shows; names are compared exactly, case included |
+| A new sign-in every few minutes | No refresh token: `offline_access` is not in `scopes_advertised` or not allowed on the client | Add it in both places (Keycloak gave a refresh token without it) |
+| A sign-in fails at the provider with `invalid_scope` | `scopes_advertised` holds a scope the provider does not know (Keycloak, Authelia) | Set up the scope at the provider, or take it out of "Scopes assistants ask for" |
+| 503 with `Retry-After` | The server cannot fetch the provider's keys: the provider is down, unreachable from the server, or its certificate is not trusted | Press the Test button; set `tls_ca` for a private CA; set `discovery_url` or `jwks_url` when the server reaches the provider by another address |
+| The server does not start, `simmer check-config` fails, or the settings page refuses to save | A setting is missing or wrong | The message names the setting |
+| Home Assistant stops after reading the metadata | The address typed into the client is not `resource` exactly | Type the same address, or set `resource` to the address people use |
+| A sign-in token on plain HTTP is refused with 403 | `require_https` and a trusted proxy that did not mark the request as HTTPS | Reach the server over HTTPS, or set `require_https = false` on a private network |
 
 ## Tools
 
@@ -179,8 +791,8 @@ install gets `off` written by the setup screen.)
 | `read-only` | lists and accepts only the read-only tools | the same |
 | `read-write` | every tool | every tool |
 
-Over HTTP the bearer token is required in every mode and is checked first: a request without it is
-401 whatever the mode. A call to a tool that is not read-only while the mode is `read-only` is a tool
+Over HTTP the bearer token (or a [sign-in token](#sign-in-with-an-oidc-provider)) is required in
+every mode and is checked first: a request without it is 401 whatever the mode. A call to a tool that is not read-only while the mode is `read-only` is a tool
 error with the code `mcp_read_only`; nothing is run. `GET /api/mcp/connection` (the "Connect an AI
 assistant" dialog, [above](#the-connect-an-ai-assistant-dialog)) carries `mode`, one of the three values.
 
@@ -358,10 +970,11 @@ differs, deliberately or not yet aligned:
 |---|---|---|
 | web session | `user:<uid>` (lowercased) | `<uid>` |
 | bearer token (`/mcp`) | `bearer` | none |
+| sign-in token (`/mcp`, [OIDC](#sign-in-with-an-oidc-provider)) | `oidc:<sub>`, or `oidc:<name>` with `mcp.oidc.username_claim` | none |
 | `simmer mcp-stdio` | `SIMMER_MCP_STDIO_ACTOR`, default `stdio:<unix user>` | none |
 | CLI subcommands that write (`import-dir`) | `cli:<unix user>` | none |
 
-Idempotency keys are bound to the caller: all MCP clients over HTTP are one caller (`bearer`), and each web user is their own, so a key used over MCP cannot be retried over the web API or the other way round (`422 idempotency_key_reused`).
+Idempotency keys are bound to the caller: all MCP clients with the shared token are one caller (`bearer`), each person who signs in is their own, and each web user is their own, so a key used over MCP cannot be retried over the web API or the other way round (`422 idempotency_key_reused`).
 
 **Commit messages and trailers.** Titles, tag, category and ingredient names, file names and other user text that appear in a
 commit message are neutralised: control characters and Unicode line separators become spaces, and any line that looks like a Git
@@ -1031,7 +1644,7 @@ Every error is `{"error": {"code", "message", ...}}` over HTTP and the same obje
 | Status | `code` | When |
 |---|---|---|
 | 400 | `bad_request` | Invalid input, including NUL bytes or text over `SIMMER_MAX_RECIPE_BYTES` (default 1 MiB) in a preview, create, update or import file, a tag or category in a `cook` text that the naming rule refuses (no `,` `/` or newline, at most 80 characters; a value the file already carries is accepted on update), an explicit segment or section name that would not read back unchanged (Cooklang markup in it), a symlinked path, a `preview_token` that belongs to another request, an invalid idempotency key, `expected_revision` and `If-Match` that disagree, Ask limits, an ambiguous scale anchor. Nothing was saved. |
-| 401 | `unauthorized` | Missing or wrong bearer token or session (`WWW-Authenticate: Bearer`). |
+| 401 | `unauthorized` | Missing or wrong bearer token or session (`WWW-Authenticate: Bearer`; on `/mcp` with sign-in on, the header also names `resource_metadata` and `scope`, see [What clients see](#what-clients-see)). |
 | 403 | `forbidden` | Missing or wrong CSRF token, `Origin` not `SIMMER_PUBLIC_ORIGIN`, login refused by `SIMMER_REQUIRE_HTTPS_LOGIN` or a foreign origin, account not allowed by the group/allow-list, admin required. |
 | 403 | `feature_off` | An AI feature that is switched off (`[ai] enabled`, `[ai.features]`), with `feature`: `ask`, `smart_scale` (also for `lookup: true` of `recipes_scale`), `drafts` or `picture_gen`. Nothing was sent to the AI endpoint. Also the shopping lists while `[shopping] enabled` is false, with `feature: "shopping"` (every shopping endpoint and tool). See [Feature switches](#feature-switches-mcp-mode-origin-check-ai-features). |
 | 403 | `mcp_off` | A request to `/mcp` (with a valid token) while `[mcp] mode` is `off`. |
@@ -1056,6 +1669,15 @@ Every error is `{"error": {"code", "message", ...}}` over HTTP and the same obje
 | 502 | `fetch_failed` | A draft page could not be fetched: DNS, connection, timeout (`SIMMER_DRAFT_FETCH_TIMEOUT_SECS`), HTTP error, more than 5 redirects, not HTML, larger than `SIMMER_DRAFT_FETCH_MAX_BYTES`. |
 | 503 | `unavailable` | The model endpoint is unreachable or failing; a text draft while no model is configured, or a picture draft while `SIMMER_LLM_VISION_MODEL` is not set; a session could not be verified because LDAP or Postgres is down (on a route that needs login; open routes answer as anonymous); `POST /api/logout` when the sessions could not be ended (the cookie is still cleared in that answer, but copies of it stay valid until they expire); a picture upload or a picture made by AI while the pending area is at `SIMMER_IMAGES_PENDING_MAX_BYTES`; `POST /api/images/generate` while no picture-making AI model is set up (`SIMMER_IMAGE_GEN_BASE_URL` unset: "No picture-making AI model is set up on this server"). |
 | 500 | `database_error`, `internal_error` | Unexpected failures. |
+
+With [sign-in](#sign-in-with-an-oidc-provider) on, `/mcp` has three more answers: 403
+`insufficient_scope` (with `WWW-Authenticate: ... error="insufficient_scope"`) for a valid
+sign-in token that the rules give no rights; 403 `forbidden`, with a message that names HTTPS,
+for a sign-in token on plain HTTP while `mcp.oidc.require_https` is on behind a trusted proxy;
+and 503 `oidc_unavailable` with `Retry-After` while the server cannot fetch the provider's keys
+([What clients see](#what-clients-see)). A tool that changes something, called with a sign-in
+token that may only read, answers `mcp_read_only` as in read-only mode; its message says that
+the sign-in is the limit, not the server's setting.
 
 For `database_error`, `internal_error`, `git_error`, `not_saved` and `outcome_unknown` the message is a fixed text plus an
 `error_id` field (also in the message); the underlying error (database, Git or model endpoint text, paths, URLs) is only in the
@@ -1110,6 +1732,8 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Show a recipe picture | `GET /images/{hh}/{file}` | `read` | — | images/<hh>/<sha256>[.thumb].<jpg, png or webp> from the repository at the indexed commit, else from the pending uploads; nosniff, CSP default-src 'none', Cache-Control (immutable for full pictures, private unless read is open to anyone, no-cache for thumbnails), ETag / 304; 404 otherwise; docs/IMAGES.md |
 | Health check | `GET /health` | always | — | always open; not an MCP tool (server_version answers whenever the server is up) |
 | Readiness check | `GET /ready` | always | — | always open; 503 until the database, clone and index are usable |
+| Sign-in details for MCP clients | `GET /.well-known/oauth-protected-resource/mcp` | always | — | RFC 9728 protected resource metadata of /mcp (resource, authorization_servers, scopes_supported) while sign-in for MCP (mcp.oidc) is on, also while mcp.mode is off; 404 while sign-in is off; open, no login or token; Cache-Control: no-store; not an MCP tool |
+| Sign-in details for MCP clients (root form) | `GET /.well-known/oauth-protected-resource` | always | — | the same document as /.well-known/oauth-protected-resource/mcp, for clients that look here; not an MCP tool |
 | Show version (footer) | `GET /api/version` | always | `server_version` |  |
 | Log in (a local account, else LDAP) | `POST /api/login` | always | — | body {"uid", "password"}; a name with a local account is checked against it only, any other name against LDAP; sets a signed HttpOnly session cookie; answers uid, csrf, admin, local; docs/LOGIN.md; not exposed over MCP |
 | Log out | `POST /api/logout` | always | — | clears the session cookie and ends that user's sessions on all devices; 503 (cookie still cleared) when the sessions cannot be ended |
@@ -1137,6 +1761,8 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Settings: test the recipe store | `POST /api/settings/test/store` | a login | — | tries the recipe store with values that are not saved; 200 with ok, summary and checks; never echoes a secret; a logged-in administrator; not exposed over MCP; docs/SETUP_API.md |
 | Settings: test the AI endpoint | `POST /api/settings/test/ai` | a login | — | tries the AI endpoint with values that are not saved; 200 with ok, summary and checks; never echoes a secret; a logged-in administrator; not exposed over MCP; docs/SETUP_API.md |
 | Settings: test the LDAP settings | `POST /api/settings/test/ldap` | a login | — | tries the LDAP settings with values that are not saved; 200 with ok, summary and checks; never echoes a secret; a logged-in administrator; not exposed over MCP; docs/SETUP_API.md |
+| Settings: test the OIDC sign-in for /mcp | `POST /api/settings/test/oidc` | a login | — | body {"set", "unset", "secrets"} as for PUT /api/settings, or {} for the settings in use; tries the provider of [mcp.oidc] with the settings the change would lead to, also while the sign-in is off; nothing is written or applied; a change the PUT would refuse gets the same error; 200 with ok, summary and checks; at most one try every 10 seconds; a logged-in administrator; not exposed over MCP; docs/MCP.md "Sign in with an OIDC provider" |
+| Settings: the last sign-ins at /mcp | `GET /api/mcp/oidc/recent` | a login | — | {enabled, events: [{at, outcome (accepted, refused or no_grant), reason, principal, name, client, scopes, groups, grant}]}: the last 8 sign-in tokens /mcp checked, newest first, one event per token, with the reason of a refusal; kept in memory, emptied by a change of [mcp.oidc]; never the token; a logged-in administrator; not exposed over MCP; docs/SETUP_API.md |
 | Settings, Video import tools: show yt-dlp | `GET /api/settings/yt-dlp` | a login | — | {enabled, mode (managed or external), active {source: bundled or managed, version, path}, bundled {path, version, error}, previous, problem, note, last_check {at, latest, error, by: admin or schedule}, latest {version, published_at, notes, url}, update_available, last_action, job {state: idle or running, action, step, version, bytes, total}, can_update, can_restore, deno {path, version}, managed_dir, limits, schedule {every: off, daily or weekly, scheduler, next_at}}; runs the configured program's --version (remembered until the file changes); contacts nobody; a logged-in administrator; not exposed over MCP; docs/VIDEO_TOOLS.md |
 | Settings, Video import tools: check for a new yt-dlp | `POST /api/settings/yt-dlp/check` | a login | — | asks the GitHub API for the latest stable release of yt-dlp/yt-dlp (HTTPS, size cap, time limit, redirects to GitHub's hosts only) and records it, also in managed = external; answers like GET; 502 bad_gateway when GitHub cannot be asked (recorded as last_check.error); a logged-in administrator with the CSRF token; not exposed over MCP; docs/VIDEO_TOOLS.md |
 | Settings, Video import tools: update yt-dlp | `POST /api/settings/yt-dlp/update` | a login | — | 202 with the answer of GET while the latest release is downloaded in the background into <data directory>/tools/yt-dlp, checked against SHA2-256SUMS, run once with --version and only then made the active copy; follow job and last_action with GET; no body; 409 conflict while an update or restore runs, when drafts.video_ytdlp_updates = external, and when drafts.video_ytdlp is unset; a logged-in administrator with the CSRF token; not exposed over MCP; docs/VIDEO_TOOLS.md |

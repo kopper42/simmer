@@ -6,8 +6,9 @@ table (`src/routes.rs`), and one gate looks up the group's level. The table of e
 `docs/MCP.md` shows each endpoint's group in its "Access" column. The settings themselves are
 listed in `docs/SETTINGS.md`.
 
-This page covers the web API only. `/mcp` always needs the access token, and neither `/mcp` nor
-`simmer mcp-stdio` is governed by these levels (section 6).
+This page covers the web API only. `/mcp` always needs the access token or, where it is set
+up, a sign-in token from an OIDC provider; neither `/mcp` nor `simmer mcp-stdio` is governed by
+these levels (section 6).
 
 ## 1. Groups
 
@@ -224,6 +225,14 @@ This is the one change for a server with no `[access]` table.
 
 MCP tools and `simmer mcp-stdio` are not governed by the levels above: the token (or shell
 access, for stdio) is the credential there.
+
+Where sign-in with an OIDC provider is set up for `/mcp`
+([MCP.md](MCP.md#sign-in-with-an-oidc-provider)), a person's sign-in token is a credential there
+too. What it allows comes from its scopes and the person's groups at the provider, never more
+than `mcp.mode`. That grant is separate from the levels above: a token that may change recipes
+may use everything the write tools offer (adding, changing, deleting, labels, imports), whatever
+`access.add`, `access.modify`, `access.remove` and the other groups say for the same person on
+the web. A sign-in token does not work on `/api/...` either.
 
 ## 7. Checking the settings
 

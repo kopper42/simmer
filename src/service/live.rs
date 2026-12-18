@@ -12,9 +12,13 @@
 //!   login rate limit, the video cache, the MCP token store, the session epochs, the yt-dlp
 //!   copies and a running yt-dlp update;
 //! * rebuilt only when their own settings changed: the text-model client, the picture-model
-//!   client, and the login state (directory, policy, method, local accounts on or off; its
+//!   client, the login state (directory, policy, method, local accounts on or off; its
 //!   cache of authorization decisions starts empty, so every open session is checked again
-//!   with the new settings on its next request).
+//!   with the new settings on its next request), and the OIDC validator of `/mcp` (when
+//!   `[mcp.oidc]` changed: its key cache and its memory of the tokens it has seen start
+//!   empty, so the first token after the change fetches the provider's keys again, and every
+//!   token is logged once more; the 10-second wait of the Test button is kept, one per
+//!   server).
 //!
 //! What a change can touch is decided by the caller (`crate::setup::settings`): settings that
 //! need a restart never reach this module, the snapshot keeps the values the process started
@@ -162,6 +166,9 @@ impl AppService {
             next.imagegen = Arc::new(crate::imagegen::ImageGenClient::for_config(&cfg));
         }
         let directory_changed = directory_inputs(old) != directory_inputs(&cfg);
+        if self.oidc.settings() != &cfg.mcp_oidc {
+            next.oidc = Arc::new(self.oidc.rebuilt(cfg.mcp_oidc.clone()));
+        }
         if directory_changed || login_inputs(old) != login_inputs(&cfg) {
             let dir: Arc<dyn Directory> = match (directory_changed, directory) {
                 (false, _) => self.auth.directory.clone(),

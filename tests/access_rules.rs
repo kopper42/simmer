@@ -42,6 +42,9 @@ fn expected() -> Vec<(&'static str, &'static str, Rule)> {
         ("GET", "/assets/{*path}", Rule::Always),
         ("GET", "/health", Rule::Always),
         ("GET", "/ready", Rule::Always),
+        // what an MCP client needs to sign in (RFC 9728): only repeats settings
+        ("GET", "/.well-known/oauth-protected-resource/mcp", Rule::Always),
+        ("GET", "/.well-known/oauth-protected-resource", Rule::Always),
         ("GET", "/api/version", Rule::Always),
         ("POST", "/api/login", Rule::Always),
         ("POST", "/api/logout", Rule::Always),
@@ -142,6 +145,8 @@ fn expected() -> Vec<(&'static str, &'static str, Rule)> {
         ("POST", "/api/settings/test/store", Rule::Account),
         ("POST", "/api/settings/test/ai", Rule::Account),
         ("POST", "/api/settings/test/ldap", Rule::Account),
+        ("POST", "/api/settings/test/oidc", Rule::Account),
+        ("GET", "/api/mcp/oidc/recent", Rule::Account),
         ("GET", "/api/settings/yt-dlp", Rule::Account),
         ("POST", "/api/settings/yt-dlp/check", Rule::Account),
         ("POST", "/api/settings/yt-dlp/update", Rule::Account),
@@ -217,7 +222,7 @@ fn every_route_names_its_group() {
     // the fixed floors
     for (e, _) in &table {
         let open = e.rule.decide(&AccessConfig::preset(Preset::Private), Visitor::Anonymous).allowed();
-        let should = matches!(e.path, "/" | "/sw.js" | "/assets/{*path}" | "/health" | "/ready" | "/api/version" | "/api/login" | "/api/logout" | "/api/me" | "/api/webhooks/forgejo")
+        let should = matches!(e.path, "/" | "/sw.js" | "/assets/{*path}" | "/health" | "/ready" | "/.well-known/oauth-protected-resource/mcp" | "/.well-known/oauth-protected-resource" | "/api/version" | "/api/login" | "/api/logout" | "/api/me" | "/api/webhooks/forgejo")
             // answers the constant {"setup_required": false}: the page asks it before any login;
             // the other setup paths answer the constant 410 setup_finished
             || e.path.starts_with("/api/setup/");

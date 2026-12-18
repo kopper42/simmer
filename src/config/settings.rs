@@ -132,6 +132,7 @@ pub const TABLES: &[(&str, &str)] = &[
     ("auth.local", "Local accounts"),
     ("access", "Who may do what"),
     ("mcp", "MCP (AI assistants)"),
+    ("mcp.oidc", "Sign-in to /mcp with an OIDC provider"),
     ("ai", "AI text model: Ask, smart scaling, recipe drafts"),
     ("ai.features", "AI features, one switch each"),
     ("ai.picture_gen", "Pictures made by AI"),
@@ -434,6 +435,190 @@ pub const SETTINGS: &[Setting] = &[
         "",
         "Origins (scheme://host[:port]) of web pages that may call /mcp from a browser, besides this server's own address. \
          A request to /mcp that carries any other Origin is refused; MCP clients that are not browsers send none and are not affected.",
+    )),
+    // ----- [mcp.oidc] (src/oidc/settings.rs); none is a secret. The live ones are the group
+    // `mcp_oidc` of src/setup/change.rs, the rest is read at start only ----------------------
+    new(s(
+        "mcp.oidc.enabled",
+        "MCP_OIDC_ENABLED",
+        Bool,
+        "false",
+        "Accept access tokens from an OIDC provider at /mcp, besides the shared token. Off: nothing about /mcp changes. \
+         Changed in Settings, Sign in with an OIDC provider, without a restart, as are the other settings shown there; \
+         the ones that say so are read at start only.",
+    )),
+    new(s(
+        "mcp.oidc.provider",
+        "MCP_OIDC_PROVIDER",
+        Text,
+        "",
+        "The provider in use, when it is one Simmer was tried with: authelia, authentik, keycloak or pocket-id. Empty: another provider. \
+         It sets the default of mcp.oidc.scopes_advertised, the notes of the Test button and the examples on the settings page; \
+         it does not change how a token is checked.",
+    )),
+    new(s(
+        "mcp.oidc.issuer",
+        "MCP_OIDC_ISSUER",
+        Text,
+        "",
+        "Issuer address of the provider. Required when mcp.oidc.enabled is true. \
+         It must equal the iss of the tokens and the issuer of the discovery document exactly, a trailing slash included.",
+    )),
+    new(s(
+        "mcp.oidc.discovery_url",
+        "MCP_OIDC_DISCOVERY_URL",
+        Text,
+        "",
+        "Address of the provider's discovery document. Unset: the issuer with /.well-known/openid-configuration. \
+         Set it when the document is elsewhere, or when the server reaches the provider by another address. Read at start only; a change needs a restart.",
+    )),
+    new(s(
+        "mcp.oidc.jwks_url",
+        "MCP_OIDC_JWKS_URL",
+        Text,
+        "",
+        "Address of the provider's signing keys. Unset: the jwks_uri of the discovery document. \
+         Set it when the server reaches the provider by another address than the one the document names; the discovery document is then not needed. Read at start only; a change needs a restart.",
+    )),
+    new(s(
+        "mcp.oidc.audience",
+        "MCP_OIDC_AUDIENCE",
+        List,
+        "",
+        "Audiences a token may carry (its aud). Default: the address of /mcp (mcp.oidc.resource) alone. \
+         Set it where the provider cannot put that address into aud, for example to the client ID.",
+    )),
+    new(s(
+        "mcp.oidc.resource",
+        "MCP_OIDC_RESOURCE",
+        Text,
+        "<PUBLIC_ORIGIN/mcp>",
+        "The address of /mcp as clients use it. It is told to clients in the metadata document. Default: server.public_origin with /mcp. \
+         One of the two must be set to switch OIDC on.",
+    )),
+    new(s(
+        "mcp.oidc.allowed_algs",
+        "MCP_OIDC_ALLOWED_ALGS",
+        List,
+        "RS256, ES256, EdDSA",
+        "Signature algorithms a token may use. Allowed: RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384 and EdDSA. \
+         none and the HS algorithms are refused. Read at start only; a change needs a restart.",
+    )),
+    new(s(
+        "mcp.oidc.require_at_jwt",
+        "MCP_OIDC_REQUIRE_AT_JWT",
+        Bool,
+        "false",
+        "true: a token's typ must be at+jwt or application/at+jwt. Switch it on for providers that follow RFC 9068.",
+    )),
+    new(s(
+        "mcp.oidc.jwks_cache_ttl_secs",
+        "MCP_OIDC_JWKS_CACHE_TTL_SECS",
+        Int,
+        "3600",
+        "Seconds the provider's keys are used without a successful refresh. After that they are dropped. At least 1. Read at start only; a change needs a restart.",
+    )),
+    new(s(
+        "mcp.oidc.jwks_min_refresh_secs",
+        "MCP_OIDC_JWKS_MIN_REFRESH_SECS",
+        Int,
+        "60",
+        "Fewest seconds between two fetches of the keys, on an unknown key ID or when no keys are held. At least 1. Read at start only; a change needs a restart.",
+    )),
+    new(s(
+        "mcp.oidc.clock_skew_secs",
+        "MCP_OIDC_CLOCK_SKEW_SECS",
+        Int,
+        "60",
+        "Seconds of clock difference allowed when the times in a token (exp, nbf, iat) are checked. At most 600. Read at start only; a change needs a restart.",
+    )),
+    new(s(
+        "mcp.oidc.scope_read",
+        "MCP_OIDC_SCOPE_READ",
+        Text,
+        "",
+        "A token with this scope may read. No default. A scope name or mcp.oidc.groups_claim must be set to switch OIDC on.",
+    )),
+    new(s(
+        "mcp.oidc.scope_write",
+        "MCP_OIDC_SCOPE_WRITE",
+        Text,
+        "",
+        "A token with this scope may read and change, as far as mcp.mode allows. No default.",
+    )),
+    new(s(
+        "mcp.oidc.scopes_advertised",
+        "MCP_OIDC_SCOPES_ADVERTISED",
+        List,
+        "<read scope, and write scope>",
+        "Scopes clients are told to request. Default: mcp.oidc.scope_read, and mcp.oidc.scope_write while mcp.mode is read-write, \
+         followed by the scopes the provider of mcp.oidc.provider needs. Add offline_access, openid, profile or a groups scope when another provider needs them.",
+    )),
+    new(s(
+        "mcp.oidc.groups_claim",
+        "MCP_OIDC_GROUPS_CLAIM",
+        Text,
+        "",
+        "Name of the token claim that lists the user's groups, for example groups. Setting it switches the group mapping on; \
+         unset, groups in a token are ignored. Only a flat claim name works.",
+    )),
+    new(s(
+        "mcp.oidc.group_read",
+        "MCP_OIDC_GROUP_READ",
+        Text,
+        "simmer-reader",
+        "Members of this group may read. One group name, compared exactly, case included. It counts only when mcp.oidc.groups_claim is set.",
+    )),
+    new(s(
+        "mcp.oidc.group_write",
+        "MCP_OIDC_GROUP_WRITE",
+        Text,
+        "simmer-writer",
+        "Members of this group may read and change, as far as mcp.mode allows. One group name, compared exactly. It counts only when mcp.oidc.groups_claim is set.",
+    )),
+    new(s(
+        "mcp.oidc.username_claim",
+        "MCP_OIDC_USERNAME_CLAIM",
+        Text,
+        "",
+        "Claim whose value names the user in the history. Unset: oidc:<sub>. Choose a claim users cannot change at the provider.",
+    )),
+    new(s(
+        "mcp.oidc.allowed_clients",
+        "MCP_OIDC_ALLOWED_CLIENTS",
+        List,
+        "",
+        "Client IDs whose tokens are accepted, compared with azp, or client_id when azp is missing. Unset: any client. Read at start only; a change needs a restart.",
+    )),
+    new(s(
+        "mcp.oidc.tls_ca",
+        "MCP_OIDC_TLS_CA",
+        Path,
+        "",
+        "CA certificate (PEM) that signed the provider's certificate, for fetching the discovery document and the keys. Unset: the system's trusted certificates.",
+    )),
+    new(s(
+        "mcp.oidc.require_https",
+        "MCP_OIDC_REQUIRE_HTTPS",
+        Bool,
+        "true",
+        "true: mcp.oidc.resource must be an https:// address, and behind a trusted proxy a sign-in token on a plain-HTTP request is refused. \
+         false waives both, for an install on a private network without HTTPS; tokens then travel unencrypted. Read at start only; a change needs a restart.",
+    )),
+    new(s(
+        "mcp.oidc.allow_insecure_provider",
+        "MCP_OIDC_ALLOW_INSECURE_PROVIDER",
+        Bool,
+        "false",
+        "true: the issuer, discovery and key addresses may be plain http://. Without it only localhost may be. \
+         Keys fetched without TLS can be swapped by anyone on the network path. Read at start only; a change needs a restart.",
+    )),
+    new(s(
+        "mcp.oidc.shared_token",
+        "MCP_OIDC_SHARED_TOKEN",
+        Bool,
+        "true",
+        "true: the shared token (mcp.token) still works beside OIDC. false: while OIDC is on, the shared token is not accepted and not generated.",
     )),
     new(s(
         "ai.enabled",

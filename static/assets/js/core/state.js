@@ -60,10 +60,13 @@ function aiFrom(ai) {
   for (const f of AI_FEATURES) out[f] = ai && typeof ai === 'object' ? ai[f] === true : true;
   return out;
 }
-/** `mcp` of /api/me; a server without the field shows the dialog to logged-in users, as before. */
+/**
+ * `mcp` of /api/me; a server without the field shows the dialog to logged-in users, as before.
+ * `oidc`: assistants may also sign in with an account (docs/MCP.md); missing means no.
+ */
 function mcpFrom(mcp, user) {
-  if (mcp && typeof mcp === 'object') return { mode: typeof mcp.mode === 'string' ? mcp.mode : 'read-write', token: mcp.token !== false, connect: mcp.connect === true, known: true };
-  return { mode: 'read-write', token: true, connect: !!user, known: false };
+  if (mcp && typeof mcp === 'object') return { mode: typeof mcp.mode === 'string' ? mcp.mode : 'read-write', token: mcp.token !== false, connect: mcp.connect === true, oidc: mcp.oidc === true, known: true };
+  return { mode: 'read-write', token: true, connect: !!user, oidc: false, known: false };
 }
 const listeners = { session: new Set(), connection: new Set(), data: new Set(), setup: new Set() };
 let connection = 'ok';
@@ -229,8 +232,10 @@ export const walled = () => !can('read');
 
 /**
  * What the page knows about MCP: `{ mode: 'off'|'read-only'|'read-write', token: boolean (one
- * exists), connect: boolean (this visitor is shown "Connect an AI assistant") }`.
- * @returns {{ mode: string, token: boolean, connect: boolean }}
+ * exists and is accepted; false while the shared token is switched off), connect: boolean (this
+ * visitor is shown "Connect an AI assistant"), oidc: boolean (assistants may sign in with an
+ * account) }`.
+ * @returns {{ mode: string, token: boolean, connect: boolean, oidc: boolean }}
  */
 export const mcp = () => ({ ...session.mcp });
 

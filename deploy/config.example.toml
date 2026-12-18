@@ -256,6 +256,113 @@ version = 1
 # that are not browsers send none and are not affected.
 #allowed_origins = ["http://localhost:6274"]
 
+# ----- Sign-in to /mcp with an OIDC provider -----
+[mcp.oidc]
+# Accept access tokens from an OIDC provider at /mcp, besides the shared token. Off: nothing
+# about /mcp changes. Changed in Settings, Sign in with an OIDC provider, without a restart, as
+# are the other settings shown there; the ones that say so are read at start only.
+#enabled = false
+
+# The provider in use, when it is one Simmer was tried with: authelia, authentik, keycloak or
+# pocket-id. Empty: another provider. It sets the default of mcp.oidc.scopes_advertised, the
+# notes of the Test button and the examples on the settings page; it does not change how a token
+# is checked.
+#provider = "authentik"
+
+# Issuer address of the provider. Required when mcp.oidc.enabled is true. It must equal the iss
+# of the tokens and the issuer of the discovery document exactly, a trailing slash included.
+#issuer = "https://idp.example.org/application/o/simmer/"
+
+# Address of the provider's discovery document. Unset: the issuer with
+# /.well-known/openid-configuration. Set it when the document is elsewhere, or when the server
+# reaches the provider by another address. Read at start only; a change needs a restart.
+#discovery_url = "https://idp.example.org/application/o/simmer/.well-known/openid-configuration"
+
+# Address of the provider's signing keys. Unset: the jwks_uri of the discovery document. Set it
+# when the server reaches the provider by another address than the one the document names; the
+# discovery document is then not needed. Read at start only; a change needs a restart.
+#jwks_url = "https://idp.example.org/application/o/simmer/jwks/"
+
+# Audiences a token may carry (its aud). Default: the address of /mcp (mcp.oidc.resource) alone.
+# Set it where the provider cannot put that address into aud, for example to the client ID.
+#audience = ["https://recipes.example.org/mcp"]
+
+# The address of /mcp as clients use it. It is told to clients in the metadata document.
+# Default: server.public_origin with /mcp. One of the two must be set to switch OIDC on.
+#resource = "https://recipes.example.org/mcp"
+
+# Signature algorithms a token may use. Allowed: RS256, RS384, RS512, PS256, PS384, PS512,
+# ES256, ES384 and EdDSA. none and the HS algorithms are refused. Read at start only; a change
+# needs a restart.
+#allowed_algs = ["RS256", "ES256", "EdDSA"]
+
+# true: a token's typ must be at+jwt or application/at+jwt. Switch it on for providers that
+# follow RFC 9068.
+#require_at_jwt = false
+
+# Seconds the provider's keys are used without a successful refresh. After that they are
+# dropped. At least 1. Read at start only; a change needs a restart.
+#jwks_cache_ttl_secs = 3600
+
+# Fewest seconds between two fetches of the keys, on an unknown key ID or when no keys are held.
+# At least 1. Read at start only; a change needs a restart.
+#jwks_min_refresh_secs = 60
+
+# Seconds of clock difference allowed when the times in a token (exp, nbf, iat) are checked. At
+# most 600. Read at start only; a change needs a restart.
+#clock_skew_secs = 60
+
+# A token with this scope may read. No default. A scope name or mcp.oidc.groups_claim must be
+# set to switch OIDC on.
+#scope_read = "simmer:read"
+
+# A token with this scope may read and change, as far as mcp.mode allows. No default.
+#scope_write = "simmer:write"
+
+# Scopes clients are told to request. Default: mcp.oidc.scope_read, and mcp.oidc.scope_write
+# while mcp.mode is read-write, followed by the scopes the provider of mcp.oidc.provider needs.
+# Add offline_access, openid, profile or a groups scope when another provider needs them.
+#scopes_advertised = ["simmer:read", "simmer:write", "offline_access"]
+
+# Name of the token claim that lists the user's groups, for example groups. Setting it switches
+# the group mapping on; unset, groups in a token are ignored. Only a flat claim name works.
+#groups_claim = "groups"
+
+# Members of this group may read. One group name, compared exactly, case included. It counts
+# only when mcp.oidc.groups_claim is set.
+#group_read = "simmer-reader"
+
+# Members of this group may read and change, as far as mcp.mode allows. One group name, compared
+# exactly. It counts only when mcp.oidc.groups_claim is set.
+#group_write = "simmer-writer"
+
+# Claim whose value names the user in the history. Unset: oidc:<sub>. Choose a claim users
+# cannot change at the provider.
+#username_claim = "preferred_username"
+
+# Client IDs whose tokens are accepted, compared with azp, or client_id when azp is missing.
+# Unset: any client. Read at start only; a change needs a restart.
+#allowed_clients = ["my-assistant"]
+
+# CA certificate (PEM) that signed the provider's certificate, for fetching the discovery
+# document and the keys. Unset: the system's trusted certificates.
+#tls_ca = "/data/idp-ca.crt"
+
+# true: mcp.oidc.resource must be an https:// address, and behind a trusted proxy a sign-in
+# token on a plain-HTTP request is refused. false waives both, for an install on a private
+# network without HTTPS; tokens then travel unencrypted. Read at start only; a change needs a
+# restart.
+#require_https = true
+
+# true: the issuer, discovery and key addresses may be plain http://. Without it only localhost
+# may be. Keys fetched without TLS can be swapped by anyone on the network path. Read at start
+# only; a change needs a restart.
+#allow_insecure_provider = false
+
+# true: the shared token (mcp.token) still works beside OIDC. false: while OIDC is on, the
+# shared token is not accepted and not generated.
+#shared_token = true
+
 # ----- AI text model: Ask, smart scaling, recipe drafts -----
 [ai]
 # Master switch of every AI feature. false: nothing is ever sent to an AI endpoint, whatever the

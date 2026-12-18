@@ -26,7 +26,7 @@
 // `opts.localAccounts`). A change (PUT /api/settings) is applied to those options, so that
 // GET /api/me follows at once, as on the server.
 //
-// Test calls: `opts.tests` ({ database, store, ai, ldap }: an answer, or a function of the
+// Test calls: `opts.tests` ({ database, store, ai, ldap, oidc }: an answer, or a function of the
 // request body returning `{ status, body }`) replaces the answers below, which follow the
 // request: an address that contains "unreachable" cannot be reached, "locked" wants a key, a
 // file whose path contains "missing" cannot be read, and the directory knows `opts.users`.
@@ -77,6 +77,62 @@ for (const body of [SR.state.body, SR.settings.body]) {
     if (k === 'shopping.unit_hint') fields['shopping.offline'] = { key: 'shopping.offline', kind: 'boolean', secret: false, set: true, value: false, source: 'default', fixed: false, variable: null, editable: true, applies: 'live', help: OFFLINE_HELP };
   }
   g.fields = fields;
+}
+// `[mcp.oidc]`, the settings of sign-in with an OIDC provider that apply without a restart
+// (docs/SETTINGS.md; the group "mcp_oidc" of src/setup/change.rs): the recorded fixture is older
+// than them, so their descriptions are written here, in the server's order, and the group is put
+// right after "mcp" in both the setup state and the settings (the server's groups apply to both).
+// The other [mcp.oidc] settings stay restart-only and are listed among `other`.
+const OIDC_FIELDS = [
+  ['enabled', 'boolean', false, 'Accept access tokens from an OIDC provider at /mcp, besides the shared token. Off: nothing about /mcp changes. Changed in Settings without a restart.'],
+  ['provider', 'text', null, 'The OIDC provider in use, from the built-in list: authelia, authentik, keycloak or pocket-id. Unset: another provider. It sets the scopes assistants ask for when mcp.oidc.scopes_advertised is unset.'],
+  ['issuer', 'text', null, 'Issuer address of the provider. Required when mcp.oidc.enabled is true. It must equal the iss of the tokens and the issuer of the discovery document exactly, a trailing slash included.'],
+  ['resource', 'text', null, 'The address of /mcp as clients use it. It is told to clients in the metadata document. Default: server.public_origin with /mcp. One of the two must be set to switch OIDC on.'],
+  ['scope_read', 'text', null, 'A token with this scope may read. No default. A scope name or mcp.oidc.groups_claim must be set to switch OIDC on.'],
+  ['scope_write', 'text', null, 'A token with this scope may read and change, as far as mcp.mode allows. No default.'],
+  ['scopes_advertised', 'list', null, 'Scopes clients are told to request. Default: mcp.oidc.scope_read, and mcp.oidc.scope_write while mcp.mode is read-write. Add offline_access, openid, profile or a groups scope when the provider needs them.'],
+  ['groups_claim', 'text', null, 'Name of the token claim that lists the user\'s groups, for example groups. Setting it switches the group mapping on; unset, groups in a token are ignored.'],
+  ['group_read', 'text', 'simmer-reader', 'Members of this group may read. One group name, compared exactly, case included. It counts only when mcp.oidc.groups_claim is set.'],
+  ['group_write', 'text', 'simmer-writer', 'Members of this group may read and change, as far as mcp.mode allows. It counts only when mcp.oidc.groups_claim is set.'],
+  ['username_claim', 'text', null, 'Claim whose value names the user in the history. Unset: oidc:<sub>. Choose a claim users cannot change at the provider.'],
+  ['shared_token', 'boolean', true, 'true: the shared token (mcp.token) still works beside OIDC. false: while OIDC is on, the shared token is not accepted and not generated.'],
+  ['audience', 'list', null, 'Audiences a token may carry (its aud). Unset: the address of /mcp (mcp.oidc.resource).'],
+  ['require_at_jwt', 'boolean', false, 'true: a token\'s typ must be at+jwt or application/at+jwt. Switch it on for providers that follow RFC 9068.'],
+  ['tls_ca', 'path', null, 'CA certificate (PEM) that signed the provider\'s certificate, for fetching the discovery document and the keys. Unset: the system\'s trusted certificates.'],
+];
+const OIDC_KEYS = OIDC_FIELDS.map(([name]) => 'mcp.oidc.' + name);
+// The provider table of the server (`providers` of `state.mcp.oidc`; src/oidc/providers.rs),
+// written by hand from the contract. A server from before it (`opts.oidcProviders: null`) has
+// neither the table nor the setting mcp.oidc.provider.
+const OIDC_PROVIDERS = Object.freeze([
+  { id: 'authelia', name: 'Authelia', issuer_example: 'https://auth.example.org', issuer_hint: 'The address Authelia is reached at, without a slash at the end.', at_jwt: true, scopes: ['offline_access', 'groups', 'profile'], audience: 'resource', groups_claim: 'groups', username_claim: 'preferred_username',
+    setup: ['Register a client for assistants under identity_providers.oidc.clients, with the address of /mcp in its audience.', 'Set access_token_signed_response_alg to RS256, so that its access tokens are JWTs.'] },
+  { id: 'authentik', name: 'Authentik', issuer_example: 'https://auth.example.org/application/o/simmer/', issuer_hint: 'The OpenID Configuration Issuer of the application, with the slash at the end.', at_jwt: false, scopes: ['openid', 'profile', 'offline_access'], audience: 'client_id', groups_claim: 'groups', username_claim: 'preferred_username',
+    setup: ['Make an OAuth2/OpenID provider and an application for assistants.', 'Choose a signing key in the provider, so that its tokens are signed with RS256.', 'Copy its Client ID into "Audiences a token may carry".'] },
+  { id: 'keycloak', name: 'Keycloak', issuer_example: 'https://auth.example.org/realms/home', issuer_hint: 'The address of the realm, without a slash at the end.', at_jwt: false, scopes: ['openid', 'profile'], audience: 'resource', groups_claim: 'groups', username_claim: 'preferred_username',
+    setup: ['Add an Audience mapper to the client, with the address of /mcp as a custom audience.', 'Add a Group Membership mapper to the client: claim name groups, full group path off.'] },
+  { id: 'pocket-id', name: 'Pocket ID', issuer_example: 'https://id.example.org', issuer_hint: 'The address Pocket ID is reached at, without a slash at the end.', at_jwt: true, scopes: ['offline_access', 'groups', 'profile'], audience: 'resource', groups_claim: 'groups', username_claim: 'preferred_username',
+    setup: ['Add an OIDC client for assistants, with the address of /mcp as its resource.', 'Make the groups simmer-reader and simmer-writer and put people into them.'] },
+]);
+for (const body of [SR.state.body, SR.settings.body]) {
+  if (body.groups.mcp_oidc) continue;
+  const fields = {};
+  for (const [name, kind, value, help] of OIDC_FIELDS) {
+    const key = 'mcp.oidc.' + name;
+    fields[key] = { key, kind, secret: false, set: value != null, value, source: 'default', fixed: false, variable: null, editable: true, applies: 'live', help };
+  }
+  const groups = {};
+  for (const [k, g] of Object.entries(body.groups)) {
+    groups[k] = g;
+    if (k === 'mcp') groups.mcp_oidc = { title: 'Sign in with an OIDC provider', applies: 'live', fields };
+  }
+  body.groups = groups;
+}
+// the restart-only ones, among `other` of GET /api/settings
+const OIDC_OTHER = { require_https: ['boolean', true], allow_insecure_provider: ['boolean', false], discovery_url: ['text', null], jwks_url: ['text', null], allowed_algs: ['list', ['RS256', 'ES256', 'EdDSA']], allowed_clients: ['list', null], jwks_cache_ttl_secs: ['number', 3600], jwks_min_refresh_secs: ['number', 60], clock_skew_secs: ['number', 60] };
+for (const [name, [kind, value]] of Object.entries(OIDC_OTHER)) {
+  const key = 'mcp.oidc.' + name;
+  if (!SR.settings.body.other[key]) SR.settings.body.other[key] = { key, kind, secret: false, set: value != null, value, source: 'default', fixed: false, variable: null, editable: false, applies: 'restart', help: 'See docs/SETTINGS.md.', restart_pending: false };
 }
 /** The destination types the stub's server has besides "none" (stub-shopping-dest.cjs can offer others). */
 const DEST_TYPES = ['webhook', 'home_assistant', 'caldav'];
@@ -166,6 +222,17 @@ function init(stub) {
   for (const [k, v] of Object.entries(dest.settings || {})) conf.file.set('shopping.destination.' + k, v);
   if (dest.secret) conf.secrets.add('shopping.destination.secret');
   if (dest.secretFixed) conf.fixed['shopping.destination.secret'] = { value: 'from-a-variable', variable: dest.secretFixed === true ? 'SIMMER_SHOPPING_DESTINATION_SECRET_FILE' : dest.secretFixed };
+  // sign-in with an OIDC provider: `opts.oidc` ({ enabled, issuer, ... } without the prefix) is
+  // what the config file says for the settings of the group mcp_oidc; its other fields
+  // (require_https, allow_insecure_provider, allowed_clients) are the restart-only ones
+  // (stub-server.cjs oidc() reads both, see oidcRunning)
+  for (const [k, v] of Object.entries(o.oidc || {})) {
+    const key = 'mcp.oidc.' + k;
+    if (!OIDC_KEYS.includes(key) || v == null || conf.file.has(key) || conf.fixed[key]) continue;
+    const d = BASE[key].d;
+    if (JSON.stringify(v) === JSON.stringify(d.value) || (Array.isArray(v) && !v.length)) continue;
+    conf.file.set(key, v);
+  }
   return conf;
 }
 
@@ -183,6 +250,57 @@ function effective(stub, key, file = stub.conf.file) {
   return BASE[key] ? BASE[key].d.value : null;
 }
 
+/**
+ * The OIDC settings in effect, as `state.mcp.oidc` shows them (src/oidc/settings.rs): the
+ * settings of the group mcp_oidc from `file` (by default the config file now), the restart-only
+ * ones from `opts.oidc`. An unset `resource` is the public address with /mcp (null without one),
+ * an unset `audience` the address of /mcp, as the server uses them. Without `opts.oidc: null`.
+ */
+function oidcRunning(stub, file = stub.conf.file) {
+  const extra = stub.opts.oidc || {};
+  const get = (name) => effective(stub, 'mcp.oidc.' + name, file);
+  const origin = effective(stub, 'server.public_origin', file);
+  const resource = get('resource') || (origin ? origin.replace(/\/+$/, '') + '/mcp' : null);
+  const audience = get('audience');
+  const table = stub.opts.oidcProviders !== null;
+  const provider = table ? OIDC_PROVIDERS.find((p) => p.id === get('provider')) || null : null;
+  // unset: the scope names of the rule, then the provider's scopes (src/oidc/settings.rs)
+  const advertised = get('scopes_advertised');
+  const scopes = Array.isArray(advertised) && advertised.length ? advertised
+    : [...new Set([get('scope_read'), get('scope_write'), ...(provider ? provider.scopes : [])].filter(Boolean))];
+  return {
+    enabled: get('enabled') === true, issuer: get('issuer') || null, resource,
+    audience: Array.isArray(audience) && audience.length ? audience : resource ? [resource] : [],
+    scope_read: get('scope_read') || null, scope_write: get('scope_write') || null,
+    scopes_advertised: scopes, groups_claim: get('groups_claim') || null,
+    group_read: get('group_read') || 'simmer-reader', group_write: get('group_write') || 'simmer-writer',
+    username_claim: get('username_claim') || null,
+    allowed_clients: extra.allowed_clients || [], require_at_jwt: get('require_at_jwt') === true,
+    require_https: extra.require_https !== false, allow_insecure_provider: extra.allow_insecure_provider === true,
+    shared_token: get('shared_token') !== false,
+    ...(table ? { provider: provider ? provider.id : null, providers: clone(OIDC_PROVIDERS) } : {}),
+  };
+}
+
+/**
+ * What the server refuses in the OIDC settings while sign-in is on (src/oidc/settings.rs, as
+ * `simmer check-config` does; the server's words, the first problem only): 422 invalid_settings naming the
+ * settings concerned, or null. Checked when a change names a setting of the group mcp_oidc, so
+ * that the tests that only switch the stub's sign-in on can still save other settings.
+ */
+function oidcProblem(o) {
+  if (!o.enabled) return null;
+  // the server's sentence (OidcSettings::validate): what is wrong first, the switch last
+  const no = (keys, problem) => about(err(422, 'invalid_settings', `these settings are not valid: sign-in with an OIDC provider cannot be on with these settings: ${problem} (mcp.oidc.enabled is true)`), [...keys, 'mcp.oidc.enabled']);
+  if (!o.issuer) return no(['mcp.oidc.issuer'], 'mcp.oidc.issuer is not set: it is the address of the OIDC provider');
+  if (!o.resource) return no(['mcp.oidc.resource', 'server.public_origin'], 'mcp.oidc.resource is not set and neither is server.public_origin, so the address of /mcp is not known: set one of them');
+  if (o.require_https && !/^https:\/\//i.test(o.resource)) return no(['mcp.oidc.resource', 'mcp.oidc.require_https'], `mcp.oidc.resource ${JSON.stringify(o.resource)} must be an https:// address. On a private network without HTTPS, set mcp.oidc.require_https = false (sign-in tokens then travel unencrypted)`);
+  if (!/^https?:\/\/[^/]/i.test(o.issuer)) return no(['mcp.oidc.issuer'], `mcp.oidc.issuer ${JSON.stringify(o.issuer)} is not an address`);
+  if (/^http:\/\//i.test(o.issuer) && !o.allow_insecure_provider && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])([:/]|$)/i.test(o.issuer)) return no(['mcp.oidc.issuer', 'mcp.oidc.allow_insecure_provider'], `mcp.oidc.issuer ${JSON.stringify(o.issuer)} must be an https:// address: the keys that prove a token is genuine come from there. Only localhost may use http://, unless mcp.oidc.allow_insecure_provider = true`);
+  if (!o.scope_read && !o.scope_write && !o.groups_claim) return no(['mcp.oidc.scope_read', 'mcp.oidc.scope_write', 'mcp.oidc.groups_claim'], 'no permission rule is set: set mcp.oidc.scope_read or mcp.oidc.scope_write, or mcp.oidc.groups_claim. Without one no token could be granted anything');
+  return null;
+}
+
 /** `defaults.set` of the setup state: what finishing writes when the request does not name these keys. */
 function setupDefaults(stub) {
   const defaults = clone(SR.state.body.defaults.set);
@@ -197,9 +315,13 @@ function describeGroups(stub, phase) {
   const pending = (stub.opts.settings && stub.opts.settings.restartPending) || [];
   const out = {};
   for (const [group, g] of Object.entries(SR.state.body.groups)) {
+    // a server from before sign-in with OIDC (`opts.oidc: null`) has no such group
+    if (group === 'mcp_oidc' && stub.opts.oidc === null) continue;
     const running = SR.settings.body.groups[group];
     const fields = {};
     for (const key of Object.keys(g.fields)) {
+      // a server from before the provider table has no such setting
+      if (key === 'mcp.oidc.provider' && stub.opts.oidcProviders === null) continue;
       const d = clone(BASE[key].d);
       // setup: a setting among the defaults of a new installation is shown with that value
       if (phase === 'setup' && key in setupDefaults(stub)) d.value = setupDefaults(stub)[key];
@@ -316,6 +438,7 @@ function plan(stub, body, phase, allowed) {
     names.add(key);
     if (v === null) { file.delete(key); continue; }
     const why = kindProblem(d, v); if (why) return bad(key, why);
+    if (key === 'mcp.oidc.provider' && String(v).trim() && !OIDC_PROVIDERS.some((p) => p.id === String(v).trim())) return bad(key, `is not a known provider: ${JSON.stringify(v)} (authelia, authentik, keycloak or pocket-id; unset for another provider)`);
     if (typeof v === 'string' && !v.trim()) file.delete(key); else file.set(key, typeof v === 'string' ? v.trim() : v);
   }
   for (const key of body.unset || []) {
@@ -374,6 +497,11 @@ function plan(stub, body, phase, allowed) {
   if (get('shopping.destination.new_lists') && !['ask', 'create'].includes(get('shopping.destination.new_lists'))) return bad422('shopping.destination.new_lists', `SHOPPING_DESTINATION_NEW_LISTS=${JSON.stringify(get('shopping.destination.new_lists'))} is not one of ask, create`);
   // two settings that do not fit together: both are named, in `settings`
   if (get('server.cookie_secure') === true && !/^https:\/\//.test(origin || '')) return { error: clone(E.two_settings) };
+  // sign-in with an OIDC provider, when the change is about it
+  if ([...names].some((k) => OIDC_KEYS.includes(k))) {
+    const no = oidcProblem(oidcRunning(stub, file));
+    if (no) return { error: no };
+  }
   // in the order of the groups of GET /api/settings (src/setup/change.rs keys_in_order)
   return { file, secrets, typed, names: inOrder([...names]) };
 }
@@ -526,7 +654,7 @@ function settingsAnswer(stub) {
       database: { kind: 'sqlite' },
       store: { kind: 'local', branch: get('storage.repo_branch') },
       ai: { enabled: aiOn, configured, features: Object.fromEntries(Object.entries(stub.aiFeatures()).map(([f, on]) => [f, on && aiOn && configured])) },
-      mcp: { mode: stub.mcpMode(), token_set: stub.mcpToken() != null, token_fixed: !!stub.opts.mcpTokenFixed && stub.mcpToken() != null },
+      mcp: { mode: stub.mcpMode(), token_set: stub.mcpToken() != null, token_fixed: !!stub.opts.mcpTokenFixed && stub.mcpToken() != null, ...(stub.oidc() ? { oidc: stub.oidc() } : {}) },
       ldap: { method },
       login: { local: stub.localOn(), ldap: method !== 'off' },
     },
@@ -534,6 +662,8 @@ function settingsAnswer(stub) {
     ...(providersOf(stub) ? { ai_providers: providersOf(stub) } : {}),
   };
 }
+
+const TOKEN_OFF_WARNING = 'The shared access token no longer opens /mcp (mcp.oidc.enabled is on and mcp.oidc.shared_token is off): assistants that connect with it stop working now and must sign in with the OIDC provider';
 
 // the settings that decide a lock-out (src/setup/settings.rs): of these, the ones a change names
 // are reported in `setting` / `settings`
@@ -574,15 +704,21 @@ function settingsRoute(stub, method, pathname, body, sess, req) {
     if (p.error) return p.error;
     const no = lockOut(stub, p.file, req.headers.host, p.names);
     if (no) return no;
+    const tokenWasOff = stub.mcpTokenOff();
     stub.conf.file = p.file;
     stub.conf.secrets = p.secrets;
     stub.conf.generation += 1;
     apply(stub);
     let generated = false;
-    if (stub.mcpMode() !== 'off' && stub.mcpToken() == null && !stub.opts.mcpTokenFixed) { stub.opts.mcpToken = crypto.randomBytes(32).toString('base64url'); generated = true; }
-    return { status: 200, body: { ...settingsAnswer(stub), changed: p.names, warnings: warningsOf(stub, p.names), mcp_token_generated: generated } };
+    if (stub.mcpMode() !== 'off' && stub.mcpToken() == null && !stub.opts.mcpTokenFixed && !stub.mcpTokenOff()) { stub.opts.mcpToken = crypto.randomBytes(32).toString('base64url'); generated = true; }
+    // the server forgets the recent sign-ins when the sign-in settings change (src/oidc/recent.rs)
+    if (p.names.some((k) => OIDC_KEYS.includes(k)) && Array.isArray(stub.opts.oidcRecent)) stub.opts.oidcRecent = [];
+    const warnings = warningsOf(stub, p.names);
+    // the shared token switched off by this change (src/setup/change.rs notes)
+    if (!tokenWasOff && stub.mcpTokenOff()) warnings.push(TOKEN_OFF_WARNING);
+    return { status: 200, body: { ...settingsAnswer(stub), changed: p.names, warnings, mcp_token_generated: generated } };
   }
-  const m = pathname.match(/^\/api\/settings\/test\/(database|store|ai|ldap)$/);
+  const m = pathname.match(/^\/api\/settings\/test\/(database|store|ai|ldap|oidc)$/);
   if (m && method === 'POST') return testAnswer(stub, m[1], body || {}, 'settings');
   return err(405, 'method_not_allowed', 'method not allowed');
 }
@@ -813,6 +949,8 @@ function testAnswer(stub, name, body, phase) {
     return aiAnswer(stub, body, { base, key, pictures, shared, get });
   }
 
+  if (name === 'oidc') return oidcAnswer(stub, body);
+
   // ldap
   const who = text(body.name);
   if (!who) return clone(T.ldap_no_name);
@@ -843,4 +981,54 @@ function testAnswer(stub, name, body, phase) {
   return report(checks, { method: 'advanced', found: true, dn: found, allowed: true, admin });
 }
 
-module.exports = { AI_PROVIDERS, SETUP_CODE, DEST_TYPES, init, setupRoute, setupGone, settingsRoute, effective, destTypes };
+/**
+ * POST /api/settings/test/oidc (docs/MCP.md "Sign in with an OIDC provider"): tests the OIDC
+ * settings a change would lead to (the body is a change, `{ set, unset, secrets }`, as for
+ * PUT /api/settings), also while sign-in is off; `{}` tests the settings in use. Nothing is
+ * saved. A change the PUT would refuse gets the PUT's error instead of a report. Not recorded
+ * (it needs a provider): an issuer that contains "unreachable" cannot be reached. A second test
+ * within 10 seconds is refused with the check `wait` alone (`stub.oidcTestAt`, the last one). The
+ * check ids, `rules` and `keys` are the server's (src/oidc/probe.rs); the sentences are shorter.
+ * `stub.oidcTested` lists the settings each test tried.
+ */
+function oidcAnswer(stub, body) {
+  const p = plan(stub, body || {}, 'settings', ['set', 'unset', 'secrets']);
+  if (p.error) return p.error;
+  const o = oidcRunning(stub, p.file);
+  const tlsCa = effective(stub, 'mcp.oidc.tls_ca', p.file);
+  const now = Date.now();
+  // as the server (src/oidc/probe.rs): a press within 10 seconds is refused alone, before anything else
+  if (stub.oidcTestAt && now - stub.oidcTestAt < 10000) {
+    return report([{ id: 'wait', ok: false, message: `the provider was tested a moment ago; wait ${Math.ceil((10000 - (now - stub.oidcTestAt)) / 1000)} seconds and test again` }]);
+  }
+  stub.oidcTestAt = now;
+  (stub.oidcTested = stub.oidcTested || []).push(o);
+  const rules = [o.scope_read || o.scope_write ? `scopes: ${[o.scope_read && `read ${o.scope_read}`, o.scope_write && `write ${o.scope_write}`].filter(Boolean).join(', ')}` : 'scopes: off', o.groups_claim ? `groups: claim ${o.groups_claim}, read ${o.group_read}, write ${o.group_write}` : 'groups: off'].join('; ');
+  if (!o.issuer) {
+    return report([
+      { id: 'settings', ok: false, message: 'mcp.oidc.issuer is not set: it is the address of the OIDC provider' },
+      { id: 'discovery', ok: false, message: 'no discovery address: mcp.oidc.issuer is not set' },
+      { id: 'keys', ok: false, message: 'the keys were not fetched: there is no key address' },
+    ], { rules });
+  }
+  const discovery = o.issuer.replace(/\/$/, '') + '/.well-known/openid-configuration';
+  const incomplete = oidcProblem({ ...o, enabled: true });
+  const settings = incomplete ? { id: 'settings', ok: false, message: incomplete.body.error.message } : { id: 'settings', ok: true, message: 'the settings are complete' };
+  const checks = [settings];
+  if (tlsCa) checks.push(/missing/.test(tlsCa) ? { id: 'tls_ca', ok: false, message: `the certificate file ${tlsCa} cannot be read` } : { id: 'tls_ca', ok: true, message: `the certificate file ${tlsCa} was read` });
+  if (/unreachable/.test(o.issuer)) return report([...checks, { id: 'discovery', ok: false, message: `could not fetch ${discovery}: cannot reach the server` }], { rules });
+  const r = report([
+    ...checks,
+    { id: 'discovery', ok: true, message: `fetched ${discovery}` },
+    { id: 'issuer', ok: true, message: 'the provider names itself with the configured issuer' },
+    { id: 'keys', ok: true, message: 'the provider has 1 usable key (RS256)' },
+    { id: 'resource', ok: !!o.resource, message: o.resource ? `the address of /mcp is ${o.resource}` : 'the address of /mcp is not set (mcp.oidc.resource or server.public_origin)' },
+  ], { rules, keys: [{ kid: 'stub-key', alg: 'RS256', type: 'RSA', usable: true }] });
+  const notes = [];
+  if (!(o.scopes_advertised || []).includes('offline_access')) notes.push('the advertised scopes lack offline_access, so assistants get no refresh token');
+  notes.push(o.shared_token === false && o.enabled ? 'the shared token is switched off' : 'the shared token is accepted as well');
+  r.body.notes = notes;
+  return r;
+}
+
+module.exports = { AI_PROVIDERS, OIDC_PROVIDERS, OIDC_KEYS, SETUP_CODE, DEST_TYPES, TOKEN_OFF_WARNING, init, setupRoute, setupGone, settingsRoute, effective, destTypes, oidcRunning };

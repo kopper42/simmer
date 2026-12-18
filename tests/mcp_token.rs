@@ -81,7 +81,7 @@ async fn an_administrator_generates_the_token_and_it_works_at_once() {
     assert_eq!(mcp_status(&app, "anything").await, StatusCode::UNAUTHORIZED);
     let (st, v) = send(&admin, "GET", "/api/mcp/connection").await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v, json!({"url": "http://localhost/mcp", "token": null, "mode": "read-write", "token_fixed": false, "token_admin": true}));
+    assert_eq!(v, json!({"url": "http://localhost/mcp", "token": null, "mode": "read-write", "token_fixed": false, "token_admin": true, "oidc": {"enabled": false, "issuer": null, "shared_token": true}}));
     assert!(!file.exists());
 
     let (st, v) = send(&admin, "POST", "/api/mcp/token").await;
@@ -186,7 +186,7 @@ async fn only_an_administrator_may_generate_or_see_the_token() {
     let token = send(&api_as(&svc, true), "POST", "/api/mcp/token").await.1["token"].as_str().unwrap().to_string();
     let (st, v) = send(&user, "GET", "/api/mcp/connection").await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(v, json!({"url": "http://localhost/mcp", "token": null, "mode": "read-write", "token_fixed": false, "token_admin": false}));
+    assert_eq!(v, json!({"url": "http://localhost/mcp", "token": null, "mode": "read-write", "token_fixed": false, "token_admin": false, "oidc": {"enabled": false, "issuer": null, "shared_token": true}}));
     assert!(!v.to_string().contains(&token));
 }
 
@@ -209,9 +209,9 @@ async fn the_page_is_told_the_mode_and_whether_a_token_exists() {
     let app = routes::app(svc.clone());
     let (st, v) = send(&app, "GET", "/api/me").await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(v["mcp"], json!({"mode": "read-only", "token": false, "connect": false}), "{v}");
+    assert_eq!(v["mcp"], json!({"mode": "read-only", "token": false, "connect": false, "oidc": false}), "{v}");
     let token = send(&api_as(&svc, true), "POST", "/api/mcp/token").await.1["token"].as_str().unwrap().to_string();
     let (_, v) = send(&app, "GET", "/api/me").await;
-    assert_eq!(v["mcp"], json!({"mode": "read-only", "token": true, "connect": false}));
+    assert_eq!(v["mcp"], json!({"mode": "read-only", "token": true, "connect": false, "oidc": false}));
     assert!(!v.to_string().contains(&token), "the token itself is never in /api/me");
 }

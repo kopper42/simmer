@@ -172,3 +172,110 @@ test('a user who reaches the admin group (admin = user) is still not shown the t
     assert.equal(st, 403);
     assert.equal(stub.opts.mcpToken, null);
   }));
+
+// ---- sign-in with an account (OIDC; docs/MCP.md "Sign in with an OIDC provider") ----------------
+
+const OIDC = { enabled: true, issuer: 'https://idp.example.org/application/o/simmer/', resource: 'https://simmer.example.org/mcp' };
+const TOKEN_OFF = { ...OIDC, shared_token: false };
+const headings = (dlg) => dlg.locator('h3').allTextContents();
+
+test('OIDC off (as a new server says it): the dialog is the same as before, with no sign-in section', async () => {
+  for (const o of [{}, null]) {
+    await withPage(admin(o === null ? { oidc: null } : {}), async ({ page }) => {
+      const dlg = await openDialog(page);
+      await value(dlg, 'Access token').waitFor();
+      assert.equal(await dlg.locator('.mcp-signin').count(), 0);
+      assert.equal(await dlg.locator('.mcp-with-token').count(), 0);
+      assert.deepEqual(await headings(dlg), ['Set up your assistant']);
+      assert.doesNotMatch(await dlg.textContent(), /sign in|At most/i);
+      assert.equal(await dlg.locator('.mcp-mode').textContent(), 'Read-write: assistants can search, read, add, change and delete recipes here.');
+    });
+  }
+});
+
+test('administrator, OIDC on with the shared token: the sign-in section, the upper limit, then the token under its own heading', () =>
+  withPage(admin({ oidc: OIDC }), async ({ page }) => {
+    const dlg = await openDialog(page);
+    await value(dlg, 'Access token').waitFor();
+    assert.deepEqual(await headings(dlg), ['Sign in with your account', 'With the access token']);
+    assert.deepEqual(await dlg.locator('h4').allTextContents(), ['Set up your assistant']);
+    const signIn = dlg.getByRole('region', { name: 'Sign in with your account' });
+    assert.equal(await value(signIn, 'Server address').textContent(), 'https://simmer.example.org/mcp', 'the configured address of /mcp');
+    assert.equal(await signIn.locator('.mcp-mode').textContent(), 'At most read-write: what an assistant may do also depends on the account that signs in.');
+    assert.equal(await signIn.locator('.mcp-provider').textContent(), 'Your assistant sends you to sign in at idp.example.org.');
+    assert.match(await signIn.locator('.mcp-client-note').textContent(), /client ID and a client secret\. These come from the sign-in provider, not from Simmer, which does not know them\./);
+    assert.match(await signIn.locator('.mcp-docs').textContent(), /docs\/MCP\.md, section “Sign in with an OIDC provider”/);
+    assert.doesNotMatch(await signIn.textContent(), /OAuth/);
+    // the token part is unchanged, the bearer note with it
+    const tok = dlg.getByRole('region', { name: 'With the access token' });
+    assert.match(await tok.locator('.mcp-note').textContent(), /recorded as made by the shared “bearer” client/);
+    assert.equal(await tok.getByRole('button', { name: 'Replace token' }).count(), 1);
+    assert.equal(await tok.locator('.mcp-json').count(), 3);
+    await tok.locator('summary', { hasText: 'Claude Code' }).click();
+    assert.equal(await setupText(dlg, 'claude-code'), 'claude mcp add --transport http simmer https://simmer.example.org/mcp --header "Authorization: Bearer stub-mcp-token"');
+    assert.equal(await signIn.locator('.mcp-note').count(), 0, 'the bearer note is about the token only');
+  }));
+
+test('administrator, OIDC on, read-only: the read-only form of the upper limit', () =>
+  withPage(admin({ oidc: OIDC, mcpMode: 'read-only' }), async ({ page }) => {
+    const dlg = await openDialog(page);
+    await value(dlg, 'Access token').waitFor();
+    assert.equal(await dlg.locator('.mcp-mode').getAttribute('data-mode'), 'read-only');
+    assert.equal(await dlg.locator('.mcp-mode').textContent(), 'At most read-only: assistants can search and read the recipes here, and cannot change anything. Whether they may read also depends on the account that signs in.');
+  }));
+
+test('administrator, OIDC on, no token yet: Generate is offered without saying that assistants cannot connect', () =>
+  withPage(admin({ oidc: OIDC, mcpToken: null }), async ({ page }) => {
+    const dlg = await openDialog(page);
+    await dlg.getByRole('button', { name: 'Generate a token' }).waitFor();
+    const text = await dlg.locator('.mcp-no-token').textContent();
+    assert.match(text, /no access token yet, so only assistants that can sign in can connect/);
+    assert.doesNotMatch(await dlg.textContent(), /so assistants cannot connect/);
+  }));
+
+test('administrator, the shared token switched off: one line in its place, no token, no buttons, no token set-up', () =>
+  withPage({ ...admin({ oidc: TOKEN_OFF }), allowHttp: [409] }, async ({ page, stub }) => {
+    const dlg = await openDialog(page);
+    await dlg.locator('.mcp-token-off').waitFor();
+    assert.equal(await dlg.locator('.mcp-token-off').textContent(), 'The shared access token is switched off on this server, so only assistants that can sign in can connect.');
+    assert.deepEqual(await headings(dlg), ['Sign in with your account']);
+    assert.equal(await value(dlg, 'Access token').count(), 0);
+    assert.equal(await dlg.locator('.mcp-json, .mcp-setups, .mcp-token').count(), 0);
+    assert.equal(await dlg.getByRole('button', { name: /token/i }).count(), 0);
+    assert.doesNotMatch(await dlg.textContent(), /stub-mcp-token|bearer|Set up your assistant/);
+    // and the server refuses to make one
+    const st = await page.evaluate(async () => {
+      const me = await (await fetch('/api/me')).json();
+      return Promise.all(['/api/mcp/token', '/api/mcp/token/replace'].map(async (u) => (await fetch(u, { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': me.csrf }, body: '{}' })).status));
+    });
+    assert.deepEqual(st, [409, 409]);
+    assert.equal(stub.opts.mcpToken, undefined, 'the stored token is kept');
+  }));
+
+test('not an administrator, OIDC on with the shared token: sign-in is offered, and the token is to be asked for', () =>
+  withPage({ login: 'alice', stub: { oidc: OIDC } }, async ({ page, stub }) => {
+    const dlg = await openDialog(page);
+    assert.deepEqual(await headings(dlg), ['Sign in with your account', 'With the access token']);
+    assert.equal(await dlg.locator('.mcp-mode').textContent(), 'At most read-write: what an assistant may do also depends on the account that signs in.');
+    assert.match(await dlg.locator('.mcp-client-note').textContent(), /Simmer, which does not know them/);
+    assert.equal(await dlg.locator('.mcp-note').textContent(), 'Assistants that cannot sign in connect with the access token, which only an administrator can see. Ask one for it.');
+    assert.equal(await dlg.getByRole('button', { name: /token/i }).count(), 0);
+    // the address and the provider come from the public metadata document, not from the administrators' endpoint
+    await dlg.locator('.mcp-provider').waitFor();
+    assert.equal(await dlg.locator('.mcp-provider').textContent(), 'Your assistant sends you to sign in at idp.example.org.');
+    assert.equal(await value(dlg, 'Server address').textContent(), 'https://simmer.example.org/mcp', 'the configured address of /mcp');
+    assert.equal(stub.log.filter((r) => r.path.startsWith('/api/mcp')).length, 0);
+  }));
+
+test('not an administrator, OIDC on without a shared token: only sign-in, no word about asking for a token', async () => {
+  for (const stub of [{ oidc: TOKEN_OFF }, { oidc: OIDC, mcpToken: null }]) {
+    await withPage({ login: 'alice', stub }, async ({ page }) => {
+      const dlg = await openDialog(page);
+      await dlg.locator('.mcp-signin').waitFor();
+      assert.deepEqual(await headings(dlg), ['Sign in with your account']);
+      const text = await dlg.textContent();
+      assert.doesNotMatch(text, /Ask one for it|Ask the administrator|no access token yet|cannot connect/);
+      assert.equal(await dlg.locator('.mcp-note').count(), 0);
+    });
+  }
+});

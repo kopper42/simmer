@@ -198,6 +198,14 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
         }),
     ));
     t.push((
+        ep(Rule::Always, "Sign-in details for MCP clients", "GET", crate::oidc::settings::METADATA_PATH, "", "RFC 9728 protected resource metadata of /mcp (resource, authorization_servers, scopes_supported) while sign-in for MCP (mcp.oidc) is on, also while mcp.mode is off; 404 while sign-in is off; open, no login or token; Cache-Control: no-store; not an MCP tool"),
+        get(protected_resource_metadata),
+    ));
+    t.push((
+        ep(Rule::Always, "Sign-in details for MCP clients (root form)", "GET", crate::oidc::settings::METADATA_PATH_ROOT, "", "the same document as /.well-known/oauth-protected-resource/mcp, for clients that look here; not an MCP tool"),
+        get(protected_resource_metadata),
+    ));
+    t.push((
         ep(Rule::Always, "Show version (footer)", "GET", "/api/version", "server_version", ""),
         get(|State(s): State<AppService>| async move { Json(s.version()) }),
     ));
@@ -734,6 +742,29 @@ fn settings_routes() -> Vec<(Endpoint, MethodRouter<Live>)> {
         test_row!("store", "the recipe store", h::test_store),
         test_row!("ai", "the AI endpoint", h::test_ai),
         test_row!("ldap", "the LDAP settings", h::test_ldap),
+        // not `test_row!`: its body is a settings change, as for PUT /api/settings
+        (
+            ep(
+                Rule::Account,
+                "Settings: test the OIDC sign-in for /mcp",
+                "POST",
+                "/api/settings/test/oidc",
+                "",
+                "body {\"set\", \"unset\", \"secrets\"} as for PUT /api/settings, or {} for the settings in use; tries the provider of [mcp.oidc] with the settings the change would lead to, also while the sign-in is off; nothing is written or applied; a change the PUT would refuse gets the same error; 200 with ok, summary and checks; at most one try every 10 seconds; a logged-in administrator; not exposed over MCP; docs/MCP.md \"Sign in with an OIDC provider\"",
+            ),
+            post(h::test_oidc).layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT)),
+        ),
+        (
+            ep(
+                Rule::Account,
+                "Settings: the last sign-ins at /mcp",
+                "GET",
+                "/api/mcp/oidc/recent",
+                "",
+                "{enabled, events: [{at, outcome (accepted, refused or no_grant), reason, principal, name, client, scopes, groups, grant}]}: the last 8 sign-in tokens /mcp checked, newest first, one event per token, with the reason of a refusal; kept in memory, emptied by a change of [mcp.oidc]; never the token; a logged-in administrator; not exposed over MCP; docs/SETUP_API.md",
+            ),
+            get(h::oidc_recent),
+        ),
         // Settings, Video import tools (src/ytdlp.rs, docs/VIDEO_TOOLS.md)
         (
             ep(
@@ -1056,6 +1087,18 @@ async fn webhook(State(s): State<AppService>, headers: HeaderMap, body: Bytes) -
     Ok(Json(json!({ "result": result })))
 }
 
+/// `GET /.well-known/oauth-protected-resource[/mcp]`: what an MCP client needs to sign in
+/// (RFC 9728), with the scopes of the live `mcp.mode`. Only repeats settings, so it is open to
+/// everyone; `no-store` because the scope list follows the mode.
+async fn protected_resource_metadata(State(s): State<AppService>) -> Response {
+    let mut r = match s.oidc.settings().metadata(s.cfg.mcp.mode) {
+        Some(doc) => Json(doc).into_response(),
+        None => AppError::NotFound("sign-in for MCP (mcp.oidc) is not switched on on this server".into()).into_response(),
+    };
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)
@@ -1147,10 +1190,19 @@ fn answers_its_owner(path: &str) -> bool {
     path.starts_with("/api/backup/import/") || path.starts_with("/api/images/generate/")
 }
 
-fn bearer_challenge() -> Response {
+/// 401 with `WWW-Authenticate: <challenge>` and the usual `unauthorized` body. The challenge
+/// comes from [`crate::oidc::OidcSettings::challenge`]: the bare `Bearer` while sign-in is off
+/// or MCP is off, as before sign-in existed.
+fn bearer_challenge(challenge: &str) -> Response {
     let mut r = AppError::unauthorized().into_response();
-    r.headers_mut().insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
+    r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_str(challenge).unwrap_or_else(|_| HeaderValue::from_static("Bearer")));
     r
+}
+
+/// A refusal of the gate of `/mcp` in the usual error shape (`{"error": {"code", "message"}}`),
+/// for the codes `AppError` has no variant of.
+fn mcp_gate_refusal(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({ "error": { "code": code, "message": message } }))).into_response()
 }
 
 /// The host a request was sent to: its `Host` header, or the address line of an HTTP/2 request.
@@ -1158,20 +1210,90 @@ fn request_host(req: &Request) -> Option<String> {
     req.headers().get(header::HOST).and_then(|v| v.to_str().ok().map(str::to_string)).or_else(|| req.uri().authority().map(|a| a.to_string()))
 }
 
-/// The gate of `/mcp`: the bearer token (configured or generated, src/mcp_token.rs) and nothing else. A session cookie is
-/// not an MCP credential, and the access levels do not apply here.
+/// The gate of `/mcp`. A session cookie is not an MCP credential, and the access levels do
+/// not apply here. In this order:
+///
+/// 1. no bearer value: 401 with the challenge;
+/// 2. the shared token (configured or generated, src/mcp_token.rs), unless
+///    `mcp.oidc.shared_token` turned it off: compared in constant time, never parsed as a JWT;
+/// 3. sign-in (OIDC) off: 401 with the bare `Bearer`, as before sign-in existed;
+/// 4. `mcp.oidc.require_https` behind a trusted proxy: a request the proxy did not mark HTTPS
+///    is refused with 403 before its token is looked at (not 401, which would make a client
+///    such as Home Assistant ask for a new sign-in that cannot help);
+/// 5. the sign-in token, checked by `svc.oidc` ([`crate::oidc::Validator`]): 401, 403
+///    `insufficient_scope` or 503 as its verdict says.
+///
+/// A request let through carries its [`McpIdentity`] (who it comes from and what its token
+/// allows), which the MCP handler reads; without one the handler refuses it. The one exception:
+/// a valid token without a grant while MCP is off goes on without an identity, so that
+/// `http_guard` answers 403 `mcp_off` and not `insufficient_scope`. The error bodies never say
+/// which check failed; the validator logs that.
 async fn mcp_auth(AxState(gate): AxState<Arc<Gate>>, mut req: Request, next: Next) -> Response {
+    use crate::oidc::{McpIdentity, Verdict};
+    // one snapshot for the whole decision: its settings and its validator belong together
+    // (a settings change gives the next snapshot both), and a request in flight keeps them
     let svc = gate.live.current();
+    let mode = svc.cfg.mcp.mode;
+    let o = svc.oidc.settings();
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     let client = ClientAddr::derive(peer, req.headers(), &svc.cfg.security.trusted_proxies);
+    let https = client.https;
     req.extensions_mut().insert(client);
+    let Some(presented) = bearer_token(req.headers()) else {
+        return bearer_challenge(&o.challenge(mode, None));
+    };
     // the live token: one replaced in the dialog stops working with this request
-    let ok = bearer_token(req.headers()).is_some_and(|presented| svc.mcp_tokens.matches(&presented));
-    if !ok {
-        return bearer_challenge();
+    if o.shared_token_on() && svc.mcp_tokens.matches(&presented) {
+        req.extensions_mut().insert(Actor::Api);
+        req.extensions_mut().insert(McpIdentity::shared_token());
+        return next.run(req).await;
     }
-    req.extensions_mut().insert(Actor::Api);
-    next.run(req).await
+    if !o.enabled {
+        return bearer_challenge("Bearer");
+    }
+    // only a trusted proxy can say how the request arrived, so without TRUSTED_PROXIES there
+    // is nothing to check per request (the start-up check of `resource` still applies)
+    if o.require_https && !svc.cfg.security.trusted_proxies.is_empty() && !https {
+        tracing::warn!("sign-in token on /mcp refused: the request did not arrive over HTTPS through a trusted proxy (mcp.oidc.require_https)");
+        return AppError::Forbidden(
+            "sign-in tokens for /mcp are only accepted over HTTPS, and this request did not arrive over HTTPS through the trusted proxy; the token was not checked. \
+             Use the server's https:// address (an administrator can waive this with the setting mcp.oidc.require_https)"
+                .into(),
+        )
+        .into_response();
+    }
+    match svc.oidc.check(&presented).await {
+        Verdict::Accepted(identity) => {
+            // Actor::Api for anything that reads the actor; who it really is travels in the identity
+            req.extensions_mut().insert(Actor::Api);
+            req.extensions_mut().insert(identity);
+            next.run(req).await
+        }
+        // with MCP off the answer is `mcp_off` from http_guard, whatever the token allows
+        Verdict::NoGrant if mode == crate::features::McpMode::Off => next.run(req).await,
+        Verdict::NoGrant => {
+            let mut r = mcp_gate_refusal(
+                StatusCode::FORBIDDEN,
+                "insufficient_scope",
+                "this sign-in does not give access to MCP on this server; an administrator decides who may read or write",
+            );
+            if let Ok(v) = HeaderValue::from_str(&o.challenge(mode, Some("insufficient_scope"))) {
+                r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+            }
+            r
+        }
+        Verdict::Invalid => bearer_challenge(&o.challenge(mode, Some("invalid_token"))),
+        // no challenge: the token may be fine, and a new sign-in would not help
+        Verdict::Unavailable { retry_after_secs } => {
+            let mut r = mcp_gate_refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "oidc_unavailable",
+                "the sign-in provider's keys cannot be fetched right now, so the token could not be checked; try again later",
+            );
+            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(retry_after_secs));
+            r
+        }
+    }
 }
 
 /// The gate of the web API: one copy per route, each with its route's [`Rule`].
@@ -1478,7 +1600,9 @@ async fn me(State(s): State<AppService>, sess: Option<Extension<auth::Session>>,
     // for the menu's "Connect an AI assistant": the mode, whether a token exists (never the
     // token itself), and whether this visitor is shown the item (MCP is on and they are logged in)
     let mcp_on = s.cfg.mcp.mode != crate::features::McpMode::Off;
-    v["mcp"] = json!({ "mode": s.cfg.mcp.mode.as_str(), "token": s.mcp_tokens.is_set(), "connect": mcp_on && visitor != Visitor::Anonymous });
+    // `token` is false while mcp.oidc.shared_token switches the shared token off; `oidc`: assistants can sign in
+    let oidc = &s.cfg.mcp_oidc;
+    v["mcp"] = json!({ "mode": s.cfg.mcp.mode.as_str(), "token": s.mcp_tokens.is_set() && oidc.shared_token_on(), "connect": mcp_on && visitor != Visitor::Anonymous, "oidc": oidc.enabled });
     // the login methods come from the running server (`AuthState`), not from the settings
     // text, so a method that was switched off for this process is not offered
     let secret = s.cfg.session_secret.is_some();
@@ -1677,22 +1801,30 @@ async fn mcp_connection(
     mcp_connection_answer(&s, admin, client.as_ref().map(|c| &c.0), &headers).map(Json)
 }
 
+/// With OIDC on, the address is the configured `resource`, never one built from `Host`: it
+/// must be the address the provider's tokens name. While mcp.oidc.shared_token switches the
+/// shared token off, no token is sent and none counts as fixed, whatever is stored.
 fn mcp_connection_answer(s: &AppService, admin: bool, client: Option<&ClientAddr>, headers: &HeaderMap) -> AppResult<Value> {
-    let origin = match s.cfg.security.public_origin.as_deref() {
-        Some(o) => o.to_string(),
-        None => {
+    let oidc = &s.cfg.mcp_oidc;
+    let url = match (oidc.enabled, oidc.resource.as_deref(), s.cfg.security.public_origin.as_deref()) {
+        // the loader refuses OIDC on without a resource, so the first arm always holds then
+        (true, Some(r), _) => r.to_string(),
+        (_, _, Some(o)) => format!("{o}/mcp"),
+        _ => {
             let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(str::trim).filter(|h| !h.is_empty());
             let host = host.ok_or_else(|| AppError::BadRequest("the request carries no Host header".into()))?;
             let https = client.is_some_and(|c| c.https);
-            format!("{}://{host}", if https { "https" } else { "http" })
+            format!("{}://{host}/mcp", if https { "https" } else { "http" })
         }
     };
+    let shared = oidc.shared_token_on();
     Ok(json!({
-        "url": format!("{origin}/mcp"),
-        "token": s.mcp_tokens.current().filter(|_| admin),
+        "url": url,
+        "token": s.mcp_tokens.current().filter(|_| admin && shared),
         "mode": s.cfg.mcp.mode.as_str(),
-        "token_fixed": s.mcp_tokens.is_fixed(),
+        "token_fixed": shared && s.mcp_tokens.is_fixed(),
         "token_admin": admin,
+        "oidc": oidc.connection_json(),
     }))
 }
 
@@ -1703,6 +1835,12 @@ async fn mcp_token_new(s: AppService, replace: bool, user: Option<Extension<Curr
     let Some(Extension(user)) = user.filter(|u| u.admin) else {
         return Err(AppError::Forbidden("only an administrator may create or replace the MCP token".into()));
     };
+    // a stored token is kept: setting the switch back to true makes it work again
+    if !s.cfg.mcp_oidc.shared_token_on() {
+        return Err(AppError::Conflict(
+            "the shared MCP token is switched off on this server (mcp.oidc.shared_token = false), so none is created or replaced here; assistants connect by signing in".into(),
+        ));
+    }
     s.mcp_tokens.generate(replace)?;
     tracing::info!(uid = %user.uid, replace, "MCP token generated from the web UI");
     mcp_connection_answer(&s, true, client.as_ref().map(|c| &c.0), &headers).map(Json)
@@ -1820,7 +1958,9 @@ pub fn app_live(live: Live) -> Router {
     let cfg = live.cfg();
     let gate = Arc::new(Gate { live: live.clone(), open_writes: OpenWriteLimiter::new(&cfg.access) });
     let mut r = table_router(live.clone(), Some(gate.clone()))
-        // route_layer: the gate wraps `/mcp` only, not the fallback, so an unknown path stays a 404
+        // route_layer: the gate wraps `/mcp` only, not the fallback, so an unknown path stays a 404.
+        // The gate attaches each request's identity (McpIdentity), which the MCP handler needs:
+        // the MCP router served without this gate refuses every list and call.
         .merge(crate::mcp::http_router(live.clone()).route_layer(middleware::from_fn_with_state(gate, mcp_auth)))
         .layer(DefaultBodyLimit::max(GLOBAL_BODY_LIMIT));
     // response compression (src/routes/compression.rs); the marker for the paths it must skip

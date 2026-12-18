@@ -85,7 +85,7 @@ Running a server is covered by [INSTALL.md](INSTALL.md); the API contract by [MC
 Every write (create, update, delete, tag or category change, ingredient rename, import, id
 change) goes through one implementation in `src/service/write.rs` and `src/service/bulk.rs`:
 
-1. Authenticate the caller (web session with CSRF token, the bearer token on `/mcp`, or the local stdio/CLI user; a visitor without a login where the access settings allow one) and check the access level of the endpoint's group ([ACCESS.md](ACCESS.md)).
+1. Authenticate the caller (web session with CSRF token, the bearer token or an OIDC sign-in token on `/mcp`, or the local stdio/CLI user; a visitor without a login where the access settings allow one) and check the access level of the endpoint's group ([ACCESS.md](ACCESS.md)).
 2. Take the repository lock and fetch the remote.
 3. If the request carries an operation id that already completed, return that result (`replayed:
    true`) and stop. The same key with a different request is refused (`422 idempotency_key_reused`).

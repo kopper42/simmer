@@ -313,6 +313,37 @@ const STATES = [
     await p.getByRole('button', { name: 'Menu, logged in as alice' }).click(); await p.getByRole('menuitem', { name: 'Connect an AI assistant' }).click();
     await p.getByRole('dialog', { name: 'Connect an AI assistant' }).locator('.mcp-note').waitFor();
   } },
+  // sign-in with an account (OIDC): the two sections, and the shared token switched off
+  { name: 'Connect an AI assistant, sign-in on, administrator with a token', hash: '#/', login: true, admin: true, stub: { oidc: { enabled: true, issuer: 'https://idp.example.org/' } }, act: async (p) => {
+    await p.getByRole('button', { name: 'Menu, logged in as alice' }).click(); await p.getByRole('menuitem', { name: 'Connect an AI assistant' }).click();
+    const d = p.getByRole('dialog', { name: 'Connect an AI assistant' }); await d.locator('.mcp-setups').waitFor(); await d.getByText('Claude Desktop, Cursor and similar').click();
+  } },
+  { name: 'Connect an AI assistant, sign-in on, the shared token switched off', hash: '#/', login: true, admin: true, stub: { oidc: { enabled: true, issuer: 'https://idp.example.org/', shared_token: false } }, act: async (p) => {
+    await p.getByRole('button', { name: 'Menu, logged in as alice' }).click(); await p.getByRole('menuitem', { name: 'Connect an AI assistant' }).click();
+    await p.getByRole('dialog', { name: 'Connect an AI assistant' }).locator('.mcp-token-off').waitFor();
+  } },
+  { name: 'Connect an AI assistant, sign-in on, not an administrator', hash: '#/', login: true, stub: { oidc: { enabled: true, issuer: 'https://idp.example.org/' } }, act: async (p) => {
+    await p.getByRole('button', { name: 'Menu, logged in as alice' }).click(); await p.getByRole('menuitem', { name: 'Connect an AI assistant' }).click();
+    await p.getByRole('dialog', { name: 'Connect an AI assistant' }).locator('.mcp-with-token .mcp-note').waitFor();
+  } },
+  // sign-in with an OIDC provider on the settings page (mcp_oidc_settings.test.cjs): the form
+  { name: 'settings, AI assistants with sign-in and a test result', hash: '#/settings/mcp', login: true, admin: true, stub: { oidc: { enabled: true, issuer: 'https://idp.example.org/', groups_claim: 'groups', require_https: false } }, act: async (p) => {
+    await p.locator('.cfg-oidc details summary').click();
+    await p.getByRole('button', { name: 'Test the sign-in provider' }).click(); await p.locator('.cfg-oidc .cfg-test-result .banner').waitFor();
+  } },
+  { name: 'settings, AI assistants with sign-in off', hash: '#/settings/mcp', login: true, admin: true, act: async (p) => {
+    await p.locator('.cfg-oidc').waitFor();
+  } },
+  { name: 'settings, AI assistants, sign-in switched on without an issuer (an error)', hash: '#/settings/mcp', login: true, admin: true, act: async (p) => {
+    await p.getByRole('checkbox', { name: 'Let assistants sign in this way' }).check();
+    await p.getByRole('button', { name: 'Save', exact: true }).click();
+    await p.locator('[data-setting="mcp.oidc.issuer"] .field-error:not([hidden])').waitFor();
+  } },
+  { name: 'settings, AI assistants, switching the shared token off asks first', hash: '#/settings/mcp', login: true, admin: true, stub: { oidc: { enabled: true, issuer: 'https://idp.example.org/', resource: 'https://simmer.example.org/mcp', groups_claim: 'groups' } }, act: async (p) => {
+    await p.getByRole('checkbox', { name: 'Keep the access token working beside sign-in' }).uncheck();
+    await p.getByRole('button', { name: 'Save', exact: true }).click();
+    await p.getByRole('dialog', { name: 'Switch the access token off without a test?' }).waitFor();
+  } },
   // shopping lists (shopping.test.cjs)
   { name: 'shopping list', hash: '#/shopping', login: true, stub: SHOP, act: async (p) => { await p.locator('.shop-line').first().waitFor(); } },
   { name: 'shopping list, by recipe, after a tick (undo toast)', hash: '#/shopping', login: true, stub: SHOP, act: async (p) => {
@@ -380,7 +411,8 @@ const DESKTOP_STATES = new Set(['home', 'home, logged in', 'home, select mode wi
   'home with pictures and placeholders', 'recipe with hero, strip and step pictures', 'editor with pictures', 'recipe, the picture made by AI in its dialog',
   'shopping list', 'shopping list, a line\'s sheet', 'staples and aisles', 'staples and aisles, Aisle order', 'staples and aisles, Aisle for each food with a new food typed', 'recipe, Add to list dialog', 'recipe, Add to list with ingredients expanded, a staple back and an answer typed', 'recipe, Add to list after marking a staple (the notice with Undo)', 'shopping list, a line\'s sheet with "I always have this"',
   'shopping list, a recipe\'s menu open', 'settings, Shopping lists with Home Assistant and its lists', 'settings, Shopping lists, CalDAV chosen and a failed test',
-  'shopping list, Send with a destination, for an administrator (Sync now, Set up in Settings)']);
+  'shopping list, Send with a destination, for an administrator (Sync now, Set up in Settings)',
+  'settings, AI assistants with sign-in and a test result']);
 for (const st of STATES) {
   for (const phone of [true, false]) {
     if (!phone && !DESKTOP_STATES.has(st.name)) continue;

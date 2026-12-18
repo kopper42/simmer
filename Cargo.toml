@@ -70,6 +70,10 @@ argon2 = "0.5"
 # namespace-aware reading of multistatus documents. No other dependency besides memchr.
 quick-xml = { version = "0.42", default-features = false }
 
+# Checking the JWT access tokens of an OIDC provider at /mcp (src/oidc/validator.rs). Only
+# signature checks with public keys; pure-Rust crypto, so no C toolchain for the arm64 image.
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+
 [dev-dependencies]
 # This package itself, with the `testing` feature: see [features].
 simmer = { path = ".", features = ["testing"] }
