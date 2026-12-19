@@ -1,6 +1,6 @@
 [package]
 name = "simmer"
-version = "0.1.0-rc.8"
+version = "0.1.0-rc.9"
 edition = "2024"
 # The Rust the project is built and tested with (the Dockerfile, scripts/build-release.sh,
 # dev/cargo.sh and the test workflows name the same release). An older cargo says so and stops.

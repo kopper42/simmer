@@ -33,11 +33,11 @@ for cooking and an endpoint that lets AI assistants work on the collection.**
 
 ## Quick start
 
-You need Docker with compose (or Podman) on an amd64 machine. This is release **0.1.0-rc.8**:
+You need Docker with compose (or Podman) on an amd64 machine. This is release **0.1.0-rc.9**:
 
 ```bash
 mkdir simmer && cd simmer
-curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.8/deploy/compose/single/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.9/deploy/compose/single/compose.yaml
 docker compose up -d
 docker compose logs simmer | grep 'setup code'
 ```

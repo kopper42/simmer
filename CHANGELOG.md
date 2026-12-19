@@ -10,6 +10,11 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+## [0.1.0-rc.9] - 2026-12-19
+
+A release candidate for 0.1.0: what changed since 0.1.0-rc.8. The database changes (see
+**Upgrading**).
+
 ### Added
 
 - **Start a timer of any length.** A timer button in the top bar opens "Start a timer": tap a
@@ -70,6 +75,18 @@ running it on existing data. Read the notes of every release you pass.
   density and outbox lookups on the connection or transaction they already hold instead of
   taking a second connection from the pool, and Postgres looks up shopping recipe revisions
   with an indexed `uuid[]` check instead of casting `id::text`.
+- **The third-party notices list the crates of this release.** `THIRD_PARTY_NOTICES.txt` had
+  not been written again after the performance work added crates.
+
+### Upgrading
+
+- The database changes at the first start (migration 0019, SQLite 0010): four tables of the
+  search index that nothing read are dropped and indexes are added. Nothing to do on the
+  data, and no recipe is reindexed. Recipes, accounts and shopping lists are not touched.
+- As with every new migration, an older version (0.1.0-rc.8 or earlier) does not start on the
+  upgraded database without the dump or copy taken before the upgrade. A SQLite database is
+  copied by the server before it changes; with PostgreSQL, take a dump first. Going back is
+  described in [docs/INSTALL.md](docs/INSTALL.md#going-back-a-version).
 
 ## [0.1.0-rc.8] - 2026-12-18
 
@@ -268,7 +285,7 @@ A release candidate for 0.1.0: what changed since 0.1.0-rc.7. The database is un
 - **An eighth and a sixteenth of a spoon are shown as fractions** (1/8 tsp, 1/16 tsp), not as
   0.13 and 0.06.
 
-## [0.1.0] - not released yet (release candidates 0.1.0-rc.7 and 0.1.0-rc.8)
+## [0.1.0] - not released yet (release candidates 0.1.0-rc.7 to 0.1.0-rc.9)
 
 The first public release. This entry summarises what exists.
 

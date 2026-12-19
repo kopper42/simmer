@@ -8,8 +8,8 @@ Three ways of running it are supported. All three are the same program with the 
 | One container with `docker run` | a NAS screen, or a machine without compose | [2](#2-one-container) |
 | The program itself after a git clone | a Linux machine without containers | [3](#3-bare-metal-after-a-git-clone-linux) |
 
-These instructions belong to release **0.1.0-rc.8**. The image is `ghcr.io/kopper42/simmer:0.1.0-rc.8`
-and the files below are downloaded from the tag `v0.1.0-rc.8`, so the instructions, the compose
+These instructions belong to release **0.1.0-rc.9**. The image is `ghcr.io/kopper42/simmer:0.1.0-rc.9`
+and the files below are downloaded from the tag `v0.1.0-rc.9`, so the instructions, the compose
 files and the image always match. [The releases page](https://github.com/kopper42/simmer/releases)
 lists newer ones; each has its own copy of this file.
 
@@ -57,7 +57,7 @@ start it.
 
 ```bash
 mkdir simmer && cd simmer
-curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.8/deploy/compose/single/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.9/deploy/compose/single/compose.yaml
 docker compose up -d
 docker compose logs simmer | grep 'setup code'
 ```
@@ -145,7 +145,7 @@ docker compose ps                                           # "healthy" once it 
 
 ```bash
 docker run -d --name simmer --restart unless-stopped -p 127.0.0.1:8080:8080 \
-  -v simmer-data:/data ghcr.io/kopper42/simmer:0.1.0-rc.8
+  -v simmer-data:/data ghcr.io/kopper42/simmer:0.1.0-rc.9
 docker logs simmer | grep 'setup code'
 ```
 
@@ -212,7 +212,7 @@ in `.env`). A self-built image is upgraded by building again, not by `pull`.
 
 ### On a NAS
 
-A NAS screen asks for the same things: the image (`ghcr.io/kopper42/simmer:0.1.0-rc.8`); a folder
+A NAS screen asks for the same things: the image (`ghcr.io/kopper42/simmer:0.1.0-rc.9`); a folder
 mapping from a folder **on the NAS's own disks** to `/data`; a port mapping to 8080;
 optionally variables (`SIMMER_...`) and a user. If the screen sets the user to the owner of the
 folder, that is all. If it does not and the folder does not belong to user 10001, either set
@@ -244,7 +244,7 @@ OpenSSL headers and `git`. On Debian or Ubuntu: `sudo apt install build-essentia
 libssl-dev git` (the only step that needs root, and only if they are missing).
 
 ```bash
-git clone --branch v0.1.0-rc.8 https://github.com/kopper42/simmer.git simmer && cd simmer
+git clone --branch v0.1.0-rc.9 https://github.com/kopper42/simmer.git simmer && cd simmer
 cargo build --release          # a few minutes; the result is target/release/simmer
 ```
 
@@ -379,7 +379,7 @@ For `docker run` (section 2) the same with the container's own volume:
 
 ```bash
 docker stop simmer
-docker run --rm --volumes-from simmer --entrypoint tar ghcr.io/kopper42/simmer:0.1.0-rc.8 czf - -C /data . > simmer-data-$(date +%F).tar.gz
+docker run --rm --volumes-from simmer --entrypoint tar ghcr.io/kopper42/simmer:0.1.0-rc.9 czf - -C /data . > simmer-data-$(date +%F).tar.gz
 docker start simmer
 ```
 
@@ -398,7 +398,7 @@ a database of its own in between:
 
 ```bash
 mkdir simmer && cd simmer
-curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.8/deploy/compose/single/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.9/deploy/compose/single/compose.yaml
 # put back .env and compose.override.yaml, if you had them
 docker compose run --rm --no-deps -T --entrypoint tar simmer xzf - -C /data < simmer-data-<date>.tar.gz
 docker compose up -d
@@ -419,7 +419,7 @@ docker compose up -d
 ```
 
 For `docker run`: `docker volume create simmer-data`, then
-`docker run --rm -i -v simmer-data:/data --entrypoint tar ghcr.io/kopper42/simmer:0.1.0-rc.8 xzf - -C /data < simmer-data-<date>.tar.gz`,
+`docker run --rm -i -v simmer-data:/data --entrypoint tar ghcr.io/kopper42/simmer:0.1.0-rc.9 xzf - -C /data < simmer-data-<date>.tar.gz`,
 then the `docker run -d ...` of section 2.
 
 Restoring from a recipe export instead: install, finish the setup screen, Import the archive
