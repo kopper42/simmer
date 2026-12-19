@@ -3,7 +3,9 @@
 // landscape screens), the section name, "Step 3 of 8" and a progress bar. Previous/Next by
 // button, arrow keys, Space/PageDown/PageUp and horizontal swipe. "Ingredients" opens the whole
 // list as a checklist that shares its ticks with the recipe page. Timer chips start timers in
-// the shared dock. The screen is kept awake with the Screen Wake Lock API where available
+// the shared dock, and "Start a timer" in the bar (views/timer-new.js, loaded on first use) starts
+// one of any length there. Under 400px "Ingredients" is an icon (css/cook-mode.css), so the title
+// keeps its room. The screen is kept awake with the Screen Wake Lock API where available
 // (core/wake-lock.js, shared with the recipe page's "Keep screen on"; cook mode holds the lock
 // whatever that choice is).
 // After the last step comes a "Done" screen. Works logged out (reads only).
@@ -31,17 +33,18 @@
 
 import { el, setKids, vh, reducedMotion } from '../core/dom.js';
 import { icon } from '../core/icons.js';
-import { api } from '../core/api.js';
+import { api, recentRead, recentScale, revalidate } from '../core/api.js';
 import { link, setTitle, onRoute } from '../core/router.js';
 import { flattenSteps, stepContent, shownIngredients, ingredientList, cookwareList, stepPictureAlt } from '../core/render.js';
 import { pictureButton, openLightbox } from '../core/pictures.js';
-import { button, sheet, errorBanner, emptyState, loading, skeleton } from '../core/ui.js';
+import { button, sheet, errorBanner, emptyState, loading, skeleton, withModule } from '../core/ui.js';
 import { wakeLock } from '../core/wake-lock.js';
 import * as once from '../core/once.js';
-import { modeFor, convert, weighedRecipe } from '../core/weights.js';
+import { modeFor, convert, weighedRecipe, weightsBody } from '../core/weights.js';
 
 const STEP_KEY = 'simmer-cook-step:';
 const SWIPE_MIN_PX = 50;
+const loadTimer = () => import('./timer-new.js');
 
 /** The session of the cook screen shown now (listeners and the wake lock), torn down on leaving. */
 let session = null;
@@ -95,9 +98,45 @@ function keepPunctuation(parts) {
  * @returns {true}
  */
 export function leave({ unload } = {}) {
+  pageAbort?.abort();
+  pageAbort = null;
+  shownCook = null;
+  freshNext = null;
   if (!unload) teardown();
   return true;
 }
+
+/** Cancels the requests of the cook mode shown now (the recipe, its amounts by weight). */
+let pageAbort = null;
+
+/** How long a recipe (and its conversion by weight) read before is cooked from at once (ms). */
+const HANDOFF_MS = 30_000;
+/** The recipe address show() painted, until leave() (a second show() is a reload). */
+let shownCook = null;
+/** A newer answer of the recipe for the next show(): `{ path, data, text }` (see refreshFrom). */
+let freshNext = null;
+
+/**
+ * Cook mode shown from a recipe read before, when the server's answer (`again`) comes: a different
+ * recipe draws cook mode again from the new answer (the step shown is kept: it is in
+ * sessionStorage); an error leaves the screen as it is.
+ */
+async function refreshFrom(ctx, path, again, text) {
+  let fresh;
+  try { fresh = await again; } catch { return; }
+  if (!ctx.current() || fresh.text === text || !fresh.data) return;
+  freshNext = { path, data: fresh.data, text: fresh.text };
+  const heading = document.activeElement instanceof HTMLElement && document.activeElement.matches('.cook-recipe');
+  await show(ctx);
+  if (heading && ctx.current()) ctx.main.querySelector('.cook-recipe')?.focus({ preventScroll: true });
+}
+
+/**
+ * How wide a step's picture is shown (css/cook-mode.css): about 300px on phones (220px high at
+ * 4:3), the side column (at most about 420px) on wide and landscape screens. With it the browser
+ * takes the thumbnail where that is sharp enough.
+ */
+const COOK_PIC_SIZES = '(orientation: landscape) and (min-width: 700px) 420px, (min-width: 1200px) 420px, 300px';
 
 function teardown() {
   if (!session) return;
@@ -122,11 +161,28 @@ export async function show(ctx) {
   teardown();
   const key = ctx.params.key || null;
   const exitHref = key ? link.once(ctx.params.id, key) : link.recipe(ctx.params.id);
+  const path = '/api/recipes/' + encodeURIComponent(ctx.params.id);
+  // opened from the recipe page (or shown again after leaving) within HANDOFF_MS of reading the
+  // recipe, with nothing changed here since: cooked at once from what was read (and from the
+  // page's conversion by weight, when it is the one wanted), while the recipe is asked for again
+  // behind it; a different answer draws cook mode again. Shown again without leaving (a reload of
+  // the route, "Try again"): asked afresh.
+  const handed = freshNext && freshNext.path === path ? freshNext : null;
+  freshNext = null;
+  const reshow = shownCook === path;
+  shownCook = path;
+  const cached = key ? null : handed ? { data: handed.data, text: handed.text, fresh: true } : reshow ? null : recentRead(path, HANDOFF_MS);
   const root = el('div', { class: 'cook' });
   setKids(ctx.main, root);
-  setKids(root, topBar(exitHref, 'Cook mode'), el('div', { class: 'cook-body' }, loading('Loading recipe…', skeleton('title'), skeleton('text', { lines: 4 }))));
+  if (!cached) setKids(root, topBar(exitHref, 'Cook mode'), el('div', { class: 'cook-body' }, loading('Loading recipe…', skeleton('title'), skeleton('text', { lines: 4 }))));
 
   let r;
+  pageAbort?.abort();
+  const ac = new AbortController();
+  pageAbort = ac;
+  const signal = ac.signal;
+  const again = cached && !cached.fresh ? revalidate(path, { signal }) : null;
+  again?.catch(() => { /* followed below */ });
   const entry = key ? once.get(key) : null;
   if (key && (!entry || entry.recipeId !== ctx.params.id)) {
     const original = link.recipe(ctx.params.id);
@@ -137,24 +193,36 @@ export async function show(ctx) {
     })));
     return;
   }
-  try { r = entry ? await once.loadRecipe(entry) : await api('/api/recipes/' + encodeURIComponent(ctx.params.id)); } catch (e) {
-    if (!ctx.current()) return;
-    setKids(root, topBar(exitHref, 'Cook mode'), el('div', { class: 'cook-body cook-message' },
-      errorBanner(e, button({ label: 'Try again', onClick: () => show(ctx) }))));
-    return;
+  if (cached) r = cached.data;
+  else {
+    try { r = entry ? await once.loadRecipe(entry) : await api(path, { signal }); } catch (e) {
+      if (!ctx.current() || (e && e.aborted)) return;
+      setKids(root, topBar(exitHref, 'Cook mode'), el('div', { class: 'cook-body cook-message' },
+        errorBanner(e, button({ label: 'Try again', onClick: () => show(ctx) }))));
+      return;
+    }
   }
   if (!ctx.current()) return;
   // amounts by weight, as the recipe page shows them; a failed conversion never stops the cooking
   let byWeight = false, weightFailed = false;
   const what = entry ? 'off' : modeFor(r);
   if (what !== 'off') {
-    try {
-      const res = await convert(r.id, { what });
-      r = weighedRecipe(r, res);
+    // the recipe page's conversion of a moment ago, when it was asked for in the same way
+    const kept = cached && !cached.fresh ? recentScale('/api/recipes/' + encodeURIComponent(r.id) + '/scale', { mode: 'linear', ...weightsBody(what) }, HANDOFF_MS) : null;
+    if (kept) {
+      r = weighedRecipe(r, kept);
       byWeight = true;
-    } catch { weightFailed = true; }
-    if (!ctx.current()) return;
+    } else {
+      if (!root.firstChild) setKids(root, topBar(exitHref, 'Cook mode'), el('div', { class: 'cook-body' }, loading('Loading recipe…', skeleton('title'), skeleton('text', { lines: 4 }))));
+      try {
+        const res = await convert(r.id, { what, signal });
+        r = weighedRecipe(r, res);
+        byWeight = true;
+      } catch { weightFailed = true; }
+      if (!ctx.current()) return;
+    }
   }
+  if (again) refreshFrom(ctx, path, again, cached.text);
   setTitle('Cook: ' + r.title);
 
   const steps = flattenSteps(r);
@@ -177,10 +245,13 @@ export async function show(ctx) {
 
   // ---- the parts ----
   const awake = el('span', { class: 'cook-awake', hidden: true, 'data-testid': 'wake-indicator' }, icon('eye', { size: 'sm' }), 'Screen stays on');
-  const ingBtn = shown.length ? button({ label: 'Ingredients', icon: 'list', class: 'cook-ings-btn', onClick: openIngredients }) : null;
+  // the name stays in aria-label and title where the label is hidden (under 400px)
+  const ingBtn = shown.length ? button({ label: 'Ingredients', icon: 'list', class: 'cook-ings-btn', onClick: openIngredients, attrs: { 'aria-label': 'Ingredients', title: 'Ingredients' } }) : null;
+  const timerBtn = button({ label: 'Start a timer', icon: 'timer', iconOnly: true, variant: 'quiet', class: 'cook-timer-btn',
+    onClick: () => withModule(loadTimer, (m) => m.openTimerDialog(), () => session === s) });
   const exitLink = button({ label: 'Exit', icon: 'close', variant: 'quiet', size: 'sm', href: exitHref, class: 'cook-exit' });
   exitLink.addEventListener('click', () => { if (at === total) clearStep(r.id); });
-  const top = el('header', { class: 'cook-top' }, exitLink, el('h1', { class: 'cook-recipe', tabindex: '-1' }, r.title), el('div', { class: 'cook-top-end' }, ingBtn));
+  const top = el('header', { class: 'cook-top' }, exitLink, el('h1', { class: 'cook-recipe', tabindex: '-1' }, r.title), el('div', { class: 'cook-top-end' }, timerBtn, ingBtn));
 
   const where = el('span', { class: 'cook-section' });
   const count = el('span', { class: 'cook-count' });
@@ -226,7 +297,7 @@ export async function show(ctx) {
     const items = imgs.map((ref, k) => ({ ref, alt: stepPictureAlt(step.number, k, imgs.length), caption: stepPictureAlt(step.number, k, imgs.length) }));
     const picBox = imgs.length
       ? el('div', { class: ['cook-step-pics', imgs.length > 1 && 'is-many'] }, items.map((it, k) => pictureButton(it.ref, {
-        alt: it.alt, thumb: false, lazy: false, ratio: '4 / 3', class: 'cook-pic', onOpen: () => openLightbox(items, k, { title: r.title }),
+        alt: it.alt, thumb: false, lazy: false, ratio: '4 / 3', class: 'cook-pic', sizes: COOK_PIC_SIZES, onOpen: () => openLightbox(items, k, { title: r.title }),
       })))
       : null;
     const side = picBox ? el('div', { class: 'cook-step-side' }, picBox, ingBox) : ingBox;

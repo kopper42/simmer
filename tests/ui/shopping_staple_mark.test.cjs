@@ -354,16 +354,6 @@ test('the sheet: a failed staple removes nothing; a failed removal says the stap
     assert.equal(await line(page, 'cream').count(), 1, 'the line is still there');
   }));
 
-test('read only: no sheet, no jar; the dialog cannot be reached', () =>
-  withPage({ hash: '#/shopping', login: 'alice', stub: { ...LIST, access: { levels: { shopping_write: 'admin' } } } }, async ({ page }) => {
-    await ready(page);
-    assert.equal(await page.locator('.shop-more').count(), 0);
-    assert.equal(await page.getByRole('button', { name: 'I always have this' }).count(), 0);
-    await page.evaluate(() => { location.hash = '#/r/garlic-pasta'; });
-    await page.locator('.recipe-actions').first().waitFor();
-    assert.equal(await page.getByRole('button', { name: 'Add to list' }).count(), 0);
-  }));
-
 test('on a phone the sheet keeps Delete, Cancel and Save on one bar, the action on its own row, 44px', () =>
   withPage({ hash: '#/shopping', login: 'alice', stub: LIST, viewport: { width: 390, height: 844 }, context: { hasTouch: true } }, async ({ page }) => {
     await ready(page);

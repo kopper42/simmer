@@ -11,19 +11,10 @@ import { describeError } from '../../core/api.js';
 import { button, field, input, select, textarea, banner, setBusy, disclosure } from '../../core/ui.js';
 import { SPECS, labelOf } from './model.js';
 
-/**
- * A message of the server as a sentence: a capital first letter (unless it starts with the name
- * of a setting, a file or an address, which keep their spelling) and a full stop.
- * @param {string} message
- * @returns {string}
- */
-export function say(message) {
-  const m = String(message || '').trim();
-  if (!m) return 'The server gave no reason.';
-  const first = m.split(/\s/, 1)[0];
-  const name = /[._/\\{}=:@]/.test(first.replace(/[:.,;]$/, ''));
-  return (name ? m : m[0].toUpperCase() + m.slice(1)) + (/[.!?]$/.test(m) ? '' : '.');
-}
+// say() lives in core/format.js so pages that only need it (the shopping list) do not load
+// these controls; it is re-exported here for the settings modules that import it from here.
+import { say } from '../../core/format.js';
+export { say };
 
 const isList = (d) => d.kind === 'list' || d.kind === 'path_list';
 

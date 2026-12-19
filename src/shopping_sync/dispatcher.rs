@@ -72,7 +72,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::rules::{self, LinkAfter};
-use super::{build, Batch, Capabilities, Create, Delete, Destination, DestinationSettings, Direction, ItemResult, ListContext, NewLists, Pulled, SyncError, Update, WatchEvent};
+use super::{Batch, Capabilities, Create, Delete, Destination, DestinationSettings, Direction, ItemResult, ListContext, NewLists, Pulled, SyncError, Update, WatchEvent};
 use crate::db::shopping as q;
 use crate::db::shopping_sync::{self as sq, DestRow, LinkRow};
 use crate::db::{self, Pool};
@@ -99,6 +99,9 @@ pub const PRUNE_EVERY: chrono::Duration = chrono::Duration::hours(1);
 const EXPIRY_EVERY: chrono::Duration = chrono::Duration::minutes(1);
 /// Outbox rows read at a time.
 const PAGE: i64 = 500;
+/// How long the dispatcher trusts that the stored destination identity is the one of its
+/// settings before it reads it again (a user-state import may bring another one).
+const IDENTITY_RECHECK: Duration = Duration::from_secs(60);
 
 /// The delay before attempt `failures + 1`.
 pub fn backoff(failures: i64) -> Duration {
@@ -189,6 +192,16 @@ pub struct Dispatcher {
     /// When each list's ticked items were last looked at (`keep_ticked_for_a_day`).
     expiry_checked: Mutex<HashMap<Uuid, DateTime<Utc>>>,
     last_prune: Mutex<Option<DateTime<Utc>>>,
+    /// The settings snapshot whose destination identity was last found stored (or stored),
+    /// with that identity and when: [`ensure_identity`] is not asked again every second while
+    /// the settings stay the same snapshot. Another snapshot (a settings change) asks again.
+    identity_seen: Mutex<Option<(Arc<crate::config::Config>, String, std::time::Instant)>>,
+    /// The mappings `(list, remote list)` the links were last cleaned for: links of remote lists
+    /// no list is mapped to any more are deleted when the mappings change, not every second.
+    mapped_seen: Mutex<Option<Vec<(Uuid, String)>>>,
+    /// With no destination: the outbox id the cursor is known to stand at, so an idle step
+    /// reads only the outbox's newest id.
+    idle_cursor: Mutex<Option<i64>>,
 }
 
 /// A failure of one list: the sentence stored as its error.
@@ -220,6 +233,9 @@ impl Dispatcher {
             events_rx: Mutex::new(events_rx),
             expiry_checked: Mutex::new(HashMap::new()),
             last_prune: Mutex::new(None),
+            identity_seen: Mutex::new(None),
+            mapped_seen: Mutex::new(None),
+            idle_cursor: Mutex::new(None),
         }
     }
 
@@ -251,31 +267,48 @@ impl Dispatcher {
             return Ok(rep);
         }
         let s = svc.cfg.shopping_destination.clone();
-        ensure_identity(&svc.pool, &s).await?;
-        let dest = match self.destination(&s) {
+        self.ensure_identity(&svc, &s).await?;
+        let dest = match self.destination(&svc, &s) {
             Ok(Some(d)) => d,
             Ok(None) => {
                 // Simmer only: nothing to send, now or later
                 let mut c = db::acquire(&svc.pool).await?;
                 let max = sq::outbox_max(&mut c).await?;
-                if sq::cursor_get(&mut c, sq::CONSUMER).await? != max {
-                    sq::cursor_set(&mut c, sq::CONSUMER, max).await?;
+                let known = *self.idle_cursor.lock().unwrap_or_else(|e| e.into_inner());
+                if known != Some(max) {
+                    if sq::cursor_get(&mut c, sq::CONSUMER).await? != max {
+                        sq::cursor_set(&mut c, sq::CONSUMER, max).await?;
+                    }
+                    *self.idle_cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some(max);
                 }
                 rep.idle = Some("none".into());
                 return Ok(rep);
             }
             Err(e) => {
+                self.idle_cursor.lock().unwrap_or_else(|e| e.into_inner()).take();
                 rep.idle = Some(e);
                 return Ok(rep);
             }
         };
+        // the cursor moves from here on: what an idle step knew of it no longer holds
+        self.idle_cursor.lock().unwrap_or_else(|e| e.into_inner()).take();
         let caps = dest.capabilities();
         let dir = s.direction_for(&caps);
         self.read_outbox(&svc, &s, &dest, &caps, &mut rep).await?;
         let dests = {
             let mut c = db::acquire(&svc.pool).await?;
-            sq::links_delete_unmapped(&mut c).await?;
-            sq::dests(&mut c).await?
+            let dests = sq::dests(&mut c).await?;
+            // the links of remote lists no list is mapped to any more (a deleted list's mapping
+            // goes with the list): only when the mappings changed since the last cleaning (and
+            // once an hour, `prune_if_due`)
+            let mut now_mapped: Vec<(Uuid, String)> = dests.iter().map(|d| (d.list_id, d.remote_list.clone())).collect();
+            now_mapped.sort();
+            let changed = self.mapped_seen.lock().unwrap_or_else(|e| e.into_inner()).as_ref() != Some(&now_mapped);
+            if changed {
+                sq::links_delete_unmapped(&mut c).await?;
+                *self.mapped_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_mapped);
+            }
+            dests
         };
         self.ensure_watch(&dests);
         let (soon, soon_all) = self.take_events();
@@ -318,16 +351,38 @@ impl Dispatcher {
     /// Drop the built destination (and its watch).
     fn forget(&self) {
         self.built.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.idle_cursor.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
-    /// The destination of these settings, built once per settings.
-    fn destination(&self, s: &DestinationSettings) -> Result<Option<Arc<dyn Destination>>, String> {
+    /// [`ensure_identity`], read again only when the settings snapshot changed (or after
+    /// [`IDENTITY_RECHECK`]): the step of an unchanged server reads no setting for it.
+    async fn ensure_identity(&self, svc: &AppService, s: &DestinationSettings) -> Result<(), AppError> {
+        let id = s.identity();
+        {
+            let seen = self.identity_seen.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cfg, known, at)) = seen.as_ref() {
+                if Arc::ptr_eq(cfg, &svc.cfg) && *known == id && at.elapsed() < IDENTITY_RECHECK {
+                    return Ok(());
+                }
+            }
+        }
+        if ensure_identity(&svc.pool, s).await? {
+            // every mapping and link is gone
+            self.mapped_seen.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+        *self.identity_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((svc.cfg.clone(), id, std::time::Instant::now()));
+        Ok(())
+    }
+
+    /// The destination of these settings, built once per settings (the service's shared one,
+    /// [`AppService::shopping_dest`], so the endpoints and the dispatcher use one HTTP client).
+    fn destination(&self, svc: &AppService, s: &DestinationSettings) -> Result<Option<Arc<dyn Destination>>, String> {
         let mut b = self.built.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(x) = b.as_ref().filter(|x| x.settings == *s) {
             return Ok(Some(x.dest.clone()));
         }
         b.take();
-        match build(s)? {
+        match svc.shopping_dest.get(s)? {
             Some(d) => {
                 *b = Some(Built { settings: s.clone(), dest: d.clone(), watching: vec![], watch: None });
                 Ok(Some(d))
@@ -489,7 +544,7 @@ impl Dispatcher {
             Pulled::Changes { changed, deleted, cursor } => (changed, deleted, false, cursor),
         };
         let Some(list) = q::list_get(&mut c, d.list_id, false).await.map_err(db_fail)? else { return Ok(false) };
-        let (lines, aisles) = wanted(&svc.pool, &mut c, &list, s, caps, svc.cfg.shopping.unit_hint).await.map_err(db_fail)?;
+        let (lines, aisles) = wanted(&mut c, &list, s, caps, svc.cfg.shopping.unit_hint).await.map_err(db_fail)?;
         let local: HashMap<Uuid, rules::Local> = lines.iter().map(|w| (w.item_id, w.local())).collect();
         let links = sq::links_of(&mut c, &d.remote_list).await.map_err(db_fail)?;
         drop(c);
@@ -539,7 +594,7 @@ impl Dispatcher {
         // what this push covers: the changes seen until now
         let target = sq::dest_get(&mut c, d.list_id).await.map_err(db_fail)?.map(|x| x.dirty_change).unwrap_or(d.dirty_change);
         let Some(list) = q::list_get(&mut c, d.list_id, false).await.map_err(db_fail)? else { return Ok(false) };
-        let (lines, _) = wanted(&svc.pool, &mut c, &list, s, caps, svc.cfg.shopping.unit_hint).await.map_err(db_fail)?;
+        let (lines, _) = wanted(&mut c, &list, s, caps, svc.cfg.shopping.unit_hint).await.map_err(db_fail)?;
         let links = sq::links_of(&mut c, &d.remote_list).await.map_err(db_fail)?;
         let mut batch = diff(&lines, &links, s.keep_ticked_for_a_day, now);
         let sends_anyway = caps.whole_list && target > d.pushed_change;
@@ -548,7 +603,7 @@ impl Dispatcher {
             return Ok(false);
         }
         if caps.whole_list {
-            let detail = view::detail(&svc.pool, &mut c, &list, svc.cfg.shopping.unit_hint).await.map_err(db_fail)?;
+            let detail = view::detail(&mut c, &list, svc.cfg.shopping.unit_hint).await.map_err(db_fail)?;
             batch.context = Some(ListContext { detail, change: target, changed_item_ids: batch.item_ids() });
         }
         drop(c);
@@ -650,6 +705,15 @@ impl Dispatcher {
             Ok((rows, records)) if rows + records > 0 => tracing::debug!(target: "simmer::shopping", rows, records, "shopping: old outbox rows and write records removed"),
             Ok(_) => {}
             Err(e) => tracing::warn!(target: "simmer::shopping", error = %e, "shopping: old outbox rows could not be removed"),
+        }
+        // links left behind by a write that raced a list's deletion (the step cleans them only
+        // when the mappings change)
+        let swept = match db::acquire(&svc.pool).await {
+            Ok(mut c) => sq::links_delete_unmapped(&mut c).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = swept {
+            tracing::warn!(target: "simmer::shopping", error = %e, "shopping: links of unmapped lists could not be removed");
         }
     }
 

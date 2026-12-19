@@ -18,6 +18,9 @@ use crate::models::*;
 /// Default and largest page of `GET /api/recipes/{id}/history`.
 pub const HISTORY_DEFAULT_LIMIT: usize = 50;
 pub const HISTORY_MAX_LIMIT: usize = 200;
+/// Largest old version (or deleted recipe) read for display; a larger blob is answered as
+/// not found rather than read into memory.
+pub(crate) const VERSION_READ_MAX: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn commit_time(secs: i64) -> DateTime<Utc> {
     Utc.timestamp_opt(secs, 0).single().unwrap_or_default()
@@ -128,7 +131,9 @@ impl AppService {
         let tip = self.history_tip(&repo).await?;
         let (_, versions, pos) = find_version(&repo, &tip, &path, commit).await?;
         let v = versions[pos].clone();
-        let text = match repo.read_bytes_at(&v.commit, &v.path).await? {
+        // the log named the version's blob: read it by sha from the shared `cat-file --batch`
+        // workers (no `ls-tree`, no one-shot `cat-file`); not kept in the picture cache
+        let text = match self.blobs.read(&v.blob, VERSION_READ_MAX, false).await? {
             Some(b) => String::from_utf8_lossy(&b).into_owned(),
             None => return Err(AppError::NotFound(format!("{} is not in commit {}", v.path, v.commit))),
         };
@@ -170,7 +175,7 @@ impl AppService {
             r.available = Some(info.contains_key(&r.path));
             r
         };
-        let mut steps = recipe.steps();
+        let mut steps = recipe.steps_with_pictures(&pics);
         images::resolve_steps(&mut steps, &info);
         for s in &mut steps {
             for r in &mut s.images {
@@ -216,18 +221,20 @@ impl AppService {
             variation: adapted_from_id.is_some(),
             adapted_from_id,
         };
-        let weighable = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient), false);
-        let weighable_small = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient), true);
+        let (weighable, weighable_small) = crate::density::weighable_both(ingredients.iter().map(|i| &i.ingredient));
+        let cookware = recipe.cookware();
+        let timers = recipe.timers();
+        let cooklang::Recipe { metadata, sections } = recipe;
         let detail = RecipeDetail {
             summary,
             servings_text: d.servings_text,
             created_at: ident.created_at,
-            metadata: recipe.metadata.clone(),
-            sections: recipe.sections.clone(),
+            metadata,
+            sections,
             steps,
             ingredients,
-            cookware: recipe.cookware(),
-            timers: recipe.timers(),
+            cookware,
+            timers,
             images: images::resolve_list(&pics.gallery, &info).into_iter().map(mark).collect(),
             external_images: pics.external.clone(),
             source_images: images::resolve_list(&pics.sources, &info).into_iter().map(mark).collect(),

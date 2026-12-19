@@ -385,14 +385,47 @@ pub const DIAG_TAXONOMY: &str = "taxonomy";
 /// Afterwards every label's display name is chosen ([`crate::db::refresh_label_names`]):
 /// the file's spelling for a defined label, otherwise the spelling most recipes use.
 pub async fn index_definitions(tx: &mut Conn, dir: &Path, head: &str) -> AppResult<()> {
-    let defined = project_file(tx, dir, head).await?.unwrap_or_default();
+    let state = read_at(dir, head).await?;
+    index_definitions_read(tx, dir, head, Some(state), true).await
+}
+
+/// What [`index_definitions_read`] is given about the definitions file of an index run.
+///
+/// `state`: the file at `head`, read before the index transaction ([`read_at`], so no git
+/// process runs inside it), or `None` when the run did not change the file (an incremental
+/// step whose diff does not name [`DEFINITIONS_PATH`]). `labels_changed`: whether the run
+/// may have changed any recipe's labels (the spellings the display names are chosen from).
+///
+/// * `state` given: exactly [`index_definitions`].
+/// * `state` `None` while the `declared` flags are a projection of the file (`file` mode):
+///   the projection made at the indexed commit still holds (the same file), so nothing is
+///   projected; the display names are chosen again only when `labels_changed` (with the
+///   file's names protected by their `declared` rows, as in `file` mode they always are).
+/// * `state` `None` in legacy mode: the file is read here, and everything runs as in
+///   [`index_definitions`] (the database-only definitions can change without the file).
+pub async fn index_definitions_read(tx: &mut Conn, dir: &Path, head: &str, state: Option<FileState>, labels_changed: bool) -> AppResult<()> {
+    let file_mode_before = crate::db::get_state_conn(tx, STATE_SOURCE).await?.as_deref() == Some("file");
+    let state = match state {
+        Some(s) => Some(s),
+        None if file_mode_before => None,
+        None => Some(read_at(dir, head).await?),
+    };
+    let Some(state) = state else {
+        if !labels_changed {
+            return Ok(());
+        }
+        // in `file` mode every defined name has a declared row, which the refresh protects
+        // already: the lists add nothing
+        return crate::db::refresh_label_names(tx, true, &[], &[]).await;
+    };
+    let defined = project_file(tx, head, state).await?.unwrap_or_default();
     let file_mode = crate::db::get_state_conn(tx, STATE_SOURCE).await?.as_deref() == Some("file");
     crate::db::refresh_label_names(tx, file_mode, &defined.tags, &defined.categories).await
 }
 
-/// The projection part of [`index_definitions`]. Returns the definitions of a valid file.
-async fn project_file(tx: &mut Conn, dir: &Path, head: &str) -> AppResult<Option<Definitions>> {
-    let state = read_at(dir, head).await?;
+/// The projection part of [`index_definitions`], for the file as read at `head`. Returns
+/// the definitions of a valid file.
+async fn project_file(tx: &mut Conn, head: &str, state: FileState) -> AppResult<Option<Definitions>> {
     let source = crate::db::get_state_conn(tx, STATE_SOURCE).await?;
     let projecting = source.as_deref() == Some("file");
     match &state {

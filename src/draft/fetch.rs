@@ -455,27 +455,17 @@ enum Via {
     /// Clients with a stub resolver.
     #[cfg(test)]
     Clients(&'static Clients),
-    /// The old path: resolve with [`check_host`], then a new client pinned to the checked
-    /// address for every hop. Kept to compare the two.
-    #[cfg(test)]
-    Legacy,
 }
 
-/// How one fetch sends its requests.
-enum Hop {
-    Client(reqwest::Client),
-    #[cfg(test)]
-    Legacy,
-}
+/// How one fetch sends its requests: the client for its address policy.
+struct Hop(reqwest::Client);
 
 impl Via {
     async fn hop(self, s: &FetchSettings) -> AppResult<Hop> {
         match self {
-            Via::Shared => Ok(Hop::Client(shared_clients().await?.for_settings(s)?)),
+            Via::Shared => Ok(Hop(shared_clients().await?.for_settings(s)?)),
             #[cfg(test)]
-            Via::Clients(c) => Ok(Hop::Client(c.for_settings(s)?)),
-            #[cfg(test)]
-            Via::Legacy => Ok(Hop::Legacy),
+            Via::Clients(c) => Ok(Hop(c.for_settings(s)?)),
         }
     }
 }
@@ -483,61 +473,22 @@ impl Via {
 impl Hop {
     /// The request for `url`, after the checks that must come before it.
     async fn request(&self, url: &Url, s: &FetchSettings) -> AppResult<reqwest::RequestBuilder> {
-        match self {
-            Hop::Client(client) => {
-                check_literal(url, s).await?;
-                // no reqwest timeout: the caller's one time limit (`timeout`, per call) wraps the
-                // whole fetch, connecting, every hop and the body included; a second timer of the
-                // same length would race it and change the error text
-                Ok(client.get(url.clone()))
-            }
-            #[cfg(test)]
-            Hop::Legacy => {
-                let addr = legacy::checked_address(url, s).await?;
-                Ok(legacy::client_for(url, addr, s)?.get(url.clone()))
-            }
-        }
+        check_literal(url, s).await?;
+        // no reqwest timeout: the caller's one time limit (`timeout`, per call) wraps the
+        // whole fetch, connecting, every hop and the body included; a second timer of the
+        // same length would race it and change the error text
+        Ok(self.0.get(url.clone()))
     }
 
     /// After the response head: the connection's peer must be allowed too.
     fn check_peer(&self, url: &Url, res: &reqwest::Response, s: &FetchSettings) -> AppResult<()> {
-        match self {
-            Hop::Client(_) => match res.remote_addr() {
-                Some(a) if s.allowed(a.ip()) => Ok(()),
-                peer => {
-                    tracing::warn!(url = %loggable(url), peer = ?peer, "draft: response from an address that is not allowed");
-                    Err(refused(url.host_str().unwrap_or(""), SETTING))
-                }
-            },
-            #[cfg(test)]
-            Hop::Legacy => Ok(()),
+        match res.remote_addr() {
+            Some(a) if s.allowed(a.ip()) => Ok(()),
+            peer => {
+                tracing::warn!(url = %loggable(url), peer = ?peer, "draft: response from an address that is not allowed");
+                Err(refused(url.host_str().unwrap_or(""), SETTING))
+            }
         }
-    }
-}
-
-#[cfg(test)]
-mod legacy {
-    use super::*;
-
-    /// Resolve the URL's host and check every address. Returns the address to connect to.
-    pub(super) async fn checked_address(url: &Url, s: &FetchSettings) -> AppResult<SocketAddr> {
-        let port = url.port_or_known_default().unwrap_or(80);
-        let host = url.host().ok_or_else(|| AppError::BadRequest("the URL has no host".into()))?;
-        check_host(host, port, &|ip| s.allowed(ip), SETTING).await
-    }
-
-    pub(super) fn client_for(url: &Url, addr: SocketAddr, s: &FetchSettings) -> AppResult<reqwest::Client> {
-        let mut b = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .user_agent(USER_AGENT)
-            .connect_timeout(s.timeout)
-            .pool_max_idle_per_host(0);
-        if let Some(url::Host::Domain(d)) = url.host() {
-            // pin the connection to the checked address (TLS still verifies the host name)
-            b = b.resolve(d, addr);
-        }
-        b.build().map_err(|e| AppError::Internal(format!("http client: {e}")))
     }
 }
 
@@ -753,7 +704,7 @@ mod tests {
     use std::io;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A blocking HTTP/1.1 test server (plain or TLS) that counts accepted connections.
+    /// A blocking HTTP/1.1 test server that counts accepted connections.
     mod server {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::{SocketAddr, TcpListener};
@@ -776,32 +727,23 @@ mod tests {
             }
         }
 
-        pub fn start(listener: TcpListener, tls: Option<native_tls::TlsAcceptor>) -> Server {
+        pub fn start(listener: TcpListener) -> Server {
             let addr = listener.local_addr().unwrap();
             let accepts = Arc::new(AtomicUsize::new(0));
             let counter = accepts.clone();
-            let tls = tls.map(Arc::new);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { continue };
                     counter.fetch_add(1, Ordering::SeqCst);
                     let _ = stream.set_nodelay(true);
-                    let tls = tls.clone();
-                    std::thread::spawn(move || match tls {
-                        Some(acceptor) => {
-                            if let Ok(s) = acceptor.accept(stream) {
-                                serve_conn(s)
-                            }
-                        }
-                        None => serve_conn(stream),
-                    });
+                    std::thread::spawn(move || serve_conn(stream));
                 }
             });
             Server { addr, accepts }
         }
 
         pub fn plain(ip: &str) -> Server {
-            start(TcpListener::bind((ip, 0)).unwrap(), None)
+            start(TcpListener::bind((ip, 0)).unwrap())
         }
 
         /// Listeners on 127.0.0.1 and 127.0.0.2 with the same port.
@@ -810,7 +752,7 @@ mod tests {
                 let second = TcpListener::bind("127.0.0.2:0").unwrap();
                 let port = second.local_addr().unwrap().port();
                 if let Ok(first) = TcpListener::bind(("127.0.0.1", port)) {
-                    return (start(first, None), start(second, None));
+                    return (start(first), start(second));
                 }
             }
         }
@@ -959,7 +901,7 @@ mod tests {
         let public = settings(false, &[]);
         let one_off = settings(false, &["127.0.0.2"]);
         for url in refused_literals(srv.port()) {
-            for (name, via, s) in [("shared public", Via::Shared, &public), ("one-off", Via::Shared, &one_off), ("legacy", Via::Legacy, &public)] {
+            for (name, via, s) in [("shared public", Via::Shared, &public), ("one-off", Via::Shared, &one_off)] {
                 let e = fetch_page_via(via, &url, s).await.unwrap_err();
                 assert!(not_allowed(&e), "{name}: {url}: {e:?}");
                 let e = fetch_image_via(via, &url, s, 1 << 20).await.unwrap_err();
@@ -969,9 +911,7 @@ mod tests {
         assert_eq!(srv.accepts(), 0, "no connection may reach the server");
         // IPv6 zone ids do not parse at all
         for url in ["http://[fe80::1%25eth0]/", "http://[fe80::1%eth0]/"] {
-            for via in [Via::Shared, Via::Legacy] {
-                assert!(matches!(fetch_page_via(via, url, &public).await.unwrap_err(), AppError::BadRequest(_)), "{url}");
-            }
+            assert!(matches!(fetch_page_via(Via::Shared, url, &public).await.unwrap_err(), AppError::BadRequest(_)), "{url}");
         }
     }
 
@@ -979,7 +919,7 @@ mod tests {
     async fn allowed_literals_are_fetched_on_every_path() {
         let srv = server::plain("127.0.0.1");
         let p = srv.port();
-        for (name, via, s) in [("one-off", Via::Shared, settings(false, &["127.0.0.1"])), ("shared private", Via::Shared, settings(true, &[])), ("legacy", Via::Legacy, settings(false, &["127.0.0.1"]))] {
+        for (name, via, s) in [("one-off", Via::Shared, settings(false, &["127.0.0.1"])), ("shared private", Via::Shared, settings(true, &[]))] {
             for url in [format!("http://127.0.0.1:{p}/page"), format!("http://2130706433:{p}/r/2"), format!("http://0x7f.1:{p}/page")] {
                 let page = fetch_page_via(via, &url, &s).await.unwrap_or_else(|e| panic!("{name}: {url}: {e:?}"));
                 assert!(page.html.contains("ok"), "{name}: {url}");
@@ -1084,12 +1024,10 @@ mod tests {
             format!("http://[::ffff:127.0.0.2]:{q}/page"),
         ];
         for t in &targets {
-            for (name, via) in [("shared", Via::Shared), ("legacy", Via::Legacy)] {
-                let e = fetch_page_via(via, &format!("http://127.0.0.1:{p}/to?{t}"), &s).await.unwrap_err();
-                assert!(not_allowed(&e), "{name}: {t}: {e:?}");
-                let e = fetch_image_via(via, &format!("http://127.0.0.1:{p}/to?{t}"), &s, 1 << 20).await.unwrap_err();
-                assert!(not_allowed(&e), "{name} (picture): {t}: {e:?}");
-            }
+            let e = fetch_page_via(Via::Shared, &format!("http://127.0.0.1:{p}/to?{t}"), &s).await.unwrap_err();
+            assert!(not_allowed(&e), "{t}: {e:?}");
+            let e = fetch_image_via(Via::Shared, &format!("http://127.0.0.1:{p}/to?{t}"), &s, 1 << 20).await.unwrap_err();
+            assert!(not_allowed(&e), "(picture) {t}: {e:?}");
         }
         // a redirect to a name the resolver refuses is 422 as well, not 502. Names that resolve
         // to loopback are tested here on the stub resolver and not with the host's `localhost`:
@@ -1172,13 +1110,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(srv.accepts(), 1, "20 fetches over one connection");
-        // the old path opened a connection per request
-        let old = server::plain("127.0.0.1");
-        let url = format!("http://127.0.0.1:{}/page", old.port());
-        for _ in 0..3 {
-            fetch_page_via(Via::Legacy, &url, &s).await.unwrap();
-        }
-        assert_eq!(old.accepts(), 3);
     }
 
     #[tokio::test]
@@ -1204,7 +1135,7 @@ mod tests {
     /// Runs this test binary again with only `test` selected and `env` set.
     fn run_child(test: &str, env: &[(&str, String)]) -> std::process::Output {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", test, "--nocapture", "--test-threads=1", "--include-ignored"]);
+        cmd.args(["--exact", test, "--nocapture", "--test-threads=1"]);
         for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy", "REQUEST_METHOD"] {
             cmd.env_remove(k);
         }
@@ -1238,52 +1169,17 @@ mod tests {
         let target = server::plain("127.0.0.1");
         let p = target.port();
         // the web fetcher: every client, http and https (the latter fails at TLS, directly)
-        for (via, s) in [(Via::Shared, settings(true, &[])), (Via::Shared, settings(false, &["127.0.0.1"])), (Via::Legacy, settings(true, &[]))] {
+        for (via, s) in [(Via::Shared, settings(true, &[])), (Via::Shared, settings(false, &["127.0.0.1"]))] {
             fetch_page_via(via, &format!("http://127.0.0.1:{p}/page"), &s).await.unwrap();
             let e = fetch_page_via(via, &format!("https://127.0.0.1:{p}/page"), &s).await.unwrap_err();
             assert!(matches!(e, AppError::FetchFailed(_)), "{e:?}");
         }
-        assert_eq!(target.accepts(), 6, "every request went straight to the target");
+        assert_eq!(target.accepts(), 4, "every request went straight to the target");
         // control: a default client does honour the variable
         let control = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
         let _ = control.get(format!("http://127.0.0.1:{p}/page")).send().await;
         let _ = control.get(format!("https://127.0.0.1:{p}/page")).send().await;
         println!("proxy_child: done ({var:?})");
-    }
-
-    /// Before/after timing: `cargo test --lib bench_fetch -- --ignored --nocapture`.
-    /// Uses a local TLS server whose certificate is added to the system CA bundle through
-    /// `SSL_CERT_FILE` in a child process, so both paths verify it as in production.
-    #[test]
-    #[ignore]
-    fn bench_fetch() {
-        let dir = std::env::temp_dir().join(format!("simmer-fetch-bench-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let st = std::process::Command::new("openssl")
-            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"])
-            .arg("-keyout")
-            .arg(dir.join("key.pem"))
-            .arg("-out")
-            .arg(dir.join("cert.pem"))
-            .output()
-            .unwrap();
-        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
-        let mut bundle = std::fs::read("/etc/ssl/certs/ca-certificates.crt").unwrap_or_default();
-        bundle.extend(std::fs::read(dir.join("cert.pem")).unwrap());
-        std::fs::write(dir.join("bundle.pem"), bundle).unwrap();
-        let out = run_child(
-            "draft::fetch::tests::bench_child",
-            &[("SSL_CERT_FILE", dir.join("bundle.pem").display().to_string()), ("SIMMER_FETCH_BENCH_DIR", dir.display().to_string())],
-        );
-        println!("{}", String::from_utf8_lossy(&out.stdout));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn thread_cpu() -> Duration {
-        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
-        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) };
-        let tv = |t: libc::timeval| Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64);
-        tv(u.ru_utime) + tv(u.ru_stime)
     }
 
     /// A host that accepts TCP and never answers the TLS handshake: the connection attempt
@@ -1312,37 +1208,5 @@ mod tests {
         drop(tx);
         assert!(r.is_err(), "a handshake that never answers is no page");
         assert!(took >= CONNECT_TIMEOUT - Duration::from_millis(200) && took < Duration::from_secs(20), "ended by the connect time limit, not the call's: {took:?}");
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn bench_child() {
-        let Some(dir) = std::env::var_os("SIMMER_FETCH_BENCH_DIR") else { return };
-        let dir = std::path::PathBuf::from(dir);
-        let identity = native_tls::Identity::from_pkcs8(&std::fs::read(dir.join("cert.pem")).unwrap(), &std::fs::read(dir.join("key.pem")).unwrap()).unwrap();
-        let tls = server::start(std::net::TcpListener::bind("127.0.0.1:0").unwrap(), Some(native_tls::TlsAcceptor::new(identity).unwrap()));
-        let http = server::plain("127.0.0.1");
-        let s = settings(true, &[]);
-        // build the shared clients before measuring (once per process in production)
-        fetch_page_via(Via::Shared, &format!("https://127.0.0.1:{}/page", tls.port()), &s).await.unwrap();
-        println!("| server | path | case | wall per case | client CPU per case | connections per case |");
-        println!("|---|---|---|---|---|---|");
-        for (label, srv) in [("https", &tls), ("http", &http)] {
-            let base = format!("{label}://127.0.0.1:{}", srv.port());
-            for (path, via) in [("old (client per hop)", Via::Legacy), ("new (shared client)", Via::Shared)] {
-                for (case, url, per_case, reps) in [("1 page, 3 redirects", format!("{base}/r/3"), 1, 20u32), ("20 sequential fetches", format!("{base}/page"), 20, 5u32), ("20 fetches, server closes each connection", format!("{base}/close"), 20, 5u32)] {
-                    let conns = srv.accepts();
-                    let (t0, c0) = (std::time::Instant::now(), thread_cpu());
-                    for _ in 0..reps {
-                        for _ in 0..per_case {
-                            fetch_page_via(via, &url, &s).await.unwrap();
-                        }
-                    }
-                    let (wall, cpu) = (t0.elapsed() / reps, (thread_cpu() - c0) / reps);
-                    let conns = (srv.accepts() - conns) as f64 / reps as f64;
-                    println!("| {label} | {path} | {case} | {:.1} ms | {:.1} ms | {conns:.1} |", wall.as_secs_f64() * 1e3, cpu.as_secs_f64() * 1e3);
-                }
-            }
-        }
     }
 }

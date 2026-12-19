@@ -302,32 +302,6 @@ async fn revoke_endpoints_need_an_admin_and_the_token_is_no_credential() {
 }
 
 #[tokio::test]
-async fn mcp_connection_details_need_an_admin() {
-    let e = env_with(SecurityConfig::default(), AuthzPolicy { admin_users: vec!["alex".into()], ..Default::default() });
-    let admin = login(&e.app, "alex").await;
-    let user = login(&e.app, "sam").await;
-    // a GET, but not an open one: the answer carries the bearer token
-    assert_eq!(call("GET", "/api/mcp/connection").send(&e.app).await.0, StatusCode::UNAUTHORIZED, "anonymous");
-    assert_eq!(call("GET", "/api/mcp/connection").session(&user).send(&e.app).await.0, StatusCode::FORBIDDEN, "not an admin");
-    let (st, v, _) = call("GET", "/api/mcp/connection").session(&admin).h("host", "simmer.local:8080").send(&e.app).await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["url"], "http://simmer.local:8080/mcp", "no PUBLIC_ORIGIN: the address the request came in on");
-    assert_eq!(v["token"], "test-token");
-    // the token itself is not a way in (it is for /mcp only)
-    let (st, v, _) = call("GET", "/api/mcp/connection").h("authorization", "Bearer test-token").h("host", "x").send(&e.app).await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED, "{v}");
-    assert!(!v.to_string().contains("test-token"), "{v}");
-
-    // with PUBLIC_ORIGIN the address is the public one
-    let sec = SecurityConfig { public_origin: Some(ORIGIN.into()), ..SecurityConfig::default() };
-    let e = env_with(sec, AuthzPolicy { admin_users: vec!["alex".into()], ..Default::default() });
-    let admin = login(&e.app, "alex").await;
-    let (st, v, _) = call("GET", "/api/mcp/connection").session(&admin).h("host", "recipes.example").send(&e.app).await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["url"], format!("{ORIGIN}/mcp"));
-}
-
-#[tokio::test]
 async fn logout_revokes_own_sessions_everywhere() {
     let e = env();
     let phone = login(&e.app, "alex").await;

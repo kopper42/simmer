@@ -7,7 +7,7 @@
 //!
 //! The destination is the in-memory fake (`src/shopping_sync/fake.rs`), except for the webhook
 //! tests. The dispatcher is driven step by step with a clock the test moves, so nothing waits
-//! on real time except the webhook timeout.
+//! on real time except the webhook timeout, which the test that waits on it lowers.
 //!
 //! Needs TEST_DATABASE_URL (skips without it). The tests share the database, so each holds
 //! `DB_LOCK` and starts by emptying the shopping tables.
@@ -649,7 +649,8 @@ struct Hook {
     slow: Arc<Mutex<bool>>,
 }
 
-/// A local HTTP listener that records every request; slow: answer after 12 s.
+/// A local HTTP listener that records every request; slow: answer after 12 s, later than any
+/// webhook timeout.
 async fn hook_listener() -> (Hook, String) {
     let hook = Hook::default();
     let h = hook.clone();
@@ -737,10 +738,15 @@ async fn the_webhook_sends_the_signed_whole_list() {
 
 #[tokio::test]
 async fn a_webhook_that_does_not_answer_times_out_and_is_tried_again() {
+    // 10 s in a server; long enough here that the retry's request, which is answered, is not
+    // cut off on a busy machine
+    let timeout = Duration::from_millis(500);
+    assert_eq!(DestinationSettings::default().webhook_timeout, Duration::from_secs(10));
     let (hook, url) = hook_listener().await;
     let (r, _g) = rig!("sync-webhook-slow-unused", &[], |s: &mut DestinationSettings| {
         s.kind = "webhook".into();
         s.url = url.clone();
+        s.webhook_timeout = timeout;
     });
     r.svc().shopping_destination_map("default", &MapRequest::default()).await.unwrap();
     *hook.slow.lock().unwrap() = true;
@@ -749,7 +755,7 @@ async fn a_webhook_that_does_not_answer_times_out_and_is_tried_again() {
     let rep = r.step().await;
     let took = started.elapsed();
     assert_eq!(rep.failed.len(), 1, "{rep:?}");
-    assert!(took >= Duration::from_secs(9) && took < Duration::from_secs(12), "the webhook waits 10 s: {took:?}");
+    assert!(took >= timeout && took < Duration::from_secs(5), "the webhook waits for its timeout, {timeout:?}: {took:?}");
     *hook.slow.lock().unwrap() = false;
     let before = hook.got.lock().unwrap().len();
     r.later(6);

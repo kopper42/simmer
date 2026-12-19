@@ -628,6 +628,42 @@ pub struct LoginOutcome {
 
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// Most entries of the membership re-check cache ([`AuthState`]): beyond this, answers past
+/// their grace time go first, then the oldest.
+pub const DECISION_CACHE_MAX: usize = 4096;
+
+/// One epoch read that is under way, shared by the requests that ask for the same key
+/// meanwhile ([`coalesced`]). The error is kept as its message (what the answer shows).
+type InFlight<T> = Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Result<T, String>>>>>;
+
+/// Removes an in-flight entry when its read is over (also when the request that ran it is
+/// dropped), so the next request reads again.
+struct InFlightDone<'a, T> {
+    map: &'a InFlight<T>,
+    key: &'a str,
+    cell: Arc<tokio::sync::OnceCell<Result<T, String>>>,
+}
+
+impl<T> Drop for InFlightDone<'_, T> {
+    fn drop(&mut self) {
+        let mut m = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        if m.get(self.key).is_some_and(|c| Arc::ptr_eq(c, &self.cell)) {
+            m.remove(self.key);
+        }
+    }
+}
+
+/// Run `read` for `key`, unless a read for the same key is already under way: then wait for
+/// that one and take its answer. A burst of requests with one session (a page of thumbnails)
+/// asks the database once per round instead of once per request, and nothing is kept after
+/// the read: a request that starts after it has ended reads again, so a revocation (or a
+/// change made directly in the database) still applies to the next request.
+async fn coalesced<T: Clone>(map: &InFlight<T>, key: &str, read: impl std::future::Future<Output = AppResult<T>>) -> Result<T, String> {
+    let cell = map.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_string()).or_default().clone();
+    let _done = InFlightDone { map, key, cell: cell.clone() };
+    cell.get_or_init(|| async move { read.await.map_err(|e| e.to_string()) }).await.clone()
+}
+
 /// Directory, epoch store, authorization policy and the membership re-check cache.
 pub struct AuthState {
     pub directory: Arc<dyn Directory>,
@@ -635,8 +671,11 @@ pub struct AuthState {
     pub policy: AuthzPolicy,
     pub recheck_secs: u64,
     clock: Clock,
-    /// lowercase uid -> (checked at, decision)
+    /// lowercase uid -> (checked at, decision); at most [`DECISION_CACHE_MAX`] entries
     cache: Mutex<HashMap<String, (u64, Decision)>>,
+    /// Epoch reads under way ([`coalesced`]): of a local account with its role, and plain.
+    reading_with_role: InFlight<(Epochs, Option<crate::accounts::Role>)>,
+    reading: InFlight<Epochs>,
     /// The database of the local accounts; `None` when local accounts are switched off
     /// (`auth.local.enabled = false`).
     pub local: Option<Pool>,
@@ -663,7 +702,18 @@ impl AuthState {
     /// the server was before local accounts existed. See [`Self::with_local`] and
     /// [`Self::with_ldap`].
     pub fn with_parts(policy: AuthzPolicy, recheck_secs: u64, directory: Arc<dyn Directory>, epochs: Arc<dyn EpochStore>) -> Self {
-        Self { directory, epochs, policy, recheck_secs, clock: Arc::new(now), cache: Mutex::new(HashMap::new()), local: None, ldap: LdapMethod::Search }
+        Self {
+            directory,
+            epochs,
+            policy,
+            recheck_secs,
+            clock: Arc::new(now),
+            cache: Mutex::new(HashMap::new()),
+            reading_with_role: Mutex::new(HashMap::new()),
+            reading: Mutex::new(HashMap::new()),
+            local: None,
+            ldap: LdapMethod::Search,
+        }
     }
 
     /// Switch local accounts on, kept in this database.
@@ -757,7 +807,7 @@ impl AuthState {
         }
         let key = user.uid.to_ascii_lowercase();
         let epochs = self.session_epochs(&key).await?;
-        self.cache.lock().unwrap().insert(key, ((self.clock)(), decision));
+        self.remember(key, (self.clock)(), decision);
         Ok(LoginOutcome { uid: user.uid, admin: decision.admin, epochs, source: SessionSource::Directory })
     }
 
@@ -778,14 +828,14 @@ impl AuthState {
             && let Some(pool) = &self.local
             && let Some(read) = self.epochs.current_with_role(&key, pool)
         {
-            return match read.await {
+            return match coalesced(&self.reading_with_role, &key, read).await {
                 Ok((e, _)) if e.user != sess.uep || e.global != sess.gep => SessionCheck::Invalid("session was revoked"),
                 Ok((_, Some(role))) => SessionCheck::Valid { admin: role == crate::accounts::Role::Admin },
                 Ok((_, None)) => SessionCheck::Invalid("the account no longer exists"),
                 Err(e) => SessionCheck::Unavailable(format!("session store unavailable: {e}")),
             };
         }
-        match self.epochs.current(&key).await {
+        match coalesced(&self.reading, &key, self.epochs.current(&key)).await {
             Ok(e) if e.user == sess.uep && e.global == sess.gep => {}
             Ok(_) => return SessionCheck::Invalid("session was revoked"),
             Err(e) => return SessionCheck::Unavailable(format!("session store unavailable: {e}")),
@@ -815,7 +865,7 @@ impl AuthState {
         }
         match self.recheck(&sess.uid).await {
             Ok(d) => {
-                self.cache.lock().unwrap().insert(key, (now, d));
+                self.remember(key, now, d);
                 if d.allowed {
                     SessionCheck::Valid { admin: d.admin }
                 } else {
@@ -835,6 +885,21 @@ impl AuthState {
                 SessionCheck::Unavailable(format!("cannot re-check access right now: {e}"))
             }
         }
+    }
+
+    /// Keep a membership decision, within [`DECISION_CACHE_MAX`] entries: when full, answers
+    /// past their grace time (twice the re-check interval) go first, then the oldest.
+    fn remember(&self, key: String, at: u64, d: Decision) {
+        let mut c = self.cache.lock().unwrap();
+        if c.len() >= DECISION_CACHE_MAX && !c.contains_key(&key) {
+            let keep = self.recheck_secs.saturating_mul(2);
+            c.retain(|_, (t, _)| at.saturating_sub(*t) < keep);
+            while c.len() >= DECISION_CACHE_MAX {
+                let Some(oldest) = c.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) else { break };
+                c.remove(&oldest);
+            }
+        }
+        c.insert(key, (at, d));
     }
 
     /// A local account's session: the account must still exist, and its role is the one in
@@ -1005,6 +1070,44 @@ mod tests {
         let c2 = clock.clone();
         let st = AuthState::with_parts(policy, 900, dir.clone(), store.clone()).with_clock(move || c2.load(Ordering::SeqCst));
         (dir, store, clock, st)
+    }
+
+    #[test]
+    fn the_decision_cache_is_bounded() {
+        let st = AuthState::with_parts(AuthzPolicy::default(), 100_000, Arc::new(FakeDirectory::new()), Arc::new(MemEpochStore::new(1)));
+        let yes = Decision { allowed: true, admin: false };
+        // old answers (past the grace time, twice the interval) go first when the cache is full
+        st.remember("stale".into(), 0, yes);
+        for i in 0..DECISION_CACHE_MAX {
+            st.remember(format!("u{i}"), 300_000 + i as u64, yes);
+        }
+        let c = st.cache.lock().unwrap();
+        assert_eq!(c.len(), DECISION_CACHE_MAX);
+        assert!(!c.contains_key("stale"));
+        drop(c);
+        // then the oldest
+        st.remember("new".into(), 310_000, yes);
+        let c = st.cache.lock().unwrap();
+        assert_eq!(c.len(), DECISION_CACHE_MAX);
+        assert!(c.contains_key("new") && !c.contains_key("u0"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_epoch_reads_share_one_read_and_the_next_request_reads_again() {
+        let map: InFlight<i64> = Mutex::new(HashMap::new());
+        let counter = AtomicU64::new(0);
+        let calls = &counter;
+        let read = move || async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok::<i64, AppError>(7)
+        };
+        let all = tokio::join!(coalesced(&map, "k", read()), coalesced(&map, "k", read()), coalesced(&map, "k", read()), coalesced(&map, "k", read()));
+        assert_eq!(all, (Ok(7), Ok(7), Ok(7), Ok(7)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one read for the burst");
+        assert!(map.lock().unwrap().is_empty(), "nothing is kept after the read");
+        assert_eq!(coalesced(&map, "k", read()).await, Ok(7));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a later request reads again");
     }
 
     async fn session_for(st: &AuthState, uid: &str) -> Session {

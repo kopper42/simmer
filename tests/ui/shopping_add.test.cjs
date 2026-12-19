@@ -79,6 +79,9 @@ test('under a picture and on a phone the cart is icon only beside Cook, and the 
     assert.ok(Math.abs(cook.y - cart.y) < 2 && Math.abs(scale.y - cart.y) < 2, 'Cook, Scale and the cart share a row under the picture');
     assert.ok(cart.width <= 44, 'icon only: ' + cart.width);
     assert.equal(await page.locator('.recipe-shop > span').isVisible(), false);
+    // two carts on this page: the one that adds has a plus, the top bar's (which opens the list) is plain
+    assert.equal(await page.locator('.recipe-shop svg').getAttribute('data-icon'), 'cart-plus');
+    assert.equal(await page.locator('.topbar .shop-link svg').getAttribute('data-icon'), 'cart');
   }).then(() => withPage({ hash: '#/r/bread', login: 'alice', stub: STUB, viewport: { width: 390, height: 844 }, context: { hasTouch: true } }, async ({ page }) => {
     const btn = page.getByRole('button', { name: 'Add to list' });
     await btn.waitFor();
@@ -86,9 +89,11 @@ test('under a picture and on a phone the cart is icon only beside Cook, and the 
     const cart = await btn.boundingBox();
     assert.ok(Math.abs(cook.y - cart.y) < 2, 'the cart sits beside Cook');
     assert.ok(cart.width >= 44 && cart.height >= 44, 'a 44px target');
-    // the row is as tall as without the cart: Scale, Ask and Variation on the second row
+    // the row is as tall as without the cart: Scale, Ask and the More menu on the second row
     const scale = await page.getByRole('button', { name: 'Scale' }).boundingBox();
     assert.ok(scale.y > cook.y + cook.height - 1);
+    const more = await page.getByRole('button', { name: 'More actions' }).boundingBox();
+    assert.ok(Math.abs(more.y - scale.y) < 2, 'the menu button shares the second row: no third row');
     for (const w of [390, 320]) {
       await page.setViewportSize({ width: w, height: 700 });
       await settle(page);

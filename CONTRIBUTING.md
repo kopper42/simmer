@@ -84,6 +84,16 @@ DEV_DB=mybranch dev/test-scripts-docker.sh   # also the database scripts and She
 [docs/CI.md](docs/CI.md) describes the workflow that runs these, and
 `scripts/ci/run-local.sh <job>` runs one of its jobs the way the workflow does.
 
+**What a new test leaves to the tests that own it.** Two kinds of test add time and upkeep
+without catching anything:
+
+- A feature's test does not assert its routes' access group, tool name, read-only mark, or
+  the 401 and 403 answers. `tests/access_rules.rs` checks those for every route in the
+  table, and `tests/parity.rs` and `tests/mcp_modes.rs` check the tools.
+- A browser test does not check the stub's answer to a request the page did not make. Such
+  a test passes whatever the page and the server do. A rule of the server is tested in
+  `tests/*.rs`; the browser test checks what the page does with the answer.
+
 ### Rules the tests enforce
 
 - `docs/SETTINGS.md` and `deploy/config.example.toml` are generated from

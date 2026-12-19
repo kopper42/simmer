@@ -10,6 +10,67 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+### Added
+
+- **Start a timer of any length.** A timer button in the top bar opens "Start a timer": tap a
+  preset (1 minute to 1 hour) to start at once, or enter hours, minutes and seconds (up to 24
+  hours) and an optional name. On a phone it opens from the bottom of the screen, and
+  on a screen narrower than 360px it is an item of the menu. Cook mode has
+  the same button in its bar. The timer belongs to no recipe and runs in the timer dock like
+  the others; when it is done, "Start again" runs it again for the same time. Any number can
+  run at once.
+
+### Changed
+
+- **A finished timer keeps ringing until you see it.** The alarm (three beeps and a vibration)
+  now repeats every 5 seconds until the timer is dismissed, started again or given another
+  minute, for up to a minute; before, it beeped once. This holds for the timers of recipe steps
+  too. Timers still ring only while the tab is open, and not on a locked phone.
+- **The tab title shows the timers.** While a timer runs, the browser tab's title starts with
+  the time left of the timer that ends first ("7:29 · Garlic Pasta · Simmer"), and with "Timer
+  done" while a finished timer is in the dock, so a timer can be followed from another tab.
+- **A quieter screen: three controls are icons now.** "Shopping list" in the top bar is a cart
+  icon like the timer beside it, and on the home page "Select" (now named "Select recipes") and
+  the Cards / List switch are icons at every width. Each shows its name as a tooltip, and screen
+  readers read the same names. On a phone nothing moves: the shopping list is still in the
+  menu.
+- **By weight has fewer lines under the ingredients.** Its two settings, "Liquids" and
+  "Small spoon amounts", are now in a small "Weight options" menu (an icon of two sliders)
+  just left of the "By weight" toggle, shown while it is on. The note about estimates under the
+  list is one short line, and the lines "Dry ingredients only" and the small spoons checkbox are
+  gone from there. The choices themselves are unchanged and still remembered in the browser.
+- **"Add to list" has its own icon,** a cart with a plus, so that it is not mistaken for the
+  plain cart in the top bar, which opens the list.
+- **"Variation" moved into the recipe's menu.** The button beside Ask is gone; "Make a
+  variation" is now the first item of the "…" (More actions) menu of a recipe, under the same
+  conditions as before. On a phone the row above the title no longer wraps. Ask → "Make this a
+  variation" is unchanged.
+- **Faster indexing, saves, reads and web navigation.** A new migration drops four unused index
+  tables (`cookware`, `steps`, `timers`, `recipe_images`) and adds read-path indexes for
+  ingredients, labels and shopping lists; single-recipe saves start fewer Git processes and
+  release the repository lock before indexing; concurrent session checks share one database
+  read; saved picture thumbnails carry a `?v=` content hash so browsers cache them immutably;
+  release builds enable thin LTO, HTTP/2 cleartext (h2c) and CSS minification; and the web UI
+  keeps recent lists, recipes and weight conversions in memory for instant back-navigation and
+  cook-mode transitions while updating shopping ticks in place.
+- **A recipe title of two lines is split evenly.** On Home, a title that just misses one line
+  no longer leaves a single word on the second line ("Best Damn Instant / Pot Pulled Pork").
+  Browsers from before 2024 show it as before.
+
+### Fixed
+
+- **The upgrade drill passes between two releases with the same database.**
+  `scripts/compose-drill.py --scenario upgrade` expected every upgrade to change the database,
+  and failed between 0.1.0-rc.7 and 0.1.0-rc.8, which do not differ there. It now reads the
+  last applied migration before and after the upgrade and checks what
+  [docs/INSTALL.md](docs/INSTALL.md#going-back-a-version) says for that case: with a change,
+  the copy, the refusal and the way back; without one, that the older version starts on the
+  same data and nothing is lost.
+- **Shopping list pool deadlock under concurrency.** Shopping reads and writes now run their
+  density and outbox lookups on the connection or transaction they already hold instead of
+  taking a second connection from the pool, and Postgres looks up shopping recipe revisions
+  with an indexed `uuid[]` check instead of casting `id::text`.
+
 ## [0.1.0-rc.8] - 2026-12-18
 
 A release candidate for 0.1.0: what changed since 0.1.0-rc.7. The database is unchanged.

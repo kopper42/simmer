@@ -19,25 +19,44 @@ const HEARTBURN = 'Modify this recipe to minimize heartburn (acid reflux) trigge
 /** Open the Variation sheet on the recipe page and return it. */
 async function openVariation(page, title = 'Bread') {
   await page.getByRole('heading', { name: title, level: 1 }).waitFor();
-  await page.getByRole('button', { name: 'Variation', exact: true }).click();
+  await page.getByRole('button', { name: 'More actions' }).click(); await page.getByRole('menuitem', { name: 'Make a variation' }).click();
   const d = page.getByRole('dialog', { name: 'Make a variation' });
   await d.waitFor();
   return d;
 }
 
-test('variation: offered only with Ask, AI drafts and the right to add', async () => {
+/** The names of the items of the recipe page's "More actions" menu, opened and closed again. */
+async function menuNames(page) {
+  await page.getByRole('heading', { name: 'Bread', level: 1 }).waitFor();
+  await page.getByRole('button', { name: 'More actions' }).click();
+  const names = await page.getByRole('menu').locator('[role^=menuitem]').evaluateAll((xs) => xs.map((x) => x.textContent.trim()));
+  await page.keyboard.press('Escape');
+  return names;
+}
+
+test('variation: "Make a variation" is the first item of the More menu, offered only with Ask, AI drafts and the right to add', async () => {
   // logged out (no `ai`, no `add`)
   await withPage({ hash: '#/r/bread' }, async ({ page }) => {
-    await page.getByRole('heading', { name: 'Bread', level: 1 }).waitFor();
-    assert.equal(await page.getByRole('button', { name: 'Variation', exact: true }).count(), 0);
+    const names = await menuNames(page);
+    assert.ok(names.includes('Print') && !names.includes('Make a variation'), names.join(', '));
   });
   for (const ai of [{ ask: false }, { drafts: false }]) {
     await withPage({ hash: '#/r/bread', login: 'alice', stub: { ai } }, async ({ page }) => {
-      await page.getByRole('heading', { name: 'Bread', level: 1 }).waitFor();
-      await page.getByRole('button', { name: 'More actions' }).waitFor();
-      assert.equal(await page.getByRole('button', { name: 'Variation', exact: true }).count(), 0, JSON.stringify(ai));
+      const names = await menuNames(page);
+      assert.ok(names.includes('Print') && !names.includes('Make a variation'), JSON.stringify(ai) + ': ' + names.join(', '));
     });
   }
+  await withPage({ hash: '#/r/bread', login: 'alice' }, async ({ page }) => {
+    const names = await menuNames(page);
+    assert.equal(names[0], 'Make a variation');
+    // a group of its own: a divider before the rest of the menu
+    await page.getByRole('button', { name: 'More actions' }).click();
+    assert.equal(await page.getByRole('menu').locator(':scope > *').nth(1).getAttribute('role'), 'separator');
+    await page.keyboard.press('Escape');
+    // in the menu only: no button of that name beside Ask
+    assert.equal(await page.getByRole('button', { name: /Variation/i }).count(), 0);
+    assert.deepEqual((await page.locator('.recipe-tools .btn, .recipe-actions .btn').evaluateAll((bs) => bs.map((b) => b.getAttribute('aria-label') || b.textContent.trim()))).filter((n) => /variation/i.test(n)), []);
+  });
 });
 
 test('variation: the sheet sends the request, Cancel aborts it, and the draft opens in the editor and saves with adapted_from', () =>
@@ -669,14 +688,14 @@ const PICS = { pictures: true };
 test('variation: copy the original picture only when the recipe has one, and only when asked', () =>
   withPage({ hash: '#/r/lemon-rice', login: 'alice', stub: PICS }, async ({ page }) => {
     await page.getByRole('heading', { name: 'Lemon Rice', level: 1 }).waitFor();
-    await page.getByRole('button', { name: 'Variation', exact: true }).click();
+    await page.getByRole('button', { name: 'More actions' }).click(); await page.getByRole('menuitem', { name: 'Make a variation' }).click();
     const plain = page.getByRole('dialog', { name: 'Make a variation' });
     await plain.waitFor();
     assert.equal(await plain.getByRole('checkbox', { name: 'Copy the original main picture' }).count(), 0);
     await plain.getByRole('button', { name: 'Close' }).click();
   }).then(() => withPage({ hash: '#/r/shakshuka', login: 'alice', stub: PICS }, async ({ page }) => {
     await page.getByRole('heading', { name: 'Shakshuka', level: 1 }).waitFor();
-    await page.getByRole('button', { name: 'Variation', exact: true }).click();
+    await page.getByRole('button', { name: 'More actions' }).click(); await page.getByRole('menuitem', { name: 'Make a variation' }).click();
     const external = page.getByRole('dialog', { name: 'Make a variation' });
     await external.waitFor();
     assert.equal(await external.getByRole('checkbox', { name: 'Copy the original main picture' }).count(), 0, 'a picture on another site is not copied');

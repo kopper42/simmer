@@ -11,8 +11,7 @@
 import { el } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { api } from '../core/api.js';
-import { relTime, fmtDateTime } from '../core/format.js';
-import { say } from './config/controls.js';
+import { relTime, fmtDateTime, say } from '../core/format.js';
 
 /**
  * What the page says about a type. `caps` are what the type is expected to do until the server

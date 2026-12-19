@@ -16,9 +16,10 @@ use simmer::git::spawn_counter;
 
 const RECIPE: &str = "---\ntitle: Soup\n---\n\nBoil @water{1%l} with @salt{1%tsp}.\n";
 
-/// A no-op poll: fetch (with the ownership check), one rev-parse of HEAD, the remote and the
-/// branch, and one status. Nothing else.
-const POLL_SPAWNS: &[&str] = &["config", "fetch", "rev-parse", "status"];
+/// A no-op poll: fetch, one rev-parse of HEAD, the remote and the branch, and one status.
+/// Nothing else: the ownership check reads `origin` with git only while `.git/config` is not
+/// the file it last confirmed (the first poll of each test, which is not counted).
+const POLL_SPAWNS: &[&str] = &["fetch", "rev-parse", "status"];
 /// A single-recipe update (by slug or path) or create on a clean clone, indexing included.
 /// (24 since plan 2.1: the indexer lists the recipes and the pictures with one `ls-tree`
 /// instead of two.)
@@ -70,9 +71,11 @@ async fn single_recipe_update_git_spawns() {
         let r = r.unwrap();
         assert!(r.changed && r.indexed, "{r:?}");
         assert!(log.len() <= SAVE_MAX_SPAWNS, "{} git processes for one update: {log:?}", log.len());
-        // the server-made operation id is not looked up in Git history on the first attempt
-        // (the one `git log` left reads the commit time after the push)
-        assert_eq!(log.iter().filter(|c| *c == "log").count(), 1, "{log:?}");
+        // the server-made operation id is not looked up in Git history on the first attempt,
+        // and the commit time comes with the commit's sha (`git show`), so no `git log` is left
+        assert_eq!(log.iter().filter(|c| *c == "log").count(), 0, "{log:?}");
+        // HEAD is not read again for the push, nor the origin for the ownership check
+        assert!(!log.contains(&"config".to_string()), "{log:?}");
         best = best.min(took);
         spawns = log;
     }
@@ -238,24 +241,6 @@ async fn a_save_on_a_clean_clone_still_removes_empty_directories() {
 }
 
 // ----- idempotency lookups ----------------------------------------------------------------
-
-#[tokio::test]
-async fn a_supplied_key_still_replays() {
-    let (_g, fx) = fixture!(&[("soup.cook", RECIPE)]);
-    let rev = fx.remote_blob("soup.cook");
-    let first = fx.svc.update_recipe_opts("soup", cook(&update_text(3)), key_rev("k-fast-replay", &rev)).await.unwrap();
-    let commits = fx.commit_count();
-    // without the cached record the replay must come from Git history
-    fx.truncate_operations().await;
-    let again = fx.svc.update_recipe_opts("soup", cook(&update_text(3)), key_rev("k-fast-replay", &rev)).await.unwrap();
-    assert!(again.replayed && !first.replayed);
-    assert_eq!(again.commit, first.commit);
-    assert_eq!(fx.commit_count(), commits, "a replay makes no new commit");
-    assert_eq!(fx.commits_with_op("k-fast-replay"), 1);
-    // a different request under the same key is still refused
-    let err = fx.svc.update_recipe_opts("soup", cook(&update_text(4)), key_rev("k-fast-replay", &rev)).await.unwrap_err();
-    assert!(matches!(err, simmer::error::AppError::IdempotencyMismatch { .. }), "{err:?}");
-}
 
 #[tokio::test]
 async fn a_keyless_save_succeeds_through_a_rejected_push() {

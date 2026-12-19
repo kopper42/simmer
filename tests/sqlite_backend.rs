@@ -75,14 +75,17 @@ async fn a_new_file_is_created_migrated_and_opened_with_the_right_settings() {
     // every table of the starting schema, and the migration is recorded
     let tables = testing::strings(&db.pool, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'recipes_fts_%' ORDER BY name", &[]).await;
     for t in [
-        "cookware", "identity_diagnostics", "image_files", "index_diagnostics", "ingredients", "operations", "recipe_images", "recipe_tags",
-        "recipe_source_links", "recipes", "recipes_fts", "repo_state", "search_words", "session_epochs", "steps", "tags", "timers", "user_state_accounts",
+        "identity_diagnostics", "image_files", "index_diagnostics", "ingredients", "operations", "recipe_tags",
+        "recipe_source_links", "recipes", "recipes_fts", "repo_state", "search_words", "session_epochs", "tags", "user_state_accounts",
         "user_state_density_cache", "user_state_shopping_list", "user_state_shopping_item", "user_state_shopping_outbox",
     ] {
         assert!(tables.iter().any(|x| x == t), "table {t} is missing: {tables:?}");
     }
     assert!(!tables.iter().any(|x| x == "user_state_user_preferences"), "the saved colour themes were dropped (migration 0006): {tables:?}");
-    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations WHERE success", &[]).await, 9);
+    for t in ["cookware", "steps", "timers", "recipe_images"] {
+        assert!(!tables.iter().any(|x| x == t), "the unread table {t} was dropped (migration 0010): {tables:?}");
+    }
+    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations WHERE success", &[]).await, 10);
     assert_eq!(testing::int(&db.pool, "SELECT max(version) FROM _sqlx_migrations", &[]).await, db::latest_known_migration_of(&db.pool));
     assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM session_epochs WHERE uid = '*' AND epoch > 0", &[]).await, 1, "the global epoch row");
 
@@ -103,6 +106,8 @@ async fn a_new_file_is_created_migrated_and_opened_with_the_right_settings() {
         assert_eq!(mmap, d.mmap_bytes as i64);
         let temp: i64 = sqlx::query_scalar("PRAGMA temp_store").fetch_one(&mut **conn).await.unwrap();
         assert_eq!(temp, if d.temp_store_memory { 2 } else { 1 }, "temp_store MEMORY (2) or FILE (1)");
+        let wal_limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit").fetch_one(&mut **conn).await.unwrap();
+        assert_eq!(wal_limit, 64 << 20, "the -wal file is cut back to 64 MiB");
     }
     drop((a, b));
 
@@ -124,14 +129,14 @@ async fn a_new_file_is_created_migrated_and_opened_with_the_right_settings() {
 
     // a second start changes nothing; so do three at once on a brand-new file
     db::migrate(&db.pool).await.unwrap();
-    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 9);
+    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 10);
     let url2 = testing::sqlite_url_in(db.dir.path(), "second");
     let (p1, p2, p3) = (db::connect(&url2).await.unwrap(), db::connect(&url2).await.unwrap(), db::connect(&url2).await.unwrap());
     let (r1, r2, r3) = tokio::join!(db::migrate(&p1), db::migrate(&p2), db::migrate(&p3));
     r1.unwrap();
     r2.unwrap();
     r3.unwrap();
-    assert_eq!(testing::int(&p3, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 9);
+    assert_eq!(testing::int(&p3, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 10);
 
     // a file with a migration this binary does not know is refused, untouched
     testing::execute(&db.pool, "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (99990001, 'from the future', true, x'00', 0)", &[])
@@ -324,7 +329,7 @@ async fn a_file_the_database_rejects_fails_alone_and_leaves_nothing_behind() {
     assert!(!db::is_data_error(&wrong) && !db::is_unreachable(&wrong), "{wrong}");
     let unique = AppError::from(testing::try_execute(&db.pool, "INSERT INTO repo_state (key, value) VALUES ('k', 'v'), ('k', 'w')", &[]).await.unwrap_err());
     assert!(db::is_data_error(&unique), "{unique}");
-    let foreign = AppError::from(testing::try_execute(&db.pool, "INSERT INTO steps (recipe_path, position, text, segments) VALUES ('none.cook', 0, '', '[]')", &[]).await.unwrap_err());
+    let foreign = AppError::from(testing::try_execute(&db.pool, "INSERT INTO ingredients (recipe_path, position, name, name_key) VALUES ('none.cook', 0, 'x', 'x')", &[]).await.unwrap_err());
     assert!(db::is_data_error(&foreign), "foreign keys are enforced: {foreign}");
     let dead = testing::dead_pool(&db.pool, Duration::from_millis(300));
     let down = db::ping(&dead).await.unwrap_err();

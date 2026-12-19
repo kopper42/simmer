@@ -758,6 +758,14 @@ impl AppService {
     /// started it. A batch read by this process is answered from memory; any other from its
     /// `progress.json`, where a batch still marked `reading` whose reader is not in this
     /// process (the server restarted) is reported as `failed`.
+    pub async fn url_import_progress_async(&self, id: &str) -> AppResult<UrlProgress> {
+        // the answer may stat the batch directory and read and parse its `progress.json`:
+        // blocking file calls, run on the blocking pool
+        let (svc, id) = (self.clone(), id.to_string());
+        crate::blocking::unbounded(move || svc.url_import_progress(&id)).await?
+    }
+
+    /// [`Self::url_import_progress_async`], on the calling thread (blocking file calls).
     pub fn url_import_progress(&self, id: &str) -> AppResult<UrlProgress> {
         let gone = || AppError::NotFound("no such batch of web addresses: it was discarded, or it expired; start again".into());
         let path = self.import_staging().progress_path(id).ok_or_else(gone)?;

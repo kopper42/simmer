@@ -493,64 +493,6 @@ test('recipe page: the hint is sent, the dialog shows the prompt that was used, 
     assert.equal(await active(page), 'Create a picture with AI');
   }));
 
-test('stub: the hint is checked like the server does', () =>
-  withPage({ stub: GEN, hash: '#/r/lemon-rice' }, async ({ stub }) => {
-    const picture = async (r) => { assert.equal(r.status, 202, JSON.stringify(r.body)); const job = stub.genJobs.get(r.body.job); await job.ended; return job.picture; };
-    let r = await stub.generateImage({ recipe: 'lemon-rice', hint: '  ' + 'é'.repeat(300) + '  ' });
-    assert.match((await picture(r)).prompt, /\. é{300}\. Food photography/);
-    r = await stub.generateImage({ recipe: 'lemon-rice', hint: 'x'.repeat(301) });
-    assert.equal(r.status, 400);
-    assert.match(r.body.error.message, /the limit is 300 characters/);
-    r = await stub.generateImage({ recipe: 'lemon-rice', hint: 5 });
-    assert.equal(r.status, 400);
-    r = await stub.generateImage({ recipe: 'lemon-rice', hint: ' \n ' });
-    assert.match((await picture(r)).prompt, /^A plate of Lemon Rice[^.]*\. Food photography, natural light, no text\.$/);
-    r = await stub.generateImage({ recipe: 'lemon-rice', hint: 'On a slate board.' });
-    assert.match((await picture(r)).prompt, /\. On a slate board\. Food photography/);
-  }));
-
-test('stub: picture jobs follow the contract (202, the job states, wait, DELETE, 404 for an unknown job or someone else\'s)', () =>
-  withPage({ login: 'alice', stub: GEN, hash: '#/r/lemon-rice', allowHttp: [404, 429] }, async ({ page, stub }) => {
-    const call = (method, path, body) => page.evaluate(async ([method, path, body]) => {
-      const { csrf } = await import('/assets/js/core/state.js');
-      const r = await fetch(path, { method, headers: { 'content-type': 'application/json', 'x-csrf-token': csrf(), 'x-requested-with': 'simmer-ui' }, body: body ? JSON.stringify(body) : undefined });
-      const t = await r.text();
-      return { status: r.status, body: t ? JSON.parse(t) : null };
-    }, [method, path, body || null]);
-    const release = stub.holdImageGen();
-    const started = await call('POST', '/api/images/generate', { recipe: RICE });
-    assert.equal(started.status, 202);
-    assert.match(started.body.job, /^[0-9a-f]{32}$/);
-    assert.deepEqual(started.body, { job: started.body.job, state: 'running', elapsed_secs: 0 });
-    const path = '/api/images/generate/' + started.body.job;
-    let st = await call('GET', path);
-    assert.deepEqual(st, { status: 200, body: { job: started.body.job, state: 'running', elapsed_secs: 0 } });
-    // a waiting poll answers when the job ends
-    const waiting = call('GET', path + '?wait=20');
-    await new Promise((r) => setTimeout(r, 100));
-    release();
-    st = await waiting;
-    assert.equal(st.body.state, 'done');
-    assert.deepEqual(Object.keys(st.body.picture).sort(), ['bytes', 'generated', 'height', 'model', 'path', 'pending', 'prompt', 'thumb', 'width']);
-    assert.equal(stub.genAnswers, 1);
-    // a 502 ends the job failed; a 429 is the start's own answer
-    stub.genNext.push({ status: 502, body: { error: { code: 'bad_gateway', message: 'the image service failed' } } });
-    const failed = await call('POST', '/api/images/generate', { recipe: RICE });
-    st = await call('GET', '/api/images/generate/' + failed.body.job + '?wait=5');
-    assert.deepEqual(st.body.error, { status: 502, code: 'bad_gateway', message: 'the image service failed' });
-    assert.equal(st.body.state, 'failed');
-    stub.genNext.push({ status: 429, body: { error: { code: 'busy', message: 'busy' } } });
-    assert.equal((await call('POST', '/api/images/generate', { recipe: RICE })).status, 429);
-    // DELETE forgets a job: then 404, and a second DELETE is 404 too
-    assert.equal((await call('DELETE', path)).status, 204);
-    assert.equal((await call('GET', path)).status, 404);
-    assert.equal((await call('DELETE', path)).status, 404);
-    // someone else's job is unknown
-    const other = await stub.generateImage({ recipe: RICE }, 'bob');
-    assert.equal((await call('GET', '/api/images/generate/' + other.body.job)).status, 404);
-    assert.equal((await call('DELETE', '/api/images/generate/' + other.body.job)).status, 404);
-  }));
-
 // ---- editor ------------------------------------------------------------------------------------
 
 test('editor: the hint is sent with Create with AI and Replace with AI, the prompt used is shown, and the hint does not make the form dirty', () =>

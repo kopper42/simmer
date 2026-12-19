@@ -28,6 +28,29 @@ async function ready(page) {
   return region(page);
 }
 
+// The follow tests run on the page's fake clock (`clock: true`), stopped once the section is
+// shown: the follow timer fires only when the test moves the clock on, so no test waits for the
+// real tick, and "nothing is asked" holds for every tick the test ran. Answers come in real time.
+const FOLLOW_MS = 3000; // FOLLOW_MS of views/settings/logs.js
+/** Stop the page's clock; pauseAt refuses a time already past, hence a little ahead. */
+const stopClock = async (page) => page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+/** Run `ticks` follow ticks, then give a request they sent the time to reach the stub. */
+async function runTicks(page, ticks) {
+  await page.clock.runFor(ticks * FOLLOW_MS);
+  await page.waitForTimeout(150);
+}
+/** Move the clock on one tick at a time until `cond()` holds. */
+async function ticksUntil(page, cond, what, max = 20) {
+  for (let i = 0; i < max; i++) {
+    if (await cond()) return;
+    await page.clock.runFor(FOLLOW_MS);
+    await page.waitForTimeout(20);
+  }
+  assert.fail(`${what}: not after ${max} ticks`);
+}
+/** Whether a line with this text is in the list (shown or scrolled away). */
+const hasLine = async (page, text) => (await list(page).locator('.logs-line', { hasText: text }).count()) > 0;
+
 test('in the Server group after Video import tools for an administrator, and not there for an ordinary user', async () => {
   await withPage({ ...asAdmin(), hash: '#/settings' }, async ({ page }) => {
     const nav = page.getByRole('navigation', { name: 'Settings sections' });
@@ -110,47 +133,52 @@ test('the search matches message, target and fields without case; an error id fi
   }));
 
 test('follow asks for the lines after the newest one held and appends them, without a live region', () =>
-  withPage(asAdmin(), async ({ page, stub }) => {
+  withPage(asAdmin({}, { clock: true }), async ({ page, stub }) => {
     const r = await ready(page);
+    await stopClock(page);
     assert.ok(await r.getByLabel('Follow new lines').isChecked(), 'on by default');
     assert.equal(await r.getByRole('button', { name: 'Refresh' }).isVisible(), false, 'Refresh is for when follow is off');
     stub.addLogLines([{ level: 'warn', message: 'disk nearly full' }, { level: 'info', message: 'backup done' }]);
-    await list(page).locator('.logs-line', { hasText: 'backup done' }).waitFor({ timeout: 8000 });
+    await ticksUntil(page, () => hasLine(page, 'backup done'), 'the new lines');
     assert.deepEqual((await shown(page)).slice(-2), ['disk nearly full', 'backup done']);
     const followed = gets(stub).filter((x) => x.query.after);
     assert.equal(followed[0].query.after, '5');
     assert.ok(followed.every((x) => x.query.level === undefined));
     // no live region around the lines: following stays quiet for a screen reader
     assert.equal(await region(page).locator('[aria-live], [role=log], [role=status]').count(), 0);
-    // a quiet server: the next answer is empty, nothing changes
+    // a quiet server: the next answer is empty, nothing changes (the page asks again only once it
+    // has taken the answer before, so two more requests mean the first was taken)
     const n = await list(page).locator('.logs-line').count();
-    await page.waitForTimeout(3500);
+    const asked = gets(stub).length;
+    await ticksUntil(page, async () => gets(stub).length >= asked + 2, 'two more follow requests');
     assert.equal(await list(page).locator('.logs-line').count(), n);
     assert.equal(gets(stub).at(-1).query.after, '7');
   }));
 
 test('someone who scrolled up is not moved by new lines; at the bottom the view follows', () =>
-  withPage(asAdmin({ lines: Array.from({ length: 200 }, (_, i) => ({ message: `line ${i + 1}` })) }), async ({ page, stub }) => {
+  withPage(asAdmin({ lines: Array.from({ length: 200 }, (_, i) => ({ message: `line ${i + 1}` })) }, { clock: true }), async ({ page, stub }) => {
     await ready(page);
+    await stopClock(page);
     await list(page).evaluate((n) => { n.scrollTop = 0; });
     stub.addLogLines([{ message: 'while reading' }]);
-    await list(page).locator('.logs-line', { hasText: 'while reading' }).waitFor({ state: 'attached', timeout: 8000 });
+    await ticksUntil(page, () => hasLine(page, 'while reading'), 'the line read while scrolled up');
     assert.equal(await list(page).evaluate((n) => n.scrollTop), 0, 'left where it was');
     await list(page).evaluate((n) => { n.scrollTop = n.scrollHeight; });
     stub.addLogLines([{ message: 'at the bottom' }]);
-    await list(page).locator('.logs-line', { hasText: 'at the bottom' }).waitFor({ timeout: 8000 });
+    await ticksUntil(page, () => hasLine(page, 'at the bottom'), 'the line at the bottom');
     await page.waitForTimeout(50);
     assert.ok(await list(page).evaluate((n) => n.scrollHeight - n.scrollTop - n.clientHeight <= 2), 'kept at the bottom');
   }));
 
 test('follow stops once the section is left, and Refresh asks when follow is off', () =>
-  withPage(asAdmin(), async ({ page, stub }) => {
+  withPage(asAdmin({}, { clock: true }), async ({ page, stub }) => {
     const r = await ready(page);
+    await stopClock(page);
     await r.getByLabel('Follow new lines').uncheck();
     const refresh = r.getByRole('button', { name: 'Refresh' });
     await refresh.waitFor();
     stub.addLogLines([{ message: 'only on refresh' }]);
-    await page.waitForTimeout(3500);
+    await runTicks(page, 3);
     assert.equal(await list(page).locator('.logs-line', { hasText: 'only on refresh' }).count(), 0, 'nothing is asked while follow is off');
     await refresh.click();
     await list(page).locator('.logs-line', { hasText: 'only on refresh' }).waitFor();
@@ -158,40 +186,48 @@ test('follow stops once the section is left, and Refresh asks when follow is off
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Backup', exact: true }).click();
     await page.getByRole('region', { name: 'Backup', exact: true }).waitFor();
     const n = gets(stub).length;
-    await page.waitForTimeout(3600);
+    await runTicks(page, 3);
     assert.equal(gets(stub).length, n, 'no request after leaving');
   }));
 
 test('follow asks nothing while the tab is hidden, and never sends a request while one runs', () =>
-  withPage(asAdmin(), async ({ page, stub }) => {
+  withPage(asAdmin({}, { clock: true }), async ({ page, stub }) => {
     await ready(page);
+    await stopClock(page);
     // the tab is hidden: no request at the next ticks
     await page.evaluate(() => Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }));
     const n = gets(stub).length;
-    await page.waitForTimeout(3600);
+    await runTicks(page, 3);
     assert.equal(gets(stub).length, n, 'nothing asked while hidden');
     await page.evaluate(() => { delete document.hidden; });
-    // shown again, with a server that answers slower than a tick
-    let running = 0, most = 0, done = 0;
+    // shown again, with a server that answers only when the test lets it, after several ticks
+    let running = 0, most = 0, done = 0, answer;
+    const held = new Promise((ok) => { answer = ok; });
     await page.route('**/api/settings/logs*', async (route) => {
       running++; most = Math.max(most, running);
-      await new Promise((ok) => setTimeout(ok, 4500));
+      await held;
       await route.continue().catch(() => {});
       running--; done++;
     });
     stub.addLogLines([{ message: 'slow to come' }]);
-    await list(page).locator('.logs-line', { hasText: 'slow to come' }).waitFor({ timeout: 12000 });
-    await page.waitForTimeout(3500);
+    await ticksUntil(page, async () => running === 1, 'the follow request');
+    await runTicks(page, 3);
+    assert.equal(most, 1, 'one request at a time');
+    answer();
+    await list(page).locator('.logs-line', { hasText: 'slow to come' }).waitFor();
+    // and following carries on afterwards, still one at a time
+    await ticksUntil(page, async () => done >= 2, 'the next follow request');
     assert.equal(most, 1, 'one request at a time');
     assert.ok(done >= 1);
     await page.unrouteAll({ behavior: 'ignoreErrors' });
   }));
 
 test('a restart of the server: the lines held are thrown away and loaded afresh', () =>
-  withPage(asAdmin(), async ({ page, stub }) => {
+  withPage(asAdmin({}, { clock: true }), async ({ page, stub }) => {
     await ready(page);
+    await stopClock(page);
     stub.restartLogs([{ message: 'started again' }]);
-    await list(page).locator('.logs-line', { hasText: 'started again' }).waitFor({ timeout: 8000 });
+    await ticksUntil(page, () => hasLine(page, 'started again'), 'the lines after the restart');
     assert.deepEqual(await shown(page), ['started again']);
   }));
 
@@ -209,12 +245,13 @@ test('nothing logged yet: an empty state', () =>
   }));
 
 test('a server that keeps no buffer says so plainly, offers no controls and asks nothing more', () =>
-  withPage(asAdmin({ capturing: false }), async ({ page, stub }) => {
+  withPage(asAdmin({ capturing: false }, { clock: true }), async ({ page, stub }) => {
     const r = region(page);
     await r.getByText('This server keeps no log lines').waitFor();
+    await stopClock(page);
     assert.equal(await r.locator('.logs-controls').isVisible(), false);
     assert.equal(await r.getByRole('heading', { name: 'No log lines yet' }).count(), 0);
-    await page.waitForTimeout(3500);
+    await runTicks(page, 3);
     assert.equal(gets(stub).length, 1);
   }));
 
@@ -234,13 +271,14 @@ test('a failed first load shows the error with Try again', () =>
   }));
 
 test('a failed request while following keeps the lines, says so once, and follow carries on', () =>
-  withPage({ ...asAdmin(), allowHttp: [502] }, async ({ page, stub }) => {
+  withPage(asAdmin({}, { clock: true, allowHttp: [502] }), async ({ page, stub }) => {
     const r = await ready(page);
+    await stopClock(page);
     stub.override('GET', '/api/settings/logs', 502, { error: { code: 'bad_gateway', message: 'the server is busy' } });
-    await r.locator('.logs-problem').getByRole('alert').waitFor({ timeout: 8000 });
+    await ticksUntil(page, async () => (await r.locator('.logs-problem').getByRole('alert').count()) > 0, 'the error');
     assert.equal((await shown(page)).length, 4, 'the lines are kept');
     stub.addLogLines([{ message: 'after the failure' }]);
-    await list(page).locator('.logs-line', { hasText: 'after the failure' }).waitFor({ timeout: 8000 });
+    await ticksUntil(page, () => hasLine(page, 'after the failure'), 'the line after the failure');
     assert.equal(await r.locator('.logs-problem').getByRole('alert').count(), 0, 'the error goes once an answer comes');
   }));
 

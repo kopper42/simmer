@@ -97,7 +97,10 @@ pub(super) async fn connect(url: &str, tuning: &crate::config::SqliteTuning) -> 
         // a negative cache_size is in KiB
         .pragma("cache_size", format!("-{}", tuning.cache_bytes / 1024))
         .pragma("mmap_size", tuning.mmap_bytes.to_string())
-        .pragma("temp_store", if tuning.temp_store_memory { "MEMORY" } else { "FILE" });
+        .pragma("temp_store", if tuning.temp_store_memory { "MEMORY" } else { "FILE" })
+        // the -wal file is cut back to 64 MiB after a checkpoint, so a full reindex does not
+        // leave it at its largest size for good
+        .pragma("journal_size_limit", "67108864");
     Ok(SqlitePoolOptions::new().max_connections(super::SQLITE_MAX_CONNECTIONS).acquire_timeout(Duration::from_secs(10)).connect_with(opts).await?)
 }
 
@@ -205,6 +208,9 @@ pub(super) async fn set_state(conn: &mut SqliteConnection, key: &str, value: &st
 /// Insert or replace the `recipes` row and its search document.
 pub(super) async fn upsert_recipe(conn: &mut SqliteConnection, r: &super::index_write::RecipeRow<'_>) -> AppResult<()> {
     let d = r.derived;
+    // straight to text: no serde_json::Value tree of the body first
+    let metadata = serde_json::to_string(r.metadata).map_err(|e| AppError::Internal(e.to_string()))?;
+    let body = serde_json::to_string(r.body).map_err(|e| AppError::Internal(e.to_string()))?;
     let seq: i64 = sqlx::query_scalar(
         "INSERT INTO recipes (id, path, slug, title, title_key, description, description_key, servings, servings_text, prep_minutes,
                               cook_minutes, total_minutes, source, metadata, body, source_text, content_hash, blob_sha, commit_sha,
@@ -248,8 +254,8 @@ pub(super) async fn upsert_recipe(conn: &mut SqliteConnection, r: &super::index_
     .bind(d.cook_minutes)
     .bind(d.total_minutes)
     .bind(&d.source)
-    .bind(r.metadata.to_string())
-    .bind(r.body.to_string())
+    .bind(metadata)
+    .bind(body)
     .bind(r.source)
     .bind(super::content_hash(r.source))
     .bind(r.blob_sha)
@@ -300,10 +306,6 @@ pub(super) async fn clear_old_rows(conn: &mut SqliteConnection, path: &str, exis
         for table in super::index_write::CHILD_TABLES {
             let sql = match table {
                 "ingredients" => "DELETE FROM ingredients WHERE recipe_path = $1",
-                "cookware" => "DELETE FROM cookware WHERE recipe_path = $1",
-                "steps" => "DELETE FROM steps WHERE recipe_path = $1",
-                "timers" => "DELETE FROM timers WHERE recipe_path = $1",
-                "recipe_images" => "DELETE FROM recipe_images WHERE recipe_path = $1",
                 "recipe_tags" => "DELETE FROM recipe_tags WHERE recipe_path = $1",
                 "recipe_source_links" => "DELETE FROM recipe_source_links WHERE recipe_path = $1",
                 other => return Err(crate::error::AppError::Internal(format!("no DELETE for child table {other}"))),
@@ -333,7 +335,9 @@ async fn insert_chunked<T>(
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(head);
         qb.push_values(chunk, |mut b, item| push(&mut b, item));
         tail(&mut qb);
-        qb.build().execute(&mut *conn).await?;
+        // not kept in the statement cache: the text depends on the number of rows, and such
+        // one-off statements would push the hot read statements out of it
+        qb.build().persistent(false).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -363,33 +367,6 @@ pub(super) async fn insert_child_rows(conn: &mut SqliteConnection, path: &str, r
         |_| {},
     )
     .await?;
-    insert_chunked(conn, "INSERT INTO cookware (recipe_path, position, step_position, name, quantity) ", 5, &rows.cookware, |b, r| {
-        b.push_bind(p.clone()).push_bind(r.position).push_bind(r.step_position).push_bind(r.name.clone()).push_bind(r.quantity.clone());
-    }, |_| {})
-    .await?;
-    insert_chunked(conn, "INSERT INTO steps (recipe_path, position, section_name, text, segments, timer_seconds) ", 6, &rows.steps, |b, r| {
-        b.push_bind(p.clone())
-            .push_bind(r.position)
-            .push_bind(r.section_name.clone())
-            .push_bind(r.text.clone())
-            .push_bind(r.segments.to_string())
-            .push_bind(r.timer_seconds);
-    }, |_| {})
-    .await?;
-    insert_chunked(conn, "INSERT INTO timers (recipe_path, position, step_position, name, quantity, unit, seconds) ", 7, &rows.timers, |b, r| {
-        b.push_bind(p.clone())
-            .push_bind(r.position)
-            .push_bind(r.step_position)
-            .push_bind(r.name.clone())
-            .push_bind(r.quantity.clone())
-            .push_bind(r.unit.clone())
-            .push_bind(r.seconds);
-    }, |_| {})
-    .await?;
-    insert_chunked(conn, "INSERT INTO recipe_images (recipe_path, role, position, step_position, image_path, hash) ", 6, &rows.images, |b, r| {
-        b.push_bind(p.clone()).push_bind(r.role).push_bind(r.position).push_bind(r.step_position).push_bind(r.image_path.clone()).push_bind(r.hash.clone());
-    }, |_| {})
-    .await?;
     insert_chunked(conn, "INSERT INTO tags (name, name_key, kind) ", 3, &rows.labels, |b, r| {
         b.push_bind(r.name.clone()).push_bind(r.name.to_lowercase()).push_bind(r.kind);
     }, |qb| {
@@ -416,7 +393,8 @@ pub(super) async fn insert_child_rows(conn: &mut SqliteConnection, path: &str, r
 pub(super) async fn picture_info(pool: &SqlitePool, paths: &[String]) -> AppResult<std::collections::HashMap<String, crate::images::PictureInfo>> {
     let rows = sqlx::query(
         "SELECT f.path, f.width, f.height,
-                (SELECT t.path FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1) AS thumb
+                (SELECT t.path FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1) AS thumb,
+                (SELECT t.blob_sha FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1) AS thumb_sha
          FROM image_files f WHERE f.path IN (SELECT value FROM json_each($1)) AND NOT f.is_thumb",
     )
     .bind(json_list(paths))
@@ -429,6 +407,7 @@ pub(super) async fn picture_info(pool: &SqlitePool, paths: &[String]) -> AppResu
                 width: r.get::<Option<i32>, _>("width").map(|v| v as u32),
                 height: r.get::<Option<i32>, _>("height").map(|v| v as u32),
                 thumb: r.get("thumb"),
+                thumb_sha: r.get("thumb_sha"),
             };
             (r.get::<String, _>("path"), info)
         })
@@ -559,7 +538,8 @@ pub(super) const SUMMARY_COLS: &str = "r.id, r.id_source, r.id_state,
           WHERE i.recipe_path = r.path GROUP BY i.name_key ORDER BY pos LIMIT 6) x) AS ingredient_names,
     r.image_path, r.image_generated,
     (SELECT json_object('width', f.width, 'height', f.height,
-                        'thumb', (SELECT t.path FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1))
+                        'thumb', (SELECT t.path FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1),
+                        'thumb_sha', (SELECT t.blob_sha FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1))
        FROM image_files f WHERE f.path = r.image_path) AS image_info";
 
 /// SQLite refuses a LIKE pattern longer than this many bytes (SQLITE_MAX_LIKE_PATTERN_LENGTH).

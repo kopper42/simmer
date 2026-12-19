@@ -11,9 +11,14 @@ Scenarios (each for --backend sqlite or postgres):
            given the installation's project (a custom -p too), and says STOP when run with the
            wrong one; the docker run form (--volumes-from) sees its data.
   upgrade  install --baseline-image, fill it, upgrade to --image as INSTALL.md section 5 says,
-           check the automatic SQLite copy (PostgreSQL: the documented dump), check that the
-           older image refuses the newer database, go back with the documented commands, and
-           check what stayed and what was lost; then upgrade once more.
+           then go back a version as INSTALL.md says and upgrade once more. What going back
+           must look like depends on whether the upgrade changed the database, which the drill
+           reads from the database itself (the last migration applied, before and after):
+           changed    the automatic SQLite copy is there (PostgreSQL: the documented dump), the
+                      older image refuses the newer database, the documented commands put the
+                      copy back, and what was saved after the upgrade is lost as documented;
+           unchanged  the older image starts on the same data ("If it starts, you are done")
+                      and nothing is lost, in either direction.
 
 Everything runs under a project name starting with "drill-" in a temporary directory, with
 ports on 127.0.0.1 only, and is removed at the end unless --keep is given. Needs docker with
@@ -26,13 +31,16 @@ Exit status: 0 when every check passed, 1 when one failed, 2 for a usage or setu
 import argparse
 import base64
 import http.cookiejar
+import io
 import json
 import os
 import pathlib
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -235,6 +243,34 @@ class Install:
         snap["history_commits"] = r.stdout.decode().strip() if r.returncode == 0 else "none"
         return snap
 
+    def schema_version(self):
+        """The last migration applied to the installation's database. Read from the database,
+        not asked of the server, so that the drill knows by itself whether an upgrade changed
+        the database."""
+        query = "SELECT coalesce(max(version), 0) FROM _sqlx_migrations"
+        if self.backend == "postgres":
+            r = self.dc("exec", "-T", "db", "psql", "-U", "simmer", "-d", "simmer", "-Atc", query)
+            return int(r.stdout.decode().strip())
+        # SQLite: read a copy of the file and its write-ahead log, taken out of the running
+        # container. A copy made in the middle of a write can be unreadable: try again.
+        last = None
+        for _ in range(5):
+            r = self.dc("exec", "-T", "simmer", "sh", "-c",
+                        "cd /data && tar cf - simmer.db simmer.db-wal simmer.db-shm 2>/dev/null", check_rc=False)
+            with tempfile.TemporaryDirectory(prefix="simmer-drill-db-") as d:
+                try:
+                    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+                        t.extractall(d, filter="data")
+                    con = sqlite3.connect(os.path.join(d, "simmer.db"))
+                    try:
+                        return int(con.execute(query).fetchone()[0])
+                    finally:
+                        con.close()
+                except (tarfile.TarError, sqlite3.Error, OSError) as e:
+                    last = e
+            time.sleep(1)
+        raise RuntimeError(f"could not read the database version from /data/simmer.db: {last}")
+
     def down(self):
         self.dc("down", "-v", "--remove-orphans", check_rc=False)
 
@@ -361,7 +397,8 @@ def scenario_upgrade(work, args):
     u.add_recipe("Old bread", with_picture=True)
     u.add_account("cook", COOK_PASSWORD)
     s0 = u.snapshot(shopping=False)
-    log(f"  baseline: {s0}")
+    v0 = u.schema_version()
+    log(f"  baseline: {s0}, database version {v0}")
 
     dump = work / "simmer-before-upgrade.dump"
     if args.backend == "postgres":
@@ -377,31 +414,38 @@ def scenario_upgrade(work, args):
     s1 = u.snapshot(shopping=False)
     for k in s0:
         check(s0[k] == s1[k], f"upgraded: {k} kept")
-    backups = ""
-    if args.backend == "sqlite":
-        backups = u.dc("exec", "-T", "simmer", "sh", "-c", "ls /data/backups/ 2>/dev/null").stdout.decode().split()
-        check(any(b.startswith("simmer-") and "-schema-" in b and b.endswith(".db") for b in backups), f"the upgrade copied the database first: {backups}")
+    v1 = u.schema_version()
+    check(v1 >= v0, f"upgraded: the database version did not go down ({v0} -> {v1})")
+    changed = v1 > v0
+    log(f"  the upgrade {'changed the database: version ' + str(v0) + ' -> ' + str(v1) if changed else 'did not change the database: version ' + str(v1) + ' in both'}")
+    backups = []
+    if args.backend == "sqlite" and changed:
+        # No directory yet is an empty list here, and the check below says what is missing.
+        backups = u.dc("exec", "-T", "simmer", "sh", "-c", "ls /data/backups/ 2>/dev/null || true").stdout.decode().split()
+        check(any(b.startswith("simmer-") and b.endswith(f"-schema-{v0}.db") for b in backups),
+              f"the upgrade copied the database of version {v0} first: {backups}")
     u.add_recipe("New bread")
     u.add_account("late", COOK_PASSWORD)
     u.add_shopping()
 
+    if not changed:
+        going_back_unchanged(u, args, v1)
+        u.down()
+        return
+
     log(f"going back to {args.baseline_image} without restoring: must refuse")
     u.set_image(args.baseline_image)
     u.dc("up", "-d")
-    refused = False
-    for _ in range(60):
-        logs = u.dc("logs", "simmer").stdout.decode(errors="replace")
-        if "newer than this simmer binary understands" in logs:
-            refused = True
-            break
-        time.sleep(1)
-    check(refused, "the older version refuses the newer database with the documented message")
+    check(refuses(u), "the older version refuses the newer database with the documented message")
     check(u.status("/ready") != 200, "the older version does not serve the newer database")
 
     log("going back with the documented commands (INSTALL.md, Going back a version)")
     u.dc("stop", "simmer")
     if args.backend == "sqlite":
-        copy = sorted(b for b in backups if b.endswith(".db"))[-1]
+        copies = sorted(b for b in backups if b.endswith(f"-schema-{v0}.db"))
+        if not copies:
+            raise RuntimeError("no copy of the database from before the upgrade to put back")
+        copy = copies[-1]
         script = (
             "set -e; cd /data; [ -f simmer.db ] || echo 'STOP: no simmer.db here.'; ls backups/; "
             "mv simmer.db simmer.db.newer; rm -f simmer.db-wal simmer.db-shm; "
@@ -435,6 +479,47 @@ def scenario_upgrade(work, args):
     check("New bread" in s3["titles"], "upgraded again: recipes intact")
     check(s3.get("shopping_lines") == [] or "lemons" not in " ".join(s3.get("shopping_lines", [])), "upgraded again: shopping made after the first upgrade is gone (documented loss)")
     u.down()
+
+
+def refuses(u, secs=60):
+    """Whether the server says, within `secs`, that the database is newer than it understands."""
+    for _ in range(secs):
+        if "newer than this simmer binary understands" in u.dc("logs", "simmer").stdout.decode(errors="replace"):
+            return True
+        if u.status("/ready") == 200:
+            return False
+        time.sleep(1)
+    return False
+
+
+def going_back_unchanged(u, args, version):
+    """The rest of the upgrade drill when the upgrade did not change the database: INSTALL.md,
+    "Going back a version", step 1. The older version starts on the same data, nothing is put
+    back, and nothing is lost in either direction."""
+    log(f"going back to {args.baseline_image}: starts on the same data (INSTALL.md, Going back a version, step 1)")
+    u.set_image(args.baseline_image)
+    u.dc("up", "-d")
+    check(u.wait_status({200}), "the older version starts on the unchanged database")
+    check(not refuses(u, secs=1), "the older version does not refuse the database")
+    check(u.login() == 200, "after going back: administrator logs in")
+    s2 = u.snapshot(shopping=False)
+    log(f"  after going back: {s2}")
+    check("New bread" in s2["titles"] and "Old bread" in s2["titles"], "after going back: recipes saved before and after the upgrade are there")
+    check(s2["pictures_served"] == [200], "after going back: the picture is served")
+    check("cook" in s2["accounts"] and "late" in s2["accounts"], "after going back: accounts made before and after the upgrade kept")
+    check(u.schema_version() == version, f"after going back: the database version is still {version}")
+
+    log(f"upgrading once more to {args.image}")
+    u.set_image(args.image)
+    u.dc("up", "-d")
+    check(u.wait_status({200}), "upgraded again: /ready 200")
+    check(u.login() == 200, "upgraded again: administrator logs in")
+    s3 = u.snapshot()
+    log(f"  upgraded again: {s3}")
+    check("New bread" in s3["titles"] and "Old bread" in s3["titles"], "upgraded again: recipes intact")
+    check("cook" in s3["accounts"] and "late" in s3["accounts"], "upgraded again: accounts intact")
+    check("lemons" in " ".join(s3.get("shopping_lines", [])), "upgraded again: the shopping list made after the first upgrade is still there")
+    check("salt" in [str(x).lower() for x in s3.get("staples", []) if isinstance(s3.get("staples"), list)], "upgraded again: the staple made after the first upgrade is still there")
 
 
 def main():

@@ -57,15 +57,17 @@ pub struct ServedImage {
 }
 
 /// `Cache-Control` of a picture. A full picture's path is its content hash, so a browser may
-/// keep it for a year without asking again; a thumbnail's path is the full picture's hash, so
-/// its bytes can change under the same path and it is always revalidated. `public` (shared
-/// caches may keep it) only when anyone may read the recipes; otherwise `private`.
-pub fn cache_control(thumb: bool, open_to_anyone: bool) -> &'static str {
-    match (thumb, open_to_anyone) {
-        (false, true) => "public, max-age=31536000, immutable",
-        (false, false) => "private, max-age=31536000, immutable",
-        (true, true) => "no-cache",
-        (true, false) => "private, no-cache",
+/// keep it for a year without asking again. A thumbnail's path is the full picture's hash, so
+/// its bytes can change under the same path: it is revalidated, unless the address carries the
+/// version of the bytes served (`?v=`, [`images::thumb_url`]), which makes it as fixed as a full
+/// picture (`immutable` is `true` then). `public` (shared caches may keep it) only when anyone
+/// may read the recipes; otherwise `private`.
+pub fn cache_control(immutable: bool, open_to_anyone: bool) -> &'static str {
+    match (immutable, open_to_anyone) {
+        (true, true) => "public, max-age=31536000, immutable",
+        (true, false) => "private, max-age=31536000, immutable",
+        (false, true) => "no-cache",
+        (false, false) => "private, no-cache",
     }
 }
 
@@ -164,7 +166,9 @@ pub(super) async fn picture_rows(
         }
         let blobs = blobs.clone();
         running.spawn(async move {
-            let head = blobs.read_prefix(&sha, images::HEADER_BYTES).await?.unwrap_or_default();
+            // the size from the tree listing lets a large picture's header be read without
+            // costing (killing) a pool worker
+            let head = blobs.read_prefix_sized(&sha, Some(size), images::HEADER_BYTES).await?.unwrap_or_default();
             if images::sniff(&head) != Some(pp.media_type) {
                 // never served (the bytes are not what the name says), so not a picture file
                 tracing::warn!(path = %path, "picture content does not match its extension; not indexed or served");
@@ -265,11 +269,19 @@ impl AppService {
         let store = self.pending_images();
         let p2 = path.clone();
         let thumb_path = crate::blocking::run_or(&crate::blocking::PICTURE, move || -> AppResult<Option<String>> {
-            // one walk of the directory: expired files go, and the total of what stays is
-            // the starting point of the size cap for both stores below
-            let (_, total) = store.sweep_total();
-            let mut total = Some(total);
+            // at most one walk of the directory, and only when a new file is stored: expired
+            // files go, and the total of what stays is the starting point of the size cap for
+            // both stores below. An upload that stores nothing new (the picture is in the
+            // repository or already pending, the thumbnail too) walks nothing; the poller's
+            // sweep removes expired files meanwhile.
+            let mut total: Option<u64> = None;
+            let walk_before_new = |p: &PicturePath, total: &mut Option<u64>| {
+                if total.is_none() && !store.contains(p) {
+                    *total = Some(store.sweep_total().1);
+                }
+            };
             if !in_repo {
+                walk_before_new(&p2, &mut total);
                 store.store_counted(&p2, &full.bytes, &mut total)?;
             }
             drop(full);
@@ -284,6 +296,7 @@ impl AppService {
                         return Ok(Some(existing.repo_path()));
                     }
                     let tp = PicturePath::thumbnail(&p2.hash, t.media_type);
+                    walk_before_new(&tp, &mut total);
                     store.store_counted(&tp, &t.bytes, &mut total)?;
                     Ok(Some(tp.repo_path()))
                 }
@@ -304,13 +317,16 @@ impl AppService {
     /// A pending file is read and checked first. The `ETag` of a full picture is its hash (in
     /// the path); of a thumbnail an opaque value that changes with its bytes (the blob sha in
     /// the repository, the SHA-256 of the bytes in the pending area).
-    pub async fn serve_image(&self, hh: &str, file: &str, if_none_match: Option<&str>) -> AppResult<Option<ServedImage>> {
+    ///
+    /// `version` is the `v` of the query. A thumbnail in the index whose blob sha starts with it
+    /// is served `immutable` ([`images::thumb_url`] puts it there); any other thumbnail (no `v`,
+    /// a stale one, or a pending file) keeps `no-cache`. Full pictures ignore it.
+    pub async fn serve_image(&self, hh: &str, file: &str, if_none_match: Option<&str>, version: Option<&str>) -> AppResult<Option<ServedImage>> {
         let rel = format!("{}/{hh}/{file}", images::IMAGES_DIR);
         let Some(pp) = PicturePath::parse(&rel) else { return Ok(None) };
         let matches = |etag: &str| if_none_match.is_some_and(|v| crate::assets::none_match(v, etag));
         let open = self.cfg.access.level(crate::access::Group::Read) == crate::access::Level::Anyone;
-        let cache_control = cache_control(pp.thumb, open);
-        let served = |etag: String, body: ImageBody| ServedImage { media_type: pp.media_type, etag, cache_control, body };
+        let served = |etag: String, immutable: bool, body: ImageBody| ServedImage { media_type: pp.media_type, etag, cache_control: cache_control(immutable, open), body };
         let not_served = || {
             tracing::warn!(path = %rel, "picture content does not match its extension; not served");
             Ok(None)
@@ -321,6 +337,8 @@ impl AppService {
         {
             let size = size as u64;
             let etag = if pp.thumb { format!("\"{sha}\"") } else { format!("\"{}\"", pp.hash) };
+            let immutable = !pp.thumb || version.is_some_and(|v| images::thumb_version_matches(v, &sha));
+            let served = |etag: String, body: ImageBody| served(etag, immutable, body);
             if matches(&etag) {
                 return Ok(Some(served(etag, ImageBody::NotModified)));
             }
@@ -347,7 +365,8 @@ impl AppService {
         }
         let etag = if pp.thumb { format!("\"{}\"", images::content_hash(&bytes)) } else { format!("\"{}\"", pp.hash) };
         let body = if matches(&etag) { ImageBody::NotModified } else { ImageBody::Bytes(bytes.into()) };
-        Ok(Some(served(etag, body)))
+        // a pending thumbnail has no version: its address names no bytes, so it is revalidated
+        Ok(Some(served(etag, !pp.thumb, body)))
     }
 
     /// Width, height and thumbnail of each path: from the index, else from the pending area.
@@ -437,7 +456,18 @@ impl AppService {
                 image: None,
             });
         }
-        let tree = repo.ls_tree_pictures(base).await?;
+        // pictures may be removed only when the recipe lets go of some: then the `.cook` entries
+        // are needed as well, and one `git ls-tree` of the whole tree gives both
+        let may_remove = {
+            let new_set: HashSet<&String> = new_refs.iter().collect();
+            old_refs.iter().any(|r| !new_set.contains(r))
+        };
+        let (cook_entries, tree) = if may_remove {
+            let (cook, pictures) = repo.ls_tree_index(base).await?;
+            (Some(cook), pictures)
+        } else {
+            (None, repo.ls_tree_pictures(base).await?)
+        };
         let in_tree = |p: &str| tree.get(p).is_some_and(|e| e.is_regular_file());
         let thumb_in_tree = |hash: &str| MediaType::ALL.iter().any(|mt| in_tree(&PicturePath::thumbnail(hash, *mt).repo_path()));
         let store = self.pending_images();
@@ -504,7 +534,11 @@ impl AppService {
         if candidates.is_empty() {
             return Ok(staged);
         }
-        let others: Vec<(String, TreeEntry)> = repo.ls_tree_entries(base).await?.into_iter().filter(|(p, _)| p != recipe_path).collect();
+        let cook_entries = match cook_entries {
+            Some(c) => c,
+            None => repo.ls_tree_entries(base).await?,
+        };
+        let others: Vec<(String, TreeEntry)> = cook_entries.into_iter().filter(|(p, _)| p != recipe_path).collect();
         let Ok(mentioned) = self.hashes_mentioned(repo, base, &others, Some(recipe_path), candidates.iter().map(|c| c.hash.clone()).collect()).await? else {
             return Ok(staged);
         };
@@ -694,33 +728,6 @@ impl AppService {
             files.into_values().filter(|f| hashes.contains(&f.hash) && (f.is_thumb || refs.contains(&f.path))).map(|f| (f.path, f.blob_sha)).collect();
         wanted.sort();
         Ok(wanted)
-    }
-
-    /// Every referenced picture (and its thumbnails) present at the indexed commit, as
-    /// (repository path, bytes): the reading of the export before plan 5.1, for
-    /// [`AppService::export_zip_reference`].
-    #[cfg(feature = "testing")]
-    pub(super) async fn export_pictures(&self, texts: &[&str]) -> AppResult<Vec<(String, Vec<u8>)>> {
-        let mut refs: HashSet<String> = HashSet::new();
-        for t in texts {
-            refs.extend(images::pictures_of_text(t).all());
-        }
-        if refs.is_empty() {
-            return Ok(vec![]);
-        }
-        let hashes: HashSet<String> = refs.iter().filter_map(|r| PicturePath::parse(r).map(|p| p.hash)).collect();
-        let mut conn = db::acquire(&self.pool).await?;
-        let files = db::image_files(&mut conn).await?;
-        drop(conn);
-        let mut out = vec![];
-        let mut wanted: Vec<&ImageFileRow> = files.values().filter(|f| hashes.contains(&f.hash) && (f.is_thumb || refs.contains(&f.path))).collect();
-        wanted.sort_by(|a, b| a.path.cmp(&b.path));
-        for f in wanted {
-            if let Some(b) = self.blobs.read(&f.blob_sha, images::MAX_PICTURE_BLOB_BYTES, false).await? {
-                out.push((f.path.clone(), b.to_vec()));
-            }
-        }
-        Ok(out)
     }
 }
 

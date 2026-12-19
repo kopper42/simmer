@@ -14,11 +14,14 @@
 //!   body and its newline were consumed. After a prefix read the rest is drained when it is at
 //!   most [`DRAIN_MAX`], else the worker is killed. A read that is cancelled, times out, or
 //!   fails part-way drops its lease with the worker still out of step, and dropping kills it
-//!   (`kill_on_drop`), so leftover bytes are never parsed as the next header.
+//!   (`kill_on_drop`), so leftover bytes are never parsed as the next header. A caller that
+//!   knows the size from the tree listing ([`BlobPool::read_prefix_sized`]) reads the prefix
+//!   of such a large blob from a one-shot process instead, and the worker is not lost.
 //! * An unexpected `missing` or a broken pipe (EOF, crash) on a reused worker kills it and
 //!   retries once on a new one: a repack after a fetch can delete pack files a long-lived
 //!   worker still has open. An idle worker whose repository directory was replaced (a new
-//!   clone at the same path) is not reused.
+//!   clone at the same path) is not reused once that is seen: the directory's identity is
+//!   checked (a `stat`) at most once per [`ORIGIN_RECHECK`], not on every read.
 //! * The cache holds bytes only, keyed by the immutable blob sha. Which path may be served,
 //!   and whether it exists at the indexed commit, is decided by the caller on every request.
 
@@ -29,7 +32,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
@@ -45,8 +48,14 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// After a prefix read, a remainder up to this size is read and dropped to keep the worker;
 /// a larger remainder kills it instead.
 pub const DRAIN_MAX: u64 = 1024 * 1024;
-/// Largest blob one cache entry may hold (also limited to a quarter of the cache).
-pub const CACHE_ITEM_MAX: usize = 512 * 1024;
+/// Largest blob one cache entry may hold (also limited to a quarter of the cache): the
+/// largest picture `serve_image` reads into memory (`STREAM_ABOVE`), so every buffered
+/// picture can be kept.
+pub const CACHE_ITEM_MAX: usize = 1024 * 1024;
+/// How long a check of the repository directory's identity (a `stat`) is believed before a
+/// lease checks again: a new clone at the same path is noticed within this time (a read
+/// that meets it meanwhile is retried on a new worker as for a repack).
+const ORIGIN_RECHECK: Duration = Duration::from_secs(1);
 /// One-shot streams (large pictures) running at once; more wait within [`READ_TIMEOUT`].
 pub const STREAMS_MAX: usize = 8;
 /// `core.deltaBaseCacheLimit` of a pool worker. Git's default (96 MiB) is per process and a
@@ -185,8 +194,9 @@ struct ByteCache {
     item_max: usize,
     used: usize,
     tick: u64,
-    map: HashMap<String, (Bytes, u64)>,
-    order: BTreeMap<u64, String>,
+    // keys shared between both maps; a lookup by `&str` allocates nothing
+    map: HashMap<Arc<str>, (Bytes, u64)>,
+    order: BTreeMap<u64, Arc<str>>,
 }
 
 impl ByteCache {
@@ -196,10 +206,10 @@ impl ByteCache {
 
     fn get(&mut self, sha: &str) -> Option<Bytes> {
         let (b, t) = self.map.get_mut(sha)?;
-        self.order.remove(t);
+        let key = self.order.remove(t)?;
         self.tick += 1;
         *t = self.tick;
-        self.order.insert(self.tick, sha.to_string());
+        self.order.insert(self.tick, key);
         Some(b.clone())
     }
 
@@ -215,8 +225,9 @@ impl ByteCache {
         }
         self.tick += 1;
         self.used += b.len();
-        self.order.insert(self.tick, sha.to_string());
-        self.map.insert(sha.to_string(), (b, self.tick));
+        let key: Arc<str> = Arc::from(sha);
+        self.order.insert(self.tick, key.clone());
+        self.map.insert(key, (b, self.tick));
     }
 }
 
@@ -258,6 +269,8 @@ pub struct BlobPool {
     waiting: AtomicUsize,
     streams: Arc<Semaphore>,
     cache: Mutex<ByteCache>,
+    /// The last [`git_dir_id`] seen and when it was read ([`ORIGIN_RECHECK`]).
+    origin: Mutex<Option<(Instant, Option<(u64, u64)>)>>,
 }
 
 /// A worker leased to one read. Dropped without [`Lease::release`] (an error, a cancelled or
@@ -314,12 +327,29 @@ impl BlobPool {
             waiting: AtomicUsize::new(0),
             streams: Arc::new(Semaphore::new(STREAMS_MAX)),
             cache: Mutex::new(ByteCache::new(cache_bytes)),
+            origin: Mutex::new(None),
         }
+    }
+
+    /// Identity of the repository directory, read again (a `stat`) at most once per
+    /// [`ORIGIN_RECHECK`] unless `fresh` (a new process is started anyway, which costs far
+    /// more than the `stat`). Keeps a synchronous `stat` off the async worker on most reads.
+    fn origin(&self, fresh: bool) -> Option<(u64, u64)> {
+        let now = Instant::now();
+        if !fresh
+            && let Some((at, id)) = *self.origin.lock().unwrap()
+            && now.duration_since(at) < ORIGIN_RECHECK
+        {
+            return id;
+        }
+        let id = git_dir_id(&self.dir);
+        *self.origin.lock().unwrap() = Some((now, id));
+        id
     }
 
     fn spawn(&self) -> AppResult<Worker> {
         SPAWNS.fetch_add(1, Ordering::Relaxed);
-        let origin = git_dir_id(&self.dir);
+        let origin = self.origin(true);
         Ok(Worker { cat: CatFile::start_with(&self.dir, &[WORKER_DELTA_CACHE])?, origin })
     }
 
@@ -335,7 +365,7 @@ impl BlobPool {
                 self.slots.clone().acquire_owned().await.map_err(|_| AppError::Internal("blob pool closed".into()))?
             }
         };
-        let origin = git_dir_id(&self.dir);
+        let origin = self.origin(false);
         let reused = loop {
             let w = self.idle.lock().unwrap().pop();
             match w {
@@ -453,6 +483,52 @@ impl BlobPool {
             Outcome::Bytes(v) => Ok(Some(v)),
             _ => Ok(None),
         }
+    }
+
+    /// [`Self::read_prefix`] for a blob whose size the caller knows from the tree listing
+    /// (`size`, `None` when unknown). A blob whose rest after `n` bytes is larger than
+    /// [`DRAIN_MAX`] would cost a pool worker (killed, since it cannot be drained): its prefix
+    /// is read from a one-shot `git cat-file blob` instead, which is stopped (killed and
+    /// reaped) once `n` bytes are in, so the persistent workers stay alive while the indexer
+    /// reads the headers of many large pictures.
+    pub async fn read_prefix_sized(&self, sha: &str, size: Option<u64>, n: usize) -> AppResult<Option<Vec<u8>>> {
+        match size {
+            Some(size) if size.saturating_sub(n as u64) > DRAIN_MAX => {}
+            _ => return self.read_prefix(sha, n).await,
+        }
+        if !valid_sha(sha) {
+            return Ok(None);
+        }
+        if let Some(b) = self.cache.lock().unwrap().get(sha) {
+            return Ok(Some(b[..n.min(b.len())].to_vec()));
+        }
+        let work = async {
+            use std::process::Stdio;
+            let _permit = self.streams.clone().acquire_owned().await.map_err(|_| AppError::Internal("blob pool closed".into()))?;
+            SPAWNS.fetch_add(1, Ordering::Relaxed);
+            let mut child = tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.dir)
+                .args(["cat-file", "blob", sha])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| AppError::Git(format!("cannot run git: {e}")))?;
+            let mut out = child.stdout.take().ok_or_else(|| AppError::Git("no stdout for git cat-file".into()))?;
+            let mut head = Vec::with_capacity(n);
+            let read = (&mut out).take(n as u64).read_to_end(&mut head).await;
+            // the rest is not wanted: stop git and reap it
+            drop(out);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            read?;
+            // nothing at all: missing, or not a blob (git said so on stderr)
+            Ok(if head.is_empty() { None } else { Some(head) })
+        };
+        tokio::time::timeout(READ_TIMEOUT, work).await.map_err(|_| AppError::Git("git cat-file timed out".into()))?
     }
 
     /// A large blob of known `size` as a stream from its own `git cat-file blob` (a slow
@@ -605,6 +681,26 @@ mod tests {
         assert_eq!(pool.read(&shas[1], 1 << 20, false).await.unwrap().unwrap(), small);
     }
 
+    #[tokio::test]
+    async fn a_sized_prefix_of_a_large_blob_keeps_the_worker() {
+        let big = data(3 * 1024 * 1024, 11);
+        let small = data(1000, 12);
+        let (tmp, shas) = repo(&[big.clone(), small.clone()]);
+        let pool = BlobPool::new(tmp.path(), 1, 0);
+        assert_eq!(pool.read(&shas[1], 1 << 20, false).await.unwrap().unwrap(), small);
+        let pid = pool.idle_pids();
+        let size = Some(big.len() as u64);
+        for _ in 0..3 {
+            assert_eq!(pool.read_prefix_sized(&shas[0], size, 64 * 1024).await.unwrap().unwrap(), big[..64 * 1024]);
+        }
+        assert_eq!(pool.idle_pids(), pid, "the pool's worker was not used, so not killed");
+        // a small blob (or an unknown size) still goes through the pool
+        assert_eq!(pool.read_prefix_sized(&shas[1], Some(1000), 16).await.unwrap().unwrap(), small[..16]);
+        assert_eq!(pool.read_prefix_sized(&shas[0], None, 16).await.unwrap().unwrap(), big[..16]);
+        assert!(pool.idle_pids().is_empty(), "without a size the large rest kills the worker, as before");
+        assert!(pool.read_prefix_sized("0123456789abcdef0123456789abcdef01234567", Some(5 << 20), 16).await.unwrap().is_none());
+    }
+
     /// Poll a future, let git write into the pipe, poll it again; `Some` when it finished.
     async fn poll_twice<F: Future + Unpin>(mut f: F) -> Option<F::Output> {
         let mut out = None;
@@ -723,6 +819,8 @@ mod tests {
         // the old directory stays alive elsewhere, so the new one cannot reuse its inode
         std::fs::rename(tmp.path().join(".git"), other.path().join("old.git")).unwrap();
         std::fs::rename(other.path().join(".git"), tmp.path().join(".git")).unwrap();
+        // the directory's identity is believed for ORIGIN_RECHECK; after that it is seen
+        tokio::time::sleep(ORIGIN_RECHECK + Duration::from_millis(50)).await;
         assert_eq!(pool.read(&sb, 1 << 20, false).await.unwrap().unwrap(), b);
         assert_ne!(pool.idle_pids()[0], pid);
         assert!(pool.read(&shas[0], 1 << 20, false).await.unwrap().is_none(), "the old clone's blob is gone");

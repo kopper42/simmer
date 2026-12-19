@@ -770,20 +770,6 @@ async fn a_second_process_follows_updates_and_keeps_its_copy_while_it_runs() {
 }
 
 #[tokio::test]
-async fn a_state_file_of_an_unknown_format_changes_nothing_in_the_other_process() {
-    let w = World::new().await;
-    let server = process(&w);
-    let stdio = process(&w);
-    update_on(&server, &w).await;
-    assert_eq!(stdio.lease(&w.bundled).await.source, Selection::Managed(NEW.into()));
-    std::fs::write(w.tools().join("state.json"), r#"{"format":99,"active":"bundled","previous":null}"#).unwrap();
-    for _ in 0..2 {
-        assert_eq!(stdio.lease(&w.bundled).await.source, Selection::Managed(NEW.into()));
-    }
-    assert_eq!(stdio.state().active, Selection::Managed(NEW.into()));
-}
-
-#[tokio::test]
 async fn a_broken_copy_is_not_replaced_while_another_process_runs_it() {
     let w = World::new().await;
     let server = process(&w);

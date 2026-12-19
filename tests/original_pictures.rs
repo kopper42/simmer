@@ -249,7 +249,10 @@ async fn detail_preview_and_old_versions_carry_source_images() {
     let app = common::app(&fx.svc);
     let (st, d) = http(&app, "GET", "/api/recipes/soup", &[], Value::Null).await;
     assert_eq!(st, StatusCode::OK, "{d}");
-    assert_eq!(d["source_images"], json!([{"path": a, "url": format!("/{a}"), "thumb_url": format!("/{}", thumb_of(&a)), "width": 32, "height": 20}]));
+    // an indexed thumbnail's address carries its version (the start of its blob sha)
+    let ta_url = images::thumb_url(&ta, Some(&fx.remote_blob(&ta)));
+    assert!(ta_url.starts_with(&format!("/{ta}?v=")), "{ta_url}");
+    assert_eq!(d["source_images"], json!([{"path": a, "url": format!("/{a}"), "thumb_url": ta_url, "width": 32, "height": 20}]));
     assert!(d["images"].as_array().unwrap().is_empty() && d["image"].is_null(), "not the main picture, not the gallery: {d}");
     let (_, plain) = http(&app, "GET", "/api/recipes/plain", &[], Value::Null).await;
     assert_eq!(plain["source_images"], json!([]), "always present");
@@ -334,7 +337,7 @@ async fn backups_and_selections_carry_source_pictures_and_bring_them_back() {
         }
         let d = dst.svc.get_recipe("soup").await.unwrap();
         assert_eq!(paths(&d.source_images), vec![a.as_str(), b.as_str()], "{what}");
-        assert_eq!(d.source_images[0].thumb_url.as_deref(), Some(format!("/{ta}").as_str()), "{what}");
+        assert_eq!(d.source_images[0].thumb_url.as_deref(), Some(images::thumb_url(&ta, Some(&dst.remote_blob(&ta))).as_str()), "{what}");
     }
 }
 

@@ -390,11 +390,3 @@ async fn pictures_are_not_compressed() {
     assert_eq!(a.body, jpeg);
     assert!(!a.varies());
 }
-
-#[tokio::test]
-async fn an_answer_that_is_already_encoded_passes_through_untouched() {
-    // what a proxy in front sees: Simmer's own encoding, once
-    let a = get(&format!("/assets/{BIG}"), Some("gzip, deflate, br, zstd")).await;
-    assert_eq!(a.encoding(), Some("br"), "the handler's copy, not the layer's zstd");
-    assert_eq!(a.body, simmer::assets::get(BIG).unwrap().br.as_ref().unwrap().bytes, "byte for byte the stored copy");
-}

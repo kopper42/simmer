@@ -167,7 +167,7 @@ pub struct LabelSpelling {
 ///
 /// `wanted(kind, name)` is asked about each label row (`tags`, a small table) by its stored
 /// name; the spellings are then read for the accepted rows only, through
-/// `recipe_tags_tag_idx`, instead of aggregating every link. Every spelling a label row's
+/// `recipe_tags_tag_path_idx`, instead of aggregating every link. Every spelling a label row's
 /// links carry equals the row's name without regard to case (`lower` on Postgres, the
 /// lowercase `name_key` on SQLite: links are made by that key), which is what `wanted` may
 /// rely on (`service::label_check` says how it does).

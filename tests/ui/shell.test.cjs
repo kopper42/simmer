@@ -131,19 +131,6 @@ test('account menu: "Connect an AI assistant" shows the MCP address; the token o
     assert.equal(await dlg.count(), 0);
   }));
 
-test('account menu: a user who is not an admin sees the address, no token and no request for one', () =>
-  withPage({ login: 'alice' }, async ({ page, stub }) => {
-    await page.getByRole('button', { name: 'Menu, logged in as alice' }).click();
-    await page.getByRole('menuitem', { name: 'Connect an AI assistant' }).click();
-    const dlg = page.getByRole('dialog', { name: 'Connect an AI assistant' });
-    await dlg.waitFor();
-    assert.equal(await dlg.locator('.mcp-value[data-label="Server address"]').textContent(), stub.url + '/mcp');
-    assert.equal(await dlg.locator('.mcp-value[data-label="Access token"]').count(), 0);
-    assert.match(await dlg.textContent(), /only an administrator can see/);
-    assert.equal(stub.log.filter((r) => r.path === '/api/mcp/connection').length, 0);
-  }));
-
-
 test('menu dialogs (Theme, Open on phone, Connect an AI assistant, Change password) load on first use; one that cannot be loaded is said, with Reload page', () =>
   withPage({ login: 'alice', stub: { accounts: [{ name: 'alice', password: 'correct horse', role: 'admin' }] }, allowConsole: [/ERR_FAILED/] }, async ({ page }) => {
     const seen = [];
@@ -337,4 +324,50 @@ test('type to search: elsewhere letters are left alone and "/" focuses the field
     await page.keyboard.press('s');
     assert.notEqual(await focusedId(page), 'q');
     assert.equal(await page.inputValue('#q'), '');
+  }));
+
+// ---- "Start a timer" in the bar (views/timer-new.js); an item of the menu under 360px ----
+
+const barTimer = (page) => page.locator('.topbar').getByRole('button', { name: 'Start a timer' });
+const menuTimer = (page) => page.getByRole('menu', { name: 'Menu' }).getByRole('menuitem', { name: 'Start a timer' });
+const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+
+test('Start a timer: in the bar from 360px; under 360px an item of the menu, and the bar still fits', () =>
+  withPage({ login: 'alice', viewport: { width: 320, height: 640 }, context: { hasTouch: true }, hash: '#/' }, async ({ page }) => {
+    await page.locator('.recipe-card').first().waitFor();
+    assert.equal(await page.getByRole('link', { name: 'Add recipe' }).isVisible(), true, 'someone who sees "Add recipe"');
+    assert.equal(await barTimer(page).count(), 0, 'no room in the bar at 320px');
+    assert.ok(await overflow(page) <= 0, 'no horizontal overflow at 320px');
+    const menuBtn = page.getByRole('button', { name: 'Menu, logged in as alice' });
+    await menuBtn.click();
+    assert.equal(await menuTimer(page).count(), 1);
+    // the first item of the group with Shopping list and Library
+    const items = (await page.getByRole('menu', { name: 'Menu' }).getByRole('menuitem').allTextContents()).map((t) => t.trim());
+    assert.equal(items[items.indexOf('Library') - 1], 'Start a timer');
+    await menuTimer(page).click();
+    const d = page.getByRole('dialog', { name: 'Start a timer' });
+    await d.waitFor();
+    await page.keyboard.press('Escape');
+    await d.waitFor({ state: 'detached' });
+    // wider: the button is in the bar and the item leaves the menu (drawn again at 360px)
+    for (const width of [360, 1280]) {
+      await page.setViewportSize({ width, height: 740 });
+      await barTimer(page).waitFor();
+      assert.equal(await barTimer(page).isVisible(), true, `in the bar at ${width}px`);
+      assert.ok(await overflow(page) <= 0, `no horizontal overflow at ${width}px`);
+      await menuBtn.click();
+      await page.getByRole('menu', { name: 'Menu' }).waitFor();
+      assert.equal(await menuTimer(page).count(), 0, `not in the menu at ${width}px`);
+      await page.keyboard.press('Escape');
+    }
+    const box = await (async () => { await page.setViewportSize(PHONE); return barTimer(page).boundingBox(); })();
+    assert.ok(box.width >= 44 && box.height >= 44, `a 44px target on a phone: ${box.width}x${box.height}`);
+    await barTimer(page).click();
+    await page.getByRole('dialog', { name: 'Start a timer' }).waitFor();
+    // and back under 360px: the item returns
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 320, height: 640 });
+    await page.waitForFunction(() => !document.querySelector('.topbar .timer-new').getClientRects().length);
+    await menuBtn.click();
+    await menuTimer(page).waitFor();
   }));

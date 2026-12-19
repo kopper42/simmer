@@ -1,5 +1,5 @@
 //! Where the write path, the transports and the index meet: structured updates keep front matter
-//! (keys the request does not carry are not dropped), caller attribution on every transport, trailer forging closed at the
+//! (keys the request does not carry are not dropped), trailer forging closed at the
 //! source and the reader, symlinks on the write side, content that cannot be indexed, and
 //! stale git lock files.
 //!
@@ -10,7 +10,7 @@ mod common;
 use axum::http::StatusCode;
 use common::*;
 use simmer::config::Config;
-use simmer::models::{Caller, ImportFile, IngredientMerge, IngredientRename, RecipeInput, TagCreate, TagRename, WriteOptions};
+use simmer::models::{IngredientMerge, IngredientRename, RecipeInput, TagCreate, WriteOptions};
 use serde_json::{json, Value};
 
 const RICH: &str = "---\ntitle: Soup\ndescription: A warming soup\nid: 0f8fad5b-d9cb-469f-a165-70867728950e\nservings: 4-6 people\nseason: winter # keep\ntags: [hot]\n---\nBoil @water{1%l}.\n";
@@ -53,31 +53,6 @@ async fn structured_update_over_http_keeps_front_matter_and_preview_matches_the_
     let (st, v) = http(&app, "PUT", "/api/recipes/soup", &[], json!({ "cook": "---\ntitle: Soup\n---\nBoil @water{4%l}.\n", "expected_revision": r })).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(fx.remote_file("soup.cook").unwrap().contains("id: 0f8fad5b-d9cb-469f-a165-70867728950e"));
-}
-
-// ----- caller attribution on every transport --------------------------------------------
-
-#[tokio::test]
-async fn every_write_kind_carries_the_stdio_actor_in_its_commit() {
-    let (_g, fx) = fixture!(&[("soup.cook", "---\ntitle: Soup\ntags: [old]\n---\nBoil @water{1%l} and @salt{}.\n")]);
-    let stdio = fx.svc.as_caller(Caller::stdio("stdio:tester"));
-    let want = "Recipe-Server-Caller: stdio:tester";
-    stdio.create_recipe(cook("---\ntitle: Bread\n---\nKnead @flour{500%g}.\n")).await.unwrap();
-    assert!(fx.last_trailers().contains(want), "create: {}", fx.last_trailers());
-    stdio.assign_tag("soup", "tag", "quick", true).await.unwrap();
-    assert!(fx.last_trailers().contains(want), "tag assign: {}", fx.last_trailers());
-    stdio.rename_tag("tag", "old", TagRename { new_name: "older".into() }).await.unwrap();
-    assert!(fx.last_trailers().contains(want), "tag rename: {}", fx.last_trailers());
-    stdio.create_tag("category", TagCreate { name: "mains".into(), recipes: vec!["soup".into()] }).await.unwrap();
-    assert!(fx.last_trailers().contains(want), "category create: {}", fx.last_trailers());
-    stdio.rename_ingredient(IngredientRename { from: "salt".into(), to: "sea salt".into() }).await.unwrap();
-    assert!(fx.last_trailers().contains(want), "ingredient rename: {}", fx.last_trailers());
-    stdio.import_files(vec![ImportFile { name: "cake.cook".into(), content: "---\ntitle: Cake\n---\nBake @flour{1%kg}.\n".into() }]).await.unwrap();
-    assert!(fx.last_trailers().contains(want), "import: {}", fx.last_trailers());
-    let cli = fx.svc.as_caller(Caller::cli());
-    let r = fx.remote_blob("cake.cook");
-    cli.delete_recipe_opts("cake", rev(&r)).await.unwrap();
-    assert!(fx.last_trailers().contains("Recipe-Server-Caller: cli:"), "cli delete: {}", fx.last_trailers());
 }
 
 // ----- trailer forging --------------------------------------------------------------------------

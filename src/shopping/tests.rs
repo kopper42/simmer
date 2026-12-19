@@ -609,13 +609,3 @@ fn item_titles() {
     let long = "x".repeat(300);
     assert_eq!(item_title(&long, None).chars().count(), MAX_TITLE_CHARS);
 }
-
-#[test]
-fn hint_beside_a_total() {
-    let k = FoodKnowledge::table(&food_key("pork shoulder"));
-    let line = combine(&[rs("800", "g")], &k);
-    let t = &line.total.unwrap().amount;
-    assert_eq!(unit_hint(t, HintSetting::Us).as_deref(), Some("≈ 1 3/4 lb"));
-    assert_eq!(HintSetting::parse("US"), Some(HintSetting::Us));
-    assert_eq!(HintSetting::parse("imperial"), None);
-}

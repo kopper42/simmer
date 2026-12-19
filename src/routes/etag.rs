@@ -58,18 +58,36 @@ pub const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/", env!("SIMMER_GIT
 /// The weak validator (`W/"…"`, 32 hex digits) of one answer. `route` names the endpoint,
 /// `params` its normalized parameters.
 pub fn validator(build: &str, format_version: i32, state: &db::IndexValidatorState, route: &str, params: &[&str]) -> String {
-    let input = serde_json::json!([
-        "simmer-index-etag-1",
-        build,
-        format_version,
-        state.generation,
-        state.format_version,
-        state.indexed_head,
-        state.last_indexed_at,
-        route,
-        params,
-    ]);
-    let digest = Sha256::digest(input.to_string().as_bytes());
+    // Each field goes into the hash as is, with its length in front (and a presence byte for
+    // an optional one, a count for the parameters), so no two different inputs feed the same
+    // bytes; no JSON text is built for it.
+    fn text(h: &mut Sha256, s: &str) {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    fn opt(h: &mut Sha256, s: Option<&str>) {
+        match s {
+            None => h.update([0u8]),
+            Some(s) => {
+                h.update([1u8]);
+                text(h, s);
+            }
+        }
+    }
+    let mut h = Sha256::new();
+    text(&mut h, "simmer-index-etag-2");
+    text(&mut h, build);
+    h.update(format_version.to_le_bytes());
+    opt(&mut h, state.generation.as_deref());
+    opt(&mut h, state.format_version.as_deref());
+    opt(&mut h, state.indexed_head.as_deref());
+    opt(&mut h, state.last_indexed_at.as_deref());
+    text(&mut h, route);
+    h.update((params.len() as u64).to_le_bytes());
+    for p in params {
+        text(&mut h, p);
+    }
+    let digest = h.finalize();
     format!("W/\"{}\"", hex::encode(&digest[..16]))
 }
 

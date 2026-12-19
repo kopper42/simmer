@@ -8,10 +8,13 @@
 // never by "is someone logged in": Library and "Open on phone" need `can.read`, Settings `can.admin`,
 // "Connect an AI assistant" `mcp.connect`, "Log in" `access.login`, "Change password" a session
 // of a local account (`local`; a directory user's password is not kept here). "Add recipe" follows
-// `can.add`, so it shows in a kiosk where anyone may add. "Shopping list" (a link in the bar from
-// 600px, and an item of the menu) follows `shopping.enabled` and `can.shopping_read`. Behind the
+// `can.add`, so it shows in a kiosk where anyone may add. "Shopping list" (an icon link in the bar
+// from 600px, and an item of the menu) follows `shopping.enabled` and `can.shopping_read`. Behind the
 // login wall of a private server (`can.read` false) the bar is the wordmark and the menu with
 // Theme and Log in.
+//
+// "Start a timer" (views/timer-new.js) is an icon button in the bar for everyone who may read.
+// Under 360px the bar has no room for it (CSS hides it), so the menu has it as an item there.
 
 import { el, setKids, debounce } from './core/dom.js';
 import { icon } from './core/icons.js';
@@ -29,10 +32,16 @@ const loadShare = () => import('./views/share.js');
 const loadMcp = () => import('./views/mcp-connect.js');
 const loadTheme = () => import('./views/theme-picker.js');
 const loadPassword = () => import('./views/password.js');
+const loadTimer = () => import('./views/timer-new.js');
 const openQrDialog = () => withModule(loadShare, (m) => m.openQrDialog());
 const openMcpDialog = () => withModule(loadMcp, (m) => m.openMcpDialog());
 const openThemeDialog = () => withModule(loadTheme, (m) => m.openThemeDialog());
 const openChangePasswordDialog = () => withModule(loadPassword, (m) => m.openChangePasswordDialog());
+const openTimerDialog = () => withModule(loadTimer, (m) => m.openTimerDialog());
+
+// Below this width the timer button does not fit in the bar (css/components.css hides it there)
+// and is an item of the menu instead.
+const NARROW = window.matchMedia('(max-width: 359px)');
 
 let parts = null;
 
@@ -76,14 +85,17 @@ export function initShell() {
   const account = el('div', { id: 'account', class: 'account main-menu' });
   // one control at every width: on phones the label is hidden and the name comes from aria-label
   const addBtn = button({ label: 'Add recipe', icon: 'plus', variant: 'primary', href: '#/new', class: 'add-recipe', attrs: { 'aria-label': 'Add recipe', title: 'Add recipe' } });
-  // the shopping list: in the bar from 600px (on a phone the bar has no room left: it is in the menu)
-  const shopLink = button({ label: 'Shopping list', icon: 'cart', variant: 'quiet', href: router.link.shopping(), class: 'shop-link' });
+  // the shopping list: an icon in the bar from 600px, named by its tooltip (on a phone the bar has
+  // no room left: it is in the menu)
+  const shopLink = button({ label: 'Shopping list', icon: 'cart', iconOnly: true, variant: 'quiet', href: router.link.shopping(), class: 'shop-link' });
+  // a timer of any length, not from a recipe step
+  const timerBtn = button({ label: 'Start a timer', icon: 'timer', iconOnly: true, variant: 'quiet', class: 'timer-new', onClick: openTimerDialog });
   setKids(topbar, el('div', { class: 'container topbar-inner' },
     el('a', { class: 'wordmark', href: '#/', 'aria-label': 'Simmer, all recipes' }, icon('steam', { class: 'mark' }), el('span', {}, 'Simmer')),
     form, searchClose,
-    el('div', { class: 'topbar-end' }, searchToggle, shopLink, addBtn, account)));
+    el('div', { class: 'topbar-end' }, searchToggle, shopLink, timerBtn, addBtn, account)));
 
-  parts = { topbar, footer, banners, account, addBtn, shopLink, q, mainEl, form, searchToggle };
+  parts = { topbar, footer, banners, account, addBtn, shopLink, timerBtn, q, mainEl, form, searchToggle };
   initTheme();
   renderMenu();
   let couldRead = state.can('read');
@@ -93,6 +105,8 @@ export function initShell() {
     // (logging in on a private server), drop the line when it goes
     if (state.can('read') !== couldRead) { couldRead = state.can('read'); loadFooter(); }
   });
+  // the timer item of the menu comes and goes at 360px (renderMenu leaves an open menu alone)
+  NARROW.addEventListener('change', () => renderMenu());
   state.onConnection(renderConnection);
   // the banner names the shopping list only where this browser keeps it, and not on its page
   state.onSession(() => { if (state.getConnection() !== 'ok') renderConnection(state.getConnection()); });
@@ -169,7 +183,8 @@ function menuItems() {
   const s = state.getSession();
   const groups = [
     s.user ? [{ header: [el('strong', { class: 'menu-user' }, s.user), el('span', { class: 'muted small menu-role' }, s.admin ? 'Administrator' : 'Logged in')] }] : [],
-    [state.shoppingOn() && { label: 'Shopping list', icon: 'cart', href: router.link.shopping() },
+    [NARROW.matches && state.can('read') && { label: 'Start a timer', icon: 'timer', onSelect: openTimerDialog },
+      state.shoppingOn() && { label: 'Shopping list', icon: 'cart', href: router.link.shopping() },
       state.can('read') && { label: 'Library', icon: 'book', href: '#/library' }],
     [{ label: 'Theme', icon: 'palette', onSelect: () => openThemeDialog() },
       state.can('read') && { label: 'Open on phone', icon: 'phone', onSelect: openQrDialog }],
@@ -189,13 +204,14 @@ function menuItems() {
  * move) and drawn when it closes.
  */
 function renderMenu() {
-  const { account, addBtn, shopLink, topbar } = parts;
+  const { account, addBtn, shopLink, timerBtn, topbar } = parts;
   const s = state.getSession();
   addBtn.hidden = !state.can('add');
   shopLink.hidden = !state.shoppingOn();
+  timerBtn.hidden = !state.can('read');
   topbar.classList.toggle('is-walled', state.walled());
   // nothing about the menu changed: keep the button (a dialog opened from it returns focus there)
-  const key = JSON.stringify([s.user, s.admin, s.local, s.can, s.mcp, s.shopping.enabled, state.loginPossible(), s.user ? null : loginHref(), ytdlpMark(s)]);
+  const key = JSON.stringify([s.user, s.admin, s.local, s.can, s.mcp, s.shopping.enabled, state.loginPossible(), s.user ? null : loginHref(), ytdlpMark(s), NARROW.matches]);
   if (menuCtl && key === menuKey) return;
   if (menuCtl && menuCtl.isOpen()) { menuStale = true; return; }
   menuStale = false;

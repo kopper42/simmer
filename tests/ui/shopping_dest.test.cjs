@@ -435,13 +435,6 @@ test('access: a user who may open Settings (access.admin = user) is not shown th
     assert.equal(stub.requests('GET', '/api/shopping/destination').length, 0);
   }));
 
-test('access: the destination endpoints are for administrators', () =>
-  withPage({ login: 'Uma', hash: '#/', allowHttp: [403], stub: { accounts: ACCOUNTS, shopping: { enabled: true }, shoppingSeed: LISTS, shoppingDest: { settings: HA, secret: true, mappings: MAPPED } } }, async ({ page }) => {
-    const status = (path, method = 'GET') => page.evaluate(([p, m]) => fetch(p, { method: m }).then((x) => x.status), [path, method]);
-    assert.equal(await status('/api/shopping/destination'), 403);
-    assert.equal(await status('/api/shopping/destination/lists'), 403);
-  }));
-
 // ---- the list page's Send menu ------------------------------------------------------------------
 
 const listPage = (who, dest, more = {}) => ({

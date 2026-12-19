@@ -11,8 +11,10 @@ import { renderRecipeBody, metaList, staleBanner } from '../core/render.js';
 import { THEMES, applyTheme, currentTheme } from '../core/themes.js';
 import {
   button, field, input, textarea, select, chipInput, pill, tag, banner, toast, dialog, sheet, confirmDialog,
-  menu, skeleton, disclosure, segmented, emptyState, spinner, busyLine, pageHead,
+  menu, skeleton, disclosure, segmented, emptyState, spinner, busyLine, pageHead, withModule,
 } from '../core/ui.js';
+
+const loadTimer = () => import('./timer-new.js');
 
 // The palettes of THEMES_CONTRACT section 1, from core/themes.js.
 const PALETTES = THEMES;
@@ -278,18 +280,23 @@ function disclosureSection() {
 }
 
 function dockSection() {
-  const item = (state, label, sub, left) => el('div', { class: ['timer-item', 'is-' + state] },
+  // sub: the recipe's title; null for an ad-hoc timer (it belongs to no recipe)
+  const item = (state, label, sub, left, adhoc = false) => el('div', { class: ['timer-item', 'is-' + state] },
     icon(state === 'done' ? 'check-circle' : 'timer'),
-    el('div', { class: 'timer-info' }, el('span', { class: 'timer-label' }, label), el('span', { class: 'timer-sub' }, sub)),
+    el('div', { class: 'timer-info' }, el('span', { class: 'timer-label' }, label), sub ? el('span', { class: 'timer-sub' }, sub) : null),
     el('span', { class: 'timer-left' }, el('span', { class: 'timer-clock' }, left)),
     el('div', { class: 'timer-actions' },
+      state === 'done' && adhoc ? el('button', { type: 'button', class: 'btn btn-quiet btn-icon', 'aria-label': 'Start again' }, icon('refresh')) : null,
       state === 'done' ? null : el('button', { type: 'button', class: 'btn btn-quiet btn-icon', 'aria-label': state === 'paused' ? 'Resume' : 'Pause' }, icon(state === 'paused' ? 'play' : 'pause')),
       el('button', { type: 'button', class: 'btn btn-quiet btn-icon', 'aria-label': 'Add 1 minute' }, icon('plus')),
-      el('button', { type: 'button', class: 'btn btn-quiet btn-icon', 'aria-label': 'Cancel' }, icon('close'))));
-  return section('dock', 'Timer dock', 'Fixed at the bottom of the screen (bottom right from 768px); survives navigation. Tapping a timer chip starts one.',
+      el('button', { type: 'button', class: 'btn btn-quiet btn-icon', 'aria-label': state === 'done' ? 'Dismiss' : 'Cancel' }, icon('close'))));
+  return section('dock', 'Timer dock',
+    'Fixed at the bottom of the screen (bottom right from 768px); survives navigation. Tapping a timer chip starts one; "Start a timer" (the top bar, cook mode) starts one of any length that belongs to no recipe, and only such a timer has "Start again" when done. A finished timer beeps every 5 seconds for up to a minute until it is dismissed, started again or given a minute.',
     el('div', { class: 'timer-dock is-static', role: 'presentation' },
-      item('running', 'boil', 'Garlic Pasta', '7:42'), item('paused', 'Step 3', 'Bread', '12:00'), item('done', 'Step 1', 'Garlic Pasta', 'Done')),
-    row(button({ label: 'Start a 1 minute timer', icon: 'timer', onClick: () => timers.start({ seconds: 60, label: 'Demo timer', recipeTitle: 'Style guide' }) })));
+      item('running', 'boil', 'Garlic Pasta', '7:42'), item('paused', 'Step 3', 'Bread', '12:00'), item('done', 'Step 1', 'Garlic Pasta', 'Done'),
+      item('done', 'Eggs', null, 'Done', true)),
+    row(button({ label: 'Start a 1 minute timer', icon: 'timer', onClick: () => timers.start({ seconds: 60, label: 'Demo timer', recipeTitle: 'Style guide' }) }),
+      button({ label: 'Start a timer of any length', icon: 'timer', onClick: () => withModule(loadTimer, (m) => m.openTimerDialog()) })));
 }
 
 function emptySection() {

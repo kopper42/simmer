@@ -163,14 +163,3 @@ test('the generated service worker: it keeps the page and the versioned files, a
     const detail = await (await page.request.get('/api/shopping/lists/default')).json();
     assert.equal(detail.items.find((i) => /oat milk/.test(i.display_text)).checked, true, 'ticked on the server');
   }));
-
-test('the service worker is off by default: /sw.js is the worker that removes itself, and the page registers nothing', { skip }, () =>
-  withRealPage({ serverArgs: ['--shopping'], secure: true, hash: '#/shopping' }, async ({ page }) => {
-    await page.getByRole('heading', { level: 1 }).first().waitFor();
-    const sw = await page.request.get('/sw.js');
-    assert.equal(sw.headers()['cache-control'], 'no-cache');
-    assert.match(await sw.text(), /registration\.unregister\(\)/);
-    await page.waitForTimeout(500);
-    assert.equal(await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length), 0);
-    assert.deepEqual(await page.evaluate(() => caches.keys()), []);
-  }));

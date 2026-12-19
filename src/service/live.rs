@@ -18,7 +18,8 @@
 //!   `[mcp.oidc]` changed: its key cache and its memory of the tokens it has seen start
 //!   empty, so the first token after the change fetches the provider's keys again, and every
 //!   token is logged once more; the 10-second wait of the Test button is kept, one per
-//!   server).
+//!   server), and the shopping destination (when `[shopping.destination]` changed: its HTTP
+//!   client is made again on first use).
 //!
 //! What a change can touch is decided by the caller (`crate::setup::settings`): settings that
 //! need a restart never reach this module, the snapshot keeps the values the process started
@@ -166,6 +167,10 @@ impl AppService {
             next.imagegen = Arc::new(crate::imagegen::ImageGenClient::for_config(&cfg));
         }
         let directory_changed = directory_inputs(old) != directory_inputs(&cfg);
+        if old.shopping_destination != cfg.shopping_destination {
+            // a new destination for the new settings; requests in flight keep the old one
+            next.shopping_dest = Arc::default();
+        }
         if self.oidc.settings() != &cfg.mcp_oidc {
             next.oidc = Arc::new(self.oidc.rebuilt(cfg.mcp_oidc.clone()));
         }

@@ -87,7 +87,10 @@ database change, and a tag that crosses one silently would undo the point of pin
      is accepted with its reason ([CI.md](CI.md#vulnerability-checks));
    - the upgrade drill from the previous release passes on both databases:
      `scripts/compose-drill.py --scenario upgrade --backend sqlite|postgres
-     --image <new image> --baseline-image <image of the previous release>`.
+     --image <new image> --baseline-image <image of the previous release>`. It reads from the
+     database whether the upgrade changed it, and says so: with a change, the older version
+     must refuse the database and the copy from before the upgrade is put back; without one,
+     the older version must start on the same data with nothing lost.
 
 ### 2. Export the public tree
 

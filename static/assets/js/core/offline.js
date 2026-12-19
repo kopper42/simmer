@@ -158,19 +158,84 @@ export async function loadMe() {
 
 /**
  * Keep a list as the server gave it (and, when given, the summaries of all lists for the list
- * picker), for the user logged in now. Nothing is kept while offline use is off.
+ * picker), for the user logged in now. Nothing is kept while offline use is off. Both records go
+ * in one transaction. A write of the same list that saveListSoon() still holds back is dropped:
+ * this one is newer.
  * @param {object} detail ListDetail
  * @param {object[]|null} [lists] ListSummary of every list, as GET /api/shopping/lists answers
  * @param {number} [fetched] when the server gave or confirmed it (ms); now when left out
  */
 export async function saveList(detail, lists, fetched = Date.now()) {
-  if (!active() || !detail || !detail.list || !detail.list.id) return;
+  if (!detail || !detail.list || !detail.list.id) return;
+  forgetSoon(detail.list.id);
+  if (!active()) return;
   const owner = state.user();
-  await put('lists', detail.list.id, { id: detail.list.id, detail, fetched, owner });
-  if (Array.isArray(lists)) {
-    const def = lists.find((l) => l.is_default) || (detail.list.is_default ? detail.list : null);
-    await put('meta', 'lists', { lists, default_id: def ? def.id : null, owner, fetched });
-  }
+  const id = detail.list.id;
+  const withLists = Array.isArray(lists);
+  const db = await open();
+  if (!db) return;
+  await new Promise((resolve) => {
+    try {
+      const t = db.transaction(withLists ? ['lists', 'meta'] : ['lists'], 'readwrite');
+      t.objectStore('lists').put({ id, detail, fetched, owner }, id);
+      if (withLists) {
+        const def = lists.find((l) => l.is_default) || (detail.list.is_default ? detail.list : null);
+        t.objectStore('meta').put({ lists, default_id: def ? def.id : null, owner, fetched }, 'lists');
+      }
+      t.oncomplete = () => resolve();
+      t.onerror = () => resolve();
+      t.onabort = () => resolve();
+    } catch { resolve(); }
+  });
+}
+
+/** How long saveListSoon() waits for more changes before it writes (ms). */
+export const SAVE_SOON_MS = 250;
+
+/** Writes saveListSoon() holds back, by list id: `{ timer, args, owner }`. */
+const soon = new Map();
+
+function forgetSoon(id) {
+  const e = soon.get(id);
+  if (e) { clearTimeout(e.timer); soon.delete(id); }
+}
+
+/** Drop every write that is held back (the copies are being deleted). */
+function forgetAllSoon() {
+  for (const e of soon.values()) clearTimeout(e.timer);
+  soon.clear();
+}
+
+/**
+ * As saveList(), a little later: changes that follow each other quickly (ticks) are written once,
+ * as the last one left the list. A write held back for a user who is no longer logged in is
+ * dropped, and so is every one when the copies are deleted (a logout). flushLists() writes them
+ * at once (the page is left or hidden).
+ * @param {object} detail ListDetail (read when the write happens, so later changes to it count)
+ * @param {object[]|null} [lists]
+ * @param {number} [fetched]
+ */
+export function saveListSoon(detail, lists, fetched = Date.now()) {
+  if (!detail || !detail.list || !detail.list.id || !active()) return;
+  const id = detail.list.id;
+  forgetSoon(id);
+  const entry = { args: [detail, lists, fetched], owner: state.user(), timer: null };
+  entry.timer = setTimeout(() => {
+    if (soon.get(id) !== entry) return;
+    soon.delete(id);
+    if (state.user() === entry.owner) saveList(...entry.args);
+  }, SAVE_SOON_MS);
+  soon.set(id, entry);
+}
+
+/**
+ * Write every list saveListSoon() holds back, now.
+ * @returns {Promise<void>}
+ */
+export async function flushLists() {
+  const all = [...soon.values()];
+  forgetAllSoon();
+  await Promise.all(all.filter((e) => state.user() === e.owner).map((e) => saveList(...e.args)));
 }
 
 /**
@@ -215,6 +280,7 @@ export async function sweep() {
  * @param {string|null} uid
  */
 export async function dropOthers(uid) {
+  for (const [id, e] of [...soon]) if (e.owner !== uid) forgetSoon(id);
   if (!supported()) return;
   await tx('lists', 'readwrite', (s) => {
     s.openCursor().onsuccess = (e) => {
@@ -232,6 +298,7 @@ export async function dropOthers(uid) {
 
 /** Delete every copy of a list, the list summaries and the saved GET /api/me answer. */
 export async function dropCopies() {
+  forgetAllSoon();
   if (!supported()) return;
   await tx('lists', 'readwrite', (s) => { s.clear(); });
   await del('meta', 'me');
@@ -253,6 +320,7 @@ export async function wipe() {
 
 /** Delete the copy of one list (it was deleted on the server). */
 export async function dropList(id) {
+  forgetSoon(id);
   if (!supported()) return;
   await del('lists', id);
 }

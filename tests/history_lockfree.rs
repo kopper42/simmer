@@ -313,7 +313,8 @@ async fn answers_match_the_full_log_on_a_long_history_with_a_rename_on_a_later_p
     assert_eq!(git_children(), Vec::<String>::new(), "no git child process is left");
 }
 
-/// Git processes whose parent is this test process (`pid state` for each).
+/// Git processes whose parent is this test process (`pid state` for each), ignoring the
+/// blob pool's own idle `git cat-file --batch` workers (`S` state) which stay alive for reuse.
 fn git_children() -> Vec<String> {
     let me = std::process::id().to_string();
     let mut v = vec![];
@@ -323,7 +324,15 @@ fn git_children() -> Vec<String> {
         let comm = &stat[open + 1..close];
         let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
         if comm == "git" && rest.get(1) == Some(&me.as_str()) {
-            v.push(format!("{} {}", e.file_name().to_string_lossy(), rest[0]));
+            let state = rest[0];
+            if state != "Z" {
+                let cmdline = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+                let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+                if args.windows(2).any(|w| w == [b"cat-file".as_slice(), b"--batch".as_slice()]) {
+                    continue;
+                }
+            }
+            v.push(format!("{} {}", e.file_name().to_string_lossy(), state));
         }
     }
     v
@@ -387,7 +396,9 @@ async fn git_processes_of_a_history_read() {
 
     let n = spawn_counter::count(&fx.clone);
     fx.svc.recipe_version("long-renamed", &all[40]).await.unwrap();
-    assert_eq!(counted(n), ["rev-parse", "rev-parse", "merge-base", "log", "ls-tree", "cat-file"], "one version");
+    // the version's blob (named by the log) is read through the shared `cat-file --batch`
+    // workers, which this counter does not see
+    assert_eq!(counted(n), ["rev-parse", "rev-parse", "merge-base", "log"], "one version");
     let n = spawn_counter::count(&fx.clone);
     fx.svc.recipe_version_diff("long-renamed", &all[40]).await.unwrap();
     assert_eq!(counted(n), ["rev-parse", "rev-parse", "merge-base", "log", "rev-parse", "diff"], "one diff");

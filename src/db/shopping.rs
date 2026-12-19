@@ -40,7 +40,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::backend::{Backend, RowX};
+use super::backend::{Backend, ConnRef, RowX};
 use super::{Conn, Pool};
 use crate::error::AppResult;
 
@@ -744,6 +744,29 @@ pub async fn item_get(conn: &mut Conn, id: Uuid, lock: bool) -> AppResult<Option
     Ok(on_conn!(conn, |c| sqlx::query(q).bind(id.to_string()).fetch_optional(&mut *c).await?.as_ref().map(item_row)))
 }
 
+/// Several lines by id, in one statement (ids that name no line are left out), in the order of
+/// the list (`position, added_at, id`); `lock` takes their row locks as [`item_get`] does. The
+/// caller keys them by id when it needs another order.
+pub async fn items_by_ids(conn: &mut Conn, ids: &[Uuid], lock: bool) -> AppResult<Vec<ItemRow>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let text = format!("SELECT {ITEM_COLS} FROM {{item}} WHERE id IN {{IDS:1}} ORDER BY position, added_at, id {}", if lock { "{FOR_UPDATE}" } else { "" });
+    let q = sql(conn.backend(), &text);
+    Ok(on_conn!(conn, |c| sqlx::query(q).bind(ids_json(ids)).fetch_all(&mut *c).await?.iter().map(item_row).collect()))
+}
+
+/// The lines of a list with one of these food keys (removed ones included), in their order:
+/// [`items_of_food`] for several foods in one statement.
+pub async fn items_of_foods(conn: &mut Conn, list_id: Uuid, food_keys: &[String]) -> AppResult<Vec<ItemRow>> {
+    if food_keys.is_empty() {
+        return Ok(vec![]);
+    }
+    let text = format!("SELECT {ITEM_COLS} FROM {{item}} WHERE list_id = $1::uuid AND food_key IN {{TEXTS:2}} ORDER BY position, added_at, id");
+    let q = sql(conn.backend(), &text);
+    Ok(on_conn!(conn, |c| sqlx::query(q).bind(list_id.to_string()).bind(texts_json(food_keys)).fetch_all(&mut *c).await?.iter().map(item_row).collect()))
+}
+
 /// The position after the last line of a list.
 pub async fn next_position(conn: &mut Conn, list_id: Uuid) -> AppResult<f64> {
     let q = sql(conn.backend(), "SELECT max(position) AS p FROM {item} WHERE list_id = $1::uuid");
@@ -979,6 +1002,21 @@ pub async fn next_source_position(conn: &mut Conn, item_id: Uuid) -> AppResult<i
     let q = sql(conn.backend(), "SELECT max(position) AS p FROM {item_source} WHERE item_id = $1::uuid");
     let p = on_conn!(conn, |c| sqlx::query(q).bind(item_id.to_string()).fetch_one(&mut *c).await?.opt_i32("p"));
     Ok(p.map(|p| i64::from(p) + 1).unwrap_or(0))
+}
+
+/// [`next_source_position`] of several lines in one statement: every id is in the answer (0
+/// for a line without sources).
+pub async fn next_source_positions(conn: &mut Conn, item_ids: &[Uuid]) -> AppResult<HashMap<Uuid, i64>> {
+    let mut out: HashMap<Uuid, i64> = item_ids.iter().map(|i| (*i, 0)).collect();
+    if item_ids.is_empty() {
+        return Ok(out);
+    }
+    let q = sql(conn.backend(), "SELECT item_id, max(position) AS p FROM {item_source} WHERE item_id IN {IDS:1} GROUP BY item_id");
+    let rows: Vec<(Uuid, Option<i32>)> = on_conn!(conn, |c| sqlx::query(q).bind(ids_json(item_ids)).fetch_all(&mut *c).await?.iter().map(|r| (r.uuid("item_id"), r.opt_i32("p"))).collect());
+    for (id, p) in rows {
+        out.insert(id, p.map(|p| i64::from(p) + 1).unwrap_or(0));
+    }
+    Ok(out)
 }
 
 pub async fn insert_source(conn: &mut Conn, s: &SourceRow) -> AppResult<()> {
@@ -1338,6 +1376,14 @@ pub async fn outbox_latest(pool: &Pool, list_id: Uuid) -> AppResult<i64> {
     Ok(on_pool!(pool, |p| sqlx::query_scalar::<_, i64>(q).bind(list_id.to_string()).fetch_one(p).await?))
 }
 
+/// [`outbox_latest`] on a connection the caller holds, so a read or write that has one open
+/// takes no second connection from the pool. Inside a transaction it sees the transaction's
+/// own outbox rows.
+pub async fn outbox_latest_on(conn: &mut Conn, list_id: Uuid) -> AppResult<i64> {
+    let q = sql(conn.backend(), "SELECT coalesce(max(id), 0) AS change FROM {outbox} WHERE list_id = $1::uuid");
+    Ok(on_conn!(conn, |c| sqlx::query_scalar::<_, i64>(q).bind(list_id.to_string()).fetch_one(&mut *c).await?))
+}
+
 /// One outbox row: `(id, list_id, change)`.
 pub async fn outbox_after(pool: &Pool, after: i64, limit: i64) -> AppResult<Vec<(i64, Uuid, serde_json::Value)>> {
     let q = sql(pool.backend(), "SELECT id, list_id, change FROM {outbox} WHERE id > $1 ORDER BY id LIMIT $2");
@@ -1365,18 +1411,30 @@ pub async fn recipe_revisions(conn: &mut Conn, ids: &[String]) -> AppResult<Hash
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let text = conn.pick(
-        "SELECT id::text AS id, title, blob_sha FROM recipes WHERE id::text IN (SELECT jsonb_array_elements_text($1::jsonb)) AND id_state IN ('unique', 'winner')",
-        "SELECT id, title, blob_sha FROM recipes WHERE id IN (SELECT value FROM json_each($1)) AND id_state IN ('unique', 'winner')",
-    );
-    let q = sqlx::AssertSqlSafe(text.to_string());
-    Ok(on_conn!(conn, |c| sqlx::query(q)
-        .bind(texts_json(ids))
-        .fetch_all(&mut *c)
-        .await?
-        .iter()
-        .map(|r| (r.str("id"), (r.str("title"), r.str("blob_sha"))))
-        .collect()))
+    Ok(match conn.kind() {
+        ConnRef::Pg(c) => {
+            // Bound as uuid[] so `recipes_id_idx` is used (a cast of the column would defeat it).
+            // A string that is no uuid can name no recipe, as before.
+            let uuids: Vec<Uuid> = ids.iter().filter_map(|s| Uuid::parse_str(s).ok()).collect();
+            if uuids.is_empty() {
+                return Ok(HashMap::new());
+            }
+            sqlx::query("SELECT id::text AS id, title, blob_sha FROM recipes WHERE id = ANY($1) AND id_state IN ('unique', 'winner')")
+                .bind(&uuids)
+                .fetch_all(&mut *c)
+                .await?
+                .iter()
+                .map(|r| (r.str("id"), (r.str("title"), r.str("blob_sha"))))
+                .collect()
+        }
+        ConnRef::Sqlite(c) => sqlx::query("SELECT id, title, blob_sha FROM recipes WHERE id IN (SELECT value FROM json_each($1)) AND id_state IN ('unique', 'winner')")
+            .bind(texts_json(ids))
+            .fetch_all(&mut *c)
+            .await?
+            .iter()
+            .map(|r| (r.str("id"), (r.str("title"), r.str("blob_sha"))))
+            .collect(),
+    })
 }
 
 #[cfg(test)]

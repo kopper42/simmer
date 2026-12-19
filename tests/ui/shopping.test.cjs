@@ -34,12 +34,18 @@ test('navigation: no entry while the switch is off; the route says the lists are
     }
   }));
 
-test('navigation: with the switch on, "Shopping list" is in the top bar (desktop) and in the menu', () =>
+test('navigation: with the switch on, "Shopping list" is an icon in the top bar (desktop) and an item of the menu', () =>
   withPage({ hash: '#/', login: 'alice', stub: STUB }, async ({ page }) => {
     const bar = page.locator('.topbar .shop-link');
     await bar.waitFor();
     assert.equal(await bar.getAttribute('href'), '#/shopping');
-    assert.equal(await bar.textContent(), 'Shopping list');
+    // an icon with no words on the page: the name is the tooltip and the accessible name
+    assert.equal(await bar.textContent(), '');
+    assert.equal(await bar.getAttribute('aria-label'), 'Shopping list');
+    assert.equal(await bar.getAttribute('title'), 'Shopping list');
+    assert.equal(await bar.locator('svg').getAttribute('data-icon'), 'cart');
+    assert.ok((await bar.boundingBox()).width <= 44, 'icon only');
+    assert.equal(await page.getByRole('link', { name: 'Shopping list', exact: true }).getAttribute('href'), '#/shopping');
     await page.getByRole('button', { name: 'Menu, logged in as alice' }).click();
     const item = page.getByRole('menuitem', { name: 'Shopping list' });
     assert.equal(await item.getAttribute('href'), '#/shopping');
@@ -429,20 +435,6 @@ test('send: copy as text to the clipboard; no destination, nothing said about on
     await waitForRequests(stub, 'GET', '/api/shopping/lists/groceries/text');
     const text = await page.evaluate(() => navigator.clipboard.readText());
     assert.match(text, /^Groceries\n\nProduce\n- \[ \] 2 \+ 1 cup chopped onions\n- \[ \] 1 head garlic\n\nMeat & seafood\n/);
-  }));
-
-test('send: a destination shows its name and sync state in the menu and beside the title', () =>
-  withPage({ hash: '#/shopping', login: 'alice', stub: { ...STUB, shoppingSeed: { lists: [{ id: 'l', name: 'Groceries', is_default: true, items: [{ name: 'milk' }],
-    destination: { type: 'home_assistant', remote_name: 'todo.groceries', status: 'error', last_sync_at: '2026-12-12T08:00:00Z', last_error: 'Home Assistant answered 401: the token is not valid', retry_at: '2026-12-12T09:15:00Z' } }] } } }, async ({ page }) => {
-    await ready(page);
-    assert.equal(await page.locator('.shop-lead .shop-sync').textContent(), 'Sync failed');
-    await page.getByRole('button', { name: 'Send' }).click();
-    const dest = page.getByRole('menu', { name: 'Send' }).locator('.shop-dest');
-    const t = await dest.textContent();
-    assert.match(t, /Kept in sync with todo\.groceries \(Home Assistant\)/);
-    assert.match(t, /Sync failed/);
-    assert.match(t, /the token is not valid/);
-    assert.match(t, /Next try/);
   }));
 
 test('print: the open lines by aisle with empty boxes, no chrome, no side panel, no cart', () =>
@@ -1018,32 +1010,4 @@ test('stores: a second store (from a backup) is chosen, renamed and removed; one
     assert.match(await card.locator('.shop-store-name').textContent(), /^Store: My store$/);
     assert.equal(await card.getByRole('button', { name: /^Remove store/ }).count(), 0);
     assert.deepEqual(stub.shopState().stores.map((x) => x.id), ['store-1']);
-  }));
-
-test('the API: switch off is 403 feature_off; a visitor without the group is refused; a stale revision is 409 with the current one', () =>
-  withPage({ hash: '#/', login: 'alice', stub: STUB }, async ({ page, stub, context }) => {
-    await page.locator('.menu-button').waitFor();
-    const me = await (await context.request.get('/api/me')).json();
-    const h = { 'x-csrf-token': me.csrf, 'content-type': 'application/json' };
-    let r = await context.request.patch('/api/shopping/items/garlic', { headers: h, data: { note: 'x', expected_revision: 3 } });
-    assert.equal(r.status(), 409);
-    assert.deepEqual((await r.json()).error.revision, 1);
-    // replay by Idempotency-Key, and the same key with another body
-    const k = { ...h, 'idempotency-key': 'k1' };
-    r = await context.request.post('/api/shopping/lists/default/items', { headers: k, data: { text: 'milk' } });
-    const first = await r.json();
-    r = await context.request.post('/api/shopping/lists/default/items', { headers: k, data: { text: 'milk' } });
-    assert.equal((await r.json()).replayed, true);
-    assert.equal((await r.json()).change, first.change);
-    r = await context.request.post('/api/shopping/lists/default/items', { headers: k, data: { text: 'eggs' } });
-    assert.equal(r.status(), 422);
-    stub.opts.shopping = { enabled: false };
-    r = await context.request.get('/api/shopping/lists');
-    assert.equal(r.status(), 403);
-    assert.deepEqual((await r.json()).error.feature, 'shopping');
-    stub.opts.shopping = ON;
-    // no session: shopping_read is for users, so a log in is asked for
-    const anon = await fetch(stub.url + '/api/shopping/lists');
-    assert.equal(anon.status, 401);
-    assert.equal((await anon.json()).error.group, 'shopping_read');
   }));

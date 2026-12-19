@@ -59,17 +59,22 @@ pub async fn mark_uncompressed(req: Request, next: Next) -> axum::response::Resp
 /// Content types that are compressed already, or streamed (Server-Sent Events must reach
 /// the client event by event, not when a compressor's buffer fills).
 pub fn incompressible_type(content_type: &str) -> bool {
-    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    (ct.starts_with("image/") && ct != "image/svg+xml")
-        || ct.starts_with("audio/")
-        || ct.starts_with("video/")
-        || ct.starts_with("font/")
-        || ct == "text/event-stream"
-        || ct.starts_with("application/grpc")
-        || matches!(
-            ct.as_str(),
-            "application/zip" | "application/gzip" | "application/x-gzip" | "application/zstd" | "application/octet-stream"
-        )
+    // compared without regard to ASCII case, and without a lowercase copy per answer
+    let ct = content_type.split(';').next().unwrap_or("").trim();
+    let is = |t: &str| ct.eq_ignore_ascii_case(t);
+    let starts = |p: &str| starts_with_ignore_ascii_case(ct, p);
+    (starts("image/") && !is("image/svg+xml"))
+        || starts("audio/")
+        || starts("video/")
+        || starts("font/")
+        || is("text/event-stream")
+        || starts("application/grpc")
+        || ["application/zip", "application/gzip", "application/x-gzip", "application/zstd", "application/octet-stream"].iter().any(|t| is(t))
+}
+
+/// `s.to_ascii_lowercase().starts_with(prefix)` for a lowercase `prefix`, without the copy.
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
 /// Which answers [`layer`] compresses (see the module comment).
@@ -85,7 +90,7 @@ impl Predicate for Compressible {
             return false;
         }
         let h = res.headers();
-        if h.get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("attachment")) {
+        if h.get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).is_some_and(|v| starts_with_ignore_ascii_case(v.trim_start(), "attachment")) {
             return false;
         }
         if h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(incompressible_type) {

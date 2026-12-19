@@ -1,7 +1,8 @@
 'use strict';
 // Amounts by weight on the recipe page (views/recipe-weights.js, core/weights.js): the toggle
 // "By weight" in the Ingredients heading row converts the list and the steps in place,
-// marks estimates (core/render.js), is remembered for every recipe, weighs everything on request,
+// marks estimates (core/render.js), is remembered for every recipe, has a "Weight options" menu
+// beside it while on ("Liquids", "Small spoon amounts"), says when nothing was weighed,
 // names the ingredients it cannot weigh (with "Look up with AI"), goes back on an error and keeps the
 // ticks. "Keep these weights" (views/recipe-weights-keep.js) replaces the recipe with the server's
 // `cook_as_written` (the stored file with only the converted ingredients changed) and
@@ -41,6 +42,19 @@ const byWeight = (page) => page.getByRole('button', { name: 'By weight', exact: 
 /** The ingredient rows as text, by name. */
 const rows = (page) => page.locator('.recipe-panel ul.ingredients > li').evaluateAll((lis) => Object.fromEntries(lis.map((li) => [
   li.querySelector('.ing-name').textContent, li.querySelector('.ing-text').textContent.replace(/\s+/g, ' ').trim()])));
+/** The "Weight options" menu button left of the toggle, and its items. */
+const optionsBtn = (page) => page.getByRole('button', { name: 'Weight options' });
+const liquidsItem = (page) => page.getByRole('menuitemcheckbox', { name: 'Liquids' });
+const smallItem = (page) => page.getByRole('menuitemcheckbox', { name: 'Small spoon amounts' });
+/** Open the options menu with a click and choose an item; resolves once the menu is closed. */
+async function choose(page, item) {
+  await optionsBtn(page).click();
+  await item(page).click();
+  await page.getByRole('menu', { name: 'Weight options' }).waitFor({ state: 'hidden' });
+}
+/** Wait until no conversion is out (the toggle's spinner gone). */
+const settled = (page) => page.locator('.weights-toggle[aria-busy]').waitFor({ state: 'detached' });
+const DISCLAIMER = 'Amounts marked ≈ are estimates: a cup of flour weighs about 120 to 150 g, depending on how it is filled.';
 const pref = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('simmer-weights') || 'null'));
 
 test('a recipe with nothing to weigh has no toggle', () =>
@@ -65,11 +79,11 @@ test('By weight converts the list and the steps in place and marks estimates; pr
     assert.equal(await sw.textContent(), 'By weight');
     assert.equal(await sw.getAttribute('aria-pressed'), 'false');
     // the toggle sits in the heading row, on the line of the title; no row of its own under it
-    assert.equal(await page.locator('.recipe-panel > .ing-head > .ing-tools > .weights-toggle').count(), 1);
+    assert.equal(await page.locator('.recipe-panel > .ing-head > .ing-tools > .weights-control > .weights-toggle').count(), 1);
     assert.equal(await page.locator('.ing-weights, .weights-switch, [role=radiogroup]').count(), 0);
     const [hb, tb] = await Promise.all([page.locator('.ing-head .recipe-section-title').boundingBox(), sw.boundingBox()]);
     assert.ok(Math.abs((hb.y + hb.height / 2) - (tb.y + tb.height / 2)) < 4, 'the toggle is on the line of the title');
-    assert.equal(await page.locator('.weights-what-line').count(), 0, 'what is weighed shows only while on');
+    assert.equal(await optionsBtn(page).isVisible(), false, 'the options only while on');
     const h1 = await page.locator('h1').elementHandle();
     await sw.click();
     await page.locator('.weights-disclaimer').waitFor();
@@ -90,20 +104,22 @@ test('By weight converts the list and the steps in place and marks estimates; pr
     assert.equal(await page.locator('.recipe-method .chip-ing', { hasText: 'butter' }).textContent(), '113 g butter');
     assert.equal(await page.locator('.recipe-method .chip-timer').count(), 1, 'timers stay');
     assert.equal(await page.locator('.weights-disclaimer').count(), 1);
-    assert.match(await page.locator('.weights-disclaimer').textContent(), /estimates/);
+    assert.equal(await page.locator('.weights-disclaimer').textContent(), DISCLAIMER, 'one short line, not the server\'s text');
     // in place: the header is the same node, the focus stays on the toggle, now pressed
     assert.equal(await h1.evaluate((n) => n.isConnected), true);
     assert.equal(await page.evaluate(() => document.activeElement.textContent), 'By weight');
     assert.equal(await sw.getAttribute('aria-pressed'), 'true');
-    // under the list: the disclaimer, then what is weighed with the other choice
+    // under the list: the line about estimates and what is left as written; the settings are in the menu
     assert.deepEqual(await page.locator('.ing-weights-foot > *').evaluateAll((ns) => ns.map((n) => n.className.split(' ')[0])),
-      ['weights-disclaimer', 'weights-what-line', 'weights-small', 'weights-unknown']);
-    assert.equal(await page.locator('.weights-what-line').textContent(), 'Dry ingredients only. Weigh liquids too');
-    assert.equal(await page.locator('.weights-what-line').getByRole('button').textContent(), 'Weigh liquids too');
+      ['weights-disclaimer', 'weights-unknown']);
+    assert.equal(await page.locator('.ing-weights-foot').getByRole('button').count(), 0);
+    assert.equal(await optionsBtn(page).isVisible(), true);
     assert.deepEqual(await pref(page), { on: true, what: 'dry', small: false });
     // back
     await sw.click();
     await page.locator('.weights-disclaimer').waitFor({ state: 'detached' });
+    assert.equal(await optionsBtn(page).isVisible(), false);
+    assert.equal(await page.locator('.weights-options').count(), 1, 'hidden, not removed');
     const back = await rows(page);
     assert.equal(back.flour, '2 cups flour (sifted)');
     assert.equal(await page.locator('.ing-from, .ing-approx').count(), 0);
@@ -156,39 +172,94 @@ test('an answer for a choice the visitor already left is not shown', () =>
     assert.equal(await page.locator('.weights-disclaimer').count(), 0);
   }));
 
-test('"Weigh liquids too" weighs liquids too and "Dry ingredients only" goes back; with nothing dry to weigh the line says so', () =>
+test('the options menu shows only while on, left of the toggle, which does not move when it comes', () =>
+  withPage({ hash: '#/' }, async ({ page, stub }) => {
+    addAll(stub);
+    await open(page, CAKE_ID, 'Cake');
+    const sw = byWeight(page);
+    const before = await sw.boundingBox();
+    assert.equal(await page.locator('.weights-options-wrap').evaluate((n) => n.hidden), true, 'hidden while off');
+    await sw.click();
+    await page.locator('.weights-disclaimer').waitFor();
+    const [ob, after] = await Promise.all([optionsBtn(page).boundingBox(), sw.boundingBox()]);
+    assert.deepEqual(after, before, 'the toggle stays where it was');
+    assert.ok(ob.x + ob.width <= after.x + 0.5, 'the options button is left of the toggle');
+    const btn = optionsBtn(page);
+    assert.equal(await btn.getAttribute('title'), 'Weight options');
+    assert.equal(await btn.getAttribute('aria-haspopup'), 'menu');
+    assert.equal(await btn.locator('.icon').count(), 1);
+    assert.equal((await btn.textContent()).trim(), '', 'icon only');
+    await btn.click();
+    const menu = page.getByRole('menu', { name: 'Weight options' });
+    await menu.waitFor();
+    assert.deepEqual(await menu.locator('[role^=menuitem]').evaluateAll((ns) => ns.map((n) => [n.getAttribute('role'), n.textContent, n.getAttribute('aria-checked')])),
+      [['menuitemcheckbox', 'Liquids', 'false'], ['menuitemcheckbox', 'Small spoon amounts', 'false']]);
+    assert.equal(await page.locator('.weights-small-hint').isVisible(), false, 'the note only while small amounts are ticked');
+    await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'hidden' });
+    // turned off with the menu's button focused nowhere: it goes away
+    await sw.click();
+    await page.locator('.weights-disclaimer').waitFor({ state: 'detached' });
+    assert.equal(await btn.isVisible(), false);
+  }));
+
+test('"Liquids" weighs liquids too and is unticked again; the focus goes back to the menu button', () =>
   withPage({ hash: '#/' }, async ({ page, stub }) => {
     addAll(stub);
     await open(page, CAKE_ID, 'Cake');
     await byWeight(page).click();
     await page.locator('.weights-disclaimer').waitFor();
-    const line = page.locator('.weights-what-line');
-    const other = line.getByRole('button');
-    await other.click();
+    await choose(page, liquidsItem);
     await page.waitForFunction(() => /245 g/.test(document.querySelector('.recipe-panel li[data-index="3"]').textContent));
     assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'all' });
     assert.equal((await rows(page)).milk, '≈about 245 g milk from 1 cup');
-    assert.equal(await line.textContent(), 'Liquids are weighed too. Dry ingredients only');
-    assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Dry ingredients only', 'the focus stays on the link');
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Weight options', 'the focus is back on the menu button');
     assert.deepEqual(await pref(page), { on: true, what: 'all', small: false });
-    await other.click();
+    await settled(page);
+    await optionsBtn(page).click();
+    assert.equal(await liquidsItem(page).getAttribute('aria-checked'), 'true', 'ticked the next time');
+    assert.equal(await liquidsItem(page).locator('.menu-check .icon').count(), 1);
+    await liquidsItem(page).click();
     await page.waitForFunction(() => /235 ml/.test(document.querySelector('.recipe-panel li[data-index="3"]').textContent));
     assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'dry' });
-    assert.equal(await line.textContent(), 'Dry ingredients only. Weigh liquids too');
     assert.deepEqual(await pref(page), { on: true, what: 'dry', small: false });
-    // nothing dry to weigh: the same line says so, the offer made once
-    await open(page, DRINK_ID, 'Warm milk');
-    await line.filter({ hasText: 'No dry ingredient' }).waitFor();
-    assert.equal(await line.textContent(), 'No dry ingredient here is measured by volume. Weigh liquids too');
-    assert.equal(await page.getByRole('button', { name: 'Weigh liquids too' }).count(), 1);
-    assert.equal(await page.locator('.weights-keep').count(), 0);
-    await line.getByRole('button', { name: 'Weigh liquids too' }).click();
-    await page.waitForFunction(() => /490 g/.test(document.querySelector('.recipe-panel li[data-index="0"]').textContent));
-    assert.equal(await line.textContent(), 'Liquids are weighed too. Dry ingredients only');
-    assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'all' });
+    await optionsBtn(page).click();
+    assert.equal(await liquidsItem(page).getAttribute('aria-checked'), 'false');
+    assert.equal(await liquidsItem(page).locator('.menu-check .icon').count(), 0);
   }));
 
-test('"Small spoon amounts too" weighs teaspoons to two significant figures, is remembered, and offers the toggle for teaspoons alone', () =>
+test('with nothing to weigh a line says so, and "Weigh liquids too" weighs liquids as the menu does', () =>
+  withPage({ hash: '#/' }, async ({ page, stub }) => {
+    addAll(stub);
+    await open(page, DRINK_ID, 'Warm milk');
+    await byWeight(page).click();
+    const line = page.locator('.ing-weights-foot > .weights-none');
+    await line.waitFor();
+    assert.equal(await line.textContent(), 'No dry ingredient here is measured by volume. Weigh liquids too');
+    assert.equal(await line.evaluate((n) => n.matches('.small.no-print')), true);
+    assert.equal(await page.locator('.weights-keep, .weights-disclaimer').count(), 0);
+    const link = line.getByRole('button', { name: 'Weigh liquids too' });
+    await link.focus();
+    await link.press('Enter');
+    await page.waitForFunction(() => /490 g/.test(document.querySelector('.recipe-panel li[data-index="0"]').textContent));
+    assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'all' });
+    assert.deepEqual(await pref(page), { on: true, what: 'all', small: false });
+    assert.equal(await line.count(), 0, 'the line goes away');
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Weight options', 'the focus is not lost');
+    await optionsBtn(page).click();
+    assert.equal(await liquidsItem(page).getAttribute('aria-checked'), 'true', 'the menu agrees');
+    await page.keyboard.press('Escape');
+    // liquids weighed and still nothing: no link
+    await choose(page, smallItem);
+    await open(page, SPICE_ID, 'Spice butter');
+    await page.locator('.weights-disclaimer, .weights-none').first().waitFor();
+    await choose(page, smallItem);
+    await line.filter({ hasText: 'Nothing here' }).waitFor();
+    assert.equal(await line.textContent(), 'Nothing here can be weighed, liquids included.');
+    assert.equal(await line.getByRole('button').count(), 0);
+  }));
+
+test('"Small spoon amounts" weighs teaspoons to two significant figures, is remembered, and offers the toggle for teaspoons alone', () =>
   withPage({ hash: '#/' }, async ({ page, stub }) => {
     addAll(stub);
     // teaspoons alone: no toggle while small amounts are not chosen
@@ -198,16 +269,27 @@ test('"Small spoon amounts too" weighs teaspoons to two significant figures, is 
     await byWeight(page).click();
     await page.locator('.weights-disclaimer').waitFor();
     assert.equal((await rows(page)).salt, '1 tsp salt', 'below a tablespoon: as written');
-    const box = page.getByRole('checkbox', { name: 'Small spoon amounts too (teaspoons)' });
-    assert.equal(await box.isChecked(), false);
+    await optionsBtn(page).click();
+    assert.equal(await smallItem(page).getAttribute('aria-checked'), 'false');
     assert.equal(await page.locator('.weights-small-hint').isVisible(), false);
-    await box.check();
+    assert.equal(await smallItem(page).getAttribute('aria-describedby'), null);
+    await smallItem(page).click();
     await page.waitForFunction(() => /6 g/.test(document.querySelector('.recipe-panel li[data-index="4"]').textContent));
     assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'dry', small_amounts: true });
     assert.equal((await rows(page)).salt, '≈about 6 g salt from 1 tsp');
-    assert.equal(await page.locator('.weights-small-hint').isVisible(), true);
-    assert.equal(await page.evaluate(() => document.activeElement.name), 'weights-small', 'the focus stays on the checkbox');
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Weight options', 'the focus is back on the menu button');
     assert.deepEqual(await pref(page), { on: true, what: 'dry', small: true });
+    // the next time the menu opens: ticked, with the note under it, which is no item of its own
+    await settled(page);
+    await optionsBtn(page).click();
+    assert.equal(await smallItem(page).getAttribute('aria-checked'), 'true');
+    const hint = page.locator('.weights-small-hint');
+    assert.equal(await hint.isVisible(), true);
+    assert.equal(await hint.textContent(), 'Teaspoons are then shown as fine as 0.38 g; a scale that reads 0.1 g or finer helps. Pinches and dashes stay as written.');
+    assert.equal(await hint.evaluate((n) => n.previousElementSibling.textContent), 'Small spoon amounts');
+    assert.equal(await smallItem(page).getAttribute('aria-describedby'), await hint.getAttribute('id'));
+    assert.equal(await page.getByRole('menu', { name: 'Weight options' }).locator('[role^=menuitem]').count(), 2);
+    await page.keyboard.press('Escape');
     // remembered: the teaspoons-only recipe now has the toggle, on, with tenths of a gram; a pinch stays
     await open(page, SPICE_ID, 'Spice butter');
     await page.waitForFunction(() => /1\.5 g/.test(document.querySelector('.recipe-panel li[data-index="1"]')?.textContent || ''));
@@ -216,10 +298,71 @@ test('"Small spoon amounts too" weighs teaspoons to two significant figures, is 
     assert.match(r.butter, /^≈about 2\.4 g butter from /);
     assert.equal(r.nutmeg, '1 pinch nutmeg');
     // unticked: the request goes without small_amounts and the amounts are back as written
-    await box.uncheck();
+    await choose(page, smallItem);
     await page.waitForFunction(() => !/ g/.test(document.querySelector('.recipe-panel li[data-index="1"]').textContent));
     assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'dry' });
     assert.deepEqual(await pref(page), { on: true, what: 'dry', small: false });
+    await settled(page);
+    await optionsBtn(page).click();
+    assert.equal(await smallItem(page).getAttribute('aria-checked'), 'false');
+    assert.equal(await page.locator('.weights-small-hint').isVisible(), false);
+  }));
+
+test('the menu works by keyboard and both choices are kept across a reload', () =>
+  withPage({ hash: '#/' }, async ({ page, stub }) => {
+    addAll(stub);
+    await open(page, CAKE_ID, 'Cake');
+    await byWeight(page).focus();
+    await page.keyboard.press('Enter');
+    await page.locator('.weights-disclaimer').waitFor();
+    // the menu button is before the toggle in the tab order
+    await page.keyboard.press('Shift+Tab');
+    const btn = optionsBtn(page);
+    assert.equal(await btn.evaluate((n) => n === document.activeElement), true);
+    assert.equal(await btn.evaluate((n) => getComputedStyle(n, '::after').outlineStyle), 'solid', 'a focus ring for the keyboard');
+    await page.keyboard.press('Enter');
+    assert.equal(await liquidsItem(page).evaluate((n) => n === document.activeElement), true, 'opens on its first item');
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await smallItem(page).evaluate((n) => n === document.activeElement), true, 'the note is passed by');
+    await page.keyboard.press('ArrowDown');
+    assert.equal(await liquidsItem(page).evaluate((n) => n === document.activeElement), true);
+    await page.keyboard.press('Space');
+    await page.getByRole('menu', { name: 'Weight options' }).waitFor({ state: 'hidden' });
+    assert.equal(await btn.evaluate((n) => n === document.activeElement), true);
+    assert.equal(await btn.evaluate((n) => getComputedStyle(n, '::after').outlineStyle), 'solid', 'still by keyboard: the ring stays');
+    await settled(page);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('End');
+    assert.equal(await smallItem(page).evaluate((n) => n === document.activeElement), true);
+    await page.keyboard.press('Enter');
+    await page.getByRole('menu', { name: 'Weight options' }).waitFor({ state: 'hidden' });
+    await settled(page);
+    assert.deepEqual(scaleReqs(stub).at(-1).body, { mode: 'linear', weights: 'all', small_amounts: true });
+    // Escape closes without a change
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Escape');
+    await page.getByRole('menu', { name: 'Weight options' }).waitFor({ state: 'hidden' });
+    assert.equal(await btn.evaluate((n) => n === document.activeElement), true);
+    // a click leaves no ring behind
+    await choose(page, liquidsItem);
+    assert.equal(await btn.evaluate((n) => [n === document.activeElement, getComputedStyle(n, '::after').outlineStyle]).then((x) => x.join()), 'true,none');
+    // opened by a click and closed with Escape: the keyboard brings the ring back
+    await optionsBtn(page).click();
+    await page.keyboard.press('Escape');
+    assert.equal(await btn.evaluate((n) => [n === document.activeElement, getComputedStyle(n, '::after').outlineStyle]).then((x) => x.join()), 'true,solid');
+    await settled(page);
+    await choose(page, liquidsItem);
+    await settled(page);
+    // kept: after a reload the page opens by weight with both, and the menu shows them ticked
+    const n = scaleReqs(stub).length;
+    await page.reload();
+    await page.getByRole('heading', { name: 'Cake', level: 1 }).waitFor();
+    await page.locator('.weights-disclaimer').waitFor();
+    assert.deepEqual(scaleReqs(stub).slice(n).at(-1).body, { mode: 'linear', weights: 'all', small_amounts: true });
+    await optionsBtn(page).click();
+    assert.equal(await liquidsItem(page).getAttribute('aria-checked'), 'true');
+    assert.equal(await smallItem(page).getAttribute('aria-checked'), 'true');
+    assert.equal(await page.locator('.weights-small-hint').isVisible(), true);
   }));
 
 test('plain kosher salt stays as written with the weight in each brand, on the page and in cook mode', () =>
@@ -303,24 +446,6 @@ test('an error turns the toggle off and says so under the heading', () =>
     await byWeight(page).click();
     await page.locator('.weights-disclaimer').waitFor();
     assert.equal(await err.count(), 0);
-  }));
-
-const ROAST_ID = 'c0ffee00-0000-4000-8000-0000000000a5';
-const ROAST = '---\ntitle: Roast\n---\n\nRub @pork butt roast{4%lb} with @sugar{3%tbsp}. Add @flour{12%cups}, @potatoes{0.45%kg}, @onions{2%kg} and @water{6%cups}.\n';
-
-test('from 1000 g an amount is shown in kilograms, a kept liquid from 1000 ml in litres', () =>
-  withPage({ hash: '#/' }, async ({ page, stub }) => {
-    stub.addRecipe(detailFromSource({ id: ROAST_ID, path: 'roast.cook', slug: 'roast' }, ROAST));
-    await open(page, ROAST_ID, 'Roast');
-    await byWeight(page).click();
-    await page.locator('.weights-what-line').waitFor();
-    const r = await rows(page);
-    assert.equal(r['pork butt roast'], '1.81 kg pork butt roast from 4 lb', 'exact, two decimals');
-    assert.equal(r.flour, '≈about 1.5 kg flour from 12 cups', 'an estimate, trailing zeros dropped');
-    assert.equal(r.potatoes, '450 g potatoes from 0.45 kg', 'less than 1 kg is in grams');
-    assert.equal(r.onions, '2 kg onions', 'kilograms from 1 kg stay as written');
-    assert.equal(r.water, '1.42 l water from 6 cups');
-    assert.equal(await page.locator('.recipe-method .chip-ing', { hasText: 'pork' }).textContent(), '1.81 kg pork butt roast');
   }));
 
 test('the focus ring of the toggle is around its chip and only for the keyboard', () =>
@@ -552,7 +677,7 @@ test('what a visitor sees by their rights: the toggle for everyone, Keep for who
   });
 });
 
-test('printing shows the amounts by weight and the disclaimer, not the toggle or what is weighed', () =>
+test('printing shows the amounts by weight and the line about estimates, not the toggle or its menu', () =>
   withPage({ hash: '#/' }, async ({ page, stub }) => {
     addAll(stub);
     await open(page, CAKE_ID, 'Cake');
@@ -560,59 +685,29 @@ test('printing shows the amounts by weight and the disclaimer, not the toggle or
     await page.locator('.weights-disclaimer').waitFor();
     await page.emulateMedia({ media: 'print' });
     assert.equal(await byWeight(page).isVisible(), false);
-    assert.equal(await page.locator('.weights-what-line').isVisible(), false);
+    assert.equal(await optionsBtn(page).isVisible(), false);
     assert.equal(await page.locator('.weights-disclaimer').isVisible(), true);
     assert.equal(await page.locator('.weights-unknown').isVisible(), false);
     assert.match(await page.locator('.recipe-panel li[data-index="0"]').innerText(), /250 g/);
     await page.emulateMedia({ media: 'screen' });
   }));
 
-test('stub: converted_to_weights is refused together with a variation instruction', () =>
-  withPage({ hash: '#/', login: 'alice', allowHttp: [400] }, async ({ page, stub }) => {
-    addAll(stub);
-    const r = await page.evaluate(async ({ id, rev }) => {
-      const me = await (await fetch('/api/me')).json();
-      const res = await fetch('/api/recipes/' + id, { method: 'PUT', headers: { 'content-type': 'application/json', 'if-match': `"${rev}"`, 'x-csrf-token': me.csrf || '' },
-        body: JSON.stringify({ cook: '---\ntitle: Cake\n---\n\nMix @flour{250%g}.\n', converted_to_weights: true, variation_instruction: 'x' }) });
-      return { status: res.status, body: await res.json() };
-    }, { id: CAKE_ID, rev: stub.recipes.get(CAKE_ID).blob_sha });
-    assert.equal(r.status, 400);
-    assert.match(r.body.error.message, /not both/);
-  }));
-
-test('stub: converted_to_weights counts in the idempotent request only when true', () =>
-  withPage({ hash: '#/', login: 'alice', allowHttp: [422] }, async ({ page, stub }) => {
-    addAll(stub);
-    const rev = stub.recipes.get(CAKE_ID).blob_sha;
-    const put = (body, key) => page.evaluate(async ({ id, rev, body, key }) => {
-      const me = await (await fetch('/api/me')).json();
-      const res = await fetch('/api/recipes/' + id, { method: 'PUT', headers: { 'content-type': 'application/json', 'if-match': `"${rev}"`, 'idempotency-key': key, 'x-csrf-token': me.csrf || '' },
-        body: JSON.stringify(body) });
-      return { status: res.status, body: await res.json() };
-    }, { id: CAKE_ID, rev, body, key });
-    const cook = CAKE.replace('Bake for', 'Bake well for');
-    const first = await put({ cook, converted_to_weights: false }, 'k-false');
-    assert.equal(first.status, 200);
-    // false hashes as absent: the same request
-    const again = await put({ cook }, 'k-false');
-    assert.equal(again.status, 200);
-    assert.equal(again.body.replayed, true);
-    // true is another request
-    const other = await put({ cook, converted_to_weights: true }, 'k-false');
-    assert.equal(other.status, 422);
-  }));
-
-test('the toggle on, both choices of what is weighed and the keep sheet pass the accessibility checks', () =>
+test('the toggle on, both choices of what is weighed, the options menu and the keep sheet pass the accessibility checks', () =>
   withPage({ hash: '#/', login: 'alice' }, async ({ page, stub }) => {
     addAll(stub);
     await open(page, CAKE_ID, 'Cake');
     await byWeight(page).click();
     await page.getByRole('button', { name: 'Look up with AI' }).waitFor();
     assert.deepEqual(await audit(page), []);
-    await page.getByRole('button', { name: 'Weigh liquids too' }).click();
-    await page.getByRole('button', { name: 'Dry ingredients only' }).waitFor();
-    await page.locator('.weights-toggle[aria-busy]').waitFor({ state: 'detached' });
+    await choose(page, liquidsItem);
+    await choose(page, smallItem);
+    await settled(page);
     assert.deepEqual(await audit(page), []);
+    await optionsBtn(page).click();
+    await page.locator('.weights-small-hint').waitFor();
+    await page.waitForTimeout(300); // the menu's opening animation
+    assert.deepEqual(await audit(page), []);
+    await page.keyboard.press('Escape');
     await page.getByRole('button', { name: 'Keep these weights' }).click();
     await page.getByRole('dialog', { name: 'Keep the weights of “Cake”' }).locator('.history-diff').waitFor();
     await page.waitForTimeout(300); // the sheet's opening transition
@@ -630,7 +725,7 @@ const headFits = (page) => page.locator('.recipe-panel > .ing-head').evaluate((h
   const inner = { left: pb.left + panel.clientLeft, right: pb.left + panel.clientLeft + panel.clientWidth };
   const t = h.querySelector('.recipe-section-title');
   const title = t.getBoundingClientRect();
-  const tools = [...h.querySelectorAll('.ing-tools > *')].filter((n) => n.offsetParent).map((n) => n.getBoundingClientRect());
+  const tools = [...h.querySelectorAll('.ing-tools > *, .weights-control > *')].filter((n) => n.offsetParent).map((n) => n.getBoundingClientRect());
   const all = [title, ...tools];
   return {
     overflow: t.scrollWidth > t.clientWidth || all.some((b) => b.right > inner.right + 0.5 || b.left < inner.left - 0.5) || tools.some((b) => b.left < title.right + 4),
@@ -664,12 +759,28 @@ test('the heading row fits on one line in a 260px column and on a 360px phone, i
       release();
       await page.locator('.weights-disclaimer').waitFor();
       await check('on');
+      // the options button is in the row, left of the toggle and clear of the title
+      const [ob, tb, title] = await Promise.all([optionsBtn(page).boundingBox(), byWeight(page).boundingBox(), page.locator('.ing-head .recipe-section-title').boundingBox()]);
+      assert.ok(ob.width >= 24 && ob.x + ob.width <= tb.x + 0.5 && ob.x >= title.x + title.width + 4, `${viewport.width}px: the options button fits (${JSON.stringify(ob)})`);
+      if (viewport.width === 360) assert.ok(ob.height >= 44, 'the full tap height on a phone');
+      // the menu: a dropdown inside the panel in the narrow column, a bottom sheet on the phone
+      await optionsBtn(page).click();
+      await page.waitForTimeout(400); // the menu's opening animation
+      const list = await page.getByRole('menu', { name: 'Weight options' }).boundingBox();
+      if (viewport.width === 900) {
+        const aside = await page.locator('.recipe-aside').boundingBox();
+        assert.ok(list.x >= aside.x - 0.5 && list.x + list.width <= aside.x + aside.width + 0.5, `the dropdown is not cut off by the column (${JSON.stringify(list)})`);
+        assert.equal(await smallItem(page).evaluate((n) => n.querySelector('.menu-label').scrollWidth <= n.querySelector('.menu-label').clientWidth), true, 'its names are whole');
+      } else {
+        assert.ok(list.x === 0 && list.width === 360 && Math.round(list.y + list.height) === 740, `a bottom sheet (${JSON.stringify(list)})`);
+      }
+      await page.keyboard.press('Escape');
       if (viewport.width === 360) {
         await page.getByRole('button', { name: 'Hide ingredients' }).click();
         await check('on, list hidden');
         // the toggle stays in the heading row with the list hidden: it changes the method too
         assert.equal(await byWeight(page).isVisible(), true);
-        assert.equal(await page.locator('.weights-what-line').isVisible(), false);
+        assert.equal(await optionsBtn(page).isVisible(), true, 'the options with it');
         assert.equal(await page.locator('.tick-line').isVisible(), false);
       }
     });

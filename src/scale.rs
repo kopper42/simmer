@@ -200,20 +200,54 @@ pub fn rule_factor(name: &str, linear: f64, fixed: bool) -> f64 {
 }
 
 pub(crate) fn unit_info(unit: Option<&str>) -> AppResult<(&'static str, f64)> {
+    let unit_s = unit.unwrap_or("");
+    // Fast path, without allocating: a unit of one word with no abbreviation point and no
+    // whitespace ("g", "Cups", "tbsp") is already what the normalisation below makes of it, so
+    // the same rules read it from a lowercase copy on the stack. Anything else (and a unit the
+    // table does not know, for the error) takes the general path.
+    const FAST_MAX: usize = 32;
+    if unit_s.len() <= FAST_MAX && !unit_s.contains('.') && !unit_s.chars().any(char::is_whitespace) {
+        if let Some(case_sensitive) = unit_by_case(unit_s) {
+            return Ok(case_sensitive);
+        }
+        let mut buf = [0u8; FAST_MAX];
+        let buf = &mut buf[..unit_s.len()];
+        buf.copy_from_slice(unit_s.as_bytes());
+        buf.make_ascii_lowercase();
+        // ASCII lowercasing of UTF-8 leaves it valid UTF-8 (only ASCII bytes change)
+        if let Some(found) = std::str::from_utf8(buf).ok().and_then(unit_table) {
+            return Ok(found);
+        }
+    }
     // abbreviation points are not part of the unit: "c.", "tbsp.", "oz.", "fl. oz." read as
     // "c", "tbsp", "oz", "fl oz"
-    let written = unit.unwrap_or("").replace('.', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let written = unit_s.replace('.', " ").split_whitespace().collect::<Vec<_>>().join(" ");
     let written = written.as_str();
-    // Old recipe cards write a capital T for a tablespoon and a small t for a teaspoon: only
-    // these two spellings depend on case, so they are read before the case is dropped.
-    match written {
-        "T" | "Ts" => return Ok(("volume", 14.7868)),
-        "t" | "ts" => return Ok(("volume", 4.92892)),
-        _ => {}
+    if let Some(case_sensitive) = unit_by_case(written) {
+        return Ok(case_sensitive);
     }
     let raw = written.to_ascii_lowercase();
+    match unit_table(&raw) {
+        Some(found) => Ok(found),
+        None => Err(AppError::BadRequest(format!("unknown unit {:?}", raw.trim_end_matches('s')))),
+    }
+}
+
+/// Old recipe cards write a capital T for a tablespoon and a small t for a teaspoon: only
+/// these two spellings depend on case, so they are read before the case is dropped.
+fn unit_by_case(written: &str) -> Option<(&'static str, f64)> {
+    match written {
+        "T" | "Ts" => Some(("volume", 14.7868)),
+        "t" | "ts" => Some(("volume", 4.92892)),
+        _ => None,
+    }
+}
+
+/// The unit table of [`unit_info`], for `raw`: the normalised unit in lowercase. A simple
+/// plural (every trailing `s`) is dropped first.
+fn unit_table(raw: &str) -> Option<(&'static str, f64)> {
     let u = raw.trim_end_matches('s');
-    let (dim, factor) = match u {
+    let found = match u {
         "" | "count" | "each" | "ea" | "pc" | "piece" | "x" => ("count", 1.0),
         "g" | "gram" => ("mass", 1.0),
         "kg" | "kilogram" => ("mass", 1000.0),
@@ -231,9 +265,9 @@ pub(crate) fn unit_info(unit: Option<&str>) -> AppResult<(&'static str, f64)> {
         "clove" => ("count", 1.0),
         "pinch" | "dash" => ("volume", 0.3),
         _ if raw == "fl oz" || raw.starts_with("fl ") => ("volume", 29.5735),
-        other => return Err(AppError::BadRequest(format!("unknown unit {other:?}"))),
+        _ => return None,
     };
-    Ok((dim, factor))
+    Some(found)
 }
 
 /// True when two units are the same word, ignoring case and a simple English plural

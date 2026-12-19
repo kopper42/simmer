@@ -344,39 +344,6 @@ fn state_with(dir: LdapDirectory, policy: AuthzPolicy) -> AuthState {
     AuthState::with_parts(policy, 900, Arc::new(dir), Arc::new(MemEpochStore::new(1)))
 }
 
-/// Logins of a user in the allowed group who is not an administrator: the case with the most
-/// directory work (the user search, the user's bind, both group checks).
-#[tokio::test]
-#[ignore = "measurement; run with --ignored --nocapture"]
-async fn measure_login() {
-    let server = LdapServer::start(false);
-    let st = state_with(LdapDirectory::from_config(&config(&server)), both_groups());
-    st.login("sam", "sam-pw").await.unwrap(); // warm up
-    server.clear();
-    let n = 50;
-    let t = Instant::now();
-    for _ in 0..n {
-        let out = st.login("sam", "sam-pw").await.unwrap();
-        assert!(!out.admin);
-    }
-    let per = t.elapsed() / n;
-    let conns = server.connections() as f64 / n as f64;
-    let binds = server.binds().len() as f64 / n as f64;
-    println!("MEASURE ldap login (sam, both groups): {per:?} per login, {conns} connections, {binds} binds per login");
-
-    // the same steps without a scope: one connection per step, as before the connection reuse
-    let dir = LdapDirectory::from_config(&config(&server));
-    server.clear();
-    let t = Instant::now();
-    for _ in 0..n {
-        let user = simmer::ldap::authenticate(&dir, "sam", "sam-pw").await.unwrap();
-        assert!(simmer::ldap::authorize(&both_groups(), &dir, &user).await.unwrap().allowed);
-    }
-    let per = t.elapsed() / n;
-    let conns = server.connections() as f64 / n as f64;
-    println!("MEASURE ldap login steps without a scope: {per:?} per login, {conns} connections per login");
-}
-
 fn state(server: &LdapServer, policy: AuthzPolicy) -> AuthState {
     state_with(LdapDirectory::from_config(&config(server)), policy)
 }

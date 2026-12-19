@@ -193,6 +193,72 @@ test('cook mode: a timer chip in the step starts a timer in the dock, which stay
     await page.waitForFunction(() => document.querySelectorAll('#timer-dock .timer-item').length === 2);
   }));
 
+test('cook mode: "Start a timer" in the bar opens the dialog; the step stays put while it is open; the timer shows in the dock', () =>
+  withPage({ hash: COOK, clock: true }, async ({ page }) => {
+    await open(page);
+    const btn = page.locator('.cook-top').getByRole('button', { name: 'Start a timer' });
+    await btn.click();
+    const d = page.getByRole('dialog', { name: 'Start a timer' });
+    await d.waitFor();
+    // cook mode's keys are left to the dialog: neither the arrows nor Space turn the step
+    await page.keyboard.press('ArrowRight');
+    await d.getByRole('button', { name: '1 min', exact: true }).focus();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('PageDown');
+    assert.equal(await counter(page), 'Step 1 of 2');
+    await d.getByRole('button', { name: 'Cancel' }).focus();
+    await page.keyboard.press('Space');
+    await d.waitFor({ state: 'detached' });
+    assert.equal(await counter(page), 'Step 1 of 2', 'Space pressed Cancel and nothing else');
+    assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Start a timer', 'the focus is back on the button');
+    // Space on the bar's button opens the dialog, not the next step
+    await page.keyboard.press('Space');
+    await d.waitFor();
+    assert.equal(await counter(page), 'Step 1 of 2');
+    await d.getByLabel('Minutes').fill('4');
+    await d.getByLabel('Name').fill('Garlic bread');
+    await page.keyboard.press('Enter');
+    await d.waitFor({ state: 'detached' });
+    const item = page.locator('#timer-dock .timer-item');
+    assert.equal(await item.count(), 1);
+    assert.equal((await item.locator('.timer-label').textContent()).trim(), 'Garlic bread');
+    assert.equal(await item.locator('.timer-clock').textContent(), '4:00');
+    assert.equal(await counter(page), 'Step 1 of 2');
+    // the keys work again once it is closed
+    await page.locator('h1').focus();
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await counter(page), 'Step 2 of 2');
+  }));
+
+test('cook mode: under 400px "Ingredients" is an icon that keeps its name; the bar fits', () =>
+  withPage({ hash: COOK, viewport: { width: 360, height: 740 }, context: { hasTouch: true } }, async ({ page }) => {
+    await open(page);
+    const ings = page.getByRole('button', { name: 'Ingredients' });
+    assert.equal(await ings.count(), 1);
+    assert.equal(await ings.getAttribute('title'), 'Ingredients');
+    assert.equal(await ings.locator('span').isVisible(), false, 'no text label under 400px');
+    for (const sel of ['.cook-timer-btn', '.cook-ings-btn']) {
+      const box = await page.locator(sel).boundingBox();
+      assert.ok(box.width >= 44 && box.height >= 44 && box.x + box.width <= 360, `${sel} is a 44px target on screen: ${JSON.stringify(box)}`);
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await ings.click();
+    await page.getByRole('dialog', { name: 'Ingredients' }).waitFor();
+    // wider, the label is back
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 800, height: 740 });
+    assert.equal(await ings.locator('span').isVisible(), true);
+  }));
+
+test('cook mode: "Start a timer" is there also when the recipe has no ingredients button', () =>
+  withPage({ hash: COOK }, async ({ page, stub }) => {
+    stub.addRecipe(detailFromSource({ id: 'plain-1', path: 'plain.cook', slug: 'plain' }, '---\ntitle: Plain\n---\n\nWait a while.\n'));
+    await page.evaluate(() => { location.hash = '#/r/plain/cook'; });
+    await page.locator('.cook-text').waitFor();
+    assert.equal(await page.locator('.cook-ings-btn').count(), 0);
+    assert.equal(await page.locator('.cook-top').getByRole('button', { name: 'Start a timer' }).count(), 1);
+  }));
+
 test('cook mode: a reload keeps the step', () =>
   withPage({ hash: COOK }, async ({ page }) => {
     await open(page);

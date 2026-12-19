@@ -175,7 +175,9 @@ test('recipe page: create → waiting → dialog → Try again → Use this pict
     assert.equal(await hero.locator('.recipe-hero-ai').textContent(), 'Picture made by AI');
     assert.equal(await offer(page).count(), 0);
     await page.locator('.toast', { hasText: 'The picture is on the recipe now.' }).waitFor();
-    assert.deepEqual((await detail(page, 'garlic-pasta')).image, { path: g2.path, url: '/' + g2.path, thumb_url: '/' + g2.thumb, width: 768, height: 512, generated: true });
+    const imgDetail = (await detail(page, 'garlic-pasta')).image;
+    assert.match(imgDetail.thumb_url, new RegExp(`^/${g2.thumb.replace(/\./g, '\\.')}(\\?v=[0-9a-f]{12})?$`));
+    assert.deepEqual({ ...imgDetail, thumb_url: '/' + g2.thumb }, { path: g2.path, url: '/' + g2.path, thumb_url: '/' + g2.thumb, width: 768, height: 512, generated: true });
     // ... and after a reload
     await page.reload(); await ready(page);
     await page.getByRole('heading', { name: 'Garlic Pasta', level: 1 }).waitFor();
@@ -192,7 +194,7 @@ test('recipe page: create → waiting → dialog → Try again → Use this pict
     await go(page, '#/');
     const card = page.locator('.recipe-card', { hasText: 'Garlic Pasta' });
     await card.locator('.recipe-card-media img').waitFor();
-    assert.equal(await card.locator('.recipe-card-media img').getAttribute('src'), '/' + g2.thumb);
+    assert.match(await card.locator('.recipe-card-media img').getAttribute('src'), new RegExp(`^/${g2.thumb.replace(/\./g, '\\.')}(\\?v=[0-9a-f]{12})?$`));
     await page.waitForFunction(() => [...document.querySelectorAll('.recipe-card-media img')].every((i) => i.complete && i.naturalWidth > 0));
 
     // ---- `>>` metadata: Bread, kept at once ----

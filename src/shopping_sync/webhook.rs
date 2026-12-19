@@ -54,7 +54,8 @@ use super::{
     TestReport,
 };
 
-/// How long one request may take.
+/// How long one request may take ([`DestinationSettings::webhook_timeout`], which only tests
+/// change).
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The header with the bare hex signature.
@@ -65,7 +66,7 @@ pub const HUB_SIGNATURE_HEADER: &str = "x-hub-signature-256";
 pub static TYPE: DestinationType = DestinationType { name: "webhook", title: "Webhook", needs_url: true, build };
 
 fn build(s: &DestinationSettings) -> Result<Arc<dyn Destination>, String> {
-    let client = http_client(s, TIMEOUT)?;
+    let client = http_client(s, s.webhook_timeout)?;
     Ok(Arc::new(Webhook { url: s.url.clone(), secret: s.secret.clone(), client }))
 }
 

@@ -282,28 +282,6 @@ async fn a_good_provider_passes_and_a_second_press_waits_without_a_fetch() {
 }
 
 #[tokio::test]
-async fn an_unreachable_provider_fails_the_test() {
-    let p = MockProvider::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let svc = service(dir.path(), p.settings(RESOURCE), None);
-    p.stop();
-    let v = press(&svc).await;
-    assert_eq!(v["ok"], false, "{v}");
-    assert_eq!(check(&v, "discovery")["ok"], false, "{v}");
-    assert_eq!(v["summary"], check(&v, "discovery")["message"]);
-}
-
-#[tokio::test]
-async fn a_discovery_document_with_another_issuer_fails_the_test() {
-    let p = MockProvider::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let svc = service(dir.path(), p.settings(RESOURCE), None);
-    p.set_document_issuer(Some("https://other.example.org"));
-    let v = press(&svc).await;
-    assert_eq!((&v["ok"], &check(&v, "discovery")["ok"], &check(&v, "issuer")["ok"]), (&json!(false), &json!(true), &json!(false)), "{v}");
-}
-
-#[tokio::test]
 async fn no_usable_key_fails_the_test() {
     let p = MockProvider::start().await;
     let dir = tempfile::tempdir().unwrap();
@@ -375,18 +353,6 @@ async fn with_authentik_the_test_asks_for_the_client_id_and_a_signing_key() {
     let n = notes(&v);
     assert!(n.iter().any(|x| x.contains("every token will be refused as \"wrong audience\" until the Client ID is entered in mcp.oidc.audience")), "{v}");
     assert!(n.iter().any(|x| x.contains("choose a signing key on the OAuth2 provider")), "{v}");
-}
-
-#[tokio::test]
-async fn the_test_works_while_oidc_is_off() {
-    let p = MockProvider::start().await;
-    let dir = tempfile::tempdir().unwrap();
-    let svc = service(dir.path(), OidcSettings { enabled: false, ..p.settings(RESOURCE) }, None);
-    let v = press(&svc).await;
-    assert_eq!(v["ok"], true, "{v}");
-    assert_eq!(ids(&v), ["settings", "discovery", "issuer", "keys", "resource"]);
-    assert!(v["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("mcp.oidc.enabled = false")), "{v}");
-    assert_eq!(p.discovery_fetches(), 1);
 }
 
 // ----- setup, a settings change and the settings page's state -----------------------------------

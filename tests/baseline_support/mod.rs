@@ -99,7 +99,7 @@ impl Fixture {
         let svc = AppService::connect(cfg.clone()).await.expect("connect + migrate test database");
         simmer::db::testing::truncate(
             &svc.pool,
-            &["recipes", "ingredients", "cookware", "steps", "timers", "tags", "recipe_tags", "repo_state", "index_diagnostics", "identity_diagnostics", "operations"],
+            &["recipes", "ingredients", "tags", "recipe_tags", "repo_state", "index_diagnostics", "identity_diagnostics", "operations"],
             "RESTART IDENTITY CASCADE",
         )
         .await;
@@ -210,7 +210,7 @@ impl Fixture {
     pub async fn wipe_index(&self) {
         simmer::db::testing::truncate(
             &self.svc.pool,
-            &["recipes", "ingredients", "cookware", "steps", "timers", "tags", "recipe_tags", "repo_state", "index_diagnostics", "identity_diagnostics", "operations"],
+            &["recipes", "ingredients", "tags", "recipe_tags", "repo_state", "index_diagnostics", "identity_diagnostics", "operations"],
             "RESTART IDENTITY CASCADE",
         )
         .await;

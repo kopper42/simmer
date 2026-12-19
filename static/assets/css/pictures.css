@@ -19,6 +19,8 @@
 /* the picture's own shape: the width/height attributes reserve the space before it loads */
 .pic-natural:not(.pic-free) > img { height: auto; }
 .pic.is-loaded > img { opacity: 1; }
+/* the first pictures of a page (fetchpriority high): no fade, so the largest paint is not held back */
+.pic-eager > img { opacity: 1; transition: none; }
 .pic-contain > img { object-fit: contain; }
 @media (prefers-reduced-motion: reduce) { .pic > img { transition: none; } }
 /* a hairline inside the edge, so a pale picture does not melt into the paper */

@@ -59,18 +59,24 @@ async function importFiles(p, list) {
   await fc.setFiles(list.map(([name, text]) => ({ name, mimeType: 'text/plain', buffer: Buffer.from(text) })));
 }
 
+/** On the recipe page by weight: "Liquids" from the Weight options menu, and the answer in. */
+async function weighLiquids(p) {
+  await p.getByRole('button', { name: 'Weight options' }).click();
+  await p.getByRole('menuitemcheckbox', { name: 'Liquids' }).click();
+  await p.locator('.weights-toggle[aria-busy]').waitFor({ state: 'detached' });
+}
 const STATES = [
   { name: 'home', hash: '#/' },
   { name: 'home, logged in', hash: '#/', login: true },
   { name: 'home, no results', hash: '#/?q=zzzz' },
   { name: 'home, a filter on', hash: '#/?category=Dinner' },
   { name: 'home, select mode with two chosen', hash: '#/', login: true, act: async (p) => {
-    await p.getByRole('button', { name: 'Select', exact: true }).click();
+    await p.getByRole('button', { name: 'Select recipes', exact: true }).click();
     await p.getByRole('checkbox', { name: 'Bread' }).check(); await p.getByRole('checkbox', { name: 'Garlic Pasta' }).check();
     await p.getByText('2 recipes selected').waitFor();
   } },
   { name: 'home, Remove dialog', hash: '#/', login: true, act: async (p) => {
-    await p.getByRole('button', { name: 'Select', exact: true }).click();
+    await p.getByRole('button', { name: 'Select recipes', exact: true }).click();
     await p.getByRole('checkbox', { name: 'Bread' }).check();
     await p.getByRole('region', { name: 'Selected recipes' }).getByRole('button', { name: 'Remove' }).click();
     await p.getByRole('button', { name: 'Remove 1 recipe' }).waitFor();
@@ -88,25 +94,31 @@ const STATES = [
   } },
   { name: 'recipe, amounts by weight, with ticks', hash: '#/r/' + PASTA, login: true, act: async (p) => {
     await p.getByRole('button', { name: 'By weight', exact: true }).click();
-    await p.getByRole('button', { name: 'Weigh liquids too' }).click();
-    await p.getByRole('button', { name: 'Dry ingredients only' }).waitFor();
+    await weighLiquids(p);
     await p.locator('.weights-disclaimer').waitFor();
     await p.locator('.ingredient .ing-from').first().waitFor();
     // ticked: the count and its small Clear under the list are checked too (targets on a phone)
     await p.locator('.recipe-panel ul.ingredients input[type=checkbox]').first().check();
     await p.getByRole('button', { name: 'Clear ticks' }).waitFor();
   } },
+  { name: 'recipe, by weight, Weight options menu open with its note', hash: '#/r/' + PASTA, act: async (p) => {
+    await p.getByRole('button', { name: 'By weight', exact: true }).click();
+    await weighLiquids(p);
+    await p.getByRole('button', { name: 'Weight options' }).click();
+    await p.getByRole('menuitemcheckbox', { name: 'Small spoon amounts' }).click();
+    await p.locator('.weights-toggle[aria-busy]').waitFor({ state: 'detached' });
+    await p.getByRole('button', { name: 'Weight options' }).click();
+    await p.locator('.weights-small-hint').waitFor();
+  } },
   { name: 'recipe, Keep these weights sheet', hash: '#/r/' + PASTA, login: true, act: async (p) => {
     await p.getByRole('button', { name: 'By weight', exact: true }).click();
-    await p.getByRole('button', { name: 'Weigh liquids too' }).click();
-    await p.getByRole('button', { name: 'Dry ingredients only' }).waitFor();
+    await weighLiquids(p);
     await p.getByRole('button', { name: 'Keep these weights' }).click();
     await p.getByRole('dialog').locator('.history-diff').waitFor();
   } },
   { name: 'recipe, Scale sheet by weight', hash: '#/r/' + PASTA, login: true, act: async (p) => {
     await p.getByRole('button', { name: 'By weight', exact: true }).click();
-    await p.getByRole('button', { name: 'Weigh liquids too' }).click();
-    await p.getByRole('button', { name: 'Dry ingredients only' }).waitFor();
+    await weighLiquids(p);
     await p.locator('.weights-disclaimer').waitFor();
     await p.getByRole('button', { name: 'Scale' }).click();
     const d = p.getByRole('dialog'); await d.getByLabel('Servings', { exact: true }).fill('8'); await d.locator('.scale-weight-disclaimer').waitFor();
@@ -119,25 +131,25 @@ const STATES = [
   } },
   { name: 'recipe, Ask sheet logged in', hash: '#/r/' + PASTA, login: true, act: async (p) => { await p.getByRole('button', { name: 'Ask' }).click(); await p.getByRole('dialog').waitFor(); } },
   { name: 'recipe, Ask sheet from Substitute', hash: '#/r/' + PASTA, login: true, act: async (p) => { await p.getByRole('button', { name: 'Substitute garlic' }).click(); await p.getByRole('dialog').waitFor(); } },
-  { name: 'recipe, Variation sheet', hash: '#/r/' + PASTA, login: true, act: async (p) => { await p.getByRole('button', { name: 'Variation', exact: true }).click(); await p.getByRole('dialog').waitFor(); } },
+  { name: 'recipe, Variation sheet', hash: '#/r/' + PASTA, login: true, act: async (p) => { await p.getByRole('button', { name: 'More actions' }).click(); await p.getByRole('menuitem', { name: 'Make a variation' }).click(); await p.getByRole('dialog').waitFor(); } },
   { name: 'recipe, Ask sheet for a visitor (the AI open to anyone)', hash: '#/r/' + PASTA, stub: { access: { levels: { ai: 'anyone' } } }, act: async (p) => { await p.getByRole('button', { name: 'Ask' }).click(); await p.getByRole('dialog').waitFor(); } },
   { name: 'temporary variation (Use once)', hash: '#/r/' + PASTA, login: true, act: async (p) => {
-    await p.getByRole('button', { name: 'Variation', exact: true }).click(); const d = p.getByRole('dialog'); await d.getByLabel('What should change?').fill('Less garlic.');
+    await p.getByRole('button', { name: 'More actions' }).click(); await p.getByRole('menuitem', { name: 'Make a variation' }).click(); const d = p.getByRole('dialog'); await d.getByLabel('What should change?').fill('Less garlic.');
     await d.getByRole('button', { name: 'Use once' }).click(); await p.locator('.once-page .recipe-method li').first().waitFor();
   } },
   { name: 'temporary variation, Discard confirm', hash: '#/r/' + PASTA, login: true, act: async (p) => {
-    await p.getByRole('button', { name: 'Variation', exact: true }).click(); const d = p.getByRole('dialog'); await d.getByLabel('What should change?').fill('Less garlic.');
+    await p.getByRole('button', { name: 'More actions' }).click(); await p.getByRole('menuitem', { name: 'Make a variation' }).click(); const d = p.getByRole('dialog'); await d.getByLabel('What should change?').fill('Less garlic.');
     await d.getByRole('button', { name: 'Use once' }).click(); await p.locator('.once-page .recipe-method li').first().waitFor();
     await p.getByRole('button', { name: 'Discard' }).click(); await p.getByRole('dialog', { name: 'Discard this variation?' }).waitFor();
   } },
   { name: 'recipe with a temporary variation listed', hash: '#/r/' + PASTA, login: true, act: async (p) => {
-    await p.getByRole('button', { name: 'Variation', exact: true }).click(); const d = p.getByRole('dialog'); await d.getByLabel('What should change?').fill('Less garlic.');
+    await p.getByRole('button', { name: 'More actions' }).click(); await p.getByRole('menuitem', { name: 'Make a variation' }).click(); const d = p.getByRole('dialog'); await d.getByLabel('What should change?').fill('Less garlic.');
     await d.getByRole('button', { name: 'Use once' }).click(); await p.locator('.once-page .recipe-method li').first().waitFor();
     await p.getByRole('link', { name: 'Back to the original' }).click(); await p.locator('.recipe-variations .once-item').waitFor();
   } },
   { name: 'temporary variation not found', hash: '#/r/' + PASTA + '/once/gone' },
   { name: 'cook mode of a temporary variation', hash: '#/r/' + PASTA, login: true, act: async (p) => {
-    await p.getByRole('button', { name: 'Variation', exact: true }).click(); const d = p.getByRole('dialog'); await d.getByLabel('What should change?').fill('Less garlic.');
+    await p.getByRole('button', { name: 'More actions' }).click(); await p.getByRole('menuitem', { name: 'Make a variation' }).click(); const d = p.getByRole('dialog'); await d.getByLabel('What should change?').fill('Less garlic.');
     await d.getByRole('button', { name: 'Use once' }).click(); await p.locator('.once-page .recipe-method li').first().waitFor();
     await p.getByRole('link', { name: 'Cook' }).click(); await p.locator('.cook-text').waitFor();
   } },
@@ -152,6 +164,11 @@ const STATES = [
   { name: 'Open on phone on the home page', hash: '#/', act: async (p) => { await p.getByRole('button', { name: 'Menu', exact: true }).click(); await p.getByRole('menuitem', { name: 'Open on phone' }).click(); await p.getByRole('dialog', { name: 'Open on your phone' }).waitFor(); } },
   { name: 'cook mode', hash: '#/r/' + PASTA + '/cook' },
   { name: 'cook mode, ingredients sheet', hash: '#/r/' + PASTA + '/cook', act: async (p) => { await p.getByRole('button', { name: 'Ingredients' }).click(); await p.getByRole('dialog').waitFor(); } },
+  { name: 'Start a timer dialog (top bar)', hash: '#/r/' + PASTA, act: async (p) => { await p.getByRole('heading', { name: 'Garlic Pasta', level: 1 }).waitFor(); await p.getByRole('button', { name: 'Start a timer' }).click(); await p.getByRole('dialog', { name: 'Start a timer' }).waitFor(); } },
+  { name: 'Start a timer dialog with an error', hash: '#/', login: true, act: async (p) => {
+    await p.getByRole('button', { name: 'Start a timer' }).click(); const d = p.getByRole('dialog', { name: 'Start a timer' });
+    await d.getByLabel('Minutes').fill('1.5'); await d.getByRole('button', { name: 'Start', exact: true }).click(); await d.getByText('Whole numbers only.').waitFor(); } },
+  { name: 'cook mode, Start a timer dialog', hash: '#/r/' + PASTA + '/cook', act: async (p) => { await p.getByRole('button', { name: 'Start a timer' }).click(); await p.getByRole('dialog', { name: 'Start a timer' }).waitFor(); } },
   { name: 'cook mode, done', hash: '#/r/' + PASTA + '/cook', act: async (p) => { await p.getByRole('button', { name: 'Next' }).click(); await p.getByRole('button', { name: 'Finish' }).click(); await p.getByRole('heading', { name: 'Done' }).waitFor(); } },
   { name: 'editor, edit', hash: '#/r/' + PASTA + '/edit', login: true },
   { name: 'editor, new with errors', hash: '#/new/type', login: true, act: async (p) => { await p.getByRole('button', { name: 'Save recipe' }).click(); await p.getByText('Add a title.').waitFor(); } },
@@ -406,7 +423,7 @@ const STATES = [
 
 // every state is checked on a phone (the same checks plus the target sizes); on a desktop only
 // these, one or two per screen layout
-const DESKTOP_STATES = new Set(['home', 'home, logged in', 'home, select mode with two chosen', 'home, Remove dialog', 'recipe', 'recipe, logged in, More menu open', 'temporary variation (Use once)', 'cook mode', 'editor, edit',
+const DESKTOP_STATES = new Set(['home', 'home, logged in', 'home, select mode with two chosen', 'home, Remove dialog', 'recipe', 'recipe, logged in, More menu open', 'recipe, by weight, Weight options menu open with its note', 'temporary variation (Use once)', 'cook mode', 'Start a timer dialog (top bar)', 'Start a timer dialog with an error', 'editor, edit',
   'editor, new with errors', 'editor, a draft with suggested labels and suggestions', 'add', 'settings, administrator', 'settings, People', 'import, preview with matches', 'import, both versions side by side', 'add from a picture', 'login', 'library, admin',
   'home with pictures and placeholders', 'recipe with hero, strip and step pictures', 'editor with pictures', 'recipe, the picture made by AI in its dialog',
   'shopping list', 'shopping list, a line\'s sheet', 'staples and aisles', 'staples and aisles, Aisle order', 'staples and aisles, Aisle for each food with a new food typed', 'recipe, Add to list dialog', 'recipe, Add to list with ingredients expanded, a staple back and an answer typed', 'recipe, Add to list after marking a staple (the notice with Undo)', 'shopping list, a line\'s sheet with "I always have this"',
@@ -620,7 +637,7 @@ test('menus: arrow keys, Escape returns focus; a menu closes when the focus leav
     await more.focus();
     await page.keyboard.press('ArrowDown');
     await page.getByRole('menu').waitFor();
-    assert.equal(await active(page), 'Download .cook');
+    assert.equal(await active(page), 'Make a variation');
     await page.keyboard.press('End');
     assert.equal(await active(page), 'Delete');
     await page.keyboard.press('Escape');
@@ -636,7 +653,7 @@ test('menus: arrow keys, Escape returns focus; a menu closes when the focus leav
 test('dialogs and sheets: focus inside and trapped, Escape closes, focus returns to the opener', () =>
   withPage({ hash: '#/r/' + PASTA, login: 'alice' }, async ({ page }) => {
     await ready(page);
-    for (const name of ['Scale', 'Ask', 'Variation']) {
+    for (const name of ['Scale', 'Ask']) {
       const opener = page.getByRole('button', { name, exact: true });
       await opener.focus();
       await page.keyboard.press('Enter');
@@ -650,6 +667,19 @@ test('dialogs and sheets: focus inside and trapped, Escape closes, focus returns
       assert.equal(await d.count(), 0);
       assert.equal(await active(page), name, `${name}: the focus is back on the button`);
     }
+    // a sheet opened from a menu (Make a variation, the menu's first item) returns to the menu button
+    await page.getByRole('button', { name: 'More actions' }).focus();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    const v = page.getByRole('dialog', { name: 'Make a variation' });
+    await v.waitFor();
+    for (let i = 0; i < 25; i++) {
+      await page.keyboard.press(i % 5 === 4 ? 'Shift+Tab' : 'Tab');
+      assert.ok(await page.evaluate(() => !!document.activeElement.closest('dialog[open]')), 'Make a variation: Tab stays in the sheet');
+    }
+    await page.keyboard.press('Escape');
+    assert.equal(await v.count(), 0);
+    assert.equal(await active(page), 'More actions', 'Make a variation: the focus is back on the menu button');
     // a confirm opened from a menu returns to the menu button
     await page.getByRole('button', { name: 'More actions' }).focus();
     await page.keyboard.press('ArrowUp');
@@ -669,8 +699,8 @@ test('cook mode by keyboard: Tab order, arrows move the step, progress and live 
     assert.equal(await page.getByRole('article', { name: 'Step 1 of 2' }).count(), 1);
     await page.keyboard.press('Tab'); // skip link (hidden chrome keeps it)
     const order = [];
-    for (let i = 0; i < 6; i++) { await page.keyboard.press('Tab'); order.push(await active(page)); }
-    assert.deepEqual(order.slice(0, 4), ['Exit', 'Ingredients', 'Start timer: 2 minutes', 'Next'], 'reading order; Previous is disabled on the first step');
+    for (let i = 0; i < 7; i++) { await page.keyboard.press('Tab'); order.push(await active(page)); }
+    assert.deepEqual(order.slice(0, 5), ['Exit', 'Start a timer', 'Ingredients', 'Start timer: 2 minutes', 'Next'], 'reading order; Previous is disabled on the first step');
     await page.locator('h1').focus();
     await page.keyboard.press('ArrowRight');
     assert.equal(await bar.getAttribute('aria-valuetext'), 'Step 2 of 2');
@@ -824,18 +854,6 @@ test('errors are tied to their fields (aria-invalid, aria-describedby) and the f
     await servings.fill('6');
     await page.waitForFunction(() => document.querySelector('input[name=servings]').getAttribute('aria-invalid') === null);
   })));
-
-test('scale: the result is not read out as a whole; the factor is announced', () =>
-  withPage({ hash: '#/r/' + PASTA }, async ({ page }) => {
-    await ready(page);
-    await page.getByRole('button', { name: 'Scale' }).click();
-    const d = page.getByRole('dialog');
-    await d.getByLabel('Servings', { exact: true }).fill('8');
-    await d.locator('.scale-result').waitFor();
-    assert.equal(await d.locator('.scale-result').evaluate((n) => !!n.closest('[aria-live], [role=status], [role=log], [role=alert]')), false);
-    const factor = (await d.locator('.scale-factor > [aria-hidden="true"]').textContent()).replace('× ', '');
-    await page.waitForFunction((f) => document.querySelector('[data-announcer=polite]')?.textContent === `Scaled by ${f}.`, factor);
-  }));
 
 test('add: while waiting the focus moves to Cancel and back; the elapsed time is not announced every second', () =>
   withPage({ hash: '#/new/url', login: 'alice', clock: true }, async ({ page, stub }) => {

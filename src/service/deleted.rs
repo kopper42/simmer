@@ -15,7 +15,17 @@
 //!   with an id whose file name another recipe has taken since stays listed. Of several deletions of the same recipe (the same id, or the
 //!   same path for a file without one) only the newest counts.
 //! * The log is read only as far as the page asks for (and one entry more for `has_more`);
-//!   a later page continues the scan kept for the same commit.
+//!   a later page continues the scan kept for the same commit. The `git log` that read it is
+//!   kept running (paused on its pipe) with the scan, so the next page reads on from where
+//!   the last one stopped instead of reading the log again from the tip; when it is gone (a
+//!   failed or cancelled read, a lost object) the log is read again from the tip and the
+//!   rows already decided are skipped, which gives the same rows (the log of one commit is
+//!   always the same, merges included).
+//! * What is live at the tip (paths, persistent ids) comes from `git ls-tree` and the index:
+//!   only files whose blob the index does not hold (not indexed, or indexed at another
+//!   commit) are read from Git.
+//! * A kept scan is dropped after [`SCAN_TTL`] without use (with its `git log`), and after a
+//!   page that took it past [`SCAN_ROWS_MAX`] rows.
 //!
 //! Accepted limits: a deletion made only inside a merge's conflict resolution is not listed
 //! (merges show no changes in the log); anything removed by rewriting history is gone;
@@ -24,7 +34,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
@@ -33,7 +43,7 @@ use super::AppService;
 use crate::cooklang;
 use crate::db;
 use crate::error::{AppError, AppResult};
-use crate::git::{deletion_log_lost_object, FileDeletion, HistoryReader};
+use crate::git::{deletion_log_lost_object, DeletionLog, FileDeletion, HistoryReader};
 use crate::identity::{self, DeclaredId};
 use crate::images;
 use crate::models::*;
@@ -45,6 +55,11 @@ pub const DELETED_MAX_LIMIT: usize = 200;
 const SCAN_BATCH: usize = 32;
 /// How long one scan of the log may take.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(90);
+/// A kept scan unused this long is dropped (and its paused `git log` stopped).
+const SCAN_TTL: Duration = Duration::from_secs(5 * 60);
+/// A kept scan with more rows than this is dropped after the page that read them (memory
+/// stays bounded; a page that deep reads the log again).
+const SCAN_ROWS_MAX: usize = 20_000;
 
 /// One deleted file of the log and, when it is listed, its entry.
 #[derive(Debug, Clone)]
@@ -55,7 +70,6 @@ struct Row {
 }
 
 /// The part of the deletion log read so far for one commit of one repository.
-#[derive(Debug)]
 struct Scan {
     tip: String,
     /// Every deleted file read so far, in log order (listed or not).
@@ -69,6 +83,12 @@ struct Scan {
     /// Recipes already met (newer deletions): their ids, and the paths of all of them.
     seen_ids: HashSet<Uuid>,
     seen_paths: HashSet<String>,
+    /// The `git log` the rows were read from, paused just after the last row (`None`: read
+    /// again from the tip, skipping the rows, when more are needed).
+    log: Option<DeletionLog>,
+    /// When the scan was last used, and a count of its uses (for the expiry task).
+    used: Instant,
+    generation: u64,
 }
 
 type ScanSlot = Arc<tokio::sync::Mutex<Option<Scan>>>;
@@ -78,7 +98,26 @@ static SCANS: std::sync::Mutex<Option<HashMap<PathBuf, ScanSlot>>> = std::sync::
 
 fn slot_for(dir: &std::path::Path) -> ScanSlot {
     let mut g = SCANS.lock().unwrap_or_else(|e| e.into_inner());
-    g.get_or_insert_with(HashMap::new).entry(dir.to_path_buf()).or_default().clone()
+    let map = g.get_or_insert_with(HashMap::new);
+    // slots of other repositories that nobody uses and that hold nothing (or an expired
+    // scan) go
+    map.retain(|d, slot| d == dir || Arc::strong_count(slot) > 1 || !slot.try_lock().is_ok_and(|s| s.as_ref().is_none_or(|s| s.used.elapsed() >= SCAN_TTL)));
+    map.entry(dir.to_path_buf()).or_default().clone()
+}
+
+/// Numbers the uses of kept scans (unique across scans, so a replaced scan's expiry task
+/// never matches its successor).
+static NEXT_USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Drop the scan in `slot` after [`SCAN_TTL`] unless it was used again meanwhile.
+fn expire_later(slot: ScanSlot, generation: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(SCAN_TTL).await;
+        let mut g = slot.lock().await;
+        if g.as_ref().is_some_and(|s| s.generation == generation) {
+            *g = None; // stops a paused `git log` (killed on drop)
+        }
+    });
 }
 
 /// The entry of one deleted file, from its text (lossy UTF-8).
@@ -108,8 +147,13 @@ fn entry_of(d: &FileDeletion, text: &str) -> DeletedRecipe {
 impl Scan {
     /// Decide one deleted file: listed unless a newer deletion of the same recipe was met or
     /// the recipe is back (its path or its persistent id is in use at the tip).
+    #[cfg(test)]
     fn add(&mut self, d: &FileDeletion, text: &str) {
-        let entry = entry_of(d, text);
+        self.add_entry(d, entry_of(d, text));
+    }
+
+    /// [`Self::add`] with the entry already made from the text ([`entry_of`]).
+    fn add_entry(&mut self, d: &FileDeletion, entry: DeletedRecipe) {
         let dup = match entry.id {
             Some(u) => self.seen_ids.contains(&u),
             None => self.seen_paths.contains(&d.path),
@@ -188,6 +232,9 @@ impl AppService {
         let before = q.before.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(parse_cursor).transpose()?;
         let slot = slot_for(&self.cfg.repo_dir);
         let mut guard = slot.lock().await;
+        if guard.as_ref().is_some_and(|s| s.used.elapsed() >= SCAN_TTL) {
+            *guard = None;
+        }
         // an unchanged index (the indexed commit is the kept scan's) costs no git run
         let indexed = db::get_state(&self.pool, "indexed_head").await?.filter(|h| crate::git::is_full_sha(h));
         let repo = self.git.history_reader();
@@ -213,13 +260,44 @@ impl AppService {
         let recipes: Vec<DeletedRecipe> = listed.by_ref().take(limit).collect();
         let has_more = listed.next().is_some();
         let next_before = if has_more { recipes.last().map(|e| e.cursor.clone()) } else { None };
+        if scan.rows.len() > SCAN_ROWS_MAX {
+            *guard = None;
+        } else {
+            scan.used = Instant::now();
+            scan.generation = NEXT_USE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            expire_later(slot.clone(), scan.generation);
+        }
         Ok(DeletedList { recipes, has_more, next_before })
     }
 
-    /// An empty scan at `tip`: what is live there (paths and persistent ids).
+    /// An empty scan at `tip`: what is live there (paths and persistent ids). The paths come
+    /// from `git ls-tree`; the id of a file whose blob the index holds at that path comes from
+    /// the index (the same `declared_id` of the same bytes), and only the other files (not
+    /// indexed: too large, not UTF-8; or the index is at another commit) are read from Git.
     async fn new_scan(&self, repo: &HistoryReader<'_>, tip: &str) -> AppResult<Scan> {
         let tree = repo.ls_tree_cook(tip).await?;
-        let live_ids: HashSet<Uuid> = super::ids::persistent_ids_at(&self.cfg.repo_dir, &tree).await?.into_keys().collect();
+        let claims = {
+            let mut conn = db::acquire(&self.pool).await?;
+            db::id_claims(&mut conn).await?
+        };
+        let by_path: HashMap<&str, &identity::IdClaim> = claims.iter().map(|c| (c.path.as_str(), c)).collect();
+        let mut live_ids: HashSet<Uuid> = HashSet::new();
+        let mut unknown: HashMap<String, String> = HashMap::new();
+        for (p, sha) in &tree {
+            match by_path.get(p.as_str()) {
+                Some(c) if c.blob_sha == *sha => {
+                    if c.source == identity::IdSource::Persistent {
+                        live_ids.insert(c.id);
+                    }
+                }
+                _ => {
+                    unknown.insert(p.clone(), sha.clone());
+                }
+            }
+        }
+        if !unknown.is_empty() {
+            live_ids.extend(super::ids::persistent_ids_at(&self.cfg.repo_dir, &unknown).await?.into_keys());
+        }
         Ok(Scan {
             tip: tip.to_string(),
             rows: vec![],
@@ -228,16 +306,22 @@ impl AppService {
             live_ids,
             seen_ids: HashSet::new(),
             seen_paths: HashSet::new(),
+            log: None,
+            used: Instant::now(),
+            generation: 0,
         })
     }
 
-    /// Read the log further until `enough` says the rows answer, or to its end. The log is
-    /// read again from the tip and the rows already decided are skipped (the log of one
-    /// commit is always the same). A read that lost an object to a repack is tried once more.
+    /// Read the log further until `enough` says the rows answer, or to its end. The paused
+    /// log of the scan continues where it stopped; without one the log is read again from the
+    /// tip and the rows already decided are skipped (the log of one commit is always the
+    /// same). A read that lost an object to a repack is tried once more (from the tip).
     async fn extend_scan(&self, repo: &HistoryReader<'_>, scan: &mut Scan, enough: &(dyn Fn(&Scan) -> bool + Sync)) -> AppResult<()> {
+        let resumed = scan.log.is_some();
         match self.extend_scan_once(repo, scan, enough).await {
-            Err(e) if deletion_log_lost_object(&e) => {
-                tracing::debug!(error = %e, "the lock-free log of deleted recipes lost an object; trying once more");
+            // a paused log that fails is not trusted further: read again from the tip
+            Err(e) if resumed || deletion_log_lost_object(&e) => {
+                tracing::debug!(error = %e, "the lock-free log of deleted recipes failed; trying once more from the tip");
                 self.extend_scan_once(repo, scan, enough).await
             }
             other => other,
@@ -245,8 +329,12 @@ impl AppService {
     }
 
     async fn extend_scan_once(&self, repo: &HistoryReader<'_>, scan: &mut Scan, enough: &(dyn Fn(&Scan) -> bool + Sync)) -> AppResult<()> {
-        let mut log = repo.deletion_log(&scan.tip).await?;
-        let mut skip = scan.rows.len();
+        // a cancelled read (the timeout) drops the log taken here, so a later read never
+        // continues a log whose position is not that of the rows
+        let (mut log, mut skip) = match scan.log.take() {
+            Some(l) => (l, 0),
+            None => (repo.deletion_log(&scan.tip).await?, scan.rows.len()),
+        };
         let mut batch: Vec<FileDeletion> = vec![];
         let result: AppResult<()> = async {
             loop {
@@ -264,9 +352,27 @@ impl AppService {
                     shas.sort();
                     shas.dedup();
                     let blobs = super::read_blobs(&self.cfg.repo_dir, &shas).await?;
-                    for d in batch.drain(..) {
-                        let text = blobs.get(&d.blob).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
-                        scan.add(&d, &text);
+                    let texts: Vec<(FileDeletion, String)> = batch
+                        .drain(..)
+                        .map(|d| {
+                            let text = blobs.get(&d.blob).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+                            (d, text)
+                        })
+                        .collect();
+                    // parsing up to a batch of recipes: on the blocking pool (the scan's lock
+                    // keeps this to one batch per repository at a time)
+                    let entries = crate::blocking::unbounded(move || {
+                        texts
+                            .into_iter()
+                            .map(|(d, text)| {
+                                let e = entry_of(&d, &text);
+                                (d, e)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await?;
+                    for (d, e) in entries {
+                        scan.add_entry(&d, e);
                     }
                     if enough(scan) {
                         return Ok(());
@@ -279,7 +385,12 @@ impl AppService {
             }
         }
         .await;
-        log.stop().await;
+        if result.is_ok() && !scan.complete {
+            // paused just after the last row: the next page reads on from here
+            scan.log = Some(log);
+        } else {
+            log.stop().await;
+        }
         result
     }
 
@@ -291,7 +402,9 @@ impl AppService {
         let repo = self.git.history_reader();
         let tip = self.history_tip(&repo).await?;
         let (d, parent) = find_deletion(&repo, &tip, commit, path).await?;
-        let text = match repo.read_bytes_at(&parent, path).await? {
+        // the deletion names the file's blob in the parent: read it by sha from the shared
+        // `cat-file --batch` workers (no `ls-tree`, no one-shot `cat-file`)
+        let text = match self.blobs.read(&d.blob, super::history::VERSION_READ_MAX, false).await? {
             Some(b) => String::from_utf8_lossy(&b).into_owned(),
             None => return Err(AppError::NotFound(format!("{path} is not in commit {parent}"))),
         };
@@ -346,6 +459,9 @@ mod tests {
             live_ids: HashSet::new(),
             seen_ids: HashSet::new(),
             seen_paths: HashSet::new(),
+            log: None,
+            used: Instant::now(),
+            generation: 0,
         }
     }
 

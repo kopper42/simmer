@@ -258,7 +258,7 @@ create `css/pantry.css` and link it from `index.html`.
 | `sheet({ ... , side })` | A right drawer on desktop, a bottom sheet on phones. Same controller as `dialog`. |
 | `confirmDialog({ title, message, confirmLabel, danger })` (also `confirm`) | Resolves `true` or `false`. |
 | `closeAllModals()` | Closes every dialog and sheet; the router calls it on navigation. |
-| `menu({ trigger, label, items, align, onOpen })` | A menu button (WAI-ARIA pattern); a bottom sheet on phones. An item with `checked` (true or false) is a `menuitemradio` with a tick, `count` puts a number at the end of its row, `disabled` makes it `aria-disabled` (still reachable with the arrows, cannot be chosen); such a menu opens on its chosen item. `onOpen(list)` runs once the list is shown. The home filter menus use all of these. |
+| `menu({ trigger, label, items, align, onOpen })` | A menu button (WAI-ARIA pattern); a bottom sheet on phones. An item with `checked` (true or false) is a `menuitemradio` with a tick (with `toggle: true` too, a `menuitemcheckbox`, a setting on its own), `count` puts a number at the end of its row, `disabled` makes it `aria-disabled` (still reachable with the arrows, cannot be chosen); such a menu opens on its chosen item. `onOpen(list)` runs once the list is shown. The home filter menus use all of these. |
 | `skeleton(kind, { lines })` / `loading(label, ...skeletons)` | Loading placeholders: `text`, `title`, `block`, `pill` or `card`. |
 | `spinner(label)` / `busyLine(text, ...actions)` | A spinner / a "this takes a minute" status line with actions such as Cancel. |
 | `disclosure({ summary, body, open, plain })` | `<details>` with the house style. |
@@ -331,7 +331,7 @@ job: polls that do not get through are asked again, `onLost` while the server ca
 wording);
 `views/recipe-picture.js` is the recipe page's offer, result dialog and save. The recipe page
 loads it, and `views/recipe-note.js` ("Add a note"), next to its request for the recipe, only for
-a visitor who may see them; the sheets behind Scale, Ask, Variation and History are loaded when
+a visitor who may see them; the sheets behind Scale, Ask, "Make a variation" and History are loaded when
 they are opened.
 
 `views/editor-pictures.js` builds the editor's Pictures section: `picturesSection({ image, images,
@@ -402,13 +402,28 @@ before every full read.
 
 | Export | What it does |
 |---|---|
-| `start({ seconds, label, recipeId, recipeTitle, key })` | Starts a timer (one per `key`). Returns its id. |
-| `pause(id)` / `resume(id)` / `toggle(id)` / `addMinute(id)` / `cancel(id)` / `cancelAll()` | Controls. |
+| `start({ seconds, label, recipeId, recipeTitle, key })` | Starts a timer and returns its id. With `key` (a timer chip) there is one timer per key: a key whose timer is not done returns that timer. Without `key` it starts an ad-hoc timer (`adhoc: true`, a key of its own), a new one on every call. A missing or blank `label` becomes the length in words ("10 minutes"). Call it from the user's tap: it unlocks the alarm sound. |
+| `restart(id)` | Runs a finished timer again for the length it was started with (`initial`; added minutes are dropped). Does nothing for a timer that is not done. The dock offers it as "Start again" on finished ad-hoc timers; chip timers are reset from their chip. |
+| `pause(id)` / `resume(id)` / `toggle(id)` / `addMinute(id)` / `cancel(id)` / `cancelAll()` | Controls. `resume` and `addMinute` unlock the sound too; `addMinute` on a finished timer runs it again for one minute. |
 | `byKey(key)` / `list()` / `remaining(t)` | Read the store. |
 | `subscribe(fn)` | Called on every change. |
 | `paintChip(chip)` | Updates a timer chip (done for you on every tick). |
-| `beep()` | The finish sound. |
+| `beep()` | The alarm pattern: three short beeps (Web Audio) and a vibration where supported; silent where there is no audio. |
 | `initTimers(el)` | Used by main.js only: mounts the dock and restores timers kept for the tab. |
+
+A Timer is `{ id, key, adhoc, label, recipeId, recipeTitle, seconds, initial, state, endAt, left }`:
+`seconds` is the length plus added minutes, `initial` the length it was started with, `state`
+`running`, `paused` or `done`. Timers kept by older code have no `adhoc` (they came from chips) and
+no `initial` (`seconds` stands in). Running and paused timers are kept in `sessionStorage`
+(`simmer-timers`); finished ones are not, so nothing alarms after a reload.
+
+When a timer finishes, the store announces it once and sounds `beep()` at once and every 5
+seconds, one pattern for all finished timers together, until the timer is cancelled, restarted,
+given a minute or reset from its chip, and for at most 60 seconds after it finished. The store also
+owns a prefix of the tab title: "Timer done · " while a finished timer is in the dock, else, while a
+timer runs, the countdown of the one that ends soonest ("7:29 · "). Views keep setting the title
+with `router.setTitle()`; the store notices a new title (it does not import the router) and puts
+the prefix in front of it.
 
 ### core/themes.js (colour themes)
 
@@ -458,8 +473,10 @@ this module on demand, never with a page.
 
 `initShell()` builds the top bar, the main menu (the hamburger button; its items follow `GET /api/me`, docs/ACCESS.md section 8), footer and connection banner, and starts
 the theme (`initTheme()`). `loadFooter()` reloads the footer line. `main.js` exports
-nothing. The menu's dialogs (Theme, Open on phone, Connect an AI assistant, Change password) are
-loaded when they are opened (`withModule`), not with the shell.
+nothing. The menu's dialogs (Theme, Open on phone, Connect an AI assistant, Change password) and "Start a
+timer" (`views/timer-new.js`, `openTimerDialog()`, an icon button in the bar for anyone who may
+read; an item of the menu under 360px, where CSS hides the button) are loaded when they are opened
+(`withModule`), not with the shell.
 
 Without the server (core/offline.js, docs/SHOPPING_LISTS.md section 8a): `main.js` calls
 `offline.init()` before the session is loaded, fetches the default shopping list in the
@@ -672,7 +689,8 @@ The lists of docs/SHOPPING_LISTS.md against docs/SHOPPING_API.md. Everything fol
 `canWrite()` (shopping-common.js) "and may change". The routes carry `needs: 'shopping_read'` and
 `feature: 'shopping'`: while the switch is off the router shows "Not available" ("The shopping
 lists are switched off on this server…") to everyone, before any login. The shell has "Shopping
-list" (`.shop-link`, icon `cart`) in the bar from 600px and as an item of the menu.
+list" (`.shop-link`, icon `cart`, icon only: the name is its tooltip and accessible name) in the
+bar from 600px and as an item of the menu.
 
 - `views/shopping-common.js`: the paths (`listPath`, `itemPath`), `write()` (JSON with an
   `Idempotency-Key`), `apartWords(reason)` (the words for `apart`, the engine's first reason:
@@ -736,7 +754,8 @@ list" (`.shop-link`, icon `cart`) in the bar from 600px and as an item of the me
 - `views/shopping-add.js` (loaded on first use from the recipe page): `openAddToList(recipe)`,
   the "Add to list" dialog of docs/SHOPPING_LISTS.md section 3.1 (`dialog.shop-add-dialog`, wide;
   a bottom sheet below 600px), titled "Add to shopping list". The recipe page shows
-  `button.recipe-shop` "Add to list" (icon `cart`, `aria-label` and `title` "Add to list",
+  `button.recipe-shop` "Add to list" (icon `cart-plus`: the plain `cart` is the top bar's link to
+  the list; `aria-label` and `title` "Add to list",
   default style, never primary) right after Scale when `state.shoppingOn()` and
   `can('shopping_write')`; the page shows itself again when either changes. It is labelled in the
   plain action row from 600px; under a picture it is a third, icon-only column beside Cook and
@@ -1010,8 +1029,8 @@ unchanged. Tests: `ask_swap.test.cjs`.
 
 `views/recipe-weights.js`, loaded next to the recipe request. A recipe whose detail says
 `weighable: true` gets one small toggle **By weight** at the right end of the Ingredients heading
-row, on the line of the title (`.ing-head > .ing-tools > button.pill.weights-toggle`, before the
-phone Hide toggle; icon `scale`, `padding-inline: var(--s2) 10px`, 32px high, 44px on touch and phones).
+row, on the line of the title (`.ing-head > .ing-tools > span.weights-control.no-print >
+button.pill.weights-toggle`, before the phone Hide toggle; icon `scale`, `padding-inline: var(--s2) 10px`, 32px high, 44px on touch and phones).
 It is a toggle button: `aria-pressed` is `true` while on. It is quieter than the title: small
 plain text (`--fs-xs`, `--ink-2`, a 14px icon) without a line or fill; pressed, the text is
 `--accent` on a tinted chip (`--accent-soft`) that is only 24px high, drawn by `::after`, so the
@@ -1041,23 +1060,39 @@ follow the same choice. It is a view: nothing is saved.
   waits up to 800 ms (`WEIGH_WAIT_MS`), so it opens by weight; a slower answer shows the recipe as
   written with the toggle pressed and busy, then swaps only the body. A repaint of the same recipe (the session
   changed) reuses the conversion it has.
-- **What is weighed**: while By weight is on, one line under the list (`p.weights-what-line`, small)
-  says what is weighed now and offers the other choice as a `link-btn` (`.weights-what`): "Dry
-  ingredients only. [Weigh liquids too]" (the default) or "Liquids are weighed too. [Dry ingredients
-  only]". When the answer converted nothing and left nothing unknown, the same line says so instead,
-  with the same link: "No dry ingredient here is measured by volume. [Weigh liquids too]" or
-  "Nothing here can be weighed, liquids included. [Dry ingredients only]". The link sends the
-  request again; the line is the same node throughout, so the focus stays on the link.
+- **Weight options**: `weightsControl()` returns the toggle inside a wrapper,
+  `span.weights-control.no-print`, that holds, in DOM and visual order, an options menu and the
+  pill. The menu is a `menu()` (wrap `.weights-options-wrap`, label "Weight options") whose
+  trigger is `button.weights-options`, icon only (icon `settings`), named "Weight options" with
+  the same tooltip. The trigger is a plain button, not a `.btn`: the heading row is tight, so it is
+  24px wide (a 14px icon, a 24px chip on hover and while open, the full tap height on touch and
+  phones, the toggle's keyboard-only focus ring), and beside it the row's gaps and Hide's padding
+  are smaller, so that a 360px phone keeps the title, both controls and Hide on one line. It is
+  shown only while By weight is on, left of the pill: `.ing-tools` is right-aligned, so the pill
+  does not move when the button comes or goes. From 600px the list hangs from the right end of the
+  heading row (`.ing-head` is its positioning parent), at most 320px and no wider than the panel,
+  so the column that scrolls on its own from 900px does not cut it off; its names wrap there.
+  Below 600px the menu is a bottom sheet, like every menu. Its two items are `menuitemcheckbox`es (`toggle: true`):
+  "Liquids", ticked when `what` is `'all'`, switches between `'dry'` (the default) and
+  `'all'`; "Small spoon amounts", ticked when `small` is true, flips `small` (below). Choosing
+  one closes the menu, returns the focus to the trigger, stores the choice, sends the request again
+  and announces the result as any change does.
+- **Nothing to weigh**: when the answer converted nothing and left nothing unknown, a line under
+  the list says so (`p.weights-none.small.no-print`). With `what` `'dry'`: "No dry ingredient here
+  is measured by volume." and a `button.link-btn.weights-what` "Weigh liquids too", which sets
+  `what` to `'all'` as the menu item does; when the line then goes away the focus moves to the
+  options trigger. With `what` `'all'`: "Nothing here can be weighed, liquids included.", without
+  a link.
 - **By brand**: a row the server left as written because its weight depends on the brand
   (`weight.reason` `depends_on_brand`, plain kosher salt) ends with "by brand: Diamond Crystal ≈
   5.6 g · Morton ≈ 9.6 g" (`core/render.js` `brandText`, `.ing-from.ing-brands`), on the page, in
   cook mode, in print and in shared text; the Scale sheet shows the same line under the row.
-- **Small spoon amounts**: under that line a checkbox (`.weights-small`, `label.check.small`) "Small
-  spoon amounts too (teaspoons)", off by default, kept as `small` in the choice. Ticked, every
-  request sends `small_amounts: true` (`weightsBody`; the Scale sheet and cook mode too) and a hint
-  (`.weights-small-hint`, `aria-describedby` of the box) says the grams are to two significant
-  figures and that pinches and dashes stay. Changing it sends the request again; the box is the same
-  node throughout, so the focus stays on it.
+- **Small spoon amounts**: the menu item "Small spoon amounts", off by default, kept as
+  `small` in the choice. Ticked, every request sends `small_amounts: true` (`weightsBody`; the
+  Scale sheet and cook mode too), and the menu shows under the item a note row that is not a menu
+  item (`div.weights-small-hint`, `role="presentation"`, passed by the arrow keys, the item's
+  `aria-describedby` while it is ticked): "Teaspoons are then shown as fine as 0.38 g; a scale that
+  reads 0.1 g or finer helps. Pinches and dashes stay as written."
 - **An error** turns the toggle off and shows an error banner under the heading row
   (`.ing-head + .weights-error`, "Could not show the amounts by weight" and the server's message);
   after the visitor's own click the stored choice is turned off too, a failure on opening leaves it.
@@ -1066,15 +1101,19 @@ follow the same choice. It is a view: nothing is saved.
   amount, the amount's title says it is estimated from the volume; every converted amount ends the
   row with `.ing-from` "from 2 cups" ("from 8 oz" for an exact conversion), a small muted line. Step
   chips of an estimate get the same "≈". An ingredient without `weight` renders as before.
-- **Under the list** (`.ing-weights-foot`, after the tick line), in this order: the server's
-  disclaimer once (`p.weights-disclaimer`, small, printed too); the line of what is weighed (above);
-  the ingredients the weight table does not know in one sentence
+- **Under the list** (`div.ing-weights-foot`, after the tick line), while a conversion is shown,
+  in this order: one line of disclaimer when the answer has estimates (`weights.disclaimer` is set)
+  (`p.weights-disclaimer.muted.xsmall`, printed too); its text is the page's own, "Amounts marked ≈
+  are estimates: a cup of flour weighs about 120 to 150 g, depending on how it is filled.", not the
+  server's string, which the Scale sheet, the Keep sheet and MCP still use; the line of nothing to
+  weigh (above), only when it applies; the ingredients the weight table does not know in one sentence
   (`.weights-unknown`, "Not in the weight table, so left as written: …") with "Look up with AI" where
   `state.aiOn('smart_scale')` and `weights.lookup_count > 0` (the same request with `lookup: true`,
   a `busyLine()` with the learned wait of the task `weights`, no second lookup: "The model could not
   place …", which then takes the focus); and **Keep these weights** (below).
-- Printing prints what is shown: the amounts by weight, the "from" lines and the disclaimer; the
-  toggle, the line of what is weighed, the unknown line and the buttons are not printed. The
+- Printing prints what is shown: the amounts by weight, the "from" lines and the one-line
+  disclaimer; the toggle and its options menu (`.weights-control`), the line of nothing to weigh,
+  the unknown line and the buttons are not printed. The
   panel's Hide toggle hides the notes with the list on phones, not the toggle.
 
 **Keep these weights** (`button.weights-keep`, quiet, small) shows while By weight is on, the
@@ -1155,6 +1194,30 @@ cookware is named in the steps only. Nothing absent is written, no heading witho
 never an address of this server. recipe.js passes the recipe as the page shows it (`shownRecipe`:
 by weight while "By weight" is on, as `weightsControl`'s `paint` last gave it); a scale result
 lives in the Scale sheet and is not shared. Tests: `recipe_share.test.cjs`.
+
+### Start a timer (views/timer-new.js)
+
+`openTimerDialog()` opens "Start a timer": a dialog from 600px, a bottom sheet under it. It is
+loaded on first use (`withModule`) by `shell.js` (the top bar's `.timer-new` button, or the menu
+item under 360px) and by `views/cook-mode.js` (`.cook-timer-btn` in cook mode's bar, before
+"Ingredients"; under 400px "Ingredients" shows only its icon and keeps its name in `aria-label` and
+`title`; cook mode's keys do nothing while a dialog is open). It calls `timers.start()` without a
+key or a recipe, so the timer belongs to no recipe, and announces "Timer started: 7 minutes 30
+seconds, Eggs.".
+
+- Nine presets in a group named "Presets" (1, 3, 5, 10, 15, 20, 30, 45 min, 1 hour), three to a
+  row: one tap starts the timer and closes the dialog, with the name below if one is typed.
+- "Or set your own": Hours, Minutes and Seconds, number fields that are added up (90 minutes is
+  fine), at most 24 hours, and an optional Name of at most 40 characters. "Cancel" and "Start";
+  Enter in any field starts. Errors go on the field: "Whole numbers only.", "Enter a time." (on
+  Minutes), "At most 24 hours." (on the largest field filled in); editing the field clears it.
+- The first focus is on the first preset on a touch screen (`pointer: coarse`) or under 600px, where
+  a focused field would open the keyboard over the presets, and on Minutes otherwise.
+
+Classes (components.css): `.timer-new` (the top bar button), `.timer-new-dialog`,
+`.timer-new-form`, `.timer-presets`, `.timer-part` ("Or set your own"), `.timer-custom` (the three
+fields). Tests: `timer_new.test.cjs` (the dialog), `timers.test.cjs` (the store, the alarm, the
+title, "Start again"), `shell.test.cjs` (the button and the menu item), `cook_mode.test.cjs`.
 
 ### Pictures (pictures.css)
 

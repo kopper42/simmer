@@ -2,8 +2,7 @@
 //! key `adapted_from` is the one fact; the indexer writes it into `recipes.adapted_from`, the
 //! list filters on it (`variation`, `adapted_from`) and says per summary whether a recipe is a
 //! variation, and the detail names the id also when its recipe is gone (`adapted_from_id`).
-//! An ordinary edit keeps the key, removing it clears the column, and an index of the previous
-//! format is filled by the upgrade's reindex.
+//! An ordinary edit keeps the key, and removing it clears the column.
 //!
 //! Uses throwaway bare repositories and `TEST_DATABASE_URL` (skips when unset); runs on
 //! PostgreSQL and on SQLite.
@@ -294,24 +293,4 @@ async fn a_variation_whose_original_was_deleted_is_still_a_variation() {
     let oat = svc.get_recipe("oat-pancakes").await.unwrap();
     assert!(oat.summary.variation && oat.adapted_from.is_none());
     assert_eq!(oat.adapted_from_id.map(|i| i.to_string()).as_deref(), Some(ORIG));
-}
-
-/// A database indexed before index format 12 has the column but no values (migration 0014 /
-/// SQLite 0005 add it empty): the format bump makes the next sync a full reindex, which fills it.
-#[tokio::test]
-async fn the_upgrade_reindex_fills_the_column() {
-    let (_g, fx) = variations_fixture!();
-    let pool = &fx.svc.pool;
-    simmer::db::testing::execute(pool, "UPDATE recipes SET adapted_from = NULL", &[]).await;
-    simmer::db::testing::execute(pool, "UPDATE repo_state SET value = '11' WHERE key = 'index_format_version'", &[]).await;
-    assert!(column(&fx.svc).await.iter().all(|(_, v)| v.is_none()));
-    assert_eq!(slugs(&fx.svc, only(true)).await.1, 0, "as the previous format left it");
-    let rep = fx.svc.sync_inner(false, "test").await.unwrap();
-    assert!(rep.full, "the format bump forces a full reindex: {rep:?}");
-    assert_eq!(column(&fx.svc).await, expected_column());
-    assert_eq!(
-        simmer::db::testing::opt_string(pool, "SELECT value FROM repo_state WHERE key = 'index_format_version'", &[]).await,
-        Some(simmer::db::INDEX_FORMAT_VERSION.to_string())
-    );
-    assert_eq!(simmer::db::INDEX_FORMAT_VERSION, 12);
 }

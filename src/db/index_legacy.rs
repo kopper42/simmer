@@ -6,10 +6,14 @@
 //! `title_norm_stripped`, `recipe_source_links`), the way the row-by-row writer did on the
 //! branch that added them: the same keys and author expression, the links one `INSERT` each;
 //! and what format 12 added (`recipes.adapted_from`, by the same `draft::adapted_from_id`).
+//!
+//! Since migration 0019 it writes no `cookware`, `steps`, `timers` or `recipe_images` rows
+//! (the tables are gone, as in the batched writer); their text still feeds the search
+//! document the way it did.
 
 use super::backend::{Conn, ConnRef};
 use super::index_write::{RecipeRow, SearchText, PG_AUTHOR_OF_12};
-use super::{content_hash, saturate_i32, sqlite, truncate_utf8};
+use super::{content_hash, sqlite, truncate_utf8};
 use crate::cooklang::{self, Recipe};
 use crate::error::{AppError, AppResult};
 use super::IndexOutcome;
@@ -74,7 +78,6 @@ pub async fn index_recipe_legacy(
     let title = d.title.clone().unwrap_or_else(|| slug.clone());
     let ingredients = recipe.ingredients();
     let cookware = recipe.cookware();
-    let timers = recipe.timers();
     let steps = recipe.steps();
 
     let ing_text = ingredients.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" ");
@@ -165,8 +168,8 @@ pub async fn index_recipe_legacy(
                 slug: &slug,
                 title: &title,
                 derived: &d,
-                metadata: &metadata,
-                body: &body,
+                metadata: &recipe.metadata,
+                body: &recipe.sections,
                 source,
                 blob_sha,
                 commit_sha,
@@ -191,9 +194,6 @@ pub async fn index_recipe_legacy(
         })?;
     }
     on_conn!(conn, |c| sqlx::query("DELETE FROM ingredients WHERE recipe_path = $1").bind(path).execute(&mut *c).await.map(|r| r.rows_affected()))?;
-    on_conn!(conn, |c| sqlx::query("DELETE FROM cookware WHERE recipe_path = $1").bind(path).execute(&mut *c).await.map(|r| r.rows_affected()))?;
-    on_conn!(conn, |c| sqlx::query("DELETE FROM steps WHERE recipe_path = $1").bind(path).execute(&mut *c).await.map(|r| r.rows_affected()))?;
-    on_conn!(conn, |c| sqlx::query("DELETE FROM timers WHERE recipe_path = $1").bind(path).execute(&mut *c).await.map(|r| r.rows_affected()))?;
     for i in &ingredients {
         on_conn!(conn, |c| {
     sqlx::query(
@@ -213,48 +213,6 @@ pub async fn index_recipe_legacy(
             .execute(&mut *c)
             .await
             .map(|r| r.rows_affected())
-        })?;
-    }
-    for cw in &cookware {
-        on_conn!(conn, |c| {
-    sqlx::query("INSERT INTO cookware (recipe_path, position, step_position, name, quantity) VALUES ($1,$2,$3,$4,$5)")
-                .bind(path)
-                .bind(cw.index as i32)
-                .bind(cw.step.map(|s| s as i32))
-                .bind(&cw.name)
-                .bind(&cw.quantity)
-                .execute(&mut *c)
-                .await
-                .map(|r| r.rows_affected())
-        })?;
-    }
-    for s in &steps {
-        on_conn!(conn, |c| {
-    sqlx::query("INSERT INTO steps (recipe_path, position, section_name, text, segments, timer_seconds) VALUES ($1,$2,$3,$4,$5,$6)")
-                .bind(path)
-                .bind(s.position as i32)
-                .bind(&s.section)
-                .bind(&s.text)
-                .bind(serde_json::to_value(&s.segments).map_err(|e| AppError::Internal(e.to_string()))?)
-                .bind(s.timer_seconds.map(saturate_i32))
-                .execute(&mut *c)
-                .await
-                .map(|r| r.rows_affected())
-        })?;
-    }
-    for t in &timers {
-        on_conn!(conn, |c| {
-    sqlx::query("INSERT INTO timers (recipe_path, position, step_position, name, quantity, unit, seconds) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-                .bind(path)
-                .bind(t.index as i32)
-                .bind(t.step.map(|s| s as i32))
-                .bind(&t.name)
-                .bind(&t.quantity)
-                .bind(&t.unit)
-                .bind(t.seconds.map(saturate_i32))
-                .execute(&mut *c)
-                .await
-                .map(|r| r.rows_affected())
         })?;
     }
 
@@ -294,8 +252,7 @@ pub async fn index_recipe_legacy(
     Ok(if existing.is_some() { IndexOutcome::Updated } else { IndexOutcome::Created })
 }
 
-/// The picture references of a recipe row: `recipes.image_path` and `recipe_images` (main,
-/// gallery and step pictures; original pictures get no rows, see `index_write::ImageRow`).
+/// The main picture of a recipe row: `recipes.image_path` and `image_generated`.
 async fn index_pictures(conn: &mut Conn, path: &str, recipe: &Recipe) -> AppResult<()> {
     let pics = crate::images::pictures_of(recipe);
     on_conn!(conn, |c| {
@@ -307,34 +264,6 @@ async fn index_pictures(conn: &mut Conn, path: &str, recipe: &Recipe) -> AppResu
             .await
             .map(|r| r.rows_affected())
     })?;
-    on_conn!(conn, |c| sqlx::query("DELETE FROM recipe_images WHERE recipe_path = $1").bind(path).execute(&mut *c).await.map(|r| r.rows_affected()))?;
-    let mut rows: Vec<(&str, i32, Option<i32>, &str)> = vec![];
-    if let Some(m) = &pics.main {
-        rows.push(("main", 0, None, m));
-    }
-    for (i, g) in pics.gallery.iter().enumerate() {
-        rows.push(("gallery", i as i32, None, g));
-    }
-    for (step, list) in pics.steps.iter().enumerate() {
-        for (i, p) in list.iter().enumerate() {
-            rows.push(("step", i as i32, Some(step as i32), p));
-        }
-    }
-    for (role, position, step, image) in rows {
-        let hash = crate::images::PicturePath::parse(image).map(|p| p.hash).unwrap_or_default();
-        on_conn!(conn, |c| {
-    sqlx::query("INSERT INTO recipe_images (recipe_path, role, position, step_position, image_path, hash) VALUES ($1,$2,$3,$4,$5,$6)")
-                .bind(path)
-                .bind(role)
-                .bind(position)
-                .bind(step)
-                .bind(image)
-                .bind(hash)
-                .execute(&mut *c)
-                .await
-                .map(|r| r.rows_affected())
-        })?;
-    }
     Ok(())
 }
 

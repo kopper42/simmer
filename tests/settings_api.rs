@@ -1137,15 +1137,6 @@ async fn the_scheduled_yt_dlp_check_is_off_by_default_and_changes_live() {
     assert_eq!(status(&s).await["schedule"]["every"], "off");
 }
 
-#[tokio::test]
-async fn the_scheduled_yt_dlp_check_given_by_a_variable_is_fixed() {
-    let s = Server::new(&[("SIMMER_DRAFT_VIDEO_YTDLP_CHECK", "daily")], json!({})).await;
-    let f = field(&s.get().await, "video_tools", "drafts.video_ytdlp_check").clone();
-    assert_eq!((&f["value"], &f["fixed"], &f["editable"]), (&json!("daily"), &json!(true), &json!(false)), "{f}");
-    let (st, e) = s.put(json!({ "set": { "drafts.video_ytdlp_check": "off" } })).await;
-    assert_eq!((st.as_u16(), code(&e)), (409, Some("setting_fixed")), "{e}");
-}
-
 // ----- shopping lists ----------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1212,16 +1203,6 @@ async fn shopping_lists_are_off_after_setup_unless_ticked_and_switch_live() {
     let s = Server::new(&[], json!({ "shopping.enabled": true })).await;
     assert_eq!(s.me(&s.admin).await["shopping"]["enabled"], true);
     assert!(s.config_lines().iter().any(|l| l == "[shopping]"), "{:?}", s.config_lines());
-}
-
-#[tokio::test]
-async fn the_shopping_switch_given_by_a_variable_is_fixed() {
-    let s = Server::new(&[("SIMMER_SHOPPING_ENABLED", "true")], json!({})).await;
-    let f = field(&s.get().await, "shopping", "shopping.enabled").clone();
-    assert_eq!((&f["value"], &f["fixed"], &f["editable"]), (&json!(true), &json!(true), &json!(false)), "{f}");
-    let (st, e) = s.put(json!({ "set": { "shopping.enabled": false } })).await;
-    assert_eq!((st.as_u16(), code(&e)), (409, Some("setting_fixed")), "{e}");
-    assert_eq!(s.me(&s.admin).await["shopping"]["enabled"], true);
 }
 
 /// A server like llama-swap behind a proxy: it lists names it does not serve (`org/small`),

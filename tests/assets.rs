@@ -14,6 +14,9 @@ use simmer::routes;
 use simmer::service::AppService;
 use tower::ServiceExt;
 
+#[path = "../src/css_min.rs"]
+mod css_min;
+
 fn app() -> axum::Router {
     app_with(|_| {})
 }
@@ -250,9 +253,10 @@ fn app_css_is_the_linked_stylesheets_in_link_order() {
             want.push(b'\n');
         }
     }
-    assert_eq!(simmer::assets::get("css/app.css").unwrap().bytes, want.as_slice());
-    // app.css sits next to the files, so a relative url(...) in any of them resolves the same
     let app = String::from_utf8(want).unwrap();
+    let minified = css_min::minify_css(&app);
+    assert_eq!(simmer::assets::get("css/app.css").unwrap().bytes, minified.as_bytes());
+    // app.css sits next to the files, so a relative url(...) in any of them resolves the same
     for (i, line) in app.lines().enumerate() {
         if let Some(at) = line.find("url(") {
             let target = line[at + 4..].trim_start_matches(['"', '\'']);
@@ -275,7 +279,7 @@ fn the_page_preloads_its_start_up_modules_and_not_the_ones_loaded_on_demand() {
         assert!(preloaded.iter().any(|p| p == must), "{must} is preloaded: {preloaded:?}");
     }
     // the dialogs of the menu, the QR encoder and the views come later, with import()
-    for never in ["js/views/share.js", "js/views/recipe-share.js", "js/views/mcp-connect.js", "js/views/theme-picker.js", "js/views/password.js", "js/core/qr.js", "js/vendor/qrcode.js", "js/views/recipe.js", "js/views/home.js"] {
+    for never in ["js/views/share.js", "js/views/recipe-share.js", "js/views/mcp-connect.js", "js/views/theme-picker.js", "js/views/password.js", "js/views/timer-new.js", "js/core/qr.js", "js/vendor/qrcode.js", "js/views/recipe.js", "js/views/home.js"] {
         assert!(!preloaded.iter().any(|p| p == never), "{never} is not part of the start-up: {preloaded:?}");
     }
     for p in &preloaded {

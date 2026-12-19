@@ -224,8 +224,13 @@ async fn export_with(s: AppService, what: Export, lists: bool) -> AppResult<Resp
         Export::WithAccounts => s.export_backup_with(tmp, true, lists).await?,
         Export::Selection(refs) => s.export_selection(tmp, &refs).await?,
     };
-    let len = file.metadata()?.len();
-    std::io::Seek::rewind(&mut file)?;
+    // a stat and a seek of the archive file: blocking calls, off the async workers
+    let (len, file) = crate::blocking::unbounded(move || -> std::io::Result<_> {
+        let len = file.metadata()?.len();
+        std::io::Seek::rewind(&mut file)?;
+        Ok((len, file))
+    })
+    .await??;
     let kind = if selection { "recipes" } else { "backup" };
     let name = format!("simmer-{kind}-{}.zip", manifest.created_at.format("%Y%m%d-%H%M%S"));
     let stream = tokio_util::io::ReaderStream::with_capacity(tokio::fs::File::from_std(file), 64 * 1024);
@@ -408,7 +413,7 @@ async fn from_urls(State(s): State<AppService>, actor: Option<Extension<Actor>>,
 }
 
 async fn url_progress(State(s): State<AppService>, actor: Option<Extension<Actor>>, Path(id): Path<String>) -> AppResult<Response> {
-    let p = s.as_caller(caller_of(&actor)).url_import_progress(&id)?;
+    let p = s.as_caller(caller_of(&actor)).url_import_progress_async(&id).await?;
     let mut resp = Json(p).into_response();
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)

@@ -9,8 +9,8 @@
 
 use chrono::{DateTime, Utc};
 
-use super::backend::{Backend, RowX};
-use super::Pool;
+use super::backend::{Backend, ConnRef, RowX};
+use super::{Conn, Pool};
 use crate::density::Verdict;
 use crate::error::AppResult;
 
@@ -92,6 +92,25 @@ pub async fn get_many(pool: &Pool, keys: &[String]) -> AppResult<Vec<DensityRow>
             let q = sql(Backend::Sqlite, "SELECT {COLS} FROM {T} WHERE name_key IN (SELECT value FROM json_each($1))");
             let list = serde_json::to_string(keys).unwrap_or_else(|_| "[]".into());
             sqlx::query(q).bind(list).fetch_all(&db.pool).await?.iter().map(row).collect()
+        }
+    })
+}
+
+/// [`get_many`] on a connection the caller holds (a shopping read or write), so it takes no
+/// second connection from the pool. Inside a transaction it reads what the transaction sees.
+pub async fn get_many_on(conn: &mut Conn, keys: &[String]) -> AppResult<Vec<DensityRow>> {
+    if keys.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(match conn.kind() {
+        ConnRef::Pg(c) => {
+            let q = sql(Backend::Postgres, "SELECT {COLS} FROM {T} WHERE name_key = ANY($1)");
+            sqlx::query(q).bind(keys).fetch_all(&mut *c).await?.iter().map(row).collect()
+        }
+        ConnRef::Sqlite(c) => {
+            let q = sql(Backend::Sqlite, "SELECT {COLS} FROM {T} WHERE name_key IN (SELECT value FROM json_each($1))");
+            let list = serde_json::to_string(keys).unwrap_or_else(|_| "[]".into());
+            sqlx::query(q).bind(list).fetch_all(&mut *c).await?.iter().map(row).collect()
         }
     })
 }

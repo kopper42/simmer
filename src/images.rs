@@ -280,13 +280,35 @@ pub struct PictureInfo {
     pub height: Option<u32>,
     /// Repository path of its thumbnail, if one exists.
     pub thumb: Option<String>,
+    /// Git blob sha of that thumbnail when it is in the index (not for a pending one): its
+    /// first [`THUMB_VERSION_LEN`] hex digits become the `?v=` of `thumb_url`.
+    pub thumb_sha: Option<String>,
+}
+
+/// Hex digits of the thumbnail's blob sha in the `?v=` of a thumbnail address.
+pub const THUMB_VERSION_LEN: usize = 12;
+
+/// The address of a thumbnail: `/<path>`, with `?v=<first 12 hex digits of its blob sha>` when
+/// the sha is known. A thumbnail's path is the full picture's hash, so its bytes can change under
+/// the same path; the version makes the address change with them, and `GET /images/..` serves a
+/// thumbnail whose `v` matches its blob as `immutable` (src/service/images.rs, docs/IMAGES.md).
+pub fn thumb_url(path: &str, blob_sha: Option<&str>) -> String {
+    match blob_sha.filter(|s| s.len() >= THUMB_VERSION_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+        Some(sha) => format!("/{path}?v={}", &sha[..THUMB_VERSION_LEN]),
+        None => format!("/{path}"),
+    }
+}
+
+/// Does the `v` of a thumbnail request name this blob sha (see [`thumb_url`])?
+pub fn thumb_version_matches(v: &str, blob_sha: &str) -> bool {
+    v.len() == THUMB_VERSION_LEN && v.bytes().all(|b| b.is_ascii_hexdigit()) && blob_sha.get(..THUMB_VERSION_LEN).is_some_and(|p| p.eq_ignore_ascii_case(v))
 }
 
 impl PictureInfo {
     pub fn apply(&self, r: &mut ImageRef) {
         r.width = self.width;
         r.height = self.height;
-        r.thumb_url = self.thumb.as_ref().map(|t| format!("/{t}"));
+        r.thumb_url = self.thumb.as_ref().map(|t| thumb_url(t, self.thumb_sha.as_deref()));
     }
 }
 
@@ -623,7 +645,7 @@ impl PendingStore {
     pub fn info(&self, p: &PicturePath) -> Option<PictureInfo> {
         let head = self.read_head(p)?;
         let (w, h) = dimensions(&head).unzip();
-        Some(PictureInfo { width: w, height: h, thumb: self.thumb_of(&p.hash).map(|t| t.repo_path()) })
+        Some(PictureInfo { width: w, height: h, thumb: self.thumb_of(&p.hash).map(|t| t.repo_path()), thumb_sha: None })
     }
 
     /// Bytes currently held (temporary files included).

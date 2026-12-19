@@ -147,11 +147,14 @@ test('journey: create with a main picture, two more and a step picture (one comm
       assert.equal(await page.locator('.recipe-hero-btn img').getAttribute('src'), '/' + M);
       assert.equal(await page.locator('.recipe-hero-btn img').getAttribute('width'), '1200');
       const strip = page.getByRole('list', { name: 'More pictures' });
-      assert.deepEqual(await strip.locator('img').evaluateAll((is) => is.map((i) => i.getAttribute('src'))), ['/' + thumbOf(A), '/' + thumbOf(B)]);
+      const stripSrcs = await strip.locator('img').evaluateAll((is) => is.map((i) => i.getAttribute('src')));
+      assert.equal(stripSrcs.length, 2);
+      assert.match(stripSrcs[0], new RegExp(`^/${thumbOf(A).replace(/\./g, '\\.')}(\\?v=[0-9a-f]{12})?$`));
+      assert.match(stripSrcs[1], new RegExp(`^/${thumbOf(B).replace(/\./g, '\\.')}(\\?v=[0-9a-f]{12})?$`));
       const steps = page.locator('ol.steps > li');
       assert.equal(await steps.nth(0).locator('.step-pics').count(), 0);
       assert.equal(await steps.nth(1).locator('.step-pics img').getAttribute('alt'), 'Step 2');
-      assert.equal(await steps.nth(1).locator('.step-pics img').getAttribute('src'), '/' + thumbOf(S1));
+      assert.match(await steps.nth(1).locator('.step-pics img').getAttribute('src'), new RegExp(`^/${thumbOf(S1).replace(/\./g, '\\.')}(\\?v=[0-9a-f]{12})?$`));
       assert.doesNotMatch(await page.locator('ol.steps').textContent(), /image:/);
       await page.waitForFunction(() => [...document.querySelectorAll('.pic img')].every((i) => i.complete && i.naturalWidth > 0));
     }
@@ -174,7 +177,7 @@ test('journey: create with a main picture, two more and a step picture (one comm
       if (again) await reload(page);
       const img = page.locator('.recipe-card', { hasText: 'Picture Soup' }).locator('.recipe-card-media img');
       await img.waitFor();
-      assert.equal(await img.getAttribute('src'), '/' + thumbOf(M));
+      assert.match(await img.getAttribute('src'), new RegExp(`^/${thumbOf(M).replace(/\./g, '\\.')}(\\?v=[0-9a-f]{12})?$`));
       await page.waitForFunction(() => [...document.querySelectorAll('.recipe-card-media img')].every((i) => i.complete && i.naturalWidth > 0));
       assert.equal(await page.locator('.recipe-card', { hasText: 'Bread' }).locator('.pic-placeholder').count(), 1);
     }
@@ -230,9 +233,11 @@ test('journey: create with a main picture, two more and a step picture (one comm
     for (const again of [false, true]) {
       if (again) { await reload(page); await page.getByRole('heading', { name: 'Picture Soup', level: 1 }).waitFor(); }
       assert.equal(await page.locator('.recipe-hero-btn img').getAttribute('src'), '/' + G1);
-      assert.deepEqual(await page.getByRole('list', { name: 'More pictures' }).locator('img').evaluateAll((is) => is.map((i) => i.getAttribute('src'))), ['/' + thumbOf(M)]);
-      assert.equal(await page.locator('ol.steps > li').nth(0).locator('.step-pics img').getAttribute('src'), '/' + thumbOf(S2));
-      assert.equal(await page.locator('ol.steps > li').nth(1).locator('.step-pics img').getAttribute('src'), '/' + thumbOf(S1));
+      const moreSrcs = await page.getByRole('list', { name: 'More pictures' }).locator('img').evaluateAll((is) => is.map((i) => i.getAttribute('src')));
+      assert.equal(moreSrcs.length, 1);
+      assert.match(moreSrcs[0], new RegExp(`^/${thumbOf(M).replace(/\./g, '\\.')}(\\?v=[0-9a-f]{12})?$`));
+      assert.match(await page.locator('ol.steps > li').nth(0).locator('.step-pics img').getAttribute('src'), new RegExp(`^/${thumbOf(S2).replace(/\./g, '\\.')}(\\?v=[0-9a-f]{12})?$`));
+      assert.match(await page.locator('ol.steps > li').nth(1).locator('.step-pics img').getAttribute('src'), new RegExp(`^/${thumbOf(S1).replace(/\./g, '\\.')}(\\?v=[0-9a-f]{12})?$`));
     }
     const d1 = await detail(page, id);
     assert.equal(d1.image.path, G1);
@@ -257,7 +262,7 @@ test('journey: create with a main picture, two more and a step picture (one comm
     assert.equal((await page.request.get('/' + S1)).status(), 404);
     for (const again of [false, true]) {
       if (again) await reload(page);
-      await page.locator('.recipe-card', { hasText: 'Second Soup' }).locator(`.recipe-card-media img[src="/${thumbOf(M)}"]`).waitFor();
+      await page.locator('.recipe-card', { hasText: 'Second Soup' }).locator(`.recipe-card-media img[src^="/${thumbOf(M)}"]`).waitFor();
       assert.equal(await page.locator('.recipe-card', { hasText: 'Picture Soup' }).count(), 0);
     }
   }));

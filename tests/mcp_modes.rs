@@ -542,37 +542,3 @@ fn the_stdio_command_refuses_to_start_when_mcp_is_off() {
     assert!(!data.exists(), "the data directory was not created");
     assert!(!err.contains("database"), "{err}");
 }
-
-// ----- measurement ------------------------------------------------------------------------------
-
-/// What one `/mcp` session costs the server to set up (`RecipeMcp::new`, once per session) and
-/// what a call of an unknown tool costs over HTTP, in both modes.
-#[tokio::test]
-#[ignore = "measurement; run with --ignored --nocapture"]
-async fn measure_session_setup_and_unknown_tool() {
-    for mode in [McpMode::ReadWrite, McpMode::ReadOnly] {
-        let svc = service(mode, |_| {});
-        let _ = RecipeMcp::new(svc.clone());
-        let n = 200u32;
-        let t = std::time::Instant::now();
-        for _ in 0..n {
-            std::hint::black_box(RecipeMcp::new(svc.clone()));
-        }
-        let setup = t.elapsed() / n;
-        let app = routes::app(svc);
-        let _ = rpc(&app, &[], "tools/call", json!({"name": "no_such_tool", "arguments": {}})).await;
-        let t = std::time::Instant::now();
-        for _ in 0..n {
-            let (_, v) = rpc(&app, &[], "tools/call", json!({"name": "no_such_tool", "arguments": {}})).await;
-            assert!(v["error"].is_object(), "{v}");
-        }
-        let unknown = t.elapsed() / n;
-        let t = std::time::Instant::now();
-        for _ in 0..n {
-            let (st, _) = rpc(&app, &[], "tools/list", json!({})).await;
-            assert_eq!(st, StatusCode::OK);
-        }
-        let list = t.elapsed() / n;
-        println!("MEASURE mcp {mode:?}: RecipeMcp::new {setup:?}; HTTP unknown tool call {unknown:?}; HTTP tools/list {list:?}");
-    }
-}

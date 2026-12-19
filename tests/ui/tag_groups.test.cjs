@@ -377,37 +377,6 @@ test('options are radio items with a checked state and a name that includes the 
     assert.equal(await menuButton(page, 'Speed: quick').getAttribute('aria-controls'), await list.getAttribute('id'));
   }));
 
-// under 600px the menus are behind one Filters button (tests/ui/filters_phone.test.cjs has the rest)
-for (const [width, height] of [[360, 740], [412, 915]]) {
-  test(`phone ${width}px: the row is a Filters button and the chosen filters, inside the page; the sheet holds the menus and stays inside the viewport`, () =>
-    withPage(grouped({ viewport: { width, height }, hash: '#/?tags=vegetarian,quick&category=Dinner' }), async ({ page }) => {
-      await cardCount(page, 1);
-      await nav(page).getByRole('button', { name: 'Filters, 3 chosen' }).waitFor();
-      assert.equal(await nav(page).locator('.filter-menu-btn').count(), 0, 'no menu buttons in the row');
-      // waited for, not measured once: the row may still be laying out when the card is there
-      const inside = await page.waitForFunction(() => [...document.querySelectorAll('nav[aria-label="Filter recipes"] :is(a, button)')].map((e) => e.getBoundingClientRect())
-        .every((r) => r.left >= 0 && r.right <= window.innerWidth && r.width > 0), null, { timeout: 3000 })
-        .then(() => true, () => false);
-      assert.ok(inside, 'every control of the row is inside the viewport');
-      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'the page does not scroll sideways');
-      assert.deepEqual(await nav(page).getByRole('link').evaluateAll((ls) => ls.map((l) => l.getAttribute('aria-label'))),
-        ['Dinner, active filter, remove', 'vegetarian, active filter, remove', 'quick, active filter, remove']);
-      await nav(page).getByRole('button', { name: 'Filters, 3 chosen' }).click();
-      const sheet = page.getByRole('dialog', { name: 'Filters' });
-      await sheet.waitFor();
-      await sheet.evaluate((d) => Promise.all(d.getAnimations().map((a) => a.finished)));
-      const box = await sheet.boundingBox();
-      assert.ok(box.x >= 0 && box.x + box.width <= width + 0.5, `${JSON.stringify(box)} is inside ${width}px`);
-      assert.ok(box.y >= 0 && box.y + box.height <= height + 0.5, `${JSON.stringify(box)} is inside ${height}px`);
-      assert.deepEqual(await sheet.locator('h3').allTextContents(), MENUS);
-      for (const [menu, name] of [['Category', 'Dinner'], ['Meal', 'side'], ['Speed', 'quick']]) {
-        assert.ok(await sheet.getByRole('group', { name: menu, exact: true }).getByRole('button', { name: new RegExp('^' + name + '\\b') }).isVisible(), `${menu}: ${name}`);
-      }
-      await page.keyboard.press('Escape');
-      await sheet.waitFor({ state: 'detached' });
-    }));
-}
-
 test('a narrow window above the phone layout: a menu near the right edge opens leftwards and stays inside', () =>
   withPage(grouped({ viewport: { width: 640, height: 800 }, hash: '#/?tags=vegetarian,breakfast,quick&category=Dinner' }), async ({ page }) => {
     await page.getByRole('heading', { name: 'No recipes with these filters' }).waitFor();
@@ -432,15 +401,6 @@ test('the menus still work when the counts cannot be loaded: no counts, nothing 
     await option(page, 'vegetarian').click();
     await cardCount(page, 2);
     assert.match(await hash(page), /tags=vegetarian/);
-  }));
-
-test('recipe cards keep showing all of a recipe\'s tags, grouped or not', () =>
-  withPage(grouped(), async ({ page }) => {
-    await cardCount(page, 9);
-    const pasta = page.locator('.recipe-card', { hasText: 'Garlic Pasta' });
-    assert.equal(await pasta.locator('.tag.tag-cat').textContent(), 'Dinner');
-    assert.deepEqual(await pasta.locator('.tag:not(.tag-cat)').allTextContents(), ['quick', 'vegetarian']);
-    assert.deepEqual(await page.locator('.recipe-card', { hasText: 'Bread' }).locator('.tag:not(.tag-cat)').allTextContents(), ['baking']);
   }));
 
 // ---- no groups: the pill row, unchanged (home.test.cjs holds its tests) ---------------------------

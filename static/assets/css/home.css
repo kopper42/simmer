@@ -139,7 +139,8 @@
 .result-count { margin: var(--s4) 0 var(--s3); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
 .result-count[hidden] { display: none; }
 
-/* the count on the left, Ask and "Cards | List" on the right; a long count wraps inside itself first.
+/* the count on the left; Ask, Select and "Cards | List" on the right (Select and the toggle are
+ * icons at every width); a long count wraps inside itself first.
  * The toggle takes the count's block margins, so the two stay centred on one line. */
 .home-toolbar { display: flex; flex-wrap: wrap; align-items: center; column-gap: var(--s3); }
 .home-toolbar > .result-count { flex: 1 1 5rem; min-width: 0; }
@@ -152,9 +153,9 @@
  * the toggle is hidden (no recipes on screen) */
 .home-ask { flex: none; margin: var(--s4) 0 var(--s3); }
 .view-toggle button {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-height: 36px; min-width: 40px; padding: 0 var(--s3); border: 0; border-radius: calc(var(--r) - 3px);
-  background: transparent; color: var(--ink-2); font-size: var(--fs-sm); font-weight: 600;
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 36px; min-width: 40px; padding: 0; border: 0; border-radius: calc(var(--r) - 3px);
+  background: transparent; color: var(--ink-2);
   transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 .view-toggle button .icon { width: 18px; height: 18px; }
@@ -163,12 +164,11 @@
 .view-toggle button:focus-visible { outline-offset: 0; }
 /* forced colours drop the background and shadow that mark the chosen layout (as .segmented does) */
 @media (forced-colors: active) { .view-toggle button[aria-pressed="true"] { outline: 2px solid Highlight; outline-offset: -2px; } }
-/* phones: icons only (aria-label keeps the name) and a full tap target */
+/* touch and phones: a full tap target */
 @media (pointer: coarse), (max-width: 599px) {
-  .view-toggle button { min-height: 40px; min-width: var(--tap); padding: 0 var(--s2); }
+  .view-toggle button { min-height: 40px; min-width: var(--tap); }
 }
 @media (max-width: 599px) {
-  .view-toggle-label { display: none; }
   /* the count, Ask and the toggle stay on one line down to 320px */
   .home-ask { padding-inline: var(--s3); }
 }
@@ -202,8 +202,10 @@
 .recipe-card:hover .pic.is-loaded > img { opacity: 0.94; }
 .recipe-skeleton-pic { display: block; aspect-ratio: 3 / 2; margin: calc(-1 * var(--s4)) calc(-1 * var(--s4)) var(--s2); border-radius: var(--r) var(--r) 0 0; }
 .recipe-card-head { display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
-/* a long title stops after two lines, with an ellipsis; views/home.js gives it a tooltip then */
-.recipe-card .card-title { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+/* a long title stops after two lines, with an ellipsis; views/home.js gives it a tooltip then.
+ * The lines are balanced, so a title that just misses one line does not leave a single word on
+ * the second; a browser without text-wrap: balance fills the first line as before. */
+.recipe-card .card-title { overflow-wrap: anywhere; text-wrap: balance; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .recipe-card:hover .card-title { color: var(--accent); }
 .recipe-card-foot { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
 .recipe-card-foot:empty { display: none; }
@@ -260,9 +262,8 @@
 }
 
 /* ---- select mode (views/home.js "Select") ---------------------------------------------------- */
-/* Select sits beside Ask and has the same block margins */
+/* Select (an icon button) sits beside Ask and has the same block margins */
 .home-select { flex: none; margin: var(--s4) 0 var(--s3); }
-@media (max-width: 599px) { .home-select { padding-inline: var(--s3); } }
 /* the bar stays under the top bar while the list scrolls; it comes before the cards, so Tab
  * reaches its buttons before the 100 checkboxes */
 .select-bar {

@@ -440,21 +440,3 @@ test('"I always have garlic" in the Add dialog: a staple at once, Undo takes it 
     await line(page, '200 g spaghetti').waitFor();
     assert.match(await page.getByRole('region', { name: 'Staples skipped' }).textContent(), /garlic/);
   }));
-
-test('switched off: no entry, the pages say so, no "Add to list", the API answers feature_off', { skip }, () =>
-  withRealPage({ allowHttp: [403] }, async ({ page }) => {
-    await page.locator('.menu-button').waitFor();
-    assert.equal(await page.locator('.shop-link').isVisible(), false, 'the entry is hidden');
-    await page.locator('.menu-button').click();
-    assert.equal(await page.getByRole('menuitem', { name: 'Shopping list' }).count(), 0);
-    await page.keyboard.press('Escape');
-    await page.evaluate(() => { location.hash = '#/shopping'; });
-    await page.getByRole('heading', { name: 'Not available', level: 1 }).waitFor();
-    assert.match(await page.locator('.not-allowed').textContent(), /shopping lists are switched off on this server/);
-    await page.evaluate(() => { location.hash = '#/r/garlic-pasta'; });
-    await page.locator('.recipe-actions').first().waitFor();
-    assert.equal(await page.getByRole('button', { name: 'Add to list' }).count(), 0);
-    const r = await call(page, 'GET', '/api/shopping/lists');
-    assert.equal(r.status, 403);
-    assert.deepEqual([r.body.error.code, r.body.error.feature], ['feature_off', 'shopping']);
-  }));

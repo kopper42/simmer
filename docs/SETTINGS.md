@@ -230,7 +230,7 @@ A secret is never written into the config file: the file names another file that
 | `pending_dir` | `SIMMER_IMAGES_PENDING_DIR` | path | `<data directory>/pending-images` | no | Where uploaded pictures wait until a recipe is saved. An absolute path. |
 | `pending_ttl_secs` | `SIMMER_IMAGES_PENDING_TTL_SECS` | number | `86400` | no | Uploads no recipe used within this time are deleted (at least 60). |
 | `pending_max_bytes` | `SIMMER_IMAGES_PENDING_MAX_BYTES` | number | `268435456` | no | Total size of waiting uploads. |
-| `cache_bytes` | `SIMMER_IMAGE_CACHE_BYTES` | number | `16777216` | no | Memory for picture files kept between requests (files up to 512 KiB). 0 turns it off; at most 1 GiB. |
+| `cache_bytes` | `SIMMER_IMAGE_CACHE_BYTES` | number | `16777216` | no | Memory for picture files kept between requests (files up to 1 MiB). 0 turns it off; at most 1 GiB. |
 | `readers` | `SIMMER_IMAGE_READERS` | number | `2` | no | Git processes kept running to read pictures (1 to 16). |
 
 ## `[import]`: File import

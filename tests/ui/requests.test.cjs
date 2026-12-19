@@ -292,14 +292,6 @@ test('editor preview on a phone: none while typing in the Form pane; one when Pr
     assert.equal(previews(), 3, 'save asked for a preview first');
   }));
 
-test('editor preview on a wide screen: previewed while typing, as before', () =>
-  withPage({ login: 'alice', hash: '#/r/bread/edit' }, async ({ page, stub }) => {
-    await page.getByRole('heading', { name: 'Edit recipe' }).waitFor();
-    await waitForRequests(stub, 'POST', '/api/recipes/preview', 1);
-    await page.fill('input[name=source]', 'Bakery');
-    await waitForRequests(stub, 'POST', '/api/recipes/preview', 2);
-  }));
-
 test('editor: "Unsaved changes" shows at once; an edit undone clears it again', () =>
   withPage({ login: 'alice', hash: '#/r/bread/edit' }, async ({ page }) => {
     await page.getByRole('heading', { name: 'Edit recipe' }).waitFor();

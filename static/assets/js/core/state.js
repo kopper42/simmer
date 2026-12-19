@@ -73,6 +73,7 @@ let connection = 'ok';
 let authGen = 0;
 let needsSetup = false;
 let taxonomy = { tags: [], categories: [], groups: [] };
+let taxonomyLoaded = false;
 
 function emit(kind, value) {
   for (const fn of [...listeners[kind]]) {
@@ -402,7 +403,14 @@ export const getTaxonomy = () => taxonomy;
  * Store the tag and category lists and the tag groups (used by api.loadTaxonomy()).
  * @param {{ tags: Array, categories: Array, groups?: Array }} t
  */
-export function setTaxonomy(t) { taxonomy = { tags: t.tags || [], categories: t.categories || [], groups: t.groups || [] }; }
+export function setTaxonomy(t) { taxonomy = { tags: t.tags || [], categories: t.categories || [], groups: t.groups || [] }; taxonomyLoaded = true; }
+
+/**
+ * Has getTaxonomy() been loaded at least once (it may be older than the last change; Home paints
+ * with it and draws the filters again when the new lists differ)?
+ * @returns {boolean}
+ */
+export const hasTaxonomy = () => taxonomyLoaded;
 
 // ---- hand-offs between views ---------------------------------------------------------------
 const DRAFT_KEY = 'simmer-pending-draft';

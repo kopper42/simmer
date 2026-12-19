@@ -284,9 +284,6 @@ async fn snapshot(pool: &Pool) -> (Vec<String>, Vec<String>) {
                    (SELECT json_agg(json_build_object('p', i.position, 's', i.step_position, 'q', i.quantity,
                             'u', i.unit, 'n', i.name, 'k', i.name_key) ORDER BY i.position)
                       FROM ingredients i WHERE i.recipe_path = r.path) AS ingredients,
-                   (SELECT json_agg(s.text ORDER BY s.position) FROM steps s WHERE s.recipe_path = r.path) AS steps,
-                   (SELECT json_agg(c.name ORDER BY c.position) FROM cookware c WHERE c.recipe_path = r.path) AS cookware,
-                   (SELECT json_agg(t.seconds ORDER BY t.position) FROM timers t WHERE t.recipe_path = r.path) AS timers,
                    (SELECT json_agg(t.kind || ':' || t.name ORDER BY t.kind, t.name)
                       FROM recipe_tags rt JOIN tags t ON t.id = rt.tag_id WHERE rt.recipe_path = r.path) AS tags
             FROM recipes r ORDER BY r.path) x",
@@ -318,9 +315,6 @@ async fn snapshot_sqlite(pool: &Pool) -> (Vec<String>, Vec<String>) {
                 'ingredients', (SELECT json_group_array(json_object('p', i.position, 's', i.step_position, 'q', i.quantity,
                                        'u', i.unit, 'n', i.name, 'k', i.name_key) ORDER BY i.position)
                                   FROM ingredients i WHERE i.recipe_path = r.path),
-                'steps', (SELECT json_group_array(s.text ORDER BY s.position) FROM steps s WHERE s.recipe_path = r.path),
-                'cookware', (SELECT json_group_array(c.name ORDER BY c.position) FROM cookware c WHERE c.recipe_path = r.path),
-                'timers', (SELECT json_group_array(t.seconds ORDER BY t.position) FROM timers t WHERE t.recipe_path = r.path),
                 'tags', (SELECT json_group_array(t.kind || ':' || t.name ORDER BY t.kind, t.name)
                            FROM recipe_tags rt JOIN tags t ON t.id = rt.tag_id WHERE rt.recipe_path = r.path))
            FROM recipes r ORDER BY r.path",

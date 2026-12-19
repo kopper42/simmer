@@ -33,7 +33,7 @@
 // Ask, in the toolbar, opens the general Ask panel (views/recipe-ask.js without a recipe): cooking
 // questions that are not about one recipe, and questions about using the app. It is there with an empty or failed list too.
 //
-// Select: the Select button in the toolbar puts the list
+// Select: the "Select recipes" icon button in the toolbar puts the list
 // into select mode. Each card gets a checkbox (named by the recipe's title) and stops being a link,
 // and a bar above the list holds the count, "Select all" (every recipe matching the search and
 // filters, asked from the server page by page, not only the cards on screen), Clear, Export (the
@@ -51,7 +51,7 @@
 
 import { el, setKids, vh } from '../core/dom.js';
 import { icon } from '../core/icons.js';
-import { api, loadTaxonomy } from '../core/api.js';
+import { api, loadTaxonomy, recentRead, revalidate } from '../core/api.js';
 import * as state from '../core/state.js';
 import * as offline from '../core/offline.js';
 import { link, setTitle, setQuery, navigate, reload, onRoute } from '../core/router.js';
@@ -145,6 +145,13 @@ const chosenTags = (f) => distinct([f.tag, ...(f.tags || [])].filter(Boolean));
 export async function show(ctx) {
   const signal = freshRequests();
   const f = filtersOf(ctx.query);
+  const listKey = listParams(f).toString();
+  // shown again without leaving (a reload of the route, "Try again"): asked afresh. Otherwise a
+  // list read for the same query since the last change here is painted at once (no skeletons)
+  // while the server is asked again (core/api.js "recent reads").
+  const reshow = shownHome;
+  shownHome = true;
+  const cached = !reshow && state.hasTaxonomy() ? recentRead('/api/recipes?' + listKey, LIST_REUSE_MS) : null;
   const filters = el('div', { class: 'home-filters' });
   const status = el('p', { class: 'result-count muted', role: 'status', 'aria-live': 'polite' });
   const toggle = layoutToggle();
@@ -152,7 +159,7 @@ export async function show(ctx) {
   // shown where the Ask feature is on and the visitor may use the AI (it follows the session)
   const ask = button({ label: 'Ask', icon: 'ask', class: 'home-ask no-print', onClick: openAsk });
   ask.hidden = !state.aiOn('ask');
-  const selectBtn = button({ label: 'Select', icon: 'check', class: 'home-select no-print', onClick: () => setSelecting(true) });
+  const selectBtn = button({ label: 'Select recipes', icon: 'select', iconOnly: true, class: 'home-select no-print', onClick: () => setSelecting(true) });
   selectBtn.hidden = true;
   const bar = selectBar();
   offSession?.();
@@ -178,6 +185,12 @@ export async function show(ctx) {
   setKids(ctx.main, page);
   setTitle(titleFor(f));
 
+  // the tag and category lists may have changed elsewhere: asked again unless just loaded
+  const tax = loadTaxonomy({ maxAge: TAXONOMY_REUSE_MS }).catch(() => state.getTaxonomy());
+  // the menus' counts are asked for as soon as the groups are known, next to the list
+  const facets = tax.then((t) => (t.groups?.length ? loadFacets(f, signal) : null));
+  if (cached) return showCached(ctx, f, listKey, cached, tax, facets, signal);
+
   // skeletons until the first answer: a row of pills and card shapes (or rows, in the list layout).
   // Ten card shapes, two rows of the widest grid: home.css hides the ones a narrower grid has no room for.
   setKids(filters, el('div', { class: 'filter-row', 'aria-hidden': 'true' }, Array.from({ length: 5 }, () => skeleton('pill'))));
@@ -192,12 +205,9 @@ export async function show(ctx) {
       return c;
     }))));
 
-  const tax = loadTaxonomy().catch(() => state.getTaxonomy());
-  // the menus' counts are asked for as soon as the groups are known, next to the list
-  const facets = tax.then((t) => (t.groups?.length ? loadFacets(f, signal) : null));
   let data;
   try {
-    data = await takeEarly(listParams(f).toString(), signal);
+    data = await takeEarly(listKey, signal);
   } catch (e) {
     if (e.aborted || !ctx.current()) return;
     view.taxonomy = await tax;
@@ -206,12 +216,68 @@ export async function show(ctx) {
     paintError(e, ctx);
     return;
   }
-  view.taxonomy = await tax;
   if (!ctx.current()) return;
+  // the recipes are not held up by the tag and category lists when some are loaded already: the
+  // filters are drawn again if the new lists differ
+  if (state.hasTaxonomy()) {
+    view.taxonomy = state.getTaxonomy();
+    followTaxonomy(tax, f, ctx);
+  } else {
+    view.taxonomy = await tax;
+    if (!ctx.current()) return;
+  }
   paintFilters(f);
   paintResults(data, f);
   showFacets(facets, f, ctx);
   if (sel.all) { sel.all = false; selectAll(); }
+}
+
+/** How long a list read earlier is painted at once when Home is shown again (ms); it is always asked again. */
+const LIST_REUSE_MS = 10 * 60_000;
+/** How long Home takes the tag and category lists loaded before as they are (ms). */
+const TAXONOMY_REUSE_MS = 2000;
+/** Whether show() painted Home and leave() has not been asked since (a second show() is a reload). */
+let shownHome = false;
+
+/**
+ * show() with a list read before for this query (`cached`, from recentRead): painted at once with
+ * the tag and category lists there are, then the same GET goes to the server again (304 when
+ * nothing changed) and the list is painted again only when the answer differs. An error with an
+ * answer is shown as it would be; no answer leaves the list there is (the shell says the
+ * connection is gone).
+ */
+async function showCached(ctx, f, listKey, cached, tax, facets, signal) {
+  if (early && early.key === listKey) early = null;
+  view.taxonomy = state.getTaxonomy();
+  paintFilters(f);
+  paintResults(cached.data, f);
+  showFacets(facets, f, ctx);
+  followTaxonomy(tax, f, ctx);
+  if (sel.all) { sel.all = false; selectAll(); }
+  let fresh;
+  try {
+    fresh = await revalidate('/api/recipes?' + listKey, { signal });
+  } catch (e) {
+    if (e.aborted || !ctx.current() || e.status === 0) return;
+    paintError(e, ctx);
+    return;
+  }
+  if (!ctx.current() || !view || fresh.text === cached.text) return;
+  paintResults(fresh.data, view.shownFilters || f);
+}
+
+/**
+ * Draw the filters again when the tag and category lists asked for by show() (`tax`) differ from
+ * the ones the page was drawn with.
+ */
+function followTaxonomy(tax, f, ctx) {
+  const mine = view;
+  const was = JSON.stringify(mine.taxonomy);
+  tax.then((t) => {
+    if (!ctx.current() || view !== mine || !t) return;
+    mine.taxonomy = t;
+    if (JSON.stringify(t) !== was) paintFilters(mine.shownFilters || f);
+  });
 }
 
 /**
@@ -221,6 +287,8 @@ export async function show(ctx) {
  */
 export async function update(ctx) {
   if (!view || !view.page.isConnected) return show(ctx);
+  // the router asked leave() first; the page is still Home
+  shownHome = true;
   const signal = freshRequests();
   const f = filtersOf(ctx.query);
   // a link into select mode while the page is shown (the selection is kept)
@@ -287,6 +355,7 @@ function freshRequests() {
 export function leave() {
   requests?.abort();
   requests = null;
+  shownHome = false;
   // the list on screen is no longer fitted; the next one is watched anew
   labelWatch?.disconnect();
   labelWatch = null;
@@ -702,11 +771,11 @@ async function openAsk() {
 
 /**
  * "Cards | List": two toggle buttons (aria-pressed); hidden until there are results to lay out.
- * The name is also in aria-label because phones show only the icons (the label is display: none).
+ * They are icons at every width: the name is the tooltip and the accessible name.
  */
 function layoutToggle() {
   const g = el('div', { class: 'view-toggle no-print', role: 'group', 'aria-label': 'Layout', hidden: true },
-    LAYOUTS.map((l) => el('button', { type: 'button', 'aria-label': l.label, dataset: { view: l.id } }, icon(l.icon), el('span', { class: 'view-toggle-label' }, l.label))));
+    LAYOUTS.map((l) => el('button', { type: 'button', 'aria-label': l.label, title: l.label, dataset: { view: l.id } }, icon(l.icon))));
   g.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-view]');
     if (b) setLayout(b.dataset.view);
@@ -831,8 +900,8 @@ function watchLabels(list) {
     fitLabels(list);
   });
   labelWatch.observe(list);
-  // the labels are measured in the page's font: once more when it has loaded
-  document.fonts?.ready.then(() => { if (list.isConnected) fitLabels(list); });
+  // no second pass for fonts: the app uses the system's fonts only (no @font-face), which are
+  // there when the labels are first measured
 }
 
 /** Show the labels that fit on one line (always the first), count the rest in "+N". Three passes: write, read, write. */

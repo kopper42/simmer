@@ -15,7 +15,7 @@ const DAY = 24 * 60 * 60 * 1000;
 /** Open the Variation sheet on Bread, ask for `text` with "Use once" and wait for the view. */
 async function useOnce(page, text = 'Make it dairy-free.') {
   await page.getByRole('heading', { name: 'Bread', level: 1, exact: true }).waitFor();
-  await page.getByRole('button', { name: 'Variation', exact: true }).click();
+  await page.getByRole('button', { name: 'More actions' }).click(); await page.getByRole('menuitem', { name: 'Make a variation' }).click();
   const d = page.getByRole('dialog', { name: 'Make a variation' });
   await d.waitFor();
   await d.getByLabel('What should change?').fill(text);
@@ -121,14 +121,14 @@ test('use once: the notice names the original, says it is not saved and until wh
     // the actions of the view
     const row = page.locator('.once-actions');
     assert.deepEqual((await row.locator('.btn').allTextContents()).map((s) => s.trim()), ['Cook', 'Print', 'Save as new', 'Replace original…', 'Discard']);
-    // no Scale, Ask or Variation here
-    for (const name of ['Scale', 'Ask', 'Variation']) assert.equal(await page.getByRole('button', { name, exact: true }).count(), 0, name);
+    // no Scale or Ask here, and no More menu (where "Make a variation" is)
+    for (const name of ['Scale', 'Ask', 'More actions']) assert.equal(await page.getByRole('button', { name, exact: true }).count(), 0, name);
   }));
 
 test('use once: the sheet waits on both buttons, Cancel keeps the text, and an error is shown', () =>
   withPage({ hash: '#/r/bread', login: 'alice', allowHttp: [429] }, async ({ page, stub }) => {
     await page.getByRole('heading', { name: 'Bread', level: 1, exact: true }).waitFor();
-    await page.getByRole('button', { name: 'Variation', exact: true }).click();
+    await page.getByRole('button', { name: 'More actions' }).click(); await page.getByRole('menuitem', { name: 'Make a variation' }).click();
     const d = page.getByRole('dialog', { name: 'Make a variation' });
     assert.match(await d.textContent(), /“Use once” shows it to cook from without saving it; it is kept in this browser for 7 days/);
     await d.getByLabel('What should change?').fill('Less salt.');
@@ -153,7 +153,7 @@ test('use once: the sheet waits on both buttons, Cancel keeps the text, and an e
 test('use once: the original picture is copied when ticked, and shown on the view', () =>
   withPage({ hash: '#/r/bread', login: 'alice', stub: { pictures: true } }, async ({ page, stub }) => {
     await page.getByRole('heading', { name: 'Bread', level: 1, exact: true }).waitFor();
-    await page.getByRole('button', { name: 'Variation', exact: true }).click();
+    await page.getByRole('button', { name: 'More actions' }).click(); await page.getByRole('menuitem', { name: 'Make a variation' }).click();
     const d = page.getByRole('dialog', { name: 'Make a variation' });
     await d.getByLabel('What should change?').fill('Less salt.');
     await d.getByLabel('Copy the original main picture').check();

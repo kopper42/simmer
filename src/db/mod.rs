@@ -589,7 +589,8 @@ pub async fn picture_info(pool: &Pool, paths: &[String]) -> AppResult<std::colle
     };
     let rows = sqlx::query(
         "SELECT f.path, f.width, f.height,
-                (SELECT t.path FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1) AS thumb
+                (SELECT t.path FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1) AS thumb,
+                (SELECT t.blob_sha FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1) AS thumb_sha
          FROM image_files f WHERE f.path = ANY($1) AND NOT f.is_thumb",
     )
     .bind(paths)
@@ -602,6 +603,7 @@ pub async fn picture_info(pool: &Pool, paths: &[String]) -> AppResult<std::colle
                 width: r.get::<Option<i32>, _>("width").map(|v| v as u32),
                 height: r.get::<Option<i32>, _>("height").map(|v| v as u32),
                 thumb: r.get("thumb"),
+                thumb_sha: r.get("thumb_sha"),
             };
             (r.get::<String, _>("path"), info)
         })
@@ -614,11 +616,6 @@ pub async fn image_file(pool: &Pool, path: &str) -> AppResult<Option<(String, i6
         let row = sqlx::query("SELECT blob_sha, bytes FROM image_files WHERE path = $1").bind(path).fetch_optional(p).await?;
         row.map(|r| (r.get("blob_sha"), r.get("bytes")))
     }))
-}
-
-/// u64 -> i32, saturating at `i32::MAX` (timer seconds; a huge timer must not wrap negative).
-fn saturate_i32(v: u64) -> i32 {
-    i32::try_from(v).unwrap_or(i32::MAX)
 }
 
 /// The longest prefix of `s` of at most `max` bytes that ends on a character boundary.
@@ -879,14 +876,19 @@ pub async fn any_persistent_id(conn: &mut Conn) -> AppResult<bool> {
 
 /// Every indexed file's id claim.
 pub async fn id_claims(conn: &mut Conn) -> AppResult<Vec<crate::identity::IdClaim>> {
+    Ok(id_claims_and_states(conn).await?.0)
+}
+
+/// [`id_claims`], with every file's stored `id_state` (path -> state), from the same read.
+pub async fn id_claims_and_states(conn: &mut Conn) -> AppResult<(Vec<crate::identity::IdClaim>, std::collections::HashMap<String, String>)> {
     let sql = conn.pick(
-        "SELECT path, id, id_source, blob_sha FROM recipes ORDER BY path COLLATE \"C\"",
-        "SELECT path, id, id_source, blob_sha FROM recipes ORDER BY path",
+        "SELECT path, id, id_source, blob_sha, id_state FROM recipes ORDER BY path COLLATE \"C\"",
+        "SELECT path, id, id_source, blob_sha, id_state FROM recipes ORDER BY path",
     );
     Ok(on_conn!(conn, |c| {
-        sqlx::query(sql)
-            .fetch_all(&mut *c)
-            .await?
+        let rows = sqlx::query(sql).fetch_all(&mut *c).await?;
+        let states: std::collections::HashMap<String, String> = rows.iter().map(|r| (r.str("path"), r.str("id_state"))).collect();
+        let claims: Vec<crate::identity::IdClaim> = rows
             .iter()
             .map(|r| crate::identity::IdClaim {
                 path: r.str("path"),
@@ -894,8 +896,26 @@ pub async fn id_claims(conn: &mut Conn) -> AppResult<Vec<crate::identity::IdClai
                 source: if r.str("id_source") == "persistent" { crate::identity::IdSource::Persistent } else { crate::identity::IdSource::Path },
                 blob_sha: r.str("blob_sha"),
             })
-            .collect()
+            .collect();
+        (claims, states)
     }))
+}
+
+/// The labels of the indexed recipes at `paths`, as sorted (path, tag id, spelling) rows: two
+/// reads compare equal exactly when no label use among those paths changed.
+pub async fn labels_of_paths(conn: &mut Conn, paths: &[String]) -> AppResult<Vec<(String, String, String)>> {
+    if paths.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut rows: Vec<(String, String, String)> = match conn.kind() {
+        ConnRef::Pg(c) => sqlx::query_as("SELECT recipe_path, CAST(tag_id AS TEXT), name FROM recipe_tags WHERE recipe_path = ANY($1)").bind(paths).fetch_all(c).await?,
+        ConnRef::Sqlite(c) => sqlx::query_as("SELECT recipe_path, CAST(tag_id AS TEXT), name FROM recipe_tags WHERE recipe_path IN (SELECT value FROM json_each($1))")
+            .bind(sqlite::json_list(paths))
+            .fetch_all(c)
+            .await?,
+    };
+    rows.sort();
+    Ok(rows)
 }
 
 /// Write the computed id states (only rows whose state differs are touched).
@@ -1035,7 +1055,8 @@ const SUMMARY_COLS: &str = "r.id, r.id_source, r.id_state,
                   WHERE i.recipe_path = r.path GROUP BY i.name_key ORDER BY pos LIMIT 6) x), '{}') AS ingredient_names,
     r.image_path, r.image_generated,
     (SELECT json_build_object('width', f.width, 'height', f.height,
-                              'thumb', (SELECT t.path FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1))
+                              'thumb', (SELECT t.path FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1),
+                              'thumb_sha', (SELECT t.blob_sha FROM image_files t WHERE t.hash = f.hash AND t.is_thumb ORDER BY t.path LIMIT 1))
        FROM image_files f WHERE f.path = r.image_path) AS image_info";
 
 pub(crate) fn summary_from_row<R: RowX>(row: &R) -> RecipeSummary {
@@ -1077,8 +1098,8 @@ pub(crate) fn summary_from_row<R: RowX>(row: &R) -> RecipeSummary {
             r.generated = row.bool("image_generated");
             if let Some(info) = row.opt_json("image_info") {
                 let num = |k: &str| info.get(k).and_then(|v| v.as_u64()).map(|v| v as u32);
-                crate::images::PictureInfo { width: num("width"), height: num("height"), thumb: info.get("thumb").and_then(|v| v.as_str()).map(str::to_string) }
-                    .apply(&mut r);
+                let text = |k: &str| info.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                crate::images::PictureInfo { width: num("width"), height: num("height"), thumb: text("thumb"), thumb_sha: text("thumb_sha") }.apply(&mut r);
             }
             r
         }),
@@ -1393,19 +1414,35 @@ pub async fn get_detail(pool: &Pool, path: &str) -> AppResult<RecipeDetail> {
                 CASE WHEN r.stale AND d.source_text IS NOT NULL THEN d.source_text ELSE r.source_text END AS source_text
          FROM recipes r LEFT JOIN index_diagnostics d ON d.path = r.path WHERE r.path = $1"
     );
+    /// The `body` column decoded straight into its sections, without a `serde_json::Value` in
+    /// between: `jsonb` on Postgres, JSON text on SQLite.
+    trait BodyRow {
+        fn sections(&self, col: &str) -> Result<Vec<Section>, String>;
+    }
+    impl BodyRow for sqlx::postgres::PgRow {
+        fn sections(&self, col: &str) -> Result<Vec<Section>, String> {
+            sqlx::Row::try_get::<sqlx::types::Json<Vec<Section>>, _>(self, col).map(|j| j.0).map_err(|e| e.to_string())
+        }
+    }
+    impl BodyRow for sqlx::sqlite::SqliteRow {
+        fn sections(&self, col: &str) -> Result<Vec<Section>, String> {
+            let text: String = sqlx::Row::try_get(self, col).map_err(|e| e.to_string())?;
+            serde_json::from_str(&text).map_err(|e| e.to_string())
+        }
+    }
     /// What `get_detail` reads from its row.
     struct Parts {
         summary: RecipeSummary,
-        body: serde_json::Value,
+        body: Result<Vec<Section>, String>,
         metadata: serde_json::Value,
         servings_text: Option<String>,
         created_at: chrono::DateTime<chrono::Utc>,
         source_text: String,
     }
-    fn parts<R: RowX>(row: &R) -> Parts {
+    fn parts<R: RowX + BodyRow>(row: &R) -> Parts {
         Parts {
             summary: summary_from_row(row),
-            body: row.json("body"),
+            body: row.sections("body"),
             metadata: row.json("metadata"),
             servings_text: row.opt_str("servings_text"),
             created_at: row.time("created_at"),
@@ -1415,15 +1452,15 @@ pub async fn get_detail(pool: &Pool, path: &str) -> AppResult<RecipeDetail> {
     let row: Option<Parts> = on_pool!(pool, |p| sqlx::query(sqlx::AssertSqlSafe(sql)).bind(path).fetch_optional(p).await?.as_ref().map(parts));
     let Parts { summary, body, metadata, servings_text, created_at, source_text } =
         row.ok_or_else(|| AppError::NotFound(format!("recipe {path} not found")))?;
-    let sections: Vec<Section> = serde_json::from_value(body).map_err(|e| AppError::Internal(format!("corrupt body: {e}")))?;
+    let sections = body.map_err(|e| AppError::Internal(format!("corrupt body: {e}")))?;
     let metadata = match metadata {
         serde_json::Value::Object(m) => m,
         _ => Default::default(),
     };
-    let recipe = Recipe { metadata: metadata.clone(), sections: sections.clone() };
+    let recipe = Recipe { metadata, sections };
     let pics = crate::images::pictures_of(&recipe);
     let info = picture_info(pool, &pics.all()).await?;
-    let mut steps = recipe.steps();
+    let mut steps = recipe.steps_with_pictures(&pics);
     crate::images::resolve_steps(&mut steps, &info);
     let mut ingredients: Vec<crate::models::IngredientView> = recipe.ingredients().into_iter().map(Into::into).collect();
     // a failed lookup leaves the references unresolved (null); the detail itself still answers
@@ -1431,12 +1468,14 @@ pub async fn get_detail(pool: &Pool, path: &str) -> AppResult<RecipeDetail> {
         tracing::warn!(path, error = %e, "recipe references could not be resolved");
     }
     let adapted_from_id = summary.adapted_from_id;
-    let weighable = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient), false);
-    let weighable_small = crate::density::weighable(ingredients.iter().map(|i| &i.ingredient), true);
+    let (weighable, weighable_small) = crate::density::weighable_both(ingredients.iter().map(|i| &i.ingredient));
+    let cookware = recipe.cookware();
+    let timers = recipe.timers();
+    let Recipe { metadata, sections } = recipe;
     Ok(RecipeDetail {
         images: crate::images::resolve_list(&pics.gallery, &info),
-        external_images: pics.external.clone(),
         source_images: crate::images::resolve_list(&pics.sources, &info),
+        external_images: pics.external,
         summary,
         servings_text,
         created_at,
@@ -1444,8 +1483,8 @@ pub async fn get_detail(pool: &Pool, path: &str) -> AppResult<RecipeDetail> {
         sections,
         steps,
         ingredients,
-        cookware: recipe.cookware(),
-        timers: recipe.timers(),
+        cookware,
+        timers,
         cook_source: source_text,
         // resolved by the service (`AppService::get_recipe`), which knows the other recipes
         adapted_from: None,
@@ -1494,6 +1533,24 @@ pub async fn all_stored(pool: &Pool) -> AppResult<Vec<StoredRecipe>> {
     Ok(on_pool!(pool, |p| sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(p).await?.iter().map(stored_from_row).collect()))
 }
 
+/// [`all_stored`] for the indexed recipes at `paths` only (unknown paths are left out), in
+/// the same order.
+pub async fn stored_by_paths(pool: &Pool, paths: &[String]) -> AppResult<Vec<StoredRecipe>> {
+    if paths.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(match pool {
+        Pool::Pg(p) => {
+            let sql = format!("{STORED_SQL} WHERE r.path = ANY($1) ORDER BY r.path");
+            sqlx::query(sqlx::AssertSqlSafe(sql)).bind(paths).fetch_all(p).await?.iter().map(stored_from_row).collect()
+        }
+        Pool::Sqlite(db) => {
+            let sql = format!("{STORED_SQL} WHERE r.path IN (SELECT value FROM json_each($1)) ORDER BY r.path");
+            sqlx::query(sqlx::AssertSqlSafe(sql)).bind(sqlite::json_list(paths)).fetch_all(&db.pool).await?.iter().map(stored_from_row).collect()
+        }
+    })
+}
+
 /// Rows written by a reindex above which [`analyze`] runs after it (besides every full run).
 pub const ANALYZE_AFTER_ROWS: usize = 50;
 
@@ -1518,6 +1575,12 @@ pub async fn count_recipes_and_stale(pool: &Pool) -> AppResult<(i64, i64)> {
 }
 
 // ----- tags / categories -------------------------------------------------------
+
+/// The names of every label of `kind`, without counting recipes ([`list_tags`] order).
+pub async fn list_tag_names(pool: &Pool, kind: &str) -> AppResult<Vec<String>> {
+    let sql = pool.pick("SELECT name FROM tags WHERE kind = $1 ORDER BY lower(name)", "SELECT name FROM tags WHERE kind = $1 ORDER BY name_key");
+    Ok(on_pool!(pool, |p| sqlx::query_scalar(sql).bind(kind).fetch_all(p).await)?)
+}
 
 pub async fn list_tags(pool: &Pool, kind: &str) -> AppResult<Vec<TagInfo>> {
     let sql = pool.pick(

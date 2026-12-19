@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Multipart, Path, Query, Request, State as AxState};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Multipart, Path, Query, RawQuery, Request, State as AxState};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -182,7 +182,7 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
             "GET",
             "/images/{hh}/{file}",
             "",
-            "images/<hh>/<sha256>[.thumb].<jpg, png or webp> from the repository at the indexed commit, else from the pending uploads; nosniff, CSP default-src 'none', Cache-Control (immutable for full pictures, private unless read is open to anyone, no-cache for thumbnails), ETag / 304; 404 otherwise; docs/IMAGES.md",
+            "images/<hh>/<sha256>[.thumb].<jpg, png or webp> from the repository at the indexed commit, else from the pending uploads; nosniff, CSP default-src 'none', Cache-Control (immutable for full pictures and for a thumbnail whose ?v= names its blob, as thumb_url gives it; no-cache for other thumbnails; private unless read is open to anyone), ETag / 304; 404 otherwise; docs/IMAGES.md",
         ),
         get(serve_image),
     ));
@@ -431,9 +431,9 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
         get(|State(s): State<AppService>, Path((id, commit)): Path<(String, String)>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
             let diff = q.get("diff").map(|v| v == "true" || v == "1").unwrap_or(false);
             if diff {
-                s.recipe_version_diff(&id, &commit).await.map(|d| Json(serde_json::to_value(d).unwrap_or(Value::Null)))
+                s.recipe_version_diff(&id, &commit).await.map(|d| Json(d).into_response())
             } else {
-                s.recipe_version(&id, &commit).await.map(|v| Json(serde_json::to_value(v).unwrap_or(Value::Null)))
+                s.recipe_version(&id, &commit).await.map(|v| Json(v).into_response())
             }
         }),
     ));
@@ -1356,9 +1356,13 @@ async fn auth(AxState(route): AxState<RouteGate>, mut req: Request, next: Next) 
         && let Some(secret) = cfg.session_secret.as_deref()
         && let Some(sess) = session_from(req.headers(), secret)
     {
-        let presented = req.headers().get(auth::CSRF_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let csrf_ok = auth::ct_eq(sess.csrf.as_bytes(), presented.as_bytes());
-        let origin_ok = auth::origin_ok(req.headers(), sec.public_origin.as_deref());
+        // the CSRF token and the Origin/Referer only matter for a write: a GET or HEAD skips both checks
+        let (csrf_ok, origin_ok) = if write {
+            let presented = req.headers().get(auth::CSRF_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
+            (auth::ct_eq(sess.csrf.as_bytes(), presented.as_bytes()), auth::origin_ok(req.headers(), sec.public_origin.as_deref()))
+        } else {
+            (true, true)
+        };
         let passes = !write || (csrf_ok && origin_ok);
         if !passes && !open {
             let msg = if !csrf_ok { "missing or invalid CSRF token" } else { "request Origin/Referer does not match PUBLIC_ORIGIN" };
@@ -1577,8 +1581,9 @@ async fn preview(State(s): State<AppService>, actor: Option<Extension<Actor>>, h
 /// `access` (`preset`, `levels`, and `login`: whether anybody can log in at all, which
 /// needs the session key and a login method), plus `local` (the logged-in account is a local
 /// one, so its password can be changed here) and `login` (`local`, `ldap`: the login methods
-/// that work on this server).
-async fn me(State(s): State<AppService>, sess: Option<Extension<auth::Session>>, user: Option<Extension<CurrentUser>>) -> Json<Value> {
+/// that work on this server). `Cache-Control: private, no-store`: the answer carries the CSRF
+/// token and follows the session.
+async fn me(State(s): State<AppService>, sess: Option<Extension<auth::Session>>, user: Option<Extension<CurrentUser>>) -> Response {
     let mut v = match (sess, user) {
         (Some(Extension(s)), Some(Extension(u))) => json!({ "uid": u.uid, "csrf": s.csrf, "admin": u.admin, "local": s.src == auth::SessionSource::Local }),
         _ => json!({ "uid": null, "csrf": null, "admin": false, "local": false }),
@@ -1614,7 +1619,9 @@ async fn me(State(s): State<AppService>, sess: Option<Extension<auth::Session>>,
     if visitor == Visitor::Admin {
         v["ytdlp_update"] = json!(s.ytdlp.known_update(ytdlp_base(&s).as_deref()));
     }
-    Json(v)
+    let mut resp = Json(v).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp
 }
 
 /// `POST /api/images/generate` (docs/IMAGES.md, "Pictures made by AI"). 503 first when no
@@ -1695,12 +1702,15 @@ async fn upload_image(State(s): State<AppService>, headers: HeaderMap, body: axu
 }
 
 /// `GET /images/{hh}/{file}` (docs/IMAGES.md section 3).
-async fn serve_image(State(s): State<AppService>, Path((hh, file)): Path<(String, String)>, headers: HeaderMap) -> Response {
+/// The `v` of the query (a thumbnail's version, [`crate::images::thumb_url`]) is read from the
+/// raw query: anything else in it is ignored, and a malformed query is no error.
+async fn serve_image(State(s): State<AppService>, Path((hh, file)): Path<(String, String)>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     let nosniff = (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     let csp = (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'"));
     let not_found = || (StatusCode::NOT_FOUND, [nosniff.clone(), csp.clone()], Json(json!({ "error": { "code": "not_found", "message": "no such picture" } }))).into_response();
     let inm = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok());
-    let img = match s.serve_image(&hh, &file, inm).await {
+    let version = query.as_deref().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("v=")));
+    let img = match s.serve_image(&hh, &file, inm, version).await {
         Ok(Some(i)) => i,
         Ok(None) => return not_found(),
         Err(e) => return e.into_response(),
@@ -1747,20 +1757,27 @@ async fn draft(State(s): State<AppService>, granted: Option<Extension<Granted>>,
     let limit = s.cfg.drafts.body_limit();
     let too_large = || AppError::PayloadTooLarge(format!("request body larger than {limit} bytes (the draft route's limit, from DRAFT_MAX_IMAGES and DRAFT_MAX_IMAGE_BYTES)")).into_response();
     let Some(bytes) = read_capped(&headers, body, limit).await else { return too_large() };
-    let req: crate::draft::DraftRequest = match serde_json::from_slice(&bytes) {
-        Ok(r) => r,
-        Err(e) => {
+    // a body of up to tens of MiB (pictures as base64) is parsed on the blocking pool under a
+    // picture permit, like `POST /api/images`, not on an async worker
+    let parsed = crate::blocking::run(&crate::blocking::PICTURE, move || {
+        serde_json::from_slice::<crate::draft::DraftRequest>(&bytes).map_err(|e| {
             let what = match e.classify() {
                 serde_json::error::Category::Syntax | serde_json::error::Category::Eof => "is not valid JSON",
                 _ => "does not have the expected fields",
             };
+            (what, e.line(), e.column())
+        })
+    })
+    .await;
+    let req: crate::draft::DraftRequest = match parsed {
+        Ok(Ok(r)) => r,
+        Ok(Err((what, line, column))) => {
             return AppError::BadRequest(format!(
-                "the request body {what} (line {}, column {}); send {{\"source\": \"url\", \"url\": ...}}, {{\"source\": \"text\", \"text\": ...}}, {{\"source\": \"image\", \"images\": [{{\"media_type\", \"data\"}}]}} or {{\"source\": \"variation\", \"recipe\": ..., \"instruction\": ...}}",
-                e.line(),
-                e.column()
+                "the request body {what} (line {line}, column {column}); send {{\"source\": \"url\", \"url\": ...}}, {{\"source\": \"text\", \"text\": ...}}, {{\"source\": \"image\", \"images\": [{{\"media_type\", \"data\"}}]}} or {{\"source\": \"variation\", \"recipe\": ..., \"instruction\": ...}}"
             ))
             .into_response();
         }
+        Err(e) => return e.into_response(),
     };
     match (s.draft_recipe(req).await, ai_refusal) {
         (Ok(d), _) => Json(d).into_response(),

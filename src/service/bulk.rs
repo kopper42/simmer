@@ -45,12 +45,12 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::write::{repo_commit_time, stem};
-use super::{ensure_newline, ensure_no_symlink, import_path, read_blobs, AppService};
+use super::{ensure_newline, import_path, read_blobs, AppService};
 use crate::config::Config;
 use crate::cooklang::{self, Item, Segment};
 use crate::db;
 use crate::error::{AppError, AppResult, ConflictDetails};
-use crate::git::{safe_rel_path, LockedRepo, OpTrailers};
+use crate::git::{safe_rel_path, HistoryReader, LockedRepo, OpTrailers, TreeEntry};
 use crate::identity::{self, DeclaredId};
 use crate::metadata_edit::{self as me, ListKey};
 use crate::models::*;
@@ -323,11 +323,49 @@ pub(super) async fn offload<T: Send + 'static>(work: impl FnOnce() -> T + Send +
     crate::blocking::run(&crate::blocking::COMPUTE, work).await
 }
 
+/// Where [`AppService::compute_in`] reads Git: under the repository lock, or without it
+/// (a preview, which reads only immutable objects at a commit resolved under the lock).
+pub(super) enum GitSrc<'r, 'a> {
+    Locked(&'r LockedRepo<'a>),
+    Free(&'r HistoryReader<'a>),
+}
+
+impl GitSrc<'_, '_> {
+    fn dir(&self) -> &std::path::Path {
+        match self {
+            GitSrc::Locked(r) => r.dir(),
+            GitSrc::Free(r) => r.dir(),
+        }
+    }
+
+    async fn resolve_commit(&self, rev: &str) -> AppResult<String> {
+        match self {
+            GitSrc::Locked(r) => r.resolve_commit(rev).await,
+            GitSrc::Free(r) => r.resolve_commit(rev).await,
+        }
+    }
+
+    async fn ls_tree_entries_and_special(&self, rev: &str) -> AppResult<(HashMap<String, TreeEntry>, HashMap<String, TreeEntry>)> {
+        match self {
+            GitSrc::Locked(r) => r.ls_tree_entries_and_special(rev).await,
+            GitSrc::Free(r) => r.ls_tree_entries_and_special(rev).await,
+        }
+    }
+
+    async fn ls_tree_pictures(&self, rev: &str) -> AppResult<HashMap<String, TreeEntry>> {
+        match self {
+            GitSrc::Locked(r) => r.ls_tree_pictures(rev).await,
+            GitSrc::Free(r) => r.ls_tree_pictures(rev).await,
+        }
+    }
+}
+
 impl AppService {
-    async fn snapshot(&self, repo: &LockedRepo<'_>, rev: &str) -> AppResult<Snapshot> {
+    async fn snapshot(&self, src: &GitSrc<'_, '_>, rev: &str) -> AppResult<Snapshot> {
         let max = self.cfg.security.index_max_file_bytes;
-        let entries = repo.ls_tree_entries(rev).await?;
-        let mut blocked: BTreeMap<String, String> = repo.special_entries_at(rev).await?.into_iter().map(|(p, e)| (p, e.describe())).collect();
+        // the `.cook` entries and the special ones from one listing
+        let (entries, special) = src.ls_tree_entries_and_special(rev).await?;
+        let mut blocked: BTreeMap<String, String> = special.into_iter().map(|(p, e)| (p, e.describe())).collect();
         for (p, e) in &entries {
             if e.is_regular_file() && (e.size.is_some_and(|n| n > max) || safe_rel_path(p).is_err()) {
                 blocked.insert(p.clone(), format!("a file that cannot be indexed ({} bytes)", e.size.unwrap_or_default()));
@@ -342,7 +380,7 @@ impl AppService {
         let mut shas: Vec<String> = keep.iter().map(|(_, s)| s.clone()).collect();
         shas.sort();
         shas.dedup();
-        let mut blobs = read_blobs(repo.dir(), &shas).await?;
+        let mut blobs = read_blobs(src.dir(), &shas).await?;
         // paths per blob still to come: the last one takes the bytes, the others copy them
         let mut uses: HashMap<String, usize> = HashMap::new();
         for (_, sha) in &keep {
@@ -372,16 +410,22 @@ impl AppService {
     /// repository lock across this call and keeps holding it while the blocking work runs:
     /// `spawn_blocking` moves the work off the async workers, it does not release the lock.
     pub(super) async fn compute(&self, repo: &LockedRepo<'_>, rev: &str, spec: &BulkSpec) -> AppResult<Computed> {
-        let rev = repo.resolve_commit(rev).await?;
+        self.compute_in(&GitSrc::Locked(repo), rev, spec).await
+    }
+
+    /// [`Self::compute`] reading Git through `src`. Only a remove needs the lock
+    /// ([`GitSrc::Locked`]): its picture check searches the recipes under it.
+    pub(super) async fn compute_in(&self, src: &GitSrc<'_, '_>, rev: &str, spec: &BulkSpec) -> AppResult<Computed> {
+        let rev = src.resolve_commit(rev).await?;
         let mut c =
             Computed { rev: rev.clone(), targets: vec![], found: false, errors: vec![], files: None, defs: None, generated_ids: HashSet::new(), basis: None, backup: None, remove: None };
         // Operations on the definitions file alone read no recipe: setting the tag groups,
         // the taxonomy export, and defining a label without assigning it (their checks look
         // at the definitions file only).
-        let snap = if spec.reads_recipes() { self.snapshot(repo, &rev).await? } else { Snapshot { files: BTreeMap::new(), blocked: BTreeMap::new() } };
+        let snap = if spec.reads_recipes() { self.snapshot(src, &rev).await? } else { Snapshot { files: BTreeMap::new(), blocked: BTreeMap::new() } };
         let mut c = match &spec.kind {
             BulkKind::Labels { kind, sources, target, create, assign } => {
-                let defs = taxonomy::read_at(repo.dir(), &rev).await?;
+                let defs = taxonomy::read_at(src.dir(), &rev).await?;
                 let (kind, sources, target, create, assign) = (*kind, sources.clone(), target.clone(), *create, assign.clone());
                 if spec.reads_recipes() {
                     offload(move || {
@@ -413,20 +457,20 @@ impl AppService {
                 .await?
             }
             BulkKind::Define { defs: wanted } => {
-                let defs = taxonomy::read_at(repo.dir(), &rev).await?;
+                let defs = taxonomy::read_at(src.dir(), &rev).await?;
                 compute_define(&mut c, &defs, wanted)?;
                 c.defs = Some(defs);
                 c
             }
             BulkKind::Groups { groups } => {
-                let defs = taxonomy::read_at(repo.dir(), &rev).await?;
+                let defs = taxonomy::read_at(src.dir(), &rev).await?;
                 compute_groups(&mut c, &defs, groups)?;
                 c.defs = Some(defs);
                 c
             }
             BulkKind::Backup(input) => {
-                let defs = taxonomy::read_at(repo.dir(), &rev).await?;
-                let pictures = repo.ls_tree_pictures(&rev).await?;
+                let defs = taxonomy::read_at(src.dir(), &rev).await?;
+                let pictures = src.ls_tree_pictures(&rev).await?;
                 let (cfg, input) = (self.cfg.clone(), input.clone());
                 offload(move || {
                     AppService::compute_backup(&cfg, &mut c, &snap, &defs, &pictures, &input);
@@ -442,6 +486,9 @@ impl AppService {
                     (c, removed, picture_refs)
                 })
                 .await?;
+                let GitSrc::Locked(repo) = src else {
+                    return Err(AppError::Internal("removing recipes is computed under the repository lock".into()));
+                };
                 self.compute_remove_pictures(repo, &rev, &mut c, &removed, &picture_refs).await?;
                 c
             }
@@ -751,8 +798,20 @@ impl AppService {
         let repo = self.git.lock().await?;
         self.prepare_clone(&repo, None).await?;
         let base = repo.remote_head().await?;
-        let c = self.compute(&repo, &base, spec).await?;
-        drop(repo);
+        let c = if matches!(spec.kind, BulkKind::Remove { .. }) {
+            // its picture check needs the lock
+            let c = self.compute(&repo, &base, spec).await?;
+            drop(repo);
+            c
+        } else {
+            // `base` names a commit, whose objects never change: the reading, parsing and
+            // matching need no lock, so writers are not held up by a preview
+            let base = repo.resolve_commit(&base).await?;
+            drop(repo);
+            let reader = self.git.history_reader();
+            reader.note_commit(&base);
+            self.compute_in(&GitSrc::Free(&reader), &base, spec).await?
+        };
         self.edit_errors(&c)?;
         self.check_legacy(spec, &c, &legacy)?;
         if !c.found {
@@ -968,8 +1027,8 @@ impl AppService {
         if db_ok {
             self.cache_operation(&rec, &mut db_ok).await;
         }
-        let indexed = db_ok && self.index_after_push(&repo).await;
-        drop(repo);
+        // the lock is released before the index is written
+        let indexed = db_ok && self.index_after_push_releasing(repo, &commit).await;
         Ok(Executed { op_id, changed: true, replayed: false, commit: Some(commit), indexed, computed })
     }
 
@@ -978,12 +1037,11 @@ impl AppService {
         for t in &c.targets {
             match &t.content {
                 PlannedContent::Definitions(d) => taxonomy::write(repo.dir(), d).await?,
+                // `write_file` and `write_picture` refuse a symbolic link anywhere on the path
                 PlannedContent::Text(text) => {
-                    ensure_no_symlink(repo.dir(), &t.path)?;
                     repo.write_file(&t.path, text).await?;
                 }
                 PlannedContent::File(from) => {
-                    ensure_no_symlink(repo.dir(), &t.path)?;
                     let bytes = tokio::fs::read(from).await.map_err(|_| AppError::NotFound("the upload is gone (it expired or was discarded); upload the file again".into()))?;
                     repo.write_picture(&t.path, &bytes).await?;
                 }

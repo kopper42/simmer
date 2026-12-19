@@ -115,6 +115,16 @@ pub struct AppService {
     pub blobs: Arc<blobs::BlobPool>,
     /// The yt-dlp copies of the video reader and their updates (kept across settings changes).
     pub ytdlp: Arc<crate::ytdlp::YtdlpManager>,
+    /// The shopping defaults are known to be made (`defaults_made` was read or written), so
+    /// [`AppService::shopping_defaults`] reads nothing more. Never set back: no path of the
+    /// server deletes that setting (a user-state import only merges). Kept across settings
+    /// changes.
+    pub(crate) shopping_defaults_made: Arc<std::sync::atomic::AtomicBool>,
+    /// The shopping destination built from `cfg.shopping_destination`, shared by the
+    /// administrators' endpoints and the dispatcher ([`crate::shopping_sync::DestinationCache`]);
+    /// a settings change that alters `[shopping.destination]` gives the next snapshot a new one
+    /// ([`crate::service::live`]).
+    pub shopping_dest: Arc<crate::shopping_sync::DestinationCache>,
 }
 
 /// File name stem for a new recipe: lowercase ASCII letters and digits, other runs become
@@ -1163,6 +1173,8 @@ impl AppService {
             ai_timing: Arc::new(crate::ai_timing::AiTiming::new()),
             blobs,
             ytdlp,
+            shopping_defaults_made: Arc::default(),
+            shopping_dest: Arc::default(),
         }
     }
 
@@ -1524,8 +1536,20 @@ impl AppService {
 
     /// [`Self::export_json`] for the recipes `refs` names only.
     pub async fn export_json_selected(&self, refs: &[String]) -> AppResult<Vec<ExportFile>> {
-        let wanted: HashSet<String> = self.resolve_selection(refs).await?.into_iter().collect();
-        Ok(self.export_json().await?.into_iter().filter(|f| wanted.contains(&f.path)).collect())
+        let wanted = self.resolve_selection(refs).await?;
+        // only the selected recipes are read, with the same path check as `export_json`
+        Ok(db::stored_by_paths(&self.pool, &wanted)
+            .await?
+            .into_iter()
+            .filter(|s| {
+                let ok = safe_rel_path(&s.path).is_ok();
+                if !ok {
+                    tracing::warn!(path = %s.path, "export: skipping an indexed path that is not a safe relative path");
+                }
+                ok
+            })
+            .map(|s| ExportFile { path: s.path, content: s.source_text })
+            .collect())
     }
 
     /// Write every indexed recipe below `dir` (the `export-dir` command). Reads the index
@@ -1608,28 +1632,6 @@ impl AppService {
         written
     }
 
-    /// The zip export as it was written before plan 5.1 (all pictures read first, the archive
-    /// built on the async worker): the reference the tests compare [`Self::export_zip`] with.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub async fn export_zip_reference(&self) -> AppResult<Vec<u8>> {
-        let files = self.export_json().await?;
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let texts: Vec<&str> = files.iter().map(|f| f.content.as_str()).collect();
-        let pictures = self.export_pictures(&texts).await?;
-        for f in &files {
-            zip.start_file(f.path.as_str(), opts).map_err(|e| AppError::Internal(format!("zip: {e}")))?;
-            zip.write_all(f.content.as_bytes())?;
-        }
-        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        for (path, bytes) in pictures {
-            zip.start_file(path, stored).map_err(|e| AppError::Internal(format!("zip: {e}")))?;
-            zip.write_all(&bytes)?;
-        }
-        Ok(zip.finish().map_err(|e| AppError::Internal(format!("zip: {e}")))?.into_inner())
-    }
-
     // ----- git + index plumbing ------------------------------------------------------
 
     /// Index whatever changed between the last indexed commit and HEAD (or everything).
@@ -1695,6 +1697,7 @@ impl AppService {
         // `image_files` follows the indexed commit; an incremental step that changed nothing
         // under images/ leaves it as it is
         let pictures = (full || changes.iter().any(|c| crate::images::is_under_images_dir(c.path()))).then_some(picture_tree);
+        let taxonomy_changed = full || changes.iter().any(|c| c.path() == crate::taxonomy::DEFINITIONS_PATH);
         let work: Vec<(String, Option<TreeEntry>)> = if full {
             let mut v: Vec<_> = tree.iter().map(|(p, e)| (p.clone(), Some(e.clone()))).collect();
             v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1722,6 +1725,7 @@ impl AppService {
             tree,
             pictures,
             work,
+            taxonomy_changed,
         }))
     }
 
@@ -1759,6 +1763,13 @@ impl AppService {
         // the Git history lookups of `report_lost_ids`, so that the transaction does not wait
         // for them
         self.prefetch_lost_ids(plan, &blobs, max).await?;
+        // the definitions file, read here for the same reason when the run changes it (and
+        // in legacy mode, where it is projected on every run)
+        let taxonomy_state = if plan.taxonomy_changed || db::get_state(&self.pool, crate::taxonomy::STATE_SOURCE).await?.as_deref() != Some("file") {
+            Some(crate::taxonomy::read_at(&self.cfg.repo_dir, &plan.head).await?)
+        } else {
+            None
+        };
 
         let mut tx = db::begin(&self.pool).await?;
         db::lock_index(&mut tx).await?;
@@ -1778,6 +1789,10 @@ impl AppService {
             // a full run decides identity conflicts from Git afresh (also after a history rewrite)
             crate::identity::clear_winner_cache();
         }
+        // the labels of the paths this incremental run touches, before it touches them: the
+        // display names are chosen again only when some label use changed
+        let touched_paths: Vec<String> = plan.work.iter().map(|(p, _)| p.clone()).collect();
+        let labels_before = if plan.full || plan.force { None } else { Some(db::labels_of_paths(&mut tx, &touched_paths).await?) };
         // Moves (incremental only): a file with a persistent id that left one path and arrived
         // at another keeps its row (same id, new path, child rows follow); a swap is two moves.
         let (force_paths, unnormalised_moves) = if plan.full { Default::default() } else { self.apply_moves(&mut tx, plan, &blobs, max).await? };
@@ -1829,8 +1844,12 @@ impl AppService {
                 }
             }
         }
+        let labels_changed = match &labels_before {
+            None => true,
+            Some(before) => *before != db::labels_of_paths(&mut tx, &touched_paths).await?,
+        };
         // --- taxonomy hook (src/taxonomy.rs): definitions file -> tags.declared
-        crate::taxonomy::index_definitions(&mut tx, &self.cfg.repo_dir, &plan.head).await?;
+        crate::taxonomy::index_definitions_read(&mut tx, &self.cfg.repo_dir, &plan.head, taxonomy_state, labels_changed).await?;
         // --- end taxonomy hook
         let touched: HashSet<String> = plan.work.iter().map(|(p, _)| p.clone()).collect();
         ids::recompute_identity(&mut tx, &self.cfg.repo_dir, &plan.head, (!plan.full).then_some(&touched), &mut rep).await?;
@@ -2665,49 +2684,78 @@ impl AppService {
         let category = q.category.as_deref().filter(|c| !c.trim().is_empty()).map(facet_key);
         let blank = |s: &Option<String>| s.as_deref().is_none_or(|s| s.trim().is_empty());
         let unfiltered = selected.is_empty() && category.is_none() && blank(&q.q) && blank(&q.ingredient) && q.variation.is_none() && q.adapted_from.is_none() && any;
-        // No filter: every count is a plain count, so no row per recipe is read. The same
-        // numbers as with rows and every filter true: `total` is every recipe (those with no
-        // label too), a label's count the recipes carrying it.
-        let (total, rows, plain) = if unfiltered {
-            let plain: HashMap<(String, String), i64> = db::label_counts(&self.pool).await?.into_iter().map(|(kind, key, n)| ((kind, key), n)).collect();
-            (db::count_recipes(&self.pool).await?, vec![], Some(plain))
-        } else {
-            let rows = if any { db::facet_rows(&self.pool, &q).await? } else { vec![] };
-            (0, rows, None)
-        };
-        let has_category = |cats: &[String]| category.as_ref().is_none_or(|c| cats.contains(c));
-        // the selected tags must all be present, except those `skip` lists (a menu's own)
-        let has_tags = |tags: &[String], skip: &[String]| selected.iter().filter(|t| !skip.contains(t)).all(|t| tags.contains(t));
-        let total = if unfiltered { total } else { rows.iter().filter(|(t, c)| has_category(c) && has_tags(t, &[])).count() as i64 };
-        let count_category = |key: &String| match &plain {
-            Some(p) => p.get(&("category".to_string(), key.clone())).copied().unwrap_or(0),
-            None => rows.iter().filter(|(t, cats)| has_tags(t, &[]) && cats.contains(key)).count() as i64,
-        };
-        // a tag of the menu whose members are `own`
-        let count_tag = |key: &String, own: &[String]| match &plain {
-            Some(p) => p.get(&("tag".to_string(), key.clone())).copied().unwrap_or(0),
-            None => rows.iter().filter(|(t, c)| has_category(c) && has_tags(t, own) && t.contains(key)).count() as i64,
-        };
-        let categories = db::list_tags(&self.pool, "category")
-            .await?
-            .into_iter()
-            .map(|c| FacetCount { recipes: count_category(&facet_key(&c.name)), name: c.name })
-            .collect();
-        let names = db::list_tags(&self.pool, "tag").await?;
         let grouped: HashSet<String> = groups.iter().flat_map(|g| g.tags.iter().map(|t| facet_key(t))).collect();
         // every tag of the index that no group holds, and every selected one (a tag of the
         // route that no recipe has is still this menu's own selection)
         let loose: Vec<String> = selected.iter().filter(|t| !grouped.contains(*t)).cloned().collect();
-        let other = names
+        // No filter: every count is a plain count, so no row per recipe is read: the label
+        // lists carry each label's number of recipes. The same numbers as with rows and every
+        // filter true: `total` is every recipe (those with no label too), a label's count the
+        // recipes carrying it.
+        // With a filter: one row per recipe, each menu counted in one pass over the rows.
+        let (total, category_names, tag_names, category_counts, other_counts, group_counts) = if unfiltered {
+            let (cats, tags) = (db::list_tags(&self.pool, "category").await?, db::list_tags(&self.pool, "tag").await?);
+            let plain = |list: &[TagInfo]| {
+                let mut m: HashMap<String, i64> = HashMap::new();
+                for t in list {
+                    *m.entry(facet_key(&t.name)).or_default() += t.recipes;
+                }
+                m
+            };
+            let (cat_counts, tag_counts) = (plain(&cats), plain(&tags));
+            let group_counts = vec![tag_counts.clone(); groups.len()];
+            let names = |list: Vec<TagInfo>| list.into_iter().map(|t| t.name).collect::<Vec<String>>();
+            (db::count_recipes(&self.pool).await?, names(cats), names(tags), cat_counts, tag_counts, group_counts)
+        } else {
+            let rows = if any { db::facet_rows(&self.pool, &q).await? } else { vec![] };
+            let has_category = |cats: &[String]| category.as_ref().is_none_or(|c| cats.contains(c));
+            // the selected tags must all be present, except those `skip` lists (a menu's own)
+            let has_tags = |tags: &[String], skip: &[String]| selected.iter().filter(|t| !skip.contains(t)).all(|t| tags.contains(t));
+            let total = rows.iter().filter(|(t, c)| has_category(c) && has_tags(t, &[])).count() as i64;
+            // each label a recipe carries counts once for it (a list never names one twice)
+            fn tally(m: &mut HashMap<String, i64>, labels: &[String]) {
+                for (i, l) in labels.iter().enumerate() {
+                    if !labels[..i].contains(l) {
+                        *m.entry(l.clone()).or_default() += 1;
+                    }
+                }
+            }
+            let mut cat_counts: HashMap<String, i64> = HashMap::new();
+            for (t, cats) in &rows {
+                if has_tags(t, &[]) {
+                    tally(&mut cat_counts, cats);
+                }
+            }
+            // a tag menu whose members are `own`: the rows every other filter keeps
+            let menu = |own: &[String]| {
+                let mut m: HashMap<String, i64> = HashMap::new();
+                for (t, c) in &rows {
+                    if has_category(c) && has_tags(t, own) {
+                        tally(&mut m, t);
+                    }
+                }
+                m
+            };
+            let other_counts = menu(&loose);
+            let group_counts: Vec<HashMap<String, i64>> = groups.iter().map(|g| menu(&g.tags.iter().map(|t| facet_key(t)).collect::<Vec<_>>())).collect();
+            let (cats, tags) = (db::list_tag_names(&self.pool, "category").await?, db::list_tag_names(&self.pool, "tag").await?);
+            (total, cats, tags, cat_counts, other_counts, group_counts)
+        };
+        let count = |m: &HashMap<String, i64>, key: &str| m.get(key).copied().unwrap_or(0);
+        let categories = category_names
+            .into_iter()
+            .map(|name| FacetCount { recipes: count(&category_counts, &facet_key(&name)), name })
+            .collect();
+        let tag_keys: Vec<(String, &String)> = tag_names.iter().map(|n| (facet_key(n), n)).collect();
+        let other = tag_keys
             .iter()
-            .filter_map(|t| {
-                let key = facet_key(&t.name);
-                (!grouped.contains(&key)).then(|| FacetCount { name: t.name.clone(), recipes: count_tag(&key, &loose) })
-            })
+            .filter(|(key, _)| !grouped.contains(key))
+            .map(|(key, name)| FacetCount { name: (*name).clone(), recipes: count(&other_counts, key) })
             .collect();
         let groups = groups
             .into_iter()
-            .map(|g| {
+            .zip(&group_counts)
+            .map(|(g, counts)| {
                 let own: Vec<String> = g.tags.iter().map(|t| facet_key(t)).collect();
                 let tags = g
                     .tags
@@ -2715,8 +2763,8 @@ impl AppService {
                     .zip(&own)
                     .map(|(m, key)| FacetCount {
                         // the index's display name, as in `GET /api/tags`
-                        name: names.iter().find(|t| &facet_key(&t.name) == key).map_or_else(|| m.clone(), |t| t.name.clone()),
-                        recipes: count_tag(key, &own),
+                        name: tag_keys.iter().find(|(k, _)| k == key).map_or_else(|| m.clone(), |(_, n)| (*n).clone()),
+                        recipes: count(counts, key),
                     })
                     .collect();
                 FacetGroup { name: g.name, tags }
@@ -3027,6 +3075,9 @@ struct IndexPlan {
     pictures: Option<HashMap<String, TreeEntry>>,
     /// (path, Some(entry) to index | None to delete)
     work: Vec<(String, Option<TreeEntry>)>,
+    /// The definitions file may differ from the indexed commit's: a full run, or an
+    /// incremental step whose diff names it. Otherwise its projection is still current.
+    taxonomy_changed: bool,
 }
 
 enum Planned {

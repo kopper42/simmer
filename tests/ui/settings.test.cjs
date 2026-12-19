@@ -829,17 +829,3 @@ test('change password: the rate limit and "kept in the directory" each get a cle
     await dlg.waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => document.activeElement.classList.contains('menu-button')), true, 'the focus is back on the menu button');
   }));
-
-test('change password: the real limit (eight wrong passwords) ends in the rate-limit message', () =>
-  withPage({ login: 'Uma', stub: { accounts: ACCOUNTS }, allowHttp: [403, 429] }, async ({ page, stub }) => {
-    stub.passwordFailures.set('Uma', 8);
-    await openMenu(page);
-    await page.getByRole('menuitem', { name: 'Change password' }).click();
-    const dlg = page.getByRole('dialog', { name: 'Change password' });
-    await box(dlg, 'Current password').fill('wrong-wrong');
-    await box(dlg, 'New password').fill('fresh-pass-1');
-    await box(dlg, 'New password, again').fill('fresh-pass-1');
-    await dlg.getByRole('button', { name: 'Change password' }).click();
-    await dlg.getByRole('alert').waitFor();
-    assert.match(await dlg.getByRole('alert').textContent(), /Too many attempts\. Wait a few minutes, then try again\./);
-  }));

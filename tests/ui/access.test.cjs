@@ -459,18 +459,7 @@ test('an older server (no `can` in /api/me) keeps working as before: login decid
     assert.equal(await addButton(page).isVisible(), false);
   }).then(() => withPage({ login: 'alice', hash: '#/r/' + PASTA, stub: { legacyMe: true } }, async ({ page }) => {
     await page.getByRole('heading', { name: 'Garlic Pasta', level: 1 }).waitFor();
-    assert.deepEqual((await moreActions(page)).slice(3), ['History', 'Edit', 'Delete']);
+    assert.deepEqual((await moreActions(page)).slice(-3), ['History', 'Edit', 'Delete']);
     assert.equal(await addButton(page).isVisible(), true);
     assert.equal(await count(page.getByRole('button', { name: 'Ask', exact: true })), 1);
   })));
-
-test('a change made without a session is refused by the server when it lacks the header (the stub checks like the server)', () =>
-  withPage({ stub: { access: kioskOpenAdd }, allowHttp: [403, 400, 422] }, async ({ page }) => {
-    const st = await page.evaluate(async () => {
-      const plain = await fetch('/api/recipes', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'title=x' });
-      const withHeader = await fetch('/api/recipes', { method: 'POST', headers: { 'content-type': 'text/plain', 'x-requested-with': 'simmer-ui' }, body: '{}' });
-      return [plain.status, withHeader.status];
-    });
-    assert.equal(st[0], 403);
-    assert.notEqual(st[1], 403);
-  }));

@@ -193,12 +193,8 @@ impl AppService {
                 return Ok(report);
             }
             for (p, text) in &planned.writes {
-                if let Err(e) = async {
-                    crate::service::ensure_no_symlink(repo.dir(), p)?;
-                    repo.write_file(p, text).await
-                }
-                .await
-                {
+                // `write_file` refuses a symbolic link anywhere on the path
+                if let Err(e) = repo.write_file(p, text).await {
                     let _ = repo.discard_to_remote().await;
                     return Err(e);
                 }
@@ -242,8 +238,8 @@ impl AppService {
             revision: revision.clone(),
         };
         self.cache_operation(&rec, &mut db_ok).await;
-        let indexed = db_ok && self.index_after_push(&repo).await;
-        drop(repo);
+        // the lock is released before the index is written
+        let indexed = db_ok && self.index_after_push_releasing(repo, &commit).await;
         report.files = planned.files;
         if let (Some(f), Some(r)) = (report.files.iter_mut().find(|f| Some(&f.path) == single.as_ref()), revision) {
             f.revision = Some(r);
@@ -258,14 +254,19 @@ impl AppService {
     async fn plan_rewrite(&self, repo: &LockedRepo<'_>, base: &str, rw: &Rewrite, expected: Option<&str>, convert: bool, op_id: &str) -> AppResult<Planned> {
         match rw {
             Rewrite::Normalize { reference } | Rewrite::Repair { reference } => {
-                let path = self.resolve_target(repo, base, reference, expected, op_id).await?;
-                let file = repo.file_at(base, &path).await?;
+                let found = self.resolve_target_found(repo, base, reference, expected, op_id).await?;
+                let path = found.path.clone();
+                let file = found.file(repo, base).await?;
                 let current = file.sha.clone();
                 if expected.is_some() {
                     check_expected(expected, current.as_deref(), &path, op_id)?;
                 }
                 let text = file.read(repo).await?.ok_or_else(|| AppError::NotFound(format!("recipe {reference} not found")))?;
-                let tree = repo.ls_tree_cook(base).await?;
+                // a slug or id reference listed the tree already
+                let tree = match found.tree {
+                    Some(t) => t,
+                    None => repo.ls_tree_cook(base).await?,
+                };
                 let (cur_id, cur_src) = identity::effective_id(&path, &text);
                 let title = cooklang::parse(&text).derive(&path).title.unwrap_or_else(|| stem(&path).to_string());
                 let mut change = IdChange {
@@ -337,7 +338,8 @@ impl AppService {
         shas.sort();
         shas.dedup();
         let blobs = crate::service::read_blobs(repo.dir(), &shas).await?;
-        let mut taken: HashSet<Uuid> = crate::service::ids::persistent_ids_at(repo.dir(), &readable).await?.into_keys().collect();
+        // the same blobs: no second `cat-file --batch`
+        let mut taken: HashSet<Uuid> = crate::service::ids::persistent_ids_in(&readable, &blobs).into_keys().collect();
         let mut files = vec![];
         let mut writes = vec![];
         for p in paths {

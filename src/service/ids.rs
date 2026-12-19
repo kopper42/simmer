@@ -50,7 +50,7 @@ pub(super) async fn recompute_identity(
     touched: Option<&HashSet<String>>,
     rep: &mut SyncReport,
 ) -> AppResult<()> {
-    let claims = db::id_claims(tx).await?;
+    let (claims, stored_states) = db::id_claims_and_states(tx).await?;
     let conflicts = identity::conflicts(&claims);
     let blob_of: HashMap<&str, &str> = claims.iter().map(|c| (c.path.as_str(), c.blob_sha.as_str())).collect();
     let mut winners: HashMap<Uuid, Option<String>> = HashMap::new();
@@ -68,7 +68,12 @@ pub(super) async fn recompute_identity(
     }
     history.close().await;
     let states = identity::resolve_states(&claims, &winners);
-    db::set_id_states(tx, &states).await?;
+    // only the rows whose state changes are sent (an edit changes few, if any)
+    let changed: HashMap<String, IdState> =
+        states.iter().filter(|(p, s)| stored_states.get(p.as_str()).map(String::as_str) != Some(s.as_str())).map(|(p, s)| (p.clone(), *s)).collect();
+    if !changed.is_empty() {
+        db::set_id_states(tx, &changed).await?;
+    }
 
     let mut diags: Vec<db::IdentityDiag> = vec![];
     for (id, paths) in &conflicts {
@@ -323,6 +328,12 @@ pub(crate) async fn persistent_ids_at(dir: &Path, tree: &HashMap<String, String>
     shas.sort();
     shas.dedup();
     let blobs = read_blobs(dir, &shas).await?;
+    Ok(persistent_ids_in(tree, &blobs))
+}
+
+/// [`persistent_ids_at`] when the blobs of `tree` (sha -> content) are already read; a blob
+/// missing from `blobs` declares nothing.
+pub(crate) fn persistent_ids_in(tree: &HashMap<String, String>, blobs: &HashMap<String, Vec<u8>>) -> HashMap<Uuid, Vec<String>> {
     let mut out: HashMap<Uuid, Vec<String>> = HashMap::new();
     for (p, sha) in tree {
         if let Some(text) = blobs.get(sha).and_then(|b| std::str::from_utf8(b).ok())
@@ -334,15 +345,16 @@ pub(crate) async fn persistent_ids_at(dir: &Path, tree: &HashMap<String, String>
     for v in out.values_mut() {
         v.sort();
     }
-    Ok(out)
+    out
 }
 
 /// Resolve a recipe id to a path from Git at `rev`, for a write: the one file that carries
 /// it as its persistent id; failing that, the un-normalised file whose path-derived id it is
 /// (a persistent id always takes precedence, so a shadowed path-derived id never resolves).
 /// Several files carrying it: 409 `id_conflict` listing them (even if history would pick a
-/// winner for reads).
-pub(crate) async fn resolve_id_at(dir: &Path, rev: &str, tree: &HashMap<String, String>, id: &Uuid) -> AppResult<String> {
+/// winner for reads). Returns the path with the content of its blob, which this lookup
+/// has read anyway (so the write path does not read it again).
+pub(crate) async fn resolve_id_at(dir: &Path, rev: &str, tree: &HashMap<String, String>, id: &Uuid) -> AppResult<(String, Option<Vec<u8>>)> {
     // candidates: the files whose text mentions the id, and the file whose path-derived id it is
     let (mut candidates, mut blobs) = claimants_and_blobs(dir, rev, tree, id).await?;
     if let Some(p) = tree.keys().find(|p| identity::path_id(p) == *id) {
@@ -359,7 +371,10 @@ pub(crate) async fn resolve_id_at(dir: &Path, rev: &str, tree: &HashMap<String, 
         })
         .collect();
     match identity::resolve_among(declared.iter().map(|(p, d)| (p.as_str(), d)), id) {
-        identity::Resolution::Found(p) => Ok(p),
+        identity::Resolution::Found(p) => {
+            let bytes = tree.get(&p).and_then(|s| blobs.remove(s));
+            Ok((p, bytes))
+        }
         identity::Resolution::Conflict(paths) => Err(db::id_conflict_error(id, paths, None)),
         identity::Resolution::NotFound => Err(AppError::NotFound(format!("recipe {id} not found"))),
     }

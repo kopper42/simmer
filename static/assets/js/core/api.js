@@ -62,6 +62,7 @@ function result(raw, opts) {
     err.retryAfter = raw.retryAfter;
     throw err;
   }
+  if (opts.withText) return { data, text: raw.text };
   return opts.full ? { status: raw.status, data } : data;
 }
 
@@ -96,9 +97,11 @@ function sharedGet(path, opts) {
     e = { key, controller, callers: 0, settled: false, promise: exchange(path, { method: 'GET', headers: {}, signal: controller.signal }) };
     const entry = e;
     const done = () => { entry.settled = true; if (inflight.get(key) === entry) inflight.delete(key); };
+    const since = readGen;
     entry.promise.then((raw) => {
       done();
       if (raw.ok && KEEP.has(path) && state.authGeneration() === gen && mapsGen === gen) kept.set(key, raw);
+      if (raw.ok) noteRead(path, raw.text, since);
     }, done);
     inflight.set(key, e);
   }
@@ -165,7 +168,20 @@ export async function api(path, opts = {}) {
     // header that a form on another web site cannot send; every change carries it.
     headers[WRITE_HEADER] = WRITE_HEADER_VALUE;
   }
-  return result(await exchange(path, { method, headers, body, signal: opts.signal, ...(opts.keepalive ? { keepalive: true } : {}) }), opts);
+  if (method === 'POST' && SCALE_PATH.test(path)) {
+    const since = readGen;
+    const raw = await exchange(path, { method, headers, body, signal: opts.signal, ...(opts.keepalive ? { keepalive: true } : {}) });
+    if (raw.ok) noteScale(path, opts.body, raw.text, since);
+    return result(raw, opts);
+  }
+  if (method === 'GET' || method === 'HEAD' || READ_ONLY_POST.test(path)) {
+    return result(await exchange(path, { method, headers, body, signal: opts.signal, ...(opts.keepalive ? { keepalive: true } : {}) }), opts);
+  }
+  // a change (whatever its answer: an unknown outcome may have changed something): what was read
+  // before it is not shown again without asking
+  try {
+    return result(await exchange(path, { method, headers, body, signal: opts.signal, ...(opts.keepalive ? { keepalive: true } : {}) }), opts);
+  } finally { forgetReads(); }
 }
 
 /**
@@ -258,6 +274,7 @@ export function apiUpload(path, form, opts = {}) {
       state.setConnection(navigator.onLine === false ? 'offline' : 'unreachable');
       fail('The server could not be reached (network error).');
     });
+    x.addEventListener('loadend', () => forgetReads());
     x.addEventListener('load', () => {
       state.setConnection('ok');
       let data = null;
@@ -273,6 +290,120 @@ export function apiUpload(path, form, opts = {}) {
     }
     x.send(form);
   });
+}
+
+// ---- recent reads (stale-while-revalidate) -----------------------------------------------------
+// The last answers of a few reads are kept in memory, so a page shown again (Home after a recipe,
+// a recipe after cook mode, cook mode opened from its recipe) is painted at once from what was
+// read, while the same GET goes to the server again (answered 304 when nothing changed) and the
+// page is painted again only when the answer differs. Kept: the recipe lists (GET /api/recipes?…,
+// the last 12), the recipe details (GET /api/recipes/{ref}, the last 8, also under the recipe's
+// id) and the conversions by weight (POST /api/recipes/{id}/scale, the last 8, by body). All of it
+// is forgotten at once by any change sent from this page (every request but a GET and the
+// read-only POSTs, whatever its answer), by state.dataChanged() (a save, a delete, a sync), and by
+// any change of who the visitor is or what they may do (a login, a logout, a 401, a GET /api/me
+// answer with other rights; the first answer of the page only says who sent the reads before it).
+// A read that was on its way across such a change is not kept.
+
+/** How many answers of each kind are kept. */
+const READ_LIMITS = Object.freeze({ list: 12, detail: 8, scale: 8 });
+/** POSTs that change nothing (no read is forgotten for them). */
+const READ_ONLY_POST = /^\/api\/(recipes\/preview|recipes\/[^/?]+\/scale|facets)(\?|$)/;
+const SCALE_PATH = /^\/api\/recipes\/[^/?]+\/scale$/;
+const LIST_PATH = /^\/api\/recipes\?/;
+const DETAIL_PATH = /^\/api\/recipes\/[^/?]+$/;
+/** key -> { kind, text, at }, oldest first. */
+const reads = new Map();
+/** Raised whenever the reads are forgotten: a read that started before is not kept. */
+let readGen = 0;
+
+function forgetReads() { reads.clear(); readGen += 1; }
+state.onDataChanged(forgetReads);
+/** Who the reads were made for (null: the page's first session answer has not come yet). */
+let readsFor = null;
+state.onSession((s) => {
+  const who = JSON.stringify([s.user, s.admin, s.can, s.offline]);
+  if (readsFor !== null && who !== readsFor) forgetReads();
+  readsFor = who;
+});
+
+function keep(key, kind, text) {
+  reads.delete(key);
+  reads.set(key, { kind, text, at: Date.now() });
+  let n = 0;
+  for (const v of reads.values()) if (v.kind === kind) n += 1;
+  for (const [k, v] of reads) {
+    if (n <= READ_LIMITS[kind]) break;
+    if (v.kind === kind) { reads.delete(k); n -= 1; }
+  }
+}
+
+function noteRead(path, text, since) {
+  if (since !== readGen) return;
+  if (LIST_PATH.test(path)) { keep(path, 'list', text); return; }
+  if (!DETAIL_PATH.test(path) || /^\/api\/recipes\/(preview|draft)$/.test(path)) return;
+  keep(path, 'detail', text);
+  // a recipe shown by its slug is found again by its id (cook mode's address)
+  let id = null;
+  try { id = JSON.parse(text)?.id || null; } catch { /* not JSON */ }
+  const byId = id ? '/api/recipes/' + encodeURIComponent(id) : null;
+  if (byId && byId !== path) keep(byId, 'detail', text);
+}
+
+/** The body of a POST as a key: its keys sorted, so the same request is found whoever built it. */
+function bodyKey(body) {
+  if (!body || typeof body !== 'object') return String(body ?? '');
+  return JSON.stringify(Object.keys(body).sort().map((k) => [k, body[k]]));
+}
+
+function noteScale(path, body, text, since) {
+  if (since !== readGen) return;
+  // a lookup may teach the server new densities: the conversions before it are out of date
+  if (body && body.lookup) for (const k of [...reads.keys()]) if (k.startsWith('POST ' + path + ' ')) reads.delete(k);
+  keep('POST ' + path + ' ' + bodyKey(body), 'scale', text);
+}
+
+function parsed(v) {
+  try { return v.text ? JSON.parse(v.text) : null; } catch { return null; }
+}
+
+/**
+ * The answer of a GET kept from an earlier read (see "recent reads"), if it is at most `maxAge` ms
+ * old: `{ data, text, at }` (`data` parsed anew for each caller), or null.
+ * @param {string} path e.g. '/api/recipes?limit=100' or '/api/recipes/bread'
+ * @param {number} maxAge ms
+ * @returns {{ data: any, text: string, at: number }|null}
+ */
+export function recentRead(path, maxAge) {
+  const v = reads.get(path);
+  if (!v || Date.now() - v.at > maxAge) return null;
+  return { data: parsed(v), text: v.text, at: v.at };
+}
+
+/**
+ * The answer of a conversion by weight (POST /api/recipes/{id}/scale) sent with the same body at
+ * most `maxAge` ms ago (the recipe page's, for cook mode opened from it), or null.
+ * @param {string} path '/api/recipes/{id}/scale'
+ * @param {object} body
+ * @param {number} maxAge ms
+ * @returns {any|null}
+ */
+export function recentScale(path, body, maxAge) {
+  const v = reads.get('POST ' + path + ' ' + bodyKey(body));
+  if (!v || Date.now() - v.at > maxAge) return null;
+  return parsed(v);
+}
+
+/**
+ * GET `path` again (shared with the same GET on its way, like api()), for a page painted from
+ * recentRead(): resolves to `{ data, text }`, so the caller can tell whether the answer changed
+ * (`text` differs from the one it painted). Errors are api()'s.
+ * @param {string} path
+ * @param {{ signal?: AbortSignal }} [opts]
+ * @returns {Promise<{ data: any, text: string }>}
+ */
+export function revalidate(path, opts = {}) {
+  return sharedGet(path, { signal: opts.signal, withText: true });
 }
 
 /**
@@ -319,15 +450,19 @@ export async function ensureDrafts() {
 /**
  * Load the tag and category lists (GET /api/tags, /api/categories) into core/state and return
  * them as `{ tags, categories, groups }` (items `{ name, recipes }`; `groups` are the tag groups,
- * `[{ name, tags }]`, in the definitions file's order).
+ * `[{ name, tags }]`, in the definitions file's order). A finished load is reused for `maxAge` ms
+ * (default 30 s) while nothing was changed here; Home asks with a shorter one, because the lists
+ * may have changed elsewhere (and it paints with the lists it has while they are asked for).
+ * @param {{ maxAge?: number }} [opts]
  * @returns {Promise<{ tags: Array<{name: string, recipes: number}>, categories: Array<{name: string, recipes: number}>, groups: Array<{name: string, tags: string[]}> }>}
  */
-export function loadTaxonomy() {
+export function loadTaxonomy({ maxAge = TAXONOMY_REUSE_MS } = {}) {
   const gen = state.authGeneration();
   const t = lastTaxonomy;
-  // a load for the same account and the same data that is running, or ended less than
-  // TAXONOMY_REUSE_MS ago, is the answer (main.js and Home both ask for the lists on boot)
-  if (t && t.gen === gen && t.data === dataGen && (t.at == null || Date.now() - t.at < TAXONOMY_REUSE_MS)) return t.promise;
+  // a load for the same account and the same data that is running, or ended less than `maxAge`
+  // ago, is the answer (main.js and Home both ask for the lists on boot; the editor's suggestions
+  // reuse them). A change here (state.dataChanged) always asks again.
+  if (t && t.gen === gen && t.data === dataGen && (t.at == null || Date.now() - t.at < maxAge)) return t.promise;
   const mine = { gen, data: dataGen, at: null, promise: null };
   mine.promise = Promise.all([api('/api/tags'), api('/api/categories')]).then(([tg, c]) => {
     mine.at = Date.now();
@@ -342,8 +477,8 @@ export function loadTaxonomy() {
   return mine.promise;
 }
 
-/** How long a finished loadTaxonomy() answers the next call (ms). */
-const TAXONOMY_REUSE_MS = 2000;
+/** How long a finished loadTaxonomy() answers the next call by default (ms). */
+const TAXONOMY_REUSE_MS = 30_000;
 /** The last loadTaxonomy(): `{ gen, data, at (ms, null while running), promise }`. */
 let lastTaxonomy = null;
 /** Raised by state.dataChanged(): a taxonomy loaded before a change is not reused after it. */

@@ -9,6 +9,9 @@
 //! 3. [`insert_child_rows`]: every child row ([`ChildRows`]). Postgres inserts all tables in one
 //!    statement (a `WITH` of `INSERT .. SELECT FROM UNNEST(..)`); SQLite writes one multi-row
 //!    `INSERT` per table, in chunks below its bound-parameter limit ([`SQLITE_MAX_BINDS`]).
+//!    Steps, cookware and timers have no tables of their own (migration 0019 dropped them,
+//!    with `recipe_images`; nothing read them): the detail reads the stored body, and their
+//!    text only feeds the search document ([`SearchText`]).
 //! 4. The words of its search texts into the vocabulary (`search_words`): collected for the
 //!    end of the index run, or written with the recipe (one statement) by a caller that does
 //!    not collect them. Words are only added.
@@ -24,18 +27,17 @@
 
 use std::collections::HashMap;
 
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::backend::{Conn, ConnRef};
-use super::{content_hash, saturate_i32, sqlite, truncate_utf8};
-use crate::cooklang::{self, Derived, Recipe};
+use super::{content_hash, sqlite, truncate_utf8};
+use crate::cooklang::{self, Derived, Item, Recipe, Section, Segment};
 use crate::error::{AppError, AppResult};
 use super::IndexOutcome;
 
 /// The tables whose rows belong to one recipe (`recipe_path`), deleted before a recipe is
 /// written again.
-pub(super) const CHILD_TABLES: [&str; 7] = ["ingredients", "cookware", "steps", "timers", "recipe_images", "recipe_tags", "recipe_source_links"];
+pub(super) const CHILD_TABLES: [&str; 3] = ["ingredients", "recipe_tags", "recipe_source_links"];
 
 /// Bound parameters per SQLite statement. SQLite's own limit is 32766 (999 before 3.32); the
 /// older value keeps any build safe and only splits recipes with very many child rows.
@@ -150,14 +152,30 @@ pub async fn index_recipe_with(
                     .map(|r| r.rows_affected())
             })?;
         }
-        on_conn!(conn, |c| {
-            sqlx::query("UPDATE recipes SET commit_sha = COALESCE($2, commit_sha), stale = false, stale_blob_sha = NULL WHERE path = $1")
+        // only a row that changes is written: a full reindex of an unchanged repository
+        // then writes nothing for its unchanged files
+        match conn.kind() {
+            ConnRef::Pg(c) => {
+                sqlx::query(
+                    "UPDATE recipes SET commit_sha = COALESCE($2, commit_sha), stale = false, stale_blob_sha = NULL
+                     WHERE path = $1 AND (stale OR stale_blob_sha IS NOT NULL OR commit_sha IS DISTINCT FROM COALESCE($2, commit_sha))",
+                )
                 .bind(path)
                 .bind(commit_sha)
                 .execute(&mut *c)
-                .await
-                .map(|r| r.rows_affected())
-        })?;
+                .await?;
+            }
+            ConnRef::Sqlite(c) => {
+                sqlx::query(
+                    "UPDATE recipes SET commit_sha = coalesce($2, commit_sha), stale = 0, stale_blob_sha = NULL
+                     WHERE path = $1 AND (stale != 0 OR stale_blob_sha IS NOT NULL OR commit_sha IS NOT coalesce($2, commit_sha))",
+                )
+                .bind(path)
+                .bind(commit_sha)
+                .execute(&mut *c)
+                .await?;
+            }
+        }
         return Ok(IndexOutcome::Unchanged);
     }
 
@@ -174,18 +192,16 @@ pub async fn index_recipe_with(
     let pics = crate::images::pictures_of(&recipe);
     // the duplicate check's keys, made by the functions that compare them
     let keys = crate::service::duplicates::index_keys(&title, d.source.as_deref(), &recipe.metadata);
-    let children = ChildRows::of(&recipe, &d, &pics, keys.source_links)?;
-    let search = SearchText::of(&title, &d, &children, search_limit);
-    let metadata = Value::Object(recipe.metadata.clone());
-    let body = serde_json::to_value(&recipe.sections).map_err(|e| AppError::Internal(e.to_string()))?;
+    let children = ChildRows::of(&recipe, &d, keys.source_links);
+    let search = SearchText::of(&title, &d, &children.ingredients, &recipe.sections, search_limit);
     let row = RecipeRow {
         id,
         path,
         slug: &slug,
         title: &title,
         derived: &d,
-        metadata: &metadata,
-        body: &body,
+        metadata: &recipe.metadata,
+        body: &recipe.sections,
         source,
         blob_sha,
         commit_sha,
@@ -275,11 +291,15 @@ pub(super) struct SearchText {
 }
 
 impl SearchText {
-    fn of(title: &str, d: &Derived, children: &ChildRows, search_limit: Option<usize>) -> SearchText {
-        let ing = children.ingredients.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" ");
-        let cw = children.cookware.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" ");
+    /// `sections`: the recipe's body, read for the plain text of its steps and the names of
+    /// its cookware, in order (what `Recipe::steps` and `Recipe::cookware` give, without
+    /// building their rows).
+    fn of(title: &str, d: &Derived, ingredients: &[IngredientRow], sections: &[Section], search_limit: Option<usize>) -> SearchText {
+        let ing = ingredients.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" ");
+        let (step_texts, cookware) = step_texts_and_cookware(sections);
+        let cw = cookware.join(" ");
         let labels = d.tags.iter().chain(d.categories.iter()).cloned().collect::<Vec<_>>().join(" ");
-        let steps = children.steps.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+        let steps = step_texts.join(" ");
         let description = d.description.clone().unwrap_or_default();
         // budget: title, description, ingredients, labels, steps, cookware
         let budget = search_limit.map(|total| [total / 64, total / 8, total / 8, total / 32, total / 2, total / 32]);
@@ -310,6 +330,20 @@ impl SearchText {
     }
 }
 
+/// The plain text of every step and the name of every cookware item, in order.
+fn step_texts_and_cookware(sections: &[Section]) -> (Vec<String>, Vec<&str>) {
+    let (mut texts, mut cookware) = (vec![], vec![]);
+    for section in sections {
+        for item in &section.items {
+            if let Item::Step { segments } = item {
+                texts.push(cooklang::plain_text(segments));
+                cookware.extend(segments.iter().filter_map(|s| if let Segment::Cookware { name, .. } = s { Some(name.as_str()) } else { None }));
+            }
+        }
+    }
+    (texts, cookware)
+}
+
 /// The `recipes` row of one file: every value [`upsert_recipe`] writes.
 pub(super) struct RecipeRow<'a> {
     pub id: Uuid,
@@ -317,8 +351,10 @@ pub(super) struct RecipeRow<'a> {
     pub slug: &'a str,
     pub title: &'a str,
     pub derived: &'a Derived,
-    pub metadata: &'a Value,
-    pub body: &'a Value,
+    /// `recipes.metadata` and `recipes.body`, serialised straight into the bound parameter
+    /// (`Json` on Postgres, text on SQLite), with no `serde_json::Value` tree in between.
+    pub metadata: &'a serde_json::Map<String, serde_json::Value>,
+    pub body: &'a [Section],
     pub source: &'a str,
     pub blob_sha: &'a str,
     pub commit_sha: Option<&'a str>,
@@ -392,8 +428,8 @@ pub(super) async fn upsert_recipe(conn: &mut Conn, r: &RecipeRow<'_>) -> AppResu
     .bind(d.cook_minutes)
     .bind(d.total_minutes)
     .bind(&d.source)
-    .bind(r.metadata)
-    .bind(r.body)
+    .bind(sqlx::types::Json(r.metadata))
+    .bind(sqlx::types::Json(r.body))
     .bind(r.source)
     .bind(content_hash(r.source))
     .bind(r.blob_sha)
@@ -430,42 +466,6 @@ pub(super) struct IngredientRow {
     pub modifiers: String,
 }
 
-pub(super) struct CookwareRow {
-    pub position: i32,
-    pub step_position: Option<i32>,
-    pub name: String,
-    pub quantity: Option<String>,
-}
-
-pub(super) struct StepRow {
-    pub position: i32,
-    pub section_name: Option<String>,
-    pub text: String,
-    pub segments: Value,
-    pub timer_seconds: Option<i32>,
-}
-
-pub(super) struct TimerRow {
-    pub position: i32,
-    pub step_position: Option<i32>,
-    pub name: Option<String>,
-    pub quantity: Option<String>,
-    pub unit: Option<String>,
-    pub seconds: Option<i32>,
-}
-
-/// One picture reference (`recipe_images`): the main picture, the gallery and step pictures
-/// only. The table's `role` CHECK allows nothing else, and nothing reads the table: original
-/// pictures (`source_images`) get no rows; the detail reads every picture from the stored
-/// metadata and body.
-pub(super) struct ImageRow {
-    pub role: &'static str,
-    pub position: i32,
-    pub step_position: Option<i32>,
-    pub image_path: String,
-    pub hash: String,
-}
-
 /// One label of the recipe (`tags` + `recipe_tags`): its kind and this recipe's spelling.
 pub(super) struct LabelRow {
     pub kind: &'static str,
@@ -476,10 +476,6 @@ pub(super) struct LabelRow {
 /// (which fixes their serial ids).
 pub(super) struct ChildRows {
     pub ingredients: Vec<IngredientRow>,
-    pub cookware: Vec<CookwareRow>,
-    pub steps: Vec<StepRow>,
-    pub timers: Vec<TimerRow>,
-    pub images: Vec<ImageRow>,
     /// Tags, then categories. A new label starts with the spelling of the first recipe that
     /// uses it; `refresh_label_names` chooses the display name at the end of the run. When
     /// a recipe spells one label twice, its link keeps the first spelling.
@@ -490,14 +486,13 @@ pub(super) struct ChildRows {
 }
 
 impl ChildRows {
-    pub(super) fn of(recipe: &Recipe, d: &Derived, pics: &crate::images::RecipePictures, source_links: Vec<String>) -> AppResult<ChildRows> {
-        let step_of = |s: Option<usize>| s.map(|s| s as i32);
+    pub(super) fn of(recipe: &Recipe, d: &Derived, source_links: Vec<String>) -> ChildRows {
         let ingredients = recipe
             .ingredients()
             .into_iter()
             .map(|i| IngredientRow {
                 position: i.index as i32,
-                step_position: step_of(i.step),
+                step_position: i.step.map(|s| s as i32),
                 name_key: i.name.trim().to_lowercase(),
                 quantity: i.quantity,
                 quantity_value: i.quantity_value,
@@ -507,58 +502,11 @@ impl ChildRows {
                 modifiers: i.modifiers,
             })
             .collect();
-        let cookware = recipe
-            .cookware()
-            .into_iter()
-            .map(|c| CookwareRow { position: c.index as i32, step_position: step_of(c.step), name: c.name, quantity: c.quantity })
-            .collect();
-        let steps = recipe
-            .steps()
-            .into_iter()
-            .map(|s| {
-                Ok(StepRow {
-                    position: s.position as i32,
-                    segments: serde_json::to_value(&s.segments).map_err(|e| AppError::Internal(e.to_string()))?,
-                    section_name: s.section,
-                    text: s.text,
-                    timer_seconds: s.timer_seconds.map(saturate_i32),
-                })
-            })
-            .collect::<AppResult<Vec<_>>>()?;
-        let timers = recipe
-            .timers()
-            .into_iter()
-            .map(|t| TimerRow {
-                position: t.index as i32,
-                step_position: step_of(t.step),
-                name: t.name,
-                quantity: t.quantity,
-                unit: t.unit,
-                seconds: t.seconds.map(saturate_i32),
-            })
-            .collect();
-        // main, gallery and step pictures; not the original pictures (see [`ImageRow`])
-        let mut images = vec![];
-        let mut picture = |role: &'static str, position: usize, step_position: Option<usize>, image: &str| {
-            let hash = crate::images::PicturePath::parse(image).map(|p| p.hash).unwrap_or_default();
-            images.push(ImageRow { role, position: position as i32, step_position: step_of(step_position), image_path: image.to_string(), hash });
-        };
-        if let Some(m) = &pics.main {
-            picture("main", 0, None, m);
-        }
-        for (i, g) in pics.gallery.iter().enumerate() {
-            picture("gallery", i, None, g);
-        }
-        for (step, list) in pics.steps.iter().enumerate() {
-            for (i, p) in list.iter().enumerate() {
-                picture("step", i, Some(step), p);
-            }
-        }
         let labels = [("tag", &d.tags), ("category", &d.categories)]
             .into_iter()
             .flat_map(|(kind, names)| names.iter().map(move |name| LabelRow { kind, name: name.clone() }))
             .collect();
-        Ok(ChildRows { ingredients, cookware, steps, timers, images, labels, source_links })
+        ChildRows { ingredients, labels, source_links }
     }
 }
 
@@ -571,10 +519,6 @@ pub(super) async fn clear_old_rows(conn: &mut Conn, path: &str, existed: bool, d
             // the tables of CHILD_TABLES, and the diagnostic, in one statement
             sqlx::query(
                 "WITH ingredients_gone AS (DELETE FROM ingredients WHERE recipe_path = $1),
-                      cookware_gone AS (DELETE FROM cookware WHERE recipe_path = $1),
-                      steps_gone AS (DELETE FROM steps WHERE recipe_path = $1),
-                      timers_gone AS (DELETE FROM timers WHERE recipe_path = $1),
-                      recipe_images_gone AS (DELETE FROM recipe_images WHERE recipe_path = $1),
                       recipe_tags_gone AS (DELETE FROM recipe_tags WHERE recipe_path = $1),
                       recipe_source_links_gone AS (DELETE FROM recipe_source_links WHERE recipe_path = $1)
                  DELETE FROM index_diagnostics WHERE path = $1",
@@ -611,7 +555,7 @@ async fn pg_insert_child_rows(c: &mut sqlx::PgConnection, path: &str, rows: &Chi
     fn col<T, U>(v: &[T], f: impl Fn(&T) -> U) -> Vec<U> {
         v.iter().map(f).collect()
     }
-    let (ing, cw, st, tm, img, lab) = (&rows.ingredients, &rows.cookware, &rows.steps, &rows.timers, &rows.images, &rows.labels);
+    let (ing, lab) = (&rows.ingredients, &rows.labels);
     sqlx::query(
         "WITH
          ingredients_new AS (
@@ -620,37 +564,14 @@ async fn pg_insert_child_rows(c: &mut sqlx::PgConnection, path: &str, rows: &Chi
              FROM UNNEST($2::int4[], $3::int4[], $4::text[], $5::float8[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[])
                   WITH ORDINALITY AS u(position, step_position, quantity, quantity_value, unit, name, name_key, note, modifiers, ord)
              ORDER BY ord),
-         cookware_new AS (
-             INSERT INTO cookware (recipe_path, position, step_position, name, quantity)
-             SELECT $1::text, position, step_position, name, quantity
-             FROM UNNEST($11::int4[], $12::int4[], $13::text[], $14::text[]) WITH ORDINALITY AS u(position, step_position, name, quantity, ord)
-             ORDER BY ord),
-         steps_new AS (
-             INSERT INTO steps (recipe_path, position, section_name, text, segments, timer_seconds)
-             SELECT $1::text, position, section_name, text, segments, timer_seconds
-             FROM UNNEST($15::int4[], $16::text[], $17::text[], $18::jsonb[], $19::int4[])
-                  WITH ORDINALITY AS u(position, section_name, text, segments, timer_seconds, ord)
-             ORDER BY ord),
-         timers_new AS (
-             INSERT INTO timers (recipe_path, position, step_position, name, quantity, unit, seconds)
-             SELECT $1::text, position, step_position, name, quantity, unit, seconds
-             FROM UNNEST($20::int4[], $21::int4[], $22::text[], $23::text[], $24::text[], $25::int4[])
-                  WITH ORDINALITY AS u(position, step_position, name, quantity, unit, seconds, ord)
-             ORDER BY ord),
-         recipe_images_new AS (
-             INSERT INTO recipe_images (recipe_path, role, position, step_position, image_path, hash)
-             SELECT $1::text, role, position, step_position, image_path, hash
-             FROM UNNEST($26::text[], $27::int4[], $28::int4[], $29::text[], $30::text[])
-                  WITH ORDINALITY AS u(role, position, step_position, image_path, hash, ord)
-             ORDER BY ord),
          labels AS (
-             SELECT kind, name, ord FROM UNNEST($31::text[], $32::text[]) WITH ORDINALITY AS u(kind, name, ord)),
+             SELECT kind, name, ord FROM UNNEST($11::text[], $12::text[]) WITH ORDINALITY AS u(kind, name, ord)),
          tags_new AS (
              INSERT INTO tags (name, kind) SELECT name, kind FROM labels ORDER BY ord
              ON CONFLICT (kind, lower(name)) DO NOTHING
              RETURNING id, kind, lower(name) AS key),
          recipe_source_links_new AS (
-             INSERT INTO recipe_source_links (url_norm, recipe_path) SELECT url_norm, $1::text FROM UNNEST($33::text[]) AS u(url_norm)),
+             INSERT INTO recipe_source_links (url_norm, recipe_path) SELECT url_norm, $1::text FROM UNNEST($13::text[]) AS u(url_norm)),
          label_ids AS (
              SELECT id, kind, key FROM tags_new
              UNION ALL
@@ -670,26 +591,6 @@ async fn pg_insert_child_rows(c: &mut sqlx::PgConnection, path: &str, rows: &Chi
     .bind(col(ing, |r| r.name_key.clone()))
     .bind(col(ing, |r| r.note.clone()))
     .bind(col(ing, |r| r.modifiers.clone()))
-    .bind(col(cw, |r| r.position))
-    .bind(col(cw, |r| r.step_position))
-    .bind(col(cw, |r| r.name.clone()))
-    .bind(col(cw, |r| r.quantity.clone()))
-    .bind(col(st, |r| r.position))
-    .bind(col(st, |r| r.section_name.clone()))
-    .bind(col(st, |r| r.text.clone()))
-    .bind(col(st, |r| r.segments.clone()))
-    .bind(col(st, |r| r.timer_seconds))
-    .bind(col(tm, |r| r.position))
-    .bind(col(tm, |r| r.step_position))
-    .bind(col(tm, |r| r.name.clone()))
-    .bind(col(tm, |r| r.quantity.clone()))
-    .bind(col(tm, |r| r.unit.clone()))
-    .bind(col(tm, |r| r.seconds))
-    .bind(col(img, |r| r.role.to_string()))
-    .bind(col(img, |r| r.position))
-    .bind(col(img, |r| r.step_position))
-    .bind(col(img, |r| r.image_path.clone()))
-    .bind(col(img, |r| r.hash.clone()))
     .bind(col(lab, |r| r.kind.to_string()))
     .bind(col(lab, |r| r.name.clone()))
     .bind(&rows.source_links)

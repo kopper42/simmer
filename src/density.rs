@@ -721,7 +721,8 @@ pub fn is_reference(name: &str) -> bool {
 
 /// True for a pinch or a dash: no defined amount, never weighed, also with `small_amounts`.
 fn is_pinch(unit: Option<&str>) -> bool {
-    matches!(unit.unwrap_or("").trim().to_ascii_lowercase().as_str(), "pinch" | "pinchs" | "pinches" | "dash" | "dashs" | "dashes")
+    let u = unit.unwrap_or("").trim();
+    ["pinch", "pinchs", "pinches", "dash", "dashs", "dashes"].iter().any(|w| u.eq_ignore_ascii_case(w))
 }
 
 /// True when a volume is large enough to weigh: at least one tablespoon, or with `small` any
@@ -751,18 +752,35 @@ fn needs_density(fixed: bool, quantity: Option<&str>, unit: Option<&str>, small:
 /// find one). This is [`decide`] in `all` mode with every name known, so the two cannot disagree.
 /// With `small` (`small_amounts`) volumes below a tablespoon and masses below a gram count too.
 pub fn weighable_row(name: &str, fixed: bool, quantity: Option<&str>, unit: Option<&str>, small: bool) -> bool {
+    let (normal, small_amounts) = weighable_row_both(name, fixed, quantity, unit);
+    if small { small_amounts } else { normal }
+}
+
+/// [`weighable_row`] without and with `small`, the amount and the unit read once. The volume
+/// branch is [`needs_density`] with the amount and factor already known (same `fixed`, same
+/// quantity, same unit, so the same answer).
+fn weighable_row_both(name: &str, fixed: bool, quantity: Option<&str>, unit: Option<&str>) -> (bool, bool) {
     if fixed {
-        return false;
+        return (false, false);
     }
-    let Some(amount) = quantity.and_then(Amount::of) else { return false };
+    let Some(amount) = quantity.and_then(Amount::of) else { return (false, false) };
     match unit_info(unit) {
         // grams stay as written, and so do kilograms from 1 kg (they are shown in kg anyway)
         Ok(("mass", factor)) => {
-            let grams = amount.map(|v| exact_grams(v * factor, small)).low();
-            factor != 1.0 && grams > 0.0 && (small || grams >= 1.0) && !(factor == BIG && grams >= BIG)
+            let mass = |small: bool| {
+                let grams = amount.map(|v| exact_grams(v * factor, small)).low();
+                factor != 1.0 && grams > 0.0 && (small || grams >= 1.0) && !(factor == BIG && grams >= BIG)
+            };
+            (mass(false), mass(true))
         }
-        Ok(("volume", _)) => !is_reference(name) && needs_density(fixed, quantity, unit, small),
-        _ => false,
+        Ok(("volume", f)) => {
+            if is_reference(name) {
+                return (false, false);
+            }
+            let ml = amount.low() * f;
+            (big_enough(ml, unit, false), big_enough(ml, unit, true))
+        }
+        _ => (false, false),
     }
 }
 
@@ -771,6 +789,23 @@ pub fn weighable_row(name: &str, fixed: bool, quantity: Option<&str>, unit: Opti
 /// consulted.
 pub fn weighable<'a>(ingredients: impl IntoIterator<Item = &'a crate::cooklang::IngredientRef>, small: bool) -> bool {
     ingredients.into_iter().any(|i| weighable_row(&i.name, i.fixed, i.quantity.as_deref(), i.unit.as_deref(), small))
+}
+
+/// `(weighable, weighable_small)` of the recipe detail in one pass over the ingredients: each
+/// row's amount and unit are read once, and the pass stops as soon as both are true. The same
+/// answers as two calls of [`weighable`]. (`weighable` does not imply `weighable_small`: fifty
+/// pinches are a tablespoon, but a pinch is never weighed with `small_amounts`.)
+pub fn weighable_both<'a>(ingredients: impl IntoIterator<Item = &'a crate::cooklang::IngredientRef>) -> (bool, bool) {
+    let (mut normal, mut small) = (false, false);
+    for i in ingredients {
+        let (n, s) = weighable_row_both(&i.name, i.fixed, i.quantity.as_deref(), i.unit.as_deref());
+        normal |= n;
+        small |= s;
+        if normal && small {
+            break;
+        }
+    }
+    (normal, small)
 }
 
 /// Grams of an exact conversion (oz, lb, kg): to the gram, or with `small` to two significant

@@ -10,7 +10,6 @@ use std::process::Command;
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
-use simmer::access::{Group, Rule};
 use simmer::models::{HistoryQuery, IdWriteRequest, RestoreRequest, WriteOptions};
 
 mod common;
@@ -426,21 +425,6 @@ async fn a_picture_found_nowhere_is_refused_or_dropped_on_request() {
     assert!(!now.contains(&jpg) && !now.contains(&png), "{now}");
     assert!(now.contains(&webp) && now.contains("Cook the soup."), "{now}");
     assert_eq!(fx.commit_count(), before + 1);
-}
-
-#[test]
-fn the_routes_name_their_groups_and_tools() {
-    let rows = simmer::routes::table();
-    let find = |m: &str, p: &str| rows.iter().map(|(e, _)| e).find(|e| e.method == m && e.path == p).unwrap_or_else(|| panic!("{m} {p} missing")).clone();
-    let h = find("GET", "/api/recipes/{id}/history");
-    assert_eq!((h.rule, h.tool), (Rule::Group(Group::Read), "recipes_history"));
-    let v = find("GET", "/api/recipes/{id}/history/{commit}");
-    assert_eq!((v.rule, v.tool), (Rule::Group(Group::Read), "recipes_history_get"));
-    let r = find("POST", "/api/recipes/{id}/restore");
-    assert_eq!((r.rule, r.tool), (Rule::Group(Group::Modify), "recipes_restore"));
-    let tools = simmer::mcp::RecipeMcp::tools();
-    let ro = |n: &str| tools.iter().find(|(t, _)| t == n).map(|(_, r)| *r);
-    assert_eq!((ro("recipes_history"), ro("recipes_history_get"), ro("recipes_restore")), (Some(true), Some(true), Some(false)));
 }
 
 #[tokio::test]

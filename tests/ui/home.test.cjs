@@ -215,6 +215,9 @@ test('layout toggle: Cards by default; List repaints from the last answer withou
     // the count and the toggle share the toolbar
     assert.equal(await page.locator('main .home-toolbar .result-count').count(), 1);
     assert.equal(await page.locator('main .home-toolbar .view-toggle[role="group"]').getAttribute('aria-label'), 'Layout');
+    // icons with no words on the page, at every width: the name is the tooltip and the accessible name
+    assert.deepEqual(await layout(page).getByRole('button').evaluateAll((bs) => bs.map((b) => [b.getAttribute('aria-label'), b.title, b.textContent])),
+      [['Cards', 'Cards', ''], ['List', 'List', '']]);
     assert.deepEqual(await pressed(page), ['true', 'false']);
     assert.equal(await isList(page), false);
     assert.equal(await page.evaluate(() => localStorage.getItem('simmer-home-view')), null);

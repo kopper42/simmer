@@ -149,8 +149,8 @@ async fn scenario(pool: &Pool, writer: Writer) -> (Vec<String>, Vec<HashMap<&'st
 
 /// Every index table, one JSON text per row (timestamps left out), sorted.
 async fn dump(pool: &Pool) -> HashMap<&'static str, Vec<String>> {
-    const TABLES: [&str; 10] =
-        ["recipes", "ingredients", "cookware", "steps", "timers", "recipe_images", "tags", "recipe_tags", "recipe_source_links", "index_diagnostics"];
+    // cookware, steps, timers and recipe_images were dropped by migration 0019
+    const TABLES: [&str; 6] = ["recipes", "ingredients", "tags", "recipe_tags", "recipe_source_links", "index_diagnostics"];
     const TIMESTAMPS: [&str; 3] = ["created_at", "updated_at", "recorded_at"];
     let mut out = HashMap::new();
     for t in TABLES {

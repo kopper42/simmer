@@ -41,6 +41,14 @@
 //   the same way. Before the list is read again the kept ticks are sent. It
 //   goes into this state when the page is opened without the server, and when a poll or a write
 //   gets no answer under an open page; it leaves it after the list was read in full again.
+// - A tick redraws only what it changes (paintTick): its line moves between its group and "In the
+//   cart", the counts, the line above and the progress bar follow. When a group or the cart would
+//   appear or go, the page is drawn whole (render). The server's answer to a tick is taken in
+//   place and draws nothing when it is what the page already shows.
+// - The copy in this browser is written at once when the list was read, and a moment after a
+//   change otherwise (offline.saveListSoon), so quick ticks write it once; it is written at once
+//   when the page is left or hidden, and for a tick kept for later.
+// - The page's reads are cancelled when it is left, and an older full read when a newer starts.
 
 import { el, setKids, uid, vh } from '../core/dom.js';
 import { icon } from '../core/icons.js';
@@ -68,6 +76,8 @@ export const POLL_MS = 5000;
 const KEEP_MS = 30000;
 
 let view = null;
+/** Cancels the reads of the page shown now (its first read included) when it is left. */
+let visitCtl = null;
 let offSession = null;
 let offReplay = null;
 /** What a tick answers when it was not sent but kept for later. */
@@ -91,15 +101,18 @@ const canTick = () => canWrite() || (!!view && view.offline && offline.active() 
  */
 export async function show(ctx) {
   stop();
+  const ctl = new AbortController();
+  visitCtl = ctl;
+  const { signal } = ctl;
   const ref = ctx.params.list || 'default';
   const page = el('div', { class: 'page shop-page' }, pageHead({ title: 'Shopping list' }));
   setKids(ctx.main, page);
   page.append(loading('Loading the shopping list…', skeleton('text', { lines: 2 }), skeleton('block'), skeleton('block')));
   let lists, detail, copy = null;
   try {
-    [lists, detail] = await Promise.all([api('/api/shopping/lists?archived=true'), api(listPath(ref))]);
+    [lists, detail] = await Promise.all([api('/api/shopping/lists?archived=true', { signal }), api(listPath(ref), { signal })]);
   } catch (e) {
-    if (!ctx.current()) return;
+    if (!ctx.current() || (e && e.aborted) || signal.aborted) return;
     if (e.status === 404) {
       setKids(page, pageHead({ title: 'List not found' }), emptyState({ icon: 'cart', title: 'This list is not there', message: 'It may have been deleted.',
         actions: [button({ label: 'Open the default list', variant: 'primary', href: link.shopping() })] }));
@@ -125,9 +138,9 @@ export async function show(ctx) {
   }
   // ticks that wait to be sent are shown as wanted, on the server's list and on the copy
   const waiting = await outbox.applyTo(detail);
-  if (!ctx.current()) return;
+  if (!ctx.current() || signal.aborted) return;
   view = {
-    ctx, ref, page, lists: lists.lists, detail, change: detail.list.change, by: readGrouping(),
+    ctx, ctl, ref, page, lists: lists.lists, detail, change: detail.list.change, by: readGrouping(),
     editing: new Set(), pending: false, timer: null, polling: false, undo: null, focusKey: null,
     addInput: null, addForm: null, msg: el('div', { class: 'shop-msg' }), writes: 0,
     foot: printFoot(detail.list),
@@ -137,6 +150,10 @@ export async function show(ctx) {
     // the copy in this browser was last written; `waiting`: how many ticks of this list wait to
     // be sent; `reading`: a full read is on its way
     fetched: copy ? copy.fetched : Date.now(), offline: !!copy, redraw: false, keptAt: 0, note: null, waiting, reading: false,
+    // `readCtl`: cancels the full read on its way; `readSeq`: counts full reads (only the newest
+    // draws); `keepNow`: the next drawing writes the copy at once (the list was just read);
+    // `board`, `lead`, `progress`: the parts paintTick() changes in place
+    readCtl: null, readSeq: 0, keepNow: true, board: null, lead: null, progress: null,
   };
   buildAddForm();
   render();
@@ -168,9 +185,14 @@ export function leave() {
 }
 
 function stop() {
+  if (visitCtl) { visitCtl.abort(); visitCtl = null; }
   if (view) {
     clearInterval(view.timer);
+    if (view.readCtl) view.readCtl.abort();
+    // a copy still held back is written now
+    offline.flushLists();
     document.removeEventListener('visibilitychange', onVisible);
+    window.removeEventListener('pagehide', onHide);
     window.removeEventListener('beforeprint', stampPrint);
     if (view.undo) view.undo.dismiss();
   }
@@ -187,9 +209,17 @@ function startPolling() {
   const v = view;
   v.timer = setInterval(() => pollOnce(v), POLL_MS);
   document.addEventListener('visibilitychange', onVisible);
+  window.addEventListener('pagehide', onHide);
 }
 
-function onVisible() { if (view && !document.hidden) pollOnce(view); }
+function onVisible() {
+  if (!view) return;
+  // hidden: a phone may end the tab without another word, so the copy is written now
+  if (document.hidden) offline.flushLists();
+  else pollOnce(view);
+}
+
+function onHide() { offline.flushLists(); }
 
 /** Ask whether the list changed; read it again when it did (later, while something is edited). */
 async function pollOnce(v) {
@@ -205,7 +235,7 @@ async function pollOnce(v) {
     }
     // ticks that could not be sent yet: try again (the list is read after them)
     if (v.waiting > 0) outbox.replay();
-    const r = await api(listPath(v.detail.list.id, '/changes?since=' + encodeURIComponent(v.change)));
+    const r = await api(listPath(v.detail.list.id, '/changes?since=' + encodeURIComponent(v.change)), { signal: v.ctl.signal });
     if (!live(v)) return;
     if (r.changed) {
       if (busy(v)) v.pending = true;
@@ -213,7 +243,7 @@ async function pollOnce(v) {
     } else {
       // the server says the list is as the page has it: the copy is that fresh
       v.fetched = Date.now();
-      if (v.fetched - v.keptAt > KEEP_MS) keepCopy(v);
+      if (v.fetched - v.keptAt > KEEP_MS) keepCopy(v, true);
     }
   } catch (e) {
     // the next round asks again; the connection banner tells the visitor when the server is gone
@@ -225,10 +255,16 @@ async function pollOnce(v) {
 
 // ---- without the server -------------------------------------------------------------------------
 
-/** Keep the list as the page has it in this browser (core/offline.js; nothing while that is off). */
-function keepCopy(v) {
+/**
+ * Keep the list as the page has it in this browser (core/offline.js; nothing while that is off):
+ * `now`, or the first time on this visit, written at once; else a moment later, once for changes
+ * that follow each other quickly (offline.saveListSoon).
+ */
+function keepCopy(v, now = false) {
+  const first = !v.keptAt;
   v.keptAt = Date.now();
-  offline.saveList(v.detail, v.lists, v.fetched);
+  if (now || first) offline.saveList(v.detail, v.lists, v.fetched);
+  else offline.saveListSoon(v.detail, v.lists, v.fetched);
 }
 
 /**
@@ -240,6 +276,8 @@ function goOffline(v) {
   if (!live(v) || !offline.active()) return;
   const draw = !v.offline || v.redraw;
   v.offline = true;
+  // the copy is what a start without the server shows: nothing of it waits any longer
+  offline.flushLists();
   if (busy(v)) { v.redraw = true; v.pending = true; return; }
   if (!draw) { paintNote(v); return; }
   v.redraw = false;
@@ -299,15 +337,21 @@ const busy = (v) => v.editing.size > 0 || v.writes > 0 || !!document.querySelect
 /** Read the list again and draw it. */
 async function refresh(v = view) {
   if (!live(v)) return;
+  // a newer read wins: the one on its way is cancelled and draws nothing
+  const mine = ++v.readSeq;
+  if (v.readCtl) v.readCtl.abort();
+  const ctl = new AbortController();
+  v.readCtl = ctl;
+  const current = () => live(v) && v.readSeq === mine;
   v.reading = true;
   try {
     // the ticks kept without the server go first: the list read after them has them
     await outbox.replay();
-    if (!live(v)) return;
-    const [d, lists] = await Promise.all([api(listPath(v.detail.list.id)), api('/api/shopping/lists?archived=true')]);
+    if (!current()) return;
+    const [d, lists] = await Promise.all([api(listPath(v.detail.list.id), { signal: ctl.signal }), api('/api/shopping/lists?archived=true', { signal: ctl.signal })]);
     // a tick that still waits (the server refused or failed) is shown as wanted
     const waiting = await outbox.applyTo(d);
-    if (!live(v)) return;
+    if (!current()) return;
     v.waiting = waiting;
     v.detail = d; v.lists = lists.lists; v.change = d.list.change; v.pending = false;
     v.fetched = Date.now(); v.offline = false; v.redraw = false;
@@ -315,17 +359,18 @@ async function refresh(v = view) {
     // the visitor may do, and the token for changes); that shows the page again when it differs
     if (state.offlineSession()) {
       await loadSession();
-      if (!live(v)) return;
+      if (!current()) return;
     }
+    v.keepNow = true;
     render();
   } catch (e) {
-    if (!live(v)) return;
+    if (!current() || (e && e.aborted)) return;
     if (e.status === 404) { reload(); return; }
     // no answer: the copy stays (or comes) on screen, and the next poll reads again
     if (offline.noAnswer(e) && offline.active()) { v.pending = false; goOffline(v); return; }
     showError(e);
   } finally {
-    v.reading = false;
+    if (v.readSeq === mine) { v.reading = false; v.readCtl = null; }
   }
 }
 
@@ -398,19 +443,23 @@ function render() {
   const ticked = detail.items.filter((i) => i.checked);
   const total = detail.items.length;
 
-  // every list the page draws while the server answers is kept in this browser (core/offline.js)
-  if (!v.offline) keepCopy(v);
+  // every list the page draws while the server answers is kept in this browser (core/offline.js):
+  // at once after a read, else a moment later (keepCopy)
+  if (!v.offline) keepCopy(v, v.keepNow);
+  v.keepNow = false;
   const head = pageHead({ title: list.name });
   const h1 = head.querySelector('h1');
   const titleRow = el('div', { class: 'shop-title-row' });
   h1.replaceWith(titleRow);
   titleRow.append(h1, listPicker(v));
   const leadBits = [`${open.length} to buy`, `${ticked.length} in the cart`];
-  head.append(el('p', { class: 'lead shop-lead' }, leadBits.join(' · '), list.destination ? syncTag(list.destination) : null));
+  v.lead = el('p', { class: 'lead shop-lead' }, leadBits.join(' · '), list.destination ? syncTag(list.destination) : null);
+  head.append(v.lead);
 
   const progress = el('div', { class: 'shop-progress', role: 'progressbar', 'aria-label': 'In the cart', 'aria-valuemin': '0', 'aria-valuemax': String(total), 'aria-valuenow': String(ticked.length), 'aria-valuetext': `${ticked.length} of ${total} in the cart` },
     el('span', { class: 'shop-progress-bar' }));
   progress.style.setProperty('--done', total ? String(ticked.length / total) : '0');
+  v.progress = progress;
 
   const tools = el('div', { class: 'shop-tools' },
     segmented({ label: 'Group the lines', value: v.by, options: [{ value: 'aisle', label: 'By aisle' }, { value: 'recipe', label: 'By recipe' }],
@@ -433,14 +482,85 @@ function render() {
   if (lastLines) lastLines.append(v.foot);
   else main.querySelector('.shop-board').append(el('ul', { class: 'shop-lines' }, v.foot));
 
+  v.board = main.querySelector('.shop-board');
   setKids(v.page, head, offlineNote(v), progress, tools, el('div', { class: 'shop-layout' }, main, sidePanel(v)));
-  // the focus goes back to the control it was on (by its key), or where an action put it
+  putFocus(v, a, keep);
+}
+
+/**
+ * The focus goes back to the control it was on (`keep`, its key), or where an action put it
+ * (`v.focusKey`); when neither is there and the control it was on (`a`) is gone, the title.
+ */
+function putFocus(v, a, keep) {
   const want = v.focusKey || keep;
   v.focusKey = null;
   if (want) {
     const target = v.page.querySelector(`[data-fkey="${CSS.escape(want)}"]`);
-    if (target) target.focus({ preventScroll: true });
+    if (target) { if (target !== document.activeElement) target.focus({ preventScroll: true }); }
     else if (a && !a.isConnected) v.page.querySelector('h1')?.focus({ preventScroll: true });
+  }
+}
+
+/** " · 3" and, for a screen reader, " lines": the count beside a group's title. */
+const countKids = (n) => [` · ${n}`, vh(n === 1 ? ' line' : ' lines')];
+
+/**
+ * One line was ticked or unticked (`it`, already changed in `v.detail`): move its line between
+ * its group and "In the cart" and set the counts, the line above the list and the progress bar,
+ * without drawing the page again. Answers false, having changed nothing, when more than that
+ * changes (a group or the cart appears or goes, the line is not where it was): then render().
+ */
+function paintTick(v, it) {
+  const board = v.board;
+  if (!board || !board.isConnected || !v.page.contains(board)) return false;
+  const groups = groupLines(v.detail, v.by);
+  const ticked = v.detail.items.filter((i) => i.checked);
+  if (!groups.length) return false;
+  const sections = [...board.querySelectorAll(':scope > .shop-group')];
+  if (sections.length !== groups.length || sections.some((sec, i) => sec.dataset.group !== groups[i].key)) return false;
+  const cart = board.querySelector(':scope > .shop-cart');
+  if (!!cart !== ticked.length > 0) return false;
+  const old = board.querySelectorAll(`.shop-line[data-item-id="${CSS.escape(it.id)}"]`);
+  if (old.length !== 1) return false;
+  let ul, order;
+  if (it.checked) {
+    ul = cart.querySelector(':scope > .shop-lines');
+    order = ticked;
+  } else {
+    const gi = groups.findIndex((g) => g.items.some((x) => x.id === it.id));
+    if (gi < 0) return false;
+    ul = sections[gi].querySelector(':scope > .shop-lines');
+    order = groups[gi].items;
+  }
+  if (!ul) return false;
+  const a = document.activeElement;
+  const keep = a && v.page.contains(a) ? a.dataset.fkey : null;
+  old[0].remove();
+  // in the order the page draws: before the next line of its new place that is there, else
+  // last (before the printed foot when that is in this group)
+  const at = order.findIndex((x) => x.id === it.id);
+  const before = order.slice(at + 1).map((x) => ul.querySelector(`:scope > .shop-line[data-item-id="${CSS.escape(x.id)}"]`)).find(Boolean)
+    || (v.foot.parentElement === ul ? v.foot : null);
+  ul.insertBefore(line(v, it), before);
+  sections.forEach((sec, i) => { const c = sec.querySelector('.shop-group-title .shop-count'); if (c) setKids(c, ...countKids(groups[i].items.length)); });
+  if (cart) { const c = cart.querySelector('.shop-group-title .shop-count'); if (c) setKids(c, ...countKids(ticked.length)); }
+  paintCounts(v);
+  putFocus(v, a, keep);
+  return true;
+}
+
+/** The line above the list ("7 to buy · 1 in the cart") and the progress bar, from `v.detail`. */
+function paintCounts(v) {
+  const total = v.detail.items.length;
+  const done = v.detail.items.filter((i) => i.checked).length;
+  const words = `${total - done} to buy · ${done} in the cart`;
+  if (v.lead && v.lead.firstChild && v.lead.firstChild.nodeType === Node.TEXT_NODE) v.lead.firstChild.nodeValue = words;
+  const p = v.progress;
+  if (p) {
+    p.setAttribute('aria-valuemax', String(total));
+    p.setAttribute('aria-valuenow', String(done));
+    p.setAttribute('aria-valuetext', `${done} of ${total} in the cart`);
+    p.style.setProperty('--done', total ? String(done / total) : '0');
   }
 }
 
@@ -575,9 +695,16 @@ function cartSection(v, ticked) {
   return el('section', { class: 'shop-cart', 'aria-labelledby': id },
     el('div', { class: 'shop-cart-head' },
       el('h2', { class: 'shop-group-title', id, tabindex: '-1', dataset: { fkey: 'cart' } }, el('span', {}, 'In the cart'), el('span', { class: 'shop-count' }, ` · ${ticked.length}`, vh(ticked.length === 1 ? ' line' : ' lines'))),
-      canWrite() ? button({ label: 'Clear', size: 'sm', variant: 'quiet', class: 'shop-clear', onClick: () => clearCart(v, ticked.length), attrs: { 'data-fkey': 'clear' } }) : null),
+      // the count when it is pressed: a tick may have changed it since this was drawn (paintTick)
+      canWrite() ? button({ label: 'Clear', size: 'sm', variant: 'quiet', class: 'shop-clear', onClick: () => clearCart(v, v.detail.items.filter((x) => x.checked).length), attrs: { 'data-fkey': 'clear' } }) : null),
     el('ul', { class: 'shop-lines' }, ticked.map((it) => line(v, it))));
 }
+
+/**
+ * The item a line stands for as `v.detail` has it now: a line drawn earlier keeps the object it
+ * was drawn with, and a read of the list puts new ones in its place.
+ */
+const latest = (v, it) => v.detail.items.find((x) => x.id === it.id) || it;
 
 /** One line of the list (open or ticked). */
 function line(v, it) {
@@ -592,12 +719,12 @@ function line(v, it) {
   let tick;
   if (tickable) {
     const box = el('input', { type: 'checkbox', class: 'shop-check', checked: it.checked, 'aria-describedby': info.childNodes.length ? metaId : null, dataset: { fkey: 'tick:' + it.id } });
-    box.addEventListener('change', () => tick_(v, it, box.checked));
+    box.addEventListener('change', () => tick_(v, latest(v, it), box.checked));
     tick = el('label', { class: 'shop-tick' }, box, text);
   } else {
     tick = el('div', { class: 'shop-tick is-static' }, el('span', { class: ['shop-box', it.checked && 'is-on'], 'aria-hidden': 'true' }, it.checked ? icon('check') : null), text, it.checked ? vh(' (in the cart)') : null);
   }
-  const more = write ? button({ label: `Change ${it.display_text}`, icon: 'more', iconOnly: true, variant: 'quiet', class: 'shop-more', onClick: () => openItem(v, it), attrs: { 'data-fkey': 'more:' + it.id } }) : null;
+  const more = write ? button({ label: `Change ${it.display_text}`, icon: 'more', iconOnly: true, variant: 'quiet', class: 'shop-more', onClick: () => openItem(v, latest(v, it)), attrs: { 'data-fkey': 'more:' + it.id } }) : null;
   return el('li', { class: ['shop-line', it.checked && 'is-checked'], dataset: { itemId: it.id } },
     el('div', { class: 'shop-line-row' }, tick, more),
     info.childNodes.length ? info : null);
@@ -672,14 +799,29 @@ function nextOpen(v, id) {
   return order[i + 1] || order[i - 1] || null;
 }
 
+/**
+ * What of an item its line shows, as a text to compare: the server's answer to a tick that says
+ * the same draws nothing (times, revision and who ticked it are not shown on the line).
+ */
+const lineSig = (it) => JSON.stringify(['checked', 'display_text', 'amount_text', 'name', 'override_text', 'calculated_text', 'unit_hint', 'apart', 'changed_remote',
+  'extra_of', 'note', 'bought_note', 'question', 'sources', 'added_by', 'aisle_id', 'aisle'].map((k) => (it[k] === undefined ? null : it[k])));
+
+/** Take the server's item into the one the page has, keeping the object its line was drawn with. */
+function mergeItem(cur, x) {
+  for (const k of Object.keys(cur)) if (!(k in x)) delete cur[k];
+  Object.assign(cur, x);
+}
+
 async function tick_(v, it, checked) {
   if (!live(v)) return;
+  // unticking joins the line with its extra lines (the server does): the list is read after it
+  const joins = !checked && v.detail.items.some((x) => x.extra_of === it.id);
   // shown at once; the focus stays in the open list (the next line), or on the cart's heading
   const next = checked ? nextOpen(v, it.id) : null;
   const before = { ...it };
   Object.assign(it, { checked, bought_text: checked ? it.display_text : null });
   v.focusKey = checked ? (next ? 'tick:' + next : 'cart') : 'tick:' + it.id;
-  render();
+  if (paintTick(v, it)) { if (!v.offline) keepCopy(v); } else render();
   announce(checked ? `${it.display_text}: in the cart.` : `${it.display_text}: back on the list.`);
   const undo = () => {
     if (!checked) return;
@@ -707,7 +849,8 @@ async function tick_(v, it, checked) {
       return;
     }
     v.waiting = n;
-    keepCopy(v);
+    // a tick kept for later is in the copy at once: a start without the server shows it
+    keepCopy(v, true);
     if (v.offline) paintNote(v); else goOffline(v);
     undo();
     return;
@@ -718,12 +861,21 @@ async function tick_(v, it, checked) {
     if (cur && cur.checked === checked) { Object.assign(cur, before); render(); }
     return;
   }
-  for (const x of r.applied || []) replaceItem(v, x);
+  const applied = r.applied || [];
+  const cur = v.detail.items.find((x) => x.id === it.id);
+  const mine = applied.length === 1 && applied[0].id === it.id ? applied[0] : null;
+  // the answer is the line as the page shows it (only its times and revision are new): taken in
+  // place, nothing is drawn. Anything else (another line, another text, a later tick of the same
+  // line on its way) draws the page from the answer, as before.
+  const quiet = !joins && !!cur && !!mine && !!mine.checked === !!cur.checked && lineSig(mine) === lineSig(cur);
+  if (quiet) mergeItem(cur, mine);
+  else for (const x of applied) replaceItem(v, x);
   noteChange(v, r.change);
-  // an untick may have joined the line with its extra line: read what the server made of it
-  if (!checked) v.pending = true;
-  render();
-  if (v.pending && !busy(v)) refresh(v);
+  if (joins) v.pending = true;
+  const reread = v.pending && !busy(v);
+  if (quiet) { if (!v.offline) keepCopy(v); }
+  else if (!reread) render();
+  if (reread) refresh(v);
   undo();
 }
 

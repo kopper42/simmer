@@ -361,8 +361,9 @@ async fn every_per_file_failure_class_becomes_a_diagnostic_and_blocks_nothing() 
     assert_eq!(o.summary.prep_minutes, Some(i32::MAX));
     assert_eq!(o.summary.cook_minutes, Some(i32::MAX));
     assert_eq!(o.summary.total_minutes, Some(i32::MAX));
-    let secs = db::testing::opt_i32s(&env.pool, "SELECT s.timer_seconds FROM steps s JOIN recipes r ON r.path = s.recipe_path WHERE r.path = 'overflow.cook'", &[]).await;
-    assert_eq!(secs, vec![Some(i32::MAX)]);
+    // the step's timers (beyond any i32) are read from the stored body, not cut to an i32
+    let secs: Vec<Option<u64>> = o.steps.iter().map(|s| s.timer_seconds).collect();
+    assert!(matches!(secs.as_slice(), [Some(s)] if *s > i32::MAX as u64), "{secs:?}");
 
     // later writes and later syncs work
     let m = env.svc.create_recipe(recipe("After Poison")).await.expect("writes are not blocked");

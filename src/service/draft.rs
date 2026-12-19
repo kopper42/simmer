@@ -270,7 +270,7 @@ impl AppService {
 
     /// [`Self::draft_recipe`] with explicit fetch settings (tests pin the allowed addresses).
     #[doc(hidden)]
-    pub async fn draft_recipe_with(&self, req: DraftRequest, fetch: FetchSettings) -> AppResult<DraftAnswer> {
+    pub async fn draft_recipe_with(&self, mut req: DraftRequest, fetch: FetchSettings) -> AppResult<DraftAnswer> {
         if req.source.trim() == "variation" {
             return self.variation_source(req).await;
         }
@@ -333,7 +333,11 @@ impl AppService {
                 }
             }
             "image" => {
-                let images = ai::check_images(&req.images, limits.max_images, limits.max_image_bytes)?;
+                // base64 decoding and sniffing of up to DRAFT_MAX_IMAGES pictures: on the blocking
+                // pool under a picture permit, as `POST /api/images` does
+                let raw = std::mem::take(&mut req.images);
+                let (max_images, max_image_bytes) = (limits.max_images, limits.max_image_bytes);
+                let images = crate::blocking::run(&crate::blocking::PICTURE, move || ai::check_images(&raw, max_images, max_image_bytes)).await??;
                 let link = original_link(req.url.as_deref())?;
                 // picture drafts need the switch and a vision model, not the text model
                 if !self.cfg.ai.on(Feature::Drafts) {

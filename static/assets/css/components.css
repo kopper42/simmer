@@ -469,6 +469,17 @@
   .topbar.is-searching .search-close { display: inline-flex; position: absolute; left: 6px; top: 8px; z-index: 3; }
 }
 .search-close { display: none; }
+/* Under 360px wordmark, search, timer, Add and the menu do not fit (they end past the screen edge):
+   the timer button leaves the bar and is an item of the menu there (shell.js). */
+@media (max-width: 359px) { .topbar .timer-new { display: none; } }
+
+/* "Start a timer" (views/timer-new.js): nine presets three to a row, then Hours, Minutes and
+   Seconds side by side under a small "Or set your own" */
+.timer-new-form { display: flex; flex-direction: column; gap: var(--s3); }
+.timer-presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s2); }
+.timer-presets .btn { justify-content: center; font-variant-numeric: tabular-nums; }
+.timer-part { font-size: var(--fs-sm); font-weight: 600; color: var(--ink-2); margin: var(--s1) 0 0; }
+.timer-custom { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s2); }
 
 /* footer */
 /* "Open on phone" (views/share.js): the switch, then the code with its name under it (what the

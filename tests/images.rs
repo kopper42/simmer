@@ -325,7 +325,10 @@ async fn create_commits_pending_pictures_with_the_recipe_in_one_commit() {
 
     // the API fields
     let d = fx.get_json("/api/recipes/soup").await;
-    assert_eq!(d["image"], json!({"path": a, "url": format!("/{a}"), "thumb_url": format!("/{}", thumb_of(&a, "jpg")), "width": 32, "height": 20}));
+    // committed and indexed: the thumbnail's address carries its version (docs/IMAGES.md)
+    let ta = thumb_of(&a, "jpg");
+    let ta_url = format!("/{ta}?v={}", &fx.remote_blob(&ta)[..12]);
+    assert_eq!(d["image"], json!({"path": a, "url": format!("/{a}"), "thumb_url": ta_url, "width": 32, "height": 20}));
     assert_eq!(d["images"], json!([{"path": b, "url": format!("/{b}"), "thumb_url": null, "width": 12, "height": 8}]));
     assert_eq!(d["external_images"], json!(["https://example.com/x.jpg"]));
     assert_eq!(d["steps"][0]["images"], json!([{"path": c, "url": format!("/{c}"), "thumb_url": null, "width": 24, "height": 16}]));
@@ -340,7 +343,7 @@ async fn create_commits_pending_pictures_with_the_recipe_in_one_commit() {
     assert_eq!(h["content-type"], "image/jpeg");
 
     // the index rebuilt from Git alone reproduces every picture field
-    simmer::db::testing::truncate(&fx.svc.pool, &["recipes", "recipe_images", "image_files", "repo_state"], "CASCADE").await;
+    simmer::db::testing::truncate(&fx.svc.pool, &["recipes", "image_files", "repo_state"], "CASCADE").await;
     fx.svc.sync_inner(true, "test").await.unwrap();
     let d2 = fx.get_json("/api/recipes/soup").await;
     for k in ["image", "images", "external_images", "steps"] {
@@ -712,6 +715,28 @@ async fn cache_control_follows_read_access_and_content_addressing() {
             assert_eq!(st, StatusCode::NOT_MODIFIED, "{path}");
             assert_eq!(h["cache-control"], want, "open={open} {path} (304)");
         }
+        // a thumbnail at the address the API gives (`?v=` + the start of its blob sha) is as
+        // fixed as a full picture; a stale or malformed version, or a pending thumbnail with
+        // any version, is revalidated as before
+        let v = fx.remote_blob(&thumb)[..12].to_string();
+        let listed = fx.get_json("/api/recipes/soup").await;
+        assert_eq!(listed["image"]["thumb_url"], format!("/{thumb}?v={v}"), "open={open}");
+        for (url, want) in [
+            (format!("/{thumb}?v={v}"), full_cc),
+            (format!("/{thumb}?x=1&v={v}"), full_cc),
+            (format!("/{thumb}?v=000000000000"), thumb_cc),
+            (format!("/{thumb}?v={}", &v[..8]), thumb_cc),
+            (format!("/{thumb}?v="), thumb_cc),
+            (format!("/{pending_thumb}?v={v}"), thumb_cc),
+        ] {
+            let (st, h, _) = fx.get(&url, &[]).await;
+            assert_eq!(st, StatusCode::OK, "{url}");
+            assert_eq!(h["cache-control"], want, "open={open} {url}");
+            let etag = h["etag"].to_str().unwrap().to_string();
+            let (st, h, _) = fx.get(&url, &[("if-none-match", &etag)]).await;
+            assert_eq!(st, StatusCode::NOT_MODIFIED, "{url}");
+            assert_eq!(h["cache-control"], want, "open={open} {url} (304)");
+        }
     }
 }
 
@@ -963,30 +988,21 @@ async fn export_includes_referenced_pictures_and_gc_images_cleans_up() {
     assert!(again.unreferenced.is_empty() && again.commit.is_none());
 }
 
-/// The entries of two zip archives are the same: names, order, compression method, sizes,
-/// CRC, permissions and the stored (compressed) bytes. Only the modification times may
-/// differ (the zip writer stamps the current time; neither version pins it).
-fn assert_same_zip(got: &[u8], want: &[u8]) {
-    let mut g = zip::ZipArchive::new(std::io::Cursor::new(got)).unwrap();
-    let mut w = zip::ZipArchive::new(std::io::Cursor::new(want)).unwrap();
-    assert_eq!(g.len(), w.len(), "entry count");
-    for i in 0..w.len() {
-        let mut ge = g.by_index_raw(i).unwrap();
-        let mut we = w.by_index_raw(i).unwrap();
-        let name = we.name().unwrap().to_string();
-        assert_eq!(ge.name().unwrap(), name, "entry {i}");
-        assert_eq!(ge.compression(), we.compression(), "{name}");
-        assert_eq!((ge.size(), ge.compressed_size(), ge.crc32()), (we.size(), we.compressed_size(), we.crc32()), "{name}");
-        assert_eq!(ge.unix_mode(), we.unix_mode(), "{name}");
-        let (mut gb, mut wb) = (vec![], vec![]);
-        std::io::Read::read_to_end(&mut ge, &mut gb).unwrap();
-        std::io::Read::read_to_end(&mut we, &mut wb).unwrap();
-        assert!(gb == wb, "{name}: the stored bytes differ");
-    }
+/// The entries of a zip archive in order, as (name, compression method, bytes).
+fn zip_entries(zip: &[u8]) -> Vec<(String, zip::CompressionMethod, Vec<u8>)> {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+    (0..z.len())
+        .map(|i| {
+            let mut e = z.by_index(i).unwrap();
+            let mut bytes = vec![];
+            std::io::Read::read_to_end(&mut e, &mut bytes).unwrap();
+            (e.name().unwrap().to_string(), e.compression(), bytes)
+        })
+        .collect()
 }
 
 #[tokio::test]
-async fn zip_export_has_the_entries_and_bytes_of_the_reference() {
+async fn zip_export_has_every_recipe_then_its_pictures_in_path_order() {
     let _g = DB_LOCK.lock().await;
     let (a, b, c) = (pic("a.jpg"), pic("b.png"), pic("c.webp"));
     let soup = recipe_text("Soup", Some(&a), &[&c], &[]);
@@ -1007,14 +1023,24 @@ async fn zip_export_has_the_entries_and_bytes_of_the_reference() {
     else {
         return;
     };
-    let reference = fx.svc.export_zip_reference().await.unwrap();
-    let mem = fx.svc.export_zip().await.unwrap();
-    assert_same_zip(&mem, &reference);
-    let names: Vec<String> = {
-        let z = zip::ZipArchive::new(std::io::Cursor::new(&mem[..])).unwrap();
-        z.file_names().map(|n| n.unwrap().to_string()).collect()
-    };
-    assert_eq!(names.len(), 7, "{names:?}: 4 recipes, a, its thumbnail, c (b is not referenced)");
+    // the recipes, compressed, in path order; then the pictures they reference, stored, in
+    // path order: a once although two recipes use it, its thumbnail, the gallery picture c;
+    // not b, which nothing references
+    let deflated = zip::CompressionMethod::Deflated;
+    let mut want = vec![
+        ("desserts/big.cook".to_string(), deflated, big.into_bytes()),
+        ("desserts/stew.cook".to_string(), deflated, stew.into_bytes()),
+        ("soup.cook".to_string(), deflated, soup.into_bytes()),
+        ("zz/unicode.cook".to_string(), deflated, unicode.as_bytes().to_vec()),
+    ];
+    let mut pictures = vec![(a.clone(), fixture("a.jpg")), (thumb_of(&a, "jpg"), fixture("a-thumb.jpg")), (c.clone(), fixture("c.webp"))];
+    pictures.sort();
+    want.extend(pictures.into_iter().map(|(path, bytes)| (path, zip::CompressionMethod::Stored, bytes)));
+    let names = |entries: &[(String, zip::CompressionMethod, Vec<u8>)]| entries.iter().map(|(n, m, _)| (n.clone(), *m)).collect::<Vec<_>>();
+
+    let mem = zip_entries(&fx.svc.export_zip().await.unwrap());
+    assert_eq!(names(&mem), names(&want));
+    assert!(mem == want, "the bytes of an entry differ");
 
     // the route writes the archive to a temporary file and streams it
     let resp = fx.router().oneshot(Request::builder().uri("/api/export").body(Body::empty()).unwrap()).await.unwrap();
@@ -1024,7 +1050,9 @@ async fn zip_export_has_the_entries_and_bytes_of_the_reference() {
     let declared: usize = resp.headers()["content-length"].to_str().unwrap().parse().unwrap();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body.len(), declared);
-    assert_same_zip(&body, &reference);
+    let streamed = zip_entries(&body);
+    assert_eq!(names(&streamed), names(&want));
+    assert!(streamed == want, "the bytes of an entry differ");
     // the temporary file is unnamed: nothing is left in the staging directory
     let left: Vec<_> = std::fs::read_dir(fx.svc.import_staging().dir()).map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect()).unwrap_or_default();
     assert!(left.is_empty(), "{left:?}");

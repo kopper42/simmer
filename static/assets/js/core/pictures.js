@@ -67,7 +67,9 @@ export function picture(ref, opts = {}) {
   const srcset = opts.sizes ? srcsetOf(ref) : null;
   // a fixed frame (class per ratio: no style attributes under the CSP), or the picture's own shape
   // from its width/height attributes
-  const frame = el('span', { class: ['pic', opts.class, opts.fit === 'contain' && 'pic-contain', ratioClass(opts.ratio) || 'pic-natural', !opts.ratio && !(ref.width && ref.height) && 'pic-free'] });
+  // a picture asked for first (the first cards of Home, the recipe's main picture: the largest
+  // paint) is shown as it arrives, without the fade (`pic-eager`, css/pictures.css)
+  const frame = el('span', { class: ['pic', opts.class, opts.fit === 'contain' && 'pic-contain', ratioClass(opts.ratio) || 'pic-natural', !opts.ratio && !(ref.width && ref.height) && 'pic-free', opts.priority === 'high' && 'pic-eager'] });
   const img = el('img', {
     alt: opts.alt ?? '', decoding: 'async', loading: opts.lazy === false ? null : 'lazy',
     fetchpriority: opts.priority === 'high' ? 'high' : null,
@@ -83,6 +85,8 @@ export function picture(ref, opts = {}) {
     if (img.alt) frame.append(vh(img.alt + ' (the picture could not be loaded)'));
   }, { once: true });
   img.src = src;
+  // already in the browser's memory cache: shown at once, without waiting for the load event
+  if (img.complete && img.naturalWidth > 0) frame.classList.add('is-loaded');
   frame.append(img);
   frame.img = img;
   return frame;
@@ -192,12 +196,13 @@ export function openLightbox(items, index = 0, opts = {}) {
  * A thumbnail button that opens a picture large. The button's name is the picture's alt text
  * plus "show larger".
  * @param {object} ref picture reference
- * @param {{ alt: string, onOpen: () => void, ratio?: string, class?: string, title?: string|null, thumb?: boolean, lazy?: boolean }} opts
+ * `sizes` (how wide it is shown) lets the browser choose between the thumbnail and the full picture.
+ * @param {{ alt: string, onOpen: () => void, ratio?: string, class?: string, title?: string|null, thumb?: boolean, lazy?: boolean, sizes?: string }} opts
  * @returns {HTMLButtonElement}
  */
 export function pictureButton(ref, opts) {
   const b = el('button', { type: 'button', class: ['pic-btn', opts.class], 'aria-label': `${opts.alt}, show larger` },
-    picture(ref, { alt: opts.alt, thumb: opts.thumb !== false, lazy: opts.lazy, ratio: opts.ratio || '4 / 3', title: opts.title }));
+    picture(ref, { alt: opts.alt, thumb: opts.thumb !== false, lazy: opts.lazy, ratio: opts.ratio || '4 / 3', title: opts.title, sizes: opts.sizes }));
   b.addEventListener('click', opts.onOpen);
   return b;
 }

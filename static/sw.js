@@ -21,7 +21,14 @@ const BUILD = { shell: 'template', assets: 'template', precache: ['/'] }; // @si
 const PREFIX = 'simmer-shell-';
 const CACHE = PREFIX + BUILD.shell;
 /** How long the page at `/` may take to arrive before the kept copy is shown (ms). */
-const PAGE_TIMEOUT_MS = 3000;
+const PAGE_TIMEOUT_MS = 1200;
+
+/**
+ * A versioned address (`/assets/v/<version>/...`) never changes, so the copy the browser fetched
+ * for the page a moment ago will do; anything else (`/`, an unversioned address) is checked with
+ * the server.
+ */
+const fetchMode = (url) => (url.startsWith('/assets/v/') ? 'default' : 'no-cache');
 
 // Every file, or none: one file that cannot be fetched fails the install, and the worker that
 // was there before (with its complete cache) stays.
@@ -30,7 +37,7 @@ self.addEventListener('install', (event) => {
     try {
       const cache = await caches.open(CACHE);
       await Promise.all(BUILD.precache.map(async (url) => {
-        const res = await fetch(new Request(url, { cache: 'no-cache', credentials: 'same-origin' }));
+        const res = await fetch(new Request(url, { cache: fetchMode(url), credentials: 'same-origin' }));
         if (!res.ok) throw new Error(`${url} answered ${res.status}`);
         await cache.put(url, res);
       }));

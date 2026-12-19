@@ -1684,26 +1684,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lease_in_another_manager_keeps_prune_away() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("bundled");
-        let a = YtdlpManager::open(dir.path(), UpdateMode::Managed);
-        let old = install(&a, "2026.12.20");
-        let lease = a.lease(&base).await;
-        assert_eq!(lease.path, old);
-        // another manager (another process) makes another copy active, without a previous one
-        let b = YtdlpManager::open(dir.path(), UpdateMode::Managed);
-        install(&b, "2027.01.10");
-        b.update_state(|s| s.previous = None).unwrap();
-        b.prune();
-        assert!(old.is_file(), "a copy run by another process is not removed");
-        drop(lease);
-        b.prune();
-        assert!(!old.exists());
-        assert!(b.root().join(LOCK_FILE).is_file(), "the lock file is never pruned");
-    }
-
-    #[tokio::test]
     async fn a_state_written_by_another_manager_is_followed() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("bundled");

@@ -17,6 +17,7 @@ Simmer is a recipe collection that runs on the household's own server. Recipes a
 
 ## The top bar and the menu
 - The search field (a magnifier button on a phone) searches the recipes and opens Home with the results.
+- "Start a timer" (the timer button) starts a kitchen timer of any length; see Timers. On a very narrow screen it is in the menu instead.
 - "Add recipe" opens the Add screen.
 - "Shopping list" opens the shopping list (where the lists are on).
 - The menu (top right) holds: Shopping list, Library, Theme (colour palette and light, dark or match device), "Open on phone" (a QR code of the page you are on, to open it on a phone or print as a label), Settings (administrators), "Connect an AI assistant" (where it is offered), "Change password" (local accounts), and Log in or Log out.
@@ -25,7 +26,7 @@ Simmer is a recipe collection that runs on the household's own server. Recipes a
 - Home lists every recipe as cards or as a list (a switch; the choice is kept in this browser).
 - Filters: a category and tags, as pills, or as menus when the administrator set up tag groups (a menu per group, and "Other tags" for the tags that are in no group). Each option shows how many recipes it would give. On a phone the menus are behind a "Filters" button: it opens a panel with every menu, where the choices are made first and then applied with "Show N recipes", and the chosen filters show beside the button, each with an × to remove it. Filters and search are part of the address, so a filtered list can be bookmarked.
 - Recipes that are variations of another recipe carry a "Variation" badge; a "Variations" switch (All, Only, Hide) appears once the collection has any.
-- "Select" puts the list in select mode: tick recipes (or "Select all" for everything matching the search and filters), then Export them as a backup archive or Remove them (with permission; a preview is shown first). Escape or Done leaves select mode.
+- "Select recipes" (the icon of two ticked rows, left of the Cards / List icons) puts the list in select mode: tick recipes (or "Select all" for everything matching the search and filters), then Export them as a backup archive or Remove them (with permission; a preview is shown first). Escape or Done leaves select mode.
 
 ## Home: Ask
 <!-- needs: ask -->
@@ -34,15 +35,21 @@ The Ask button on Home answers general cooking questions and questions about usi
 ## A recipe's page
 - At the top: title, description, time and servings, categories and tags. A saved variation says which recipe it was adapted from.
 - Ingredients are a checklist: tap to tick (ticks last for this tab; "Clear" under the list resets them). On a phone the list folds away.
-- Method steps show ingredient, cookware and timer chips. Tapping a timer chip starts a timer in the timer dock at the bottom of the screen (pause, +1 minute, cancel; it beeps when done). Timers keep running while you move around the app.
-- Buttons: Cook, Scale, and depending on what is on and allowed: "Add to list", Ask, Variation.
-- The "More actions" menu (the … button): Download .cook, Share, Print, History, "Keep screen on", and for those who may change recipes, Edit and Delete.
+- Method steps show ingredient, cookware and timer chips. Tapping a timer chip starts a timer in the timer dock at the bottom of the screen (see Timers); tapping the chip again pauses or resumes it, and once it is done, resets it.
+- Buttons: Cook, Scale, and depending on what is on and allowed: "Add to list" (a cart with a plus; beside a picture and on a phone it is that icon alone), Ask.
+- The "More actions" menu (the … button): "Make a variation" (first, where the AI may write new recipes for you), Download .cook, Share, Print, History, "Keep screen on", and for those who may change recipes, Edit and Delete.
 - "Add a note" under the method (logged in) adds a dated remark with your name to a Notes section of the recipe, without opening the editor. To change or remove a note, edit the recipe.
 - Variations of the recipe are listed under the method. "Original pictures" (the card or page a recipe was read from) are a small row near the end.
 - The raw recipe file is in a disclosure at the end of the page.
 
 ## Cook mode
-"Cook" opens a full-screen view with one step at a time in large type and the ingredients that step uses. Move with Previous and Next, the arrow keys, Space, or a swipe. "Ingredients" opens the whole list as a checklist (shared with the recipe page). Timer chips work as on the page. The screen stays on while cooking where the browser allows it. After the last step comes a Done screen. Cook mode works without logging in.
+"Cook" opens a full-screen view with one step at a time in large type and the ingredients that step uses. Move with Previous and Next, the arrow keys, Space, or a swipe. "Ingredients" opens the whole list as a checklist (shared with the recipe page). Timer chips work as on the page, and the timer button in the bar starts a timer of any length. The screen stays on while cooking where the browser allows it. After the last step comes a Done screen. Cook mode works without logging in.
+
+## Timers
+- "Start a timer" (in the top bar, in the menu on a very narrow screen, and in cook mode's bar) starts a timer of any length that belongs to no recipe. Tap a preset (1 minute to 1 hour) to start at once, or enter hours, minutes and seconds (up to 24 hours) and choose Start. An optional name ("eggs") labels it; without one it is named by its length. Several can run at once.
+- Timers run in the dock at the bottom of the screen while you move around the app: pause, +1 minute, cancel. A finished timer you started this way has "Start again", which runs it again for the same time.
+- When a timer is done it beeps (and vibrates where the device can) every few seconds for up to a minute, until you dismiss it, start it again or add a minute. The browser tab's title shows the time left of the timer that ends first, or "Timer done".
+- Timers live in this browser tab: running timers survive a reload, but timers do not ring when the tab is closed or the phone is locked, and they are not shared with other devices. Keep the tab open and the screen on (cook mode keeps it on).
 
 ## Keep screen on
 "Keep screen on" in a recipe's "More actions" menu stops the screen going dark while a recipe page is open (where the browser supports it). It is on until turned off, and the choice is kept in this browser.
@@ -55,7 +62,7 @@ The Ask button on Home answers general cooking questions and questions about usi
 In the Scale sheet, "Refine with AI" asks the AI for the same target and shows where its amounts differ from simple multiplication, with advice such as practical amounts (whole eggs) and changes to steps or pan sizes. You can add notes such as "I have 3 eggs". The advice is shown beside the recipe, never written into it.
 
 ## Amounts by weight
-A "By weight" toggle beside the Ingredients heading (shown when the recipe has amounts that can be weighed) converts cups and spoons to grams on the page, in the list and in the steps. By default only dry ingredients are weighed; "Weigh liquids too" switches that. Amounts below a tablespoon stay as spoons unless "Small spoon amounts too (teaspoons)" is ticked under the list: then teaspoons down to 1/16 tsp become grams to two significant figures (for example 0.38 g), which needs a scale that reads 0.1 g; pinches and dashes always stay as written. Plain "kosher salt" stays in spoons because brands weigh very differently; the line under it gives the weight for Diamond Crystal and for Morton. Write the brand in the ingredient name to have it converted. Recipe units "c", "T" and "t" are read as cup, tablespoon and teaspoon. Converted amounts are estimates and say what they were converted from. Ingredients the weight table does not know stay as written. "Keep these weights" (for those who may change recipes) saves the weights into the recipe. The choice applies to every recipe page in this browser, and to Scale, Cook mode, Share and Print.
+A "By weight" toggle beside the Ingredients heading (shown when the recipe has amounts that can be weighed) converts cups and spoons to grams on the page, in the list and in the steps. While it is on, a small options button "Weight options" (an icon of two sliders) sits just left of it and opens two settings that can be ticked or unticked. By default only dry ingredients are weighed; "Liquids" weighs liquids as well. Amounts below a tablespoon stay as spoons unless "Small spoon amounts" is ticked: then teaspoons down to 1/16 tsp become grams to two significant figures (for example 0.38 g), which needs a scale that reads 0.1 g; pinches and dashes always stay as written. Plain "kosher salt" stays in spoons because brands weigh very differently; the line under it gives the weight for Diamond Crystal and for Morton. Write the brand in the ingredient name to have it converted. Recipe units "c", "T" and "t" are read as cup, tablespoon and teaspoon. Converted amounts are estimates, marked ≈ with one line about it under the list, and say what they were converted from. Ingredients the weight table does not know stay as written. "Keep these weights" (for those who may change recipes) saves the weights into the recipe. The choice applies to every recipe page in this browser, and to Scale, Cook mode, Share and Print.
 
 ## Looking up weights with AI
 <!-- needs: smart_scale -->
@@ -67,7 +74,7 @@ A recipe's Ask button opens a chat about that recipe (the AI sees the recipe). E
 
 ## Variations
 <!-- needs: ask, drafts -->
-"Variation" on a recipe page asks the AI to rewrite the recipe as a new one: say what to change in your own words or tap an example (Easier on heartburn, Vegetarian, Less sugar, Dairy-free). "Copy the original main picture" keeps the picture. Then:
+"Make a variation", the first item of the "More actions" menu (the … button) on a recipe page, asks the AI to rewrite the recipe as a new one: say what to change in your own words or tap an example (Easier on heartburn, Vegetarian, Less sugar, Dairy-free). "Copy the original main picture" keeps the picture. Then:
 - "Make the variation" opens the result in the editor as a new recipe, marked as a variation of the original. The original is never changed.
 - "Use once" keeps the result only in this browser for a while, as a temporary recipe you can cook from and print without saving. From there you can "Save as a recipe", "Replace the original…" (with permission), or Discard.
 
@@ -129,7 +136,7 @@ The Library (main menu) shows the sync state, any recipe files that could not be
 ## Shopping lists
 <!-- needs: shopping_lists -->
 - On a recipe, "Add to list" shows a preview before anything is written: pick the list and the servings, untick lines you don't need, answer questions about amounts that cannot simply be added, and add sub-recipes' ingredients. Staples (things you always have) are left out; one tap adds one back. Then "Add".
-- The list (Shopping list in the top bar) groups lines by aisle in your store's order, or by recipe. Tick a line to move it to "In the cart"; "Clear" empties the cart. Type in the field to add items (a pasted text of several lines adds each line). A line's menu edits it, deletes it (with Undo), or marks it "I always have this" to make it a staple.
+- The list (the cart icon in the top bar, or Shopping list in the menu) groups lines by aisle in your store's order, or by recipe. Tick a line to move it to "In the cart"; "Clear" empties the cart. Type in the field to add items (a pasted text of several lines adds each line). A line's menu edits it, deletes it (with Undo), or marks it "I always have this" to make it a staple.
 - The side panel lists the recipes on the list: change their servings, refresh one that changed, or remove it.
 - The list picker beside the title makes a new list; the list menu renames, sets the default, archives or deletes lists.
 - "Send": copy the list as text, print it (with a QR code back to the list), or see its sync state with a linked app.

@@ -319,7 +319,8 @@ test('variation: the new recipe does not take the original pictures of the recip
     stub.addRecipe(d);
     await page.evaluate(() => { location.hash = '#/r/card-1'; });
     await page.getByRole('region', { name: 'Original pictures' }).waitFor();
-    await page.getByRole('button', { name: /Variation/ }).first().click();
+    await page.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Make a variation' }).click();
     const sheet = page.getByRole('dialog');
     await sheet.locator('textarea, input[type=text]').first().fill('Make it vegan');
     await sheet.getByRole('button', { name: /Make (the )?variation/ }).click();

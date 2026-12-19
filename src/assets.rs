@@ -222,7 +222,7 @@ pub fn negotiate(headers: &HeaderMap, gzip: bool, br: bool) -> Coding {
     let mut q_any = None;
     for part in headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|s| s.split(',')) {
         let mut it = part.split(';');
-        let coding = it.next().unwrap_or("").trim().to_ascii_lowercase();
+        let coding = it.next().unwrap_or("").trim();
         let mut q = 1.0f32;
         for param in it {
             if let Some((k, v)) = param.split_once('=')
@@ -231,12 +231,18 @@ pub fn negotiate(headers: &HeaderMap, gzip: bool, br: bool) -> Coding {
                 q = v.trim().parse().unwrap_or(0.0);
             }
         }
-        let slot = match coding.as_str() {
-            "br" => &mut q_br,
-            "gzip" | "x-gzip" => &mut q_gzip,
-            "identity" => &mut q_identity,
-            "*" => &mut q_any,
-            _ => continue,
+        // codings are case-insensitive (RFC 9110 section 8.4.1); compared without a lowercase copy
+        let is = |c: &str| coding.eq_ignore_ascii_case(c);
+        let slot = if is("br") {
+            &mut q_br
+        } else if is("gzip") || is("x-gzip") {
+            &mut q_gzip
+        } else if is("identity") {
+            &mut q_identity
+        } else if coding == "*" {
+            &mut q_any
+        } else {
+            continue;
         };
         *slot = Some(slot.map_or(q, |old: f32| old.max(q)));
     }

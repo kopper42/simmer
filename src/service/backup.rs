@@ -183,7 +183,7 @@ impl Catalogue {
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: match by scanning every recipe, as before the lookups.
+    /// Tests: find the copies of a path by scanning every file, as before the lookup.
     static SCAN_ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -318,11 +318,7 @@ impl AppService {
                     let cat = catalogue.get_or_insert_with(|| Catalogue::new(snap));
                     let tkey = TitleKey::new(&title);
                     let links = recipe_links(&parsed.metadata);
-                    #[cfg(test)]
-                    let hit = if SCAN_ALL.get() { cat.probable_match_scan(&tkey, &links) } else { cat.probable_match(&tkey, &links) };
-                    #[cfg(not(test))]
-                    let hit = cat.probable_match(&tkey, &links);
-                    if let Some((i, why)) = hit {
+                    if let Some((i, why)) = cat.probable_match(&tkey, &links) {
                         found = Some((cat.known[i].path.clone(), "probable", why));
                     }
                 }
@@ -1197,7 +1193,7 @@ fn chunks(files: &[(String, TreeEntry)]) -> Vec<&[(String, TreeEntry)]> {
 mod tests {
     //! The lookups that replaced the scan of every recipe give the same matches: compared on
     //! generated collections with many ties (several recipes with one title or one link).
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::BTreeMap;
 
     use super::*;
     use crate::service::bulk::SnapFile;
@@ -1247,12 +1243,10 @@ mod tests {
         format!("---\n{front}---\n\nCook @thing{{{}%g}}.\n", g.next() % 1000)
     }
 
-    fn snapshot(g: &mut Lcg, n: usize) -> (Snapshot, Vec<Uuid>) {
+    fn snapshot(g: &mut Lcg, n: usize) -> Snapshot {
         let mut files = BTreeMap::new();
-        let mut ids = vec![];
         for i in 0..n {
             let id = Uuid::from_u128(0x1000 + i as u128);
-            ids.push(id);
             let keep_id = g.chance(70);
             let text = recipe(g, keep_id.then_some(id));
             // stems that collide with the uploads' names, with copies beside them
@@ -1264,14 +1258,14 @@ mod tests {
             };
             files.insert(path, SnapFile { sha: format!("{i:040x}"), text: Some(text) });
         }
-        (Snapshot { files, blocked: BTreeMap::new() }, ids)
+        Snapshot { files, blocked: BTreeMap::new() }
     }
 
     #[test]
     fn candidate_lookup_finds_what_the_scan_finds() {
         for seed in 0..40u64 {
             let mut g = Lcg(seed);
-            let (snap, _) = snapshot(&mut g, 120);
+            let snap = snapshot(&mut g, 120);
             let cat = Catalogue::new(&snap);
             let mut probable = 0;
             for _ in 0..200 {
@@ -1290,96 +1284,13 @@ mod tests {
     #[test]
     fn copy_paths_are_those_the_scan_finds() {
         let mut g = Lcg(7);
-        let (snap, _) = snapshot(&mut g, 300);
+        let snap = snapshot(&mut g, 300);
         for name in ["recipes/r1.cook", "recipes/r3.cook", "recipes/r-1.cook", "recipes/other4.cook", "recipes/zz.cook", "recipes/r.cook"] {
             let fast = copy_paths(&snap, name);
             SCAN_ALL.set(true);
             let slow = copy_paths(&snap, name);
             SCAN_ALL.set(false);
             assert_eq!(fast, slow, "{name}");
-        }
-    }
-
-    /// The whole import, computed with the lookups and with the scans: the same report,
-    /// the same files written, the same choice of id (kept or new; a new id is random).
-    #[test]
-    fn compute_backup_is_unchanged() {
-        let cfg = Config::for_tests("postgres://unused/none");
-        for seed in 0..12u64 {
-            let mut g = Lcg(1000 + seed);
-            let (snap, ids) = snapshot(&mut g, 150);
-            let mut recipes = vec![];
-            for index in 0..120 {
-                // some share an id with the collection, some reuse a collection recipe's text
-                let id = if g.chance(25) { Some(ids[(g.next() as usize) % ids.len()]) } else { None };
-                let text = if g.chance(10) {
-                    let f = snap.files.values().nth((g.next() as usize) % snap.files.len()).unwrap();
-                    f.text.clone().unwrap()
-                } else {
-                    recipe(&mut g, id)
-                };
-                recipes.push(InRecipe { index, name: format!("r{}.cook", g.next() % 9), text, converted: None });
-            }
-            let mut choices = Choices::default();
-            for i in 0..recipes.len() {
-                if g.chance(30) {
-                    choices.items.insert(i, Choice::ALL[(g.next() as usize) % Choice::ALL.len()]);
-                }
-            }
-            let input = Input {
-                recipes,
-                notes: vec![],
-                more_notes: 0,
-                pictures: HashMap::new(),
-                thumbs: HashMap::new(),
-                picture_problems: vec![],
-                definitions: None,
-                may_define: true,
-                choices,
-            };
-            let run = |scan: bool| {
-                SCAN_ALL.set(scan);
-                let mut c = Computed {
-                    rev: "0".repeat(40),
-                    targets: vec![],
-                    found: false,
-                    errors: vec![],
-                    files: None,
-                    defs: None,
-                    generated_ids: HashSet::new(),
-                    basis: None,
-                    backup: None,
-                    remove: None,
-                };
-                AppService::compute_backup(&cfg, &mut c, &snap, &FileState::Absent, &HashMap::new(), &input);
-                SCAN_ALL.set(false);
-                let generated = c.generated_ids.clone();
-                let mut items = c.backup.clone().unwrap().items;
-                for i in items.iter_mut().filter(|i| i.path.as_ref().is_some_and(|p| generated.contains(p))) {
-                    i.id = None;
-                }
-                let targets: Vec<_> = c
-                    .targets
-                    .iter()
-                    .map(|t| {
-                        let content = match &t.content {
-                            PlannedContent::Text(s) => identity::without_id(s),
-                            other => format!("{other:?}"),
-                        };
-                        let id = if generated.contains(&t.path) { None } else { t.id };
-                        (t.path.clone(), id, t.revision.clone(), t.action, t.occurrences, t.summary.clone(), content)
-                    })
-                    .collect();
-                let mut generated: Vec<String> = generated.into_iter().collect();
-                generated.sort();
-                (items, targets, c.basis, generated)
-            };
-            let (fast, slow) = (run(false), run(true));
-            assert!(fast.0.iter().filter(|i| i.kind == Some("probable")).count() > 3, "seed {seed}: the corpus should produce probable matches");
-            assert_eq!(fast.0, slow.0, "seed {seed}: items");
-            assert_eq!(fast.1, slow.1, "seed {seed}: targets");
-            assert_eq!(fast.2, slow.2, "seed {seed}: basis");
-            assert_eq!(fast.3, slow.3, "seed {seed}: generated ids");
         }
     }
 }

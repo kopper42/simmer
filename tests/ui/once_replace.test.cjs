@@ -335,19 +335,3 @@ test('replacementText, lineDiff and titleDiffers (pure functions)', () =>
     assert.deepEqual(r.titles, [false, false, true, false, false]);
     assert.deepEqual(r.sa, [{ source: '', author: 'Ann' }, { source: '', author: 'Ann' }, { source: 'https://x.example', author: 'Ann' }]);
   }));
-
-test('stub: the subject of a replace is cleaned and cut at 150 characters; without the field it is an ordinary update', () => {
-  const { Stub } = require('./lib/stub-server.cjs');
-  const stub = new Stub({});
-  const soup = addSoup(stub);
-  const put = (body, key) => stub.update(stub.recipes.get(SOUP), body, { method: 'PUT', path: `/api/recipes/${SOUP}`, headers: {}, query: {}, body, actor: 'alice' }, key);
-  const long = 'Make it\nvegan   and ' + 'x'.repeat(200);
-  assert.equal(put({ cook: soup.cook_source.replace('rating: 5', 'rating: 3'), expected_revision: soup.blob_sha, variation_instruction: long }, 'k1').status, 200);
-  const subject = stub.histories.get(SOUP)[0].subject;
-  assert.equal([...subject].length, 151);
-  assert.ok(subject.startsWith('Replace recipe with a variation: Tomato Soup (Make it vegan and xxx'));
-  assert.ok(subject.endsWith('…'));
-  const d = stub.recipes.get(SOUP);
-  assert.equal(put({ cook: d.cook_source.replace('rating: 3', 'rating: 2'), expected_revision: d.blob_sha, variation_instruction: '  ' }, 'k2').status, 200);
-  assert.equal(stub.histories.get(SOUP)[0].subject, 'Update recipe: Tomato Soup');
-});

@@ -586,17 +586,21 @@ async fn model_written_prompt_b64_png_pending_preview_save_and_generated_flag() 
     assert_eq!(fx.last_commit_status(), want);
     assert!(fx.pending_files().is_empty(), "consumed: {:?}", fx.pending_files());
 
-    // list and detail return generated: true on the main picture
+    // list and detail return generated: true on the main picture (with a versioned thumbnail URL once saved)
     let (_, _, detail) = fx.call("GET", "/api/recipes/leek-soup", None).await;
-    assert_eq!(detail["image"], main_ref);
+    let saved_thumb_url = detail["image"]["thumb_url"].as_str().unwrap_or("");
+    let thumb_ver = saved_thumb_url.strip_prefix(&format!("/{thumb}?v=")).expect("saved thumbnail carries ?v=");
+    assert!(thumb_ver.len() == 12 && thumb_ver.bytes().all(|b| b.is_ascii_hexdigit()), "{saved_thumb_url}");
+    let saved_ref = json!({"path": path, "url": format!("/{path}"), "thumb_url": saved_thumb_url, "width": 1536, "height": 1024, "generated": true});
+    assert_eq!(detail["image"], saved_ref);
     println!("main picture reference: {}", detail["image"]);
     let (_, _, list) = fx.call("GET", "/api/recipes", None).await;
-    assert_eq!(list["recipes"][0]["image"], main_ref);
+    assert_eq!(list["recipes"][0]["image"], saved_ref);
     // ... and after a full rebuild of the index from Git
-    simmer::db::testing::truncate(&fx.svc.pool, &["recipes", "recipe_images", "image_files", "repo_state"], "CASCADE").await;
+    simmer::db::testing::truncate(&fx.svc.pool, &["recipes", "image_files", "repo_state"], "CASCADE").await;
     fx.svc.sync_inner(true, "test").await.unwrap();
     let (_, _, detail) = fx.call("GET", "/api/recipes/leek-soup", None).await;
-    assert_eq!(detail["image"], main_ref);
+    assert_eq!(detail["image"], saved_ref);
 }
 
 #[tokio::test]

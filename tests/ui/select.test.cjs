@@ -26,7 +26,10 @@ test('select mode: a checkbox on every card, the card is no link, the bar counts
   withPage({ login: 'alice' }, async ({ page }) => {
     await page.locator('.recipe-card').first().waitFor();
     assert.equal(await bar(page).isVisible(), false);
-    const select = page.getByRole('button', { name: 'Select', exact: true });
+    const select = page.getByRole('button', { name: 'Select recipes', exact: true });
+    // an icon with no words on the page: the name is the tooltip and the accessible name
+    assert.equal(await select.textContent(), '');
+    assert.equal(await select.getAttribute('title'), 'Select recipes');
     await select.click();
     await bar(page).waitFor();
     assert.equal(await select.isVisible(), false, 'the bar replaces the Select button');
@@ -62,7 +65,7 @@ test('select mode: a checkbox on every card, the card is no link, the bar counts
     assert.equal(await bar(page).isVisible(), false);
     assert.equal(await page.getByRole('checkbox').count(), 0);
     assert.equal(await page.locator('.recipe-card[href]').count(), 3);
-    assert.ok(await page.evaluate(() => document.activeElement.textContent === 'Select'), 'focus returns to Select');
+    assert.ok(await page.evaluate(() => document.activeElement.getAttribute('aria-label') === 'Select recipes'), 'focus returns to Select recipes');
     await page.getByRole('link', { name: /^Garlic Pasta/ }).click();
     await page.getByRole('heading', { name: 'Garlic Pasta', level: 1 }).waitFor();
   }));
@@ -73,7 +76,7 @@ test('select all takes every recipe matching the search and filters, also beyond
     await page.reload();
     await page.locator('.recipe-card').first().waitFor();
     assert.equal(await page.locator('.recipe-card').count(), 100, 'Home shows the first 100');
-    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.getByRole('button', { name: 'Select recipes', exact: true }).click();
     await bar(page).getByRole('button', { name: 'Select all 233' }).click();
     await bar(page).getByText('233 recipes selected').waitFor();
     const pages = stub.requests('GET', '/api/recipes').filter((r) => r.path === '/api/recipes' && r.query.limit === '200');
@@ -94,7 +97,7 @@ test('select all takes every recipe matching the search and filters, also beyond
 test('export downloads the archive of the chosen recipes; a visitor who may not remove gets no Remove', () =>
   withPage({}, async ({ page, stub }) => {
     await page.locator('.recipe-card').first().waitFor();
-    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.getByRole('button', { name: 'Select recipes', exact: true }).click();
     assert.equal(await bar(page).getByRole('button', { name: 'Remove' }).count(), 0, 'reading is open, removing is not');
     await page.getByRole('checkbox', { name: 'Bread' }).check();
     await page.getByRole('checkbox', { name: 'Old Soup' }).check();
@@ -112,7 +115,7 @@ test('remove: the dialog is the preview with its warnings; confirming removes, l
     stub.addRecipe(detailFromSource({ id: 'pasta-2', path: 'pasta-2.cook', slug: 'pasta-2' }, `---\ntitle: Quick Pasta\nadapted_from: ${PASTA}\n---\n\nBoil @water{2%l}.\n`));
     await page.reload();
     await page.locator('.recipe-card').first().waitFor();
-    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.getByRole('button', { name: 'Select recipes', exact: true }).click();
     await page.getByRole('checkbox', { name: 'Bread' }).check();
     await page.getByRole('checkbox', { name: 'Garlic Pasta' }).check();
     await bar(page).getByRole('button', { name: 'Remove' }).click();
@@ -149,7 +152,7 @@ test('remove: the dialog is the preview with its warnings; confirming removes, l
 test('remove: a change after the preview is shown, and Check again previews anew', () =>
   withPage({ login: 'alice', allowHttp: [409] }, async ({ page, stub }) => {
     await page.locator('.recipe-card').first().waitFor();
-    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.getByRole('button', { name: 'Select recipes', exact: true }).click();
     await page.getByRole('checkbox', { name: 'Bread' }).check();
     await bar(page).getByRole('button', { name: 'Remove' }).click();
     const d = page.getByRole('dialog');
@@ -199,7 +202,7 @@ test('the samples link is only for a visitor who may remove', () =>
 test('select mode on a phone in the dark: the bar wraps, nothing scrolls sideways', () =>
   withPage({ login: 'alice', viewport: { width: 360, height: 740 }, colorScheme: 'dark' }, async ({ page }) => {
     await page.locator('.recipe-card').first().waitFor();
-    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.getByRole('button', { name: 'Select recipes', exact: true }).click();
     await page.getByRole('checkbox', { name: 'Bread' }).check();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= 360), 'no sideways scroll');
     const box = await bar(page).boundingBox();
@@ -212,7 +215,7 @@ test('select mode on a phone in the dark: the bar wraps, nothing scrolls sideway
 test('Escape leaves select mode like Done; with the Remove dialog open it closes only the dialog', () =>
   withPage({ login: 'alice', admin: true }, async ({ page }) => {
     await page.locator('.recipe-card').first().waitFor();
-    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.getByRole('button', { name: 'Select recipes', exact: true }).click();
     await bar(page).waitFor();
     await page.getByRole('checkbox').first().check();
     // a dialog takes Escape first
@@ -232,5 +235,5 @@ test('Escape leaves select mode like Done; with the Remove dialog open it closes
     assert.equal(await bar(page).isVisible(), false);
     assert.equal(await page.getByRole('checkbox').count(), 0);
     assert.equal(await page.locator('.recipe-card[href]').count(), 3);
-    assert.ok(await page.evaluate(() => document.activeElement.textContent === 'Select'), 'focus returns to Select');
+    assert.ok(await page.evaluate(() => document.activeElement.getAttribute('aria-label') === 'Select recipes'), 'focus returns to Select recipes');
   }));

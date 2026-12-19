@@ -440,6 +440,9 @@ pub struct DestinationSettings {
     pub new_lists: NewLists,
     /// A CA certificate (PEM) for a destination whose certificate a private CA signed.
     pub tls_ca: Option<PathBuf>,
+    /// How long one webhook request may take: always [`webhook::TIMEOUT`], it is not a
+    /// setting. Tests lower it so they need not wait for a webhook that does not answer.
+    pub webhook_timeout: Duration,
 }
 
 impl Default for DestinationSettings {
@@ -456,6 +459,7 @@ impl Default for DestinationSettings {
             keep_ticked_for_a_day: false,
             new_lists: NewLists::Ask,
             tls_ca: None,
+            webhook_timeout: webhook::TIMEOUT,
         }
     }
 }
@@ -474,6 +478,7 @@ impl std::fmt::Debug for DestinationSettings {
             .field("keep_ticked_for_a_day", &self.keep_ticked_for_a_day)
             .field("new_lists", &self.new_lists)
             .field("tls_ca", &self.tls_ca)
+            .field("webhook_timeout", &self.webhook_timeout)
             .finish()
     }
 }
@@ -518,6 +523,7 @@ impl DestinationSettings {
             keep_ticked_for_a_day: flag("SHOPPING_DESTINATION_KEEP_TICKED_FOR_A_DAY", d.keep_ticked_for_a_day)?,
             new_lists: text("SHOPPING_DESTINATION_NEW_LISTS").map(|v| NewLists::parse(&v)).transpose().map_err(|e| anyhow::anyhow!(e))?.unwrap_or(d.new_lists),
             tls_ca: text("SHOPPING_DESTINATION_TLS_CA").map(PathBuf::from),
+            webhook_timeout: d.webhook_timeout,
         };
         out.check().map_err(|e| anyhow::anyhow!(e))?;
         Ok(out)
@@ -608,6 +614,48 @@ pub fn build(s: &DestinationSettings) -> Result<Option<Arc<dyn Destination>>, St
     }
     let t = type_named(&s.kind).ok_or_else(|| format!("this server has no destination type {:?}", s.kind))?;
     (t.build)(s).map(Some)
+}
+
+/// The destination of the current settings, built once and shared (the service keeps one,
+/// `AppService::shopping_dest`), so the administrators' endpoints and the dispatcher reuse one
+/// HTTP client and its pooled connections instead of making a client per request.
+///
+/// Keyed by the whole settings: other settings build anew. Only a destination that was built
+/// is kept; a settings problem (`Err`) is found again at every call, so a CA certificate file
+/// that is fixed later is read again without a settings change. "Simmer only" builds nothing.
+#[derive(Default)]
+pub struct DestinationCache {
+    built: std::sync::Mutex<Option<(DestinationSettings, Arc<dyn Destination>)>>,
+}
+
+impl DestinationCache {
+    /// [`build`] of these settings, from the cache when they are the ones it was built from.
+    pub fn get(&self, s: &DestinationSettings) -> Result<Option<Arc<dyn Destination>>, String> {
+        if s.is_none() {
+            return Ok(None);
+        }
+        if let Some((_, d)) = self.built.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| k == s) {
+            return Ok(Some(d.clone()));
+        }
+        // built outside the lock: reading a CA file or making a client must not hold it
+        let built = build(s)?;
+        if let Some(d) = &built {
+            let mut b = self.built.lock().unwrap_or_else(|e| e.into_inner());
+            match b.as_ref().filter(|(k, _)| k == s) {
+                // another caller built it meanwhile: use that one, so one client is shared
+                Some((_, other)) => return Ok(Some(other.clone())),
+                None => *b = Some((s.clone(), d.clone())),
+            }
+        }
+        Ok(built)
+    }
+}
+
+impl std::fmt::Debug for DestinationCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = self.built.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(s, _)| s.kind.clone());
+        f.debug_struct("DestinationCache").field("built", &kind).finish()
+    }
 }
 
 /// The caller a change from the destination is attributed to: `sync:<type>`.

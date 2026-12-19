@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::models::*;
 use crate::db::shopping::{self as q, AisleRow, ItemRow, ListRecipeRow, ListRow, ListStats, SourceRow};
-use crate::db::{Conn, Pool};
+use crate::db::Conn;
 use crate::density::{self, Verdict};
 use crate::error::AppResult;
 use crate::features::UnitHint;
@@ -25,17 +25,17 @@ pub struct Knowledge {
 }
 
 impl Knowledge {
-    /// Load what is known about these foods, `(name, food key)`. The density cache is read on
-    /// the pool (it is not shopping state); the rest on `conn`, so a transaction sees its own
-    /// writes.
-    pub async fn load(pool: &Pool, conn: &mut Conn, foods: &[(String, String)]) -> AppResult<Knowledge> {
+    /// Load what is known about these foods, `(name, food key)`. Everything is read on `conn`
+    /// (the density cache too, though it is not shopping state), so a transaction sees its own
+    /// writes and no second connection is taken from the pool while `conn` is held.
+    pub async fn load(conn: &mut Conn, foods: &[(String, String)]) -> AppResult<Knowledge> {
         let mut names: Vec<String> = foods.iter().map(|(n, _)| density::name_key(n)).filter(|k| !k.is_empty()).collect();
         names.sort();
         names.dedup();
         let mut keys: Vec<String> = foods.iter().map(|(_, k)| k.clone()).collect();
         keys.sort();
         keys.dedup();
-        let cache = crate::db::densities::get_many(pool, &names).await?.into_iter().filter_map(|r| r.verdict().map(|v| (r.name_key.clone(), (v, r.source.clone())))).collect();
+        let cache = crate::db::densities::get_many_on(conn, &names).await?.into_iter().filter_map(|r| r.verdict().map(|v| (r.name_key.clone(), (v, r.source.clone())))).collect();
         let confirmed = q::density_confirmed(conn, &keys).await?;
         let conversions = q::conversions(conn, &keys)
             .await?
@@ -55,6 +55,14 @@ impl Knowledge {
             })
             .collect();
         Ok(Knowledge { cache, confirmed, conversions })
+    }
+
+    /// Take in what another load knew (foods loaded later in the same write). Both were read
+    /// on the same connection, so an entry of `other` is never older than one of `self`.
+    pub fn extend(&mut self, other: Knowledge) {
+        self.cache.extend(other.cache);
+        self.confirmed.extend(other.confirmed);
+        self.conversions.extend(other.conversions);
     }
 
     /// Add conversions that are not stored (proposed by the AI model in a preview): the rules
@@ -169,12 +177,23 @@ pub struct Render {
 
 impl Render {
     /// Load it for these lines of `list` (sources in `sources`).
-    pub async fn load(pool: &Pool, conn: &mut Conn, list: &ListRow, items: &[ItemRow], hint: UnitHint) -> AppResult<Render> {
+    pub async fn load(conn: &mut Conn, list: &ListRow, items: &[ItemRow], hint: UnitHint) -> AppResult<Render> {
         let all = q::aisles(conn).await?;
         let aisles = store_aisles(list, &all);
         let recipes = q::list_recipes(conn, list.id).await?.into_iter().map(|r| (r.id, r)).collect();
         let foods: Vec<(String, String)> = items.iter().map(|i| (i.name.clone(), i.food_key.clone())).collect();
-        let know = Knowledge::load(pool, conn, &foods).await?;
+        let know = Knowledge::load(conn, &foods).await?;
+        let ids: Vec<Uuid> = items.iter().map(|i| i.id).collect();
+        let kept_apart = q::kept_apart(conn, &ids).await?;
+        Ok(Render { list: list.clone(), aisles, all_aisles: all.into_iter().map(|a| (a.id, a)).collect(), recipes, know, kept_apart, hint: hint_setting(hint) })
+    }
+
+    /// [`Render::load`] with the list's recipes and the knowledge of `items` read already (a
+    /// write that read them once for all its lines): only the aisles and the "keep apart" marks
+    /// are read.
+    pub async fn load_with(conn: &mut Conn, list: &ListRow, items: &[ItemRow], recipes: HashMap<Uuid, ListRecipeRow>, know: Knowledge, hint: UnitHint) -> AppResult<Render> {
+        let all = q::aisles(conn).await?;
+        let aisles = store_aisles(list, &all);
         let ids: Vec<Uuid> = items.iter().map(|i| i.id).collect();
         let kept_apart = q::kept_apart(conn, &ids).await?;
         Ok(Render { list: list.clone(), aisles, all_aisles: all.into_iter().map(|a| (a.id, a)).collect(), recipes, know, kept_apart, hint: hint_setting(hint) })
@@ -289,17 +308,34 @@ pub async fn summary_of(conn: &mut Conn, list: &ListRow) -> AppResult<ListSummar
 }
 
 /// Render these lines of a list (their sources are read on `conn`).
-pub async fn render_items(pool: &Pool, conn: &mut Conn, list: &ListRow, items: &[ItemRow], hint: UnitHint) -> AppResult<Vec<Item>> {
-    let r = Render::load(pool, conn, list, items, hint).await?;
+pub async fn render_items(conn: &mut Conn, list: &ListRow, items: &[ItemRow], hint: UnitHint) -> AppResult<Vec<Item>> {
+    let r = Render::load(conn, list, items, hint).await?;
     let ids: Vec<Uuid> = items.iter().map(|i| i.id).collect();
     let sources = q::sources_of_items(conn, &ids).await?;
     Ok(items.iter().map(|i| r.item(i, sources.get(&i.id).map(Vec::as_slice).unwrap_or(&[]))).collect())
 }
 
+/// [`render_items`] with the sources, the list's recipes and the knowledge of `items` read
+/// already (see [`Render::load_with`]): two statements whatever the number of lines. Every line
+/// of `items` must have its sources in `sources` (a line missing there shows none) and its food
+/// in `know`.
+pub async fn render_items_with(
+    conn: &mut Conn,
+    list: &ListRow,
+    items: &[ItemRow],
+    sources: &HashMap<Uuid, Vec<SourceRow>>,
+    recipes: HashMap<Uuid, ListRecipeRow>,
+    know: Knowledge,
+    hint: UnitHint,
+) -> AppResult<Vec<Item>> {
+    let r = Render::load_with(conn, list, items, recipes, know, hint).await?;
+    Ok(items.iter().map(|i| r.item(i, sources.get(&i.id).map(Vec::as_slice).unwrap_or(&[]))).collect())
+}
+
 /// The whole list: about seven statements whatever its size.
-pub async fn detail(pool: &Pool, conn: &mut Conn, list: &ListRow, hint: UnitHint) -> AppResult<ListDetail> {
+pub async fn detail(conn: &mut Conn, list: &ListRow, hint: UnitHint) -> AppResult<ListDetail> {
     let items = q::items_of_list(conn, list.id, false).await?;
-    let r = Render::load(pool, conn, list, &items, hint).await?;
+    let r = Render::load(conn, list, &items, hint).await?;
     let sources = q::sources_of_list(conn, list.id).await?;
     let out_items: Vec<Item> = items.iter().map(|i| r.item(i, sources.get(&i.id).map(Vec::as_slice).unwrap_or(&[]))).collect();
     // recipes, in the order added, with the lines they feed and whether the recipe is still there

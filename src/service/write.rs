@@ -21,6 +21,7 @@
 //! Replay evidence lives in Git (the `Recipe-Server-*` trailers). The `operations` table is
 //! a cache: a miss there scans Git within [`OP_REPLAY_WINDOW_DAYS`] and refills the table.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
@@ -28,7 +29,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{build_source, build_source_with_existing, ensure_no_symlink, is_ancestor, planned_path, validate_tag_name, AppService};
+use super::{build_source, build_source_with_existing, is_ancestor, planned_path, validate_tag_name, AppService};
 use crate::cooklang;
 use crate::db;
 use crate::error::{AppError, AppResult, ConflictDetails};
@@ -170,6 +171,28 @@ pub struct OpRecord {
     pub committed_at: DateTime<Utc>,
     pub path: Option<String>,
     pub revision: Option<String>,
+}
+
+/// A recipe reference resolved in Git ([`AppService::resolve_in_git_found`]).
+pub(crate) struct Found {
+    pub path: String,
+    /// The tree entry at `path` in the revision resolved against, when it was listed
+    /// (`Some(None)`: listed, nothing there).
+    entry: Option<Option<crate::git::TreeEntry>>,
+    /// The content of that entry's blob, when the resolution read it.
+    bytes: Option<Vec<u8>>,
+    /// path -> blob sha of every regular `.cook` file at that revision, when it was listed.
+    pub tree: Option<HashMap<String, String>>,
+}
+
+impl Found {
+    /// [`LockedRepo::file_at`] for the path at `rev` (the revision resolved against).
+    pub(crate) async fn file(&self, repo: &LockedRepo<'_>, rev: &str) -> AppResult<crate::git::FileAt> {
+        match &self.entry {
+            Some(entry) => repo.file_from_entry(rev, &self.path, entry.clone(), self.bytes.clone()).await,
+            None => repo.file_at(rev, &self.path).await,
+        }
+    }
 }
 
 enum Pushed {
@@ -440,16 +463,21 @@ impl AppService {
         if db_ok {
             self.cache_operation(&rec, &mut db_ok).await;
         }
-        let indexed = db_ok && self.index_after_push(&repo).await;
-        drop(repo);
+        // the lock is released before the index is written (and before its retry pauses)
+        let indexed = db_ok && self.index_after_push_releasing(repo, &commit).await;
         // the pictures are in the published commit and the index serves them from there;
         // until the index caught up the pending copies keep serving them (and expire later)
         if indexed {
             self.release_pending(staged.consumed.clone()).await;
         }
 
-        let id = identity_ops::file_id_at(&self.cfg.repo_dir, &commit, &path, deleted).await;
         let recipe = if indexed && !deleted { self.detail_at(&path).await.ok() } else { None };
+        // the indexed row of the file just written carries the id `file_id_at` would read
+        // from Git, unless the row could not be made (a stale row keeps an older text)
+        let id = match recipe.as_ref().filter(|r| !r.summary.stale && revision.as_deref() == Some(r.summary.blob_sha.as_str())) {
+            Some(r) => r.summary.id,
+            None => identity_ops::file_id_at(&self.cfg.repo_dir, &commit, &path, deleted).await,
+        };
         // saved and indexed, but the index could not read this file: say so explicitly
         let diagnostic = if indexed && !deleted && recipe.as_ref().is_none_or(|r| r.summary.stale) { diagnostic_for(&self.pool, &path).await } else { None };
         Ok(MutationResult {
@@ -526,8 +554,9 @@ impl AppService {
     /// Push and classify. `Rejected` leaves the clone at the freshly fetched remote; a
     /// definite failure is `NotSaved`; an unverifiable one is `OutcomeUnknown` and keeps the
     /// local commit as evidence.
+    /// `commit` is the commit [`LockedRepo::commit`] just made (HEAD), so HEAD is not read again.
     async fn push_classified(&self, repo: &LockedRepo<'_>, commit: &str, op_id: &str) -> AppResult<Pushed> {
-        match repo.push().await {
+        match repo.push_commit(commit).await {
             PushOutcome::Pushed(c) => Ok(Pushed::Published(c)),
             PushOutcome::Rejected => {
                 if let Err(e) = repo.fetch().await {
@@ -595,14 +624,12 @@ impl AppService {
                         },
                     ));
                 }
-                ensure_no_symlink(repo.dir(), path)?;
                 repo.write_file(path, source).await?;
                 let pictures = self.stage_pictures(repo, base, path, None, Some(source)).await?;
                 Ok(Applied::Written { path: path.clone(), subject: format!("Add recipe: {title}"), deleted: false, pictures })
             }
             Target::Update { reference, input, label } => {
-                let path = self.resolve_target(repo, base, reference, spec.expected.as_deref(), op_id).await?;
-                let file = repo.file_at(base, &path).await?;
+                let (path, file) = self.resolve_target_file(repo, base, reference, spec.expected.as_deref(), op_id).await?;
                 let current = file.sha.clone();
                 check_expected(spec.expected.as_deref(), current.as_deref(), &path, op_id)?;
                 let text = match file.read(repo).await {
@@ -626,7 +653,6 @@ impl AppService {
                 if text.as_deref() == Some(source.as_str()) {
                     return Ok(Applied::NoChange { path, revision: current });
                 }
-                ensure_no_symlink(repo.dir(), &path)?;
                 repo.write_file(&path, &source).await?;
                 let pictures = self.stage_pictures(repo, base, &path, text.as_deref(), Some(&source)).await?;
                 let title = parsed.derive(&path).title.unwrap_or_else(|| stem(&path).to_string());
@@ -639,22 +665,19 @@ impl AppService {
                 Ok(Applied::Written { subject, path, deleted: false, pictures })
             }
             Target::Delete { reference } => {
-                let path = self.resolve_target(repo, base, reference, spec.expected.as_deref(), op_id).await?;
-                let file = repo.file_at(base, &path).await?;
+                let (path, file) = self.resolve_target_file(repo, base, reference, spec.expected.as_deref(), op_id).await?;
                 check_expected(spec.expected.as_deref(), file.sha.as_deref(), &path, op_id)?;
                 let old_text = file.read(repo).await.ok().flatten();
                 let title = old_text
                     .as_deref()
                     .and_then(|t| cooklang::parse(t).derive(&path).title)
                     .unwrap_or_else(|| stem(&path).to_string());
-                ensure_no_symlink(repo.dir(), &path)?;
                 repo.remove_file(&path).await?;
                 let pictures = self.stage_pictures(repo, base, &path, old_text.as_deref(), None).await?;
                 Ok(Applied::Written { subject: format!("Delete recipe: {title}"), path, deleted: true, pictures })
             }
             Target::Assign { reference, kind, name, add } => {
-                let path = self.resolve_target(repo, base, reference, spec.expected.as_deref(), op_id).await?;
-                let file = repo.file_at(base, &path).await?;
+                let (path, file) = self.resolve_target_file(repo, base, reference, spec.expected.as_deref(), op_id).await?;
                 let current = file.sha.clone();
                 if spec.expected.is_some() {
                     check_expected(spec.expected.as_deref(), current.as_deref(), &path, op_id)?;
@@ -668,7 +691,6 @@ impl AppService {
                 }
                 let title = cooklang::parse(&new).derive(&path).title.unwrap_or_else(|| stem(&path).to_string());
                 validate_indexable(&new, self.cfg.security.index_max_file_bytes)?;
-                ensure_no_symlink(repo.dir(), &path)?;
                 repo.write_file(&path, &new).await?;
                 let verb = match (add, kind.as_str()) {
                     (true, "category") => "Categorize",
@@ -683,9 +705,10 @@ impl AppService {
                 self.apply_undelete(repo, base, op_id, commit, path, new_path.as_deref(), *drop_missing, notes).await
             }
             Target::Note { reference, text, date } => {
-                let path = self.resolve_target(repo, base, reference, spec.expected.as_deref(), op_id).await?;
+                let found = self.resolve_target_found(repo, base, reference, spec.expected.as_deref(), op_id).await?;
+                let path = found.path.clone();
                 let old = if spec.expected.is_some() {
-                    let file = repo.file_at(base, &path).await?;
+                    let file = found.file(repo, base).await?;
                     check_expected(spec.expected.as_deref(), file.sha.as_deref(), &path, op_id)?;
                     file.read(repo).await?
                 } else {
@@ -699,7 +722,6 @@ impl AppService {
                 })?;
                 let title = cooklang::parse(&new).derive(&path).title.unwrap_or_else(|| stem(&path).to_string());
                 validate_indexable(&new, self.cfg.security.index_max_file_bytes)?;
-                ensure_no_symlink(repo.dir(), &path)?;
                 repo.write_file(&path, &new).await?;
                 Ok(Applied::Written { subject: format!("Add note to recipe: {title}"), path, deleted: false, pictures: Default::default() })
             }
@@ -710,7 +732,21 @@ impl AppService {
     /// longer exists gets a `deleted` conflict rather than a 404 when the old path is known
     /// (a path reference, or an id/slug the index still remembers).
     async fn resolve_target(&self, repo: &LockedRepo<'_>, base: &str, reference: &str, expected: Option<&str>, op_id: &str) -> AppResult<String> {
-        match self.resolve_in_git(repo, base, reference).await {
+        Ok(self.resolve_target_found(repo, base, reference, expected, op_id).await?.path)
+    }
+
+    /// [`Self::resolve_target`] followed by [`LockedRepo::file_at`] at `base`, reusing what
+    /// the resolution listed and read: no second `ls-tree` for the path, and no
+    /// `cat-file` when the id lookup already read the file's blob.
+    async fn resolve_target_file(&self, repo: &LockedRepo<'_>, base: &str, reference: &str, expected: Option<&str>, op_id: &str) -> AppResult<(String, crate::git::FileAt)> {
+        let found = self.resolve_target_found(repo, base, reference, expected, op_id).await?;
+        let file = found.file(repo, base).await?;
+        Ok((found.path, file))
+    }
+
+    /// [`Self::resolve_target`], with what the resolution found.
+    async fn resolve_target_found(&self, repo: &LockedRepo<'_>, base: &str, reference: &str, expected: Option<&str>, op_id: &str) -> AppResult<Found> {
+        match self.resolve_in_git_found(repo, base, reference).await {
             Err(AppError::NotFound(m)) if expected.is_some() => {
                 let r = reference.trim();
                 let old_path = if r.ends_with(".cook") {
@@ -737,25 +773,46 @@ impl AppService {
     ///   that several files carry is a 409 `id_conflict` listing them (see `service::ids`),
     /// * anything else is a slug (file name without `.cook`); a slug that matches more than
     ///   one file is refused (send the path or the id instead).
-    pub(crate) async fn resolve_in_git(&self, repo: &LockedRepo<'_>, rev: &str, reference: &str) -> AppResult<String> {
+    ///
+    /// Keeps the tree entry of the path at `rev` it listed, the blob it read (an id lookup reads
+    /// the candidates' blobs) and the listing of the regular `.cook` files (slug and id
+    /// references list them).
+    pub(crate) async fn resolve_in_git_found(&self, repo: &LockedRepo<'_>, rev: &str, reference: &str) -> AppResult<Found> {
         let r = reference.trim();
         let not_found = || AppError::NotFound(format!("recipe {r} not found"));
         if r.ends_with(".cook") {
             let p = r.trim_start_matches('/');
             safe_rel_path(p)?;
-            return if repo.path_exists_at(rev, p).await? { Ok(p.to_string()) } else { Err(not_found()) };
+            if p.contains('\n') {
+                // `path_state_at` treats it as absent; keep exactly that
+                return if repo.path_exists_at(rev, p).await? {
+                    Ok(Found { path: p.to_string(), entry: None, bytes: None, tree: None })
+                } else {
+                    Err(not_found())
+                };
+            }
+            // what `path_exists_at` decides (anything but nothing or a directory), from one listing
+            return match repo.entry_at(rev, p).await? {
+                Some(e) if e.kind != "tree" => Ok(Found { path: p.to_string(), entry: Some(Some(e)), bytes: None, tree: None }),
+                _ => Err(not_found()),
+            };
         }
-        let tree = repo.ls_tree_cook(rev).await?;
-        if let Ok(id) = Uuid::parse_str(r) {
-            return super::ids::resolve_id_at(repo.dir(), rev, &tree, &id).await;
-        }
-        let mut matches: Vec<&String> = tree.keys().filter(|p| stem(p) == r).collect();
-        matches.sort();
-        match matches.len() {
-            0 => Err(not_found()),
-            1 => Ok(matches[0].clone()),
-            _ => Err(crate::db::ambiguous_slug_error(r, matches.iter().map(|s| s.to_string()).collect())),
-        }
+        let entries = repo.ls_tree_entries(rev).await?;
+        // what `ls_tree_cook` returns: the regular files only
+        let tree: HashMap<String, String> = entries.iter().filter(|(_, e)| e.is_regular_file()).map(|(p, e)| (p.clone(), e.sha.clone())).collect();
+        let (path, bytes) = if let Ok(id) = Uuid::parse_str(r) {
+            super::ids::resolve_id_at(repo.dir(), rev, &tree, &id).await?
+        } else {
+            let mut matches: Vec<&String> = tree.keys().filter(|p| stem(p) == r).collect();
+            matches.sort();
+            match matches.len() {
+                0 => return Err(not_found()),
+                1 => (matches[0].clone(), None),
+                _ => return Err(crate::db::ambiguous_slug_error(r, matches.iter().map(|s| s.to_string()).collect())),
+            }
+        };
+        let entry = entries.get(&path).cloned();
+        Ok(Found { path, entry: Some(entry), bytes, tree: Some(tree) })
     }
 
     // ----- replay evidence --------------------------------------------------------------
@@ -897,6 +954,59 @@ impl AppService {
             diagnostic: None,
             warnings: vec![],
         })
+    }
+
+    /// [`Self::index_after_push`], releasing the repository lock as soon as the work is
+    /// planned: the index transaction and the pauses between attempts run without it, as
+    /// [`Self::sync_inner`] does. `commit` is the pushed commit (HEAD of the clone under
+    /// `repo`), so HEAD is not read again. A retry (an error, or a marker another writer
+    /// moved) takes the lock again only to plan, from `origin/<branch>` (published commits
+    /// only: a later writer may have left an unpushed commit at HEAD as evidence).
+    pub(super) async fn index_after_push_releasing(&self, repo: LockedRepo<'_>, commit: &str) -> bool {
+        let mut first = Some((repo, commit.to_string()));
+        for attempt in 1..=INDEX_ATTEMPTS {
+            match self.index_released_once(first.take()).await {
+                Ok(_) => return true,
+                Err(e) => {
+                    tracing::warn!(attempt, error = %e, "indexing after a confirmed push failed; the write is saved");
+                    if db_down(&e) || attempt == INDEX_ATTEMPTS {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150 * attempt as u64)).await;
+                }
+            }
+        }
+        false
+    }
+
+    /// One attempt of [`Self::index_after_push_releasing`]: plan under the lock (`first`: the
+    /// lock still held and the commit to plan for; else the lock is taken again and the plan
+    /// is made for `origin/<branch>`), then apply without it. Plans again when another writer
+    /// moved the marker in between.
+    async fn index_released_once(&self, mut first: Option<(LockedRepo<'_>, String)>) -> AppResult<SyncReport> {
+        for _ in 0..5 {
+            let plan = {
+                let (repo, head) = match first.take() {
+                    Some((r, h)) => (r, h),
+                    None => {
+                        let r = self.git.lock().await?;
+                        let h = r.remote_head().await?;
+                        (r, h)
+                    }
+                };
+                let planned = self.plan_locked(&repo, false, Some(head)).await?;
+                drop(repo);
+                match planned {
+                    super::Planned::UpToDate(r) => return Ok(r),
+                    super::Planned::Work(p) => p,
+                }
+            };
+            if let Some(r) = self.apply_plan(&plan).await? {
+                return Ok(r);
+            }
+            tracing::info!("index marker moved while indexing after a push; planning again");
+        }
+        Err(AppError::Internal("the index marker kept moving while indexing after a push; try again".into()))
     }
 
     /// Index from the pushed HEAD (rows and marker in one transaction, done by the indexing
@@ -1136,6 +1246,10 @@ async fn single_path_of(repo: &LockedRepo<'_>, commit: &str) -> (Option<String>,
 }
 
 pub(super) async fn repo_commit_time(repo: &LockedRepo<'_>, commit: &str) -> DateTime<Utc> {
+    // a commit this hold made: its time was read with its sha
+    if let Some(t) = repo.known_commit_time(commit).and_then(|t| Utc.timestamp_opt(t, 0).single()) {
+        return t;
+    }
     match super::git_output(repo.dir(), &["log", "-1", "--format=%ct", commit]).await {
         Ok((true, out)) => String::from_utf8_lossy(&out).trim().parse::<i64>().ok().and_then(|t| Utc.timestamp_opt(t, 0).single()).unwrap_or_else(Utc::now),
         _ => Utc::now(),

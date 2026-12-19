@@ -129,12 +129,23 @@ a.meta-pill:hover { color: var(--accent-hover, var(--accent)); text-decoration-t
 .tick-line:has(> .tick-count:empty) { display: none; }
 .tick-line .clear-ticks { padding-inline: var(--s2); }
 .recipe-cookware .recipe-section-title { font-size: var(--fs-lg); }
-/* amounts by weight (views/recipe-weights.js): a small toggle in the heading row, an error under
- * that row, the notes and what is weighed under the list. It is quieter than the title: plain
- * small text like Hide beside it, and when pressed a tinted chip only as tall as the text line.
- * The chip is drawn by ::after, so the button keeps its full touch height around it. The text
- * weight does not change, so the width stays (a 360px phone has the title, this and Hide on one
+/* amounts by weight (views/recipe-weights.js): a small toggle in the heading row with, while it is
+ * on, an icon-only "Weight options" menu left of it (left, so the toggle at the right end does not
+ * move when the menu button comes and goes); an error under that row; under the list one line about
+ * estimates and what can still be done. Both controls are quieter than the title: plain small text
+ * like Hide beside them, and when pressed or hovered a tinted chip only as tall as the text line.
+ * The chip is drawn by ::after, so the buttons keep their full touch height around it. The text
+ * weight does not change, so the width stays (a 360px phone has the title, both and Hide on one
  * line). */
+/* the row is tight: 234px for the title and both in the 260px column of a wide page, and on a
+ * 360px phone Show/Hide as well. So the menu button is narrow and has no gap beside it, nor Hide
+ * (the toggle's own padding keeps the texts apart); Hide is a little tighter and reaches 4px further
+ * into the panel's padding (its chevron, which has room inside its box, then lines up with the
+ * list's right edge); the title keeps 4px */
+.weights-control { display: inline-flex; align-items: center; }
+.ing-head:has(.weights-control) { column-gap: var(--s1); }
+.ing-tools:has(> .weights-control) { gap: 0; margin-right: calc(-1 * var(--s3)); }
+.weights-control + .ing-toggle { padding-inline-start: var(--s1); gap: var(--s1); }
 .weights-toggle {
   position: relative; isolation: isolate; min-height: 32px; padding-inline: var(--s2) 10px; gap: var(--s1);
   border-color: transparent; background: transparent; color: var(--ink-2); font-size: var(--fs-xs);
@@ -161,7 +172,42 @@ a.meta-pill:hover { color: var(--accent-hover, var(--accent)); text-decoration-t
   content: ""; width: 14px; height: 14px; box-sizing: border-box; border-radius: 50%; flex: none;
   border: 2px solid currentColor; border-right-color: transparent; animation: spin 0.8s linear infinite;
 }
-@media (min-width: 900px) { .ing-tools:has(> .weights-toggle) { margin-right: 0; } }
+/* the menu button: as quiet as the toggle, narrower than a usual icon button (the row is tight);
+ * its hover chip is a 24px circle, as tall as the toggle's */
+.weights-options {
+  position: relative; isolation: isolate; display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; min-height: 32px; padding: 0; border: 0; background: transparent; color: var(--ink-2);
+  -webkit-tap-highlight-color: transparent;
+}
+.weights-options::after {
+  content: ""; position: absolute; z-index: -1; inset-inline: 0; top: 50%; height: 24px; transform: translateY(-50%);
+  border-radius: var(--r-pill); transition: background-color var(--fast) var(--ease);
+}
+.weights-options:hover, .weights-options[aria-expanded="true"] { color: var(--ink); }
+.weights-options:hover::after, .weights-options[aria-expanded="true"]::after { background: var(--surface-2); }
+.weights-options:focus-visible { outline: none; }
+.weights-options:focus-visible::after { outline: 2px solid var(--accent); outline-offset: 2px; }
+.weights-options.by-pointer:focus-visible::after { outline: none; }
+@media (pointer: coarse), (max-width: 599px) { .weights-options { min-height: var(--tap); } }
+.weights-options .icon { width: 14px; height: 14px; }
+/* the note under "Small spoon amounts", lined up with the item names (past the tick) */
+.weights-small-hint {
+  max-width: 34ch; padding: 0 var(--s3) var(--s2) calc(2 * var(--s3) + 20px);
+  color: var(--ink-2); font-size: var(--fs-xs); line-height: 1.4; white-space: normal;
+}
+@media (max-width: 599px) { .weights-small-hint { max-width: none; } }
+/* as a dropdown the menu hangs from the heading row's right end, no wider than the panel: from
+ * 900px the panel sits in a column that scrolls on its own and would cut off anything past its sides */
+.ing-head:has(.weights-options-wrap) { position: relative; }
+.weights-options-wrap { position: static; }
+/* in the narrowest column the names wrap rather than lose their ends; under 600px the menu is a
+ * bottom sheet as everywhere */
+@media (min-width: 600px) {
+  .weights-options-wrap > .menu { max-width: min(320px, 100%); }
+  .weights-options-wrap .menu-item { white-space: normal; padding-block: var(--s1); }
+  .weights-options-wrap .menu-label { overflow: visible; }
+}
+@media (min-width: 900px) { .ing-tools:has(> .weights-control) { margin-right: 0; } }
 .weights-error { margin-bottom: var(--s3); }
 .weights-error:empty { display: none; }
 .ing-weights-foot { display: flex; flex-direction: column; gap: var(--s2); padding-top: var(--s3); }

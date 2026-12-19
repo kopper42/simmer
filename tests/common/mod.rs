@@ -97,7 +97,7 @@ impl Fx {
 
     pub async fn wipe(svc: &AppService) {
         let tables =
-            ["recipes", "ingredients", "cookware", "steps", "timers", "tags", "recipe_tags", "recipe_images", "image_files", "repo_state", "index_diagnostics", "operations", "search_words"];
+            ["recipes", "ingredients", "tags", "recipe_tags", "image_files", "repo_state", "index_diagnostics", "operations", "search_words"];
         simmer::db::testing::truncate(&svc.pool, &tables, "RESTART IDENTITY CASCADE").await;
     }
 

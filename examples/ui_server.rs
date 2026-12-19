@@ -443,7 +443,7 @@ async fn setup(port: u16, opts: &Opts) -> anyhow::Result<(tempfile::TempDir, Env
     anyhow::ensure!(!svc.pool.is_sqlite(), "this development server needs a Postgres DATABASE_URL (its failure injection is a Postgres trigger)");
     simmer::db::testing::try_execute(&svc.pool, "DROP TRIGGER IF EXISTS ui_server_fail_index ON repo_state", &[]).await?;
     let tables =
-        ["recipes", "ingredients", "cookware", "steps", "timers", "tags", "recipe_tags", "recipe_images", "image_files", "repo_state", "index_diagnostics", "operations"];
+        ["recipes", "ingredients", "tags", "recipe_tags", "image_files", "repo_state", "index_diagnostics", "operations"];
     simmer::db::testing::truncate(&svc.pool, &tables, "RESTART IDENTITY CASCADE").await;
     // the shopping lists of an earlier run (made on first use: the store, its aisles, the default list)
     let shopping: Vec<String> = [

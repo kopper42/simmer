@@ -29,6 +29,10 @@
 //!     files concatenated in link order, so the cascade is unchanged; it sits in the same
 //!     directory, so a relative `url(...)` in any of them still resolves), linked in their place;
 //!     the files themselves stay embedded and are served at their own addresses as before;
+//!   * `css/app.css` and `css/print.css`, the two stylesheets the page loads, are minified
+//!     (src/css_min.rs: comments and needless whitespace out, nothing a browser would read
+//!     differently); `print.css` is served minified at its own address too. The other files
+//!     under `static/assets/css` are served as written;
 //!   * every `/assets/css/` and `/assets/js/` address in it gets the build's asset version:
 //!     `/assets/v/<ASSET_VERSION>/js/main.js`. ASSET_VERSION is the first 16 hex digits of a
 //!     SHA-256 over every embedded asset's path and digest, so it changes when any file changes;
@@ -48,6 +52,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+// The CSS minifier (comments and needless whitespace out). It lives under src/ because the
+// image build copies only src/ and build.rs, but it is not a module of the crate.
+#[path = "src/css_min.rs"]
+mod css_min;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const UNKNOWN: &str = "unknown";
@@ -446,8 +455,17 @@ fn embed_assets(manifest_dir: &Path) {
     let (core_css, app_css) = concat_core_css(manifest_dir, &index_src);
     assert!(!core_css.is_empty(), "static/index.html links no stylesheet");
     let app_css_path = out_dir.join("app.css");
-    write_if_changed(&app_css_path, &app_css);
+    let app_css = css_min::minify_css(std::str::from_utf8(&app_css).expect("the stylesheets are UTF-8"));
+    write_if_changed(&app_css_path, app_css.as_bytes());
     files.push(("css/app.css".to_string(), app_css_path));
+    // print.css is loaded by the page as well (media="print"): served minified
+    println!("cargo:rerun-if-changed=src/css_min.rs");
+    for (rel, path) in files.iter_mut().filter(|(rel, _)| rel == "css/print.css") {
+        let src = std::fs::read_to_string(&*path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let min_path = out_dir.join("print.min.css");
+        write_if_changed(&min_path, css_min::minify_css(&src).as_bytes());
+        *path = min_path;
+    }
     let todo: Vec<(String, PathBuf)> = files.into_iter().map(|(rel, path)| (rel, path.canonicalize().unwrap_or(path))).collect();
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(todo.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);

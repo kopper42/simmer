@@ -244,17 +244,41 @@ struct Env {
     admin: Login,
 }
 
-fn env(tweak: impl FnOnce(&mut Config)) -> Env {
-    let pool = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_millis(40)).connect_lazy(DEAD_DB).unwrap().into();
+fn dead_pool() -> simmer::db::Pool {
+    sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_millis(40)).connect_lazy(DEAD_DB).unwrap().into()
+}
+
+/// The service before [`Env::on`] gives it sessions. Building it takes about 0.1 s (mostly the
+/// HTTP clients of the AI models), so a test that wants many servers builds it once.
+fn service(tweak: impl FnOnce(&mut Config)) -> AppService {
     let mut cfg = Config::for_tests(DEAD_DB);
     tweak(&mut cfg);
-    let svc = session::offline_service(&AppService::from_parts(pool, cfg), &["alice"]);
-    Env { user: session::offline_login(&svc, "bob"), admin: session::offline_login(&svc, "alice"), app: routes::app(svc) }
+    AppService::from_parts(dead_pool(), cfg)
+}
+
+fn access_service(access: AccessConfig) -> AppService {
+    access.validate().unwrap();
+    service(|c| c.access = access)
+}
+
+impl Env {
+    /// A server of its own on `base`: its own pool, sessions, session epochs and gate (with
+    /// the limit on changes without a login), so logging out and ending sessions on it touch
+    /// no other server. Takes a few milliseconds.
+    fn on(base: &AppService) -> Env {
+        let mut base = base.clone();
+        base.pool = dead_pool();
+        let svc = session::offline_service(&base, &["alice"]);
+        Env { user: session::offline_login(&svc, "bob"), admin: session::offline_login(&svc, "alice"), app: routes::app(svc) }
+    }
+}
+
+fn env(tweak: impl FnOnce(&mut Config)) -> Env {
+    Env::on(&service(tweak))
 }
 
 fn with_access(access: AccessConfig) -> Env {
-    access.validate().unwrap();
-    env(|c| c.access = access)
+    Env::on(&access_service(access))
 }
 
 struct Reply {
@@ -374,42 +398,56 @@ fn settings() -> Vec<(&'static str, AccessConfig, Vec<(Group, &'static str)>)> {
 
 #[tokio::test]
 async fn every_route_under_every_preset_admits_and_refuses_as_the_levels_say() {
+    // about 2,700 requests, run side by side: an admitted one waits on the database that
+    // does not answer. Each request names its setting, method, path and visitor when it fails.
+    let mut requests = tokio::task::JoinSet::new();
     for (name, access, levels) in settings() {
         // the levels this test expects are the levels the settings give
         for (g, level) in &levels {
             assert_eq!(access.level(*g).name(), *level, "{name}: {}", g.name());
         }
-        let mut seen = std::collections::BTreeSet::new();
+        let base = access_service(access);
         for (ep, _) in routes::table() {
             if ep.path == "/api/login" {
                 continue; // would count against the login limit; reachable by its rule, checked below
             }
             for visitor in Visitor::ALL {
                 // a server of its own for every request: logging out and ending sessions work here
-                let e = with_access(access.clone());
-                let headers = match visitor {
-                    Visitor::Anonymous => vec![],
-                    Visitor::User => e.user.headers(),
-                    Visitor::Admin => e.admin.headers(),
-                };
-                let r = send(&e.app, ep.method, &concrete(ep.path), &headers, Some(json!({ "uid": "nobody" })), PEER).await;
-                let want = expected_outcome(&ep.rule, &levels, visitor);
-                let got = r.refusal().unwrap_or("allow");
-                assert_eq!(got, want, "{name}: {} {} as {visitor:?}: {} {}", ep.method, ep.path, r.status, r.body);
-                match want {
-                    "login" => assert_eq!(r.status, StatusCode::UNAUTHORIZED),
-                    "forbidden" | "off" => assert_eq!(r.status, StatusCode::FORBIDDEN),
-                    _ => {}
-                }
-                if want == "off" {
-                    assert!(r.message().contains("switched off") && r.message().contains("= off"), "{}", r.body);
-                }
-                seen.insert(want);
+                let e = Env::on(&base);
+                let (ep, levels) = (ep.clone(), levels.clone());
+                requests.spawn(async move {
+                    let headers = match visitor {
+                        Visitor::Anonymous => vec![],
+                        Visitor::User => e.user.headers(),
+                        Visitor::Admin => e.admin.headers(),
+                    };
+                    let r = send(&e.app, ep.method, &concrete(ep.path), &headers, Some(json!({ "uid": "nobody" })), PEER).await;
+                    let want = expected_outcome(&ep.rule, &levels, visitor);
+                    let got = r.refusal().unwrap_or("allow");
+                    assert_eq!(got, want, "{name}: {} {} as {visitor:?}: {} {}", ep.method, ep.path, r.status, r.body);
+                    match want {
+                        "login" => assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{name}: {} {} as {visitor:?}", ep.method, ep.path),
+                        "forbidden" | "off" => assert_eq!(r.status, StatusCode::FORBIDDEN, "{name}: {} {} as {visitor:?}", ep.method, ep.path),
+                        _ => {}
+                    }
+                    if want == "off" {
+                        assert!(r.message().contains("switched off") && r.message().contains("= off"), "{name}: {} {} as {visitor:?}: {}", ep.method, ep.path, r.body);
+                    }
+                    (name, want)
+                });
             }
         }
-        let e = with_access(access);
+        let e = Env::on(&base);
         let r = send(&e.app, "POST", "/api/login", &[], Some(json!({ "uid": "nobody", "password": "x" })), PEER).await;
         assert!(r.refusal().is_none(), "{name}: the login itself is always reachable: {} {}", r.status, r.body);
+    }
+    let mut seen = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
+    while let Some(done) = requests.join_next().await {
+        let (name, want) = done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+        seen.entry(name).or_default().insert(want);
+    }
+    for (name, _, _) in settings() {
+        let seen = &seen[name];
         assert!(seen.contains("allow") && seen.contains("login"), "{name}: {seen:?}");
     }
 }

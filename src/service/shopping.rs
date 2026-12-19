@@ -155,17 +155,25 @@ impl AppService {
         self.shopping_defaults().await
     }
 
-    /// Make the defaults once (see the module documentation). Cheap when they exist: one read.
+    /// Make the defaults once (see the module documentation). Free when this service saw them
+    /// made already ([`AppService::shopping_defaults_made`]); else one read when they exist.
     pub async fn shopping_defaults(&self) -> AppResult<()> {
+        use std::sync::atomic::Ordering;
+        if self.shopping_defaults_made.load(Ordering::Acquire) {
+            return Ok(());
+        }
         {
             let mut c = db::acquire(&self.pool).await?;
             if q::setting_get(&mut c, q::DEFAULTS_KEY).await?.is_some() {
+                self.shopping_defaults_made.store(true, Ordering::Release);
                 return Ok(());
             }
         }
         let mut tx = db::begin(&self.pool).await?;
         q::lock_defaults(&mut tx).await?;
         if q::setting_get(&mut tx, q::DEFAULTS_KEY).await?.is_some() {
+            drop(tx);
+            self.shopping_defaults_made.store(true, Ordering::Release);
             return Ok(());
         }
         let stores = q::stores(&mut tx).await?;
@@ -188,7 +196,9 @@ impl AppService {
             q::insert_staple_missing(&mut tx, &q::StapleRow { food_key: s.food_key, name: s.name, synonyms: s.synonyms, running_low: false, state: "staple".into() }).await?;
         }
         q::setting_set(&mut tx, q::DEFAULTS_KEY, "1").await?;
-        db::commit(tx).await
+        db::commit(tx).await?;
+        self.shopping_defaults_made.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// The list `{list}` names (an id or `default`), read on `conn`; `lock` holds its row to the
@@ -259,7 +269,7 @@ impl AppService {
         self.shopping_ready().await?;
         let mut c = db::acquire(&self.pool).await?;
         let row = self.shopping_list_row(&mut c, list, false).await?;
-        view::detail(&self.pool, &mut c, &row, self.cfg.shopping.unit_hint).await
+        view::detail(&mut c, &row, self.cfg.shopping.unit_hint).await
     }
 
     /// `GET /api/shopping/lists/{list}/changes?since=N`: one statement on the outbox after the

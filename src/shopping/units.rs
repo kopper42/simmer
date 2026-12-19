@@ -283,18 +283,6 @@ pub enum HintSetting {
     Us,
 }
 
-impl HintSetting {
-    /// `off`, `metric` or `us` (case ignored); anything else is `None`.
-    pub fn parse(s: &str) -> Option<HintSetting> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(HintSetting::Off),
-            "metric" => Some(HintSetting::Metric),
-            "us" => Some(HintSetting::Us),
-            _ => None,
-        }
-    }
-}
-
 fn is_us(unit: &str) -> bool {
     matches!(
         unit_key(unit).as_str(),

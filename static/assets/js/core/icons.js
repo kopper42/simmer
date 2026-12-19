@@ -67,6 +67,11 @@ const DEFS = {
   calendar: [['rect', { x: 3.5, y: 5, width: 17, height: 15.5, rx: 2 }], P('M3.5 10h17'), P('M8 3v4M16 3v4')],
   // a shopping cart: the shopping lists
   cart: [P('M2.5 4h2.6l2.2 10.2a1.5 1.5 0 0 0 1.5 1.2h8.6a1.5 1.5 0 0 0 1.5-1.1L20.5 8H6.2'), C(9.5, 19.5, 1.4), C(17, 19.5, 1.4)],
+  // the cart with a plus at its opened corner: put something on a shopping list ("Add to list").
+  // The plain cart goes to the lists; the two are side by side on a recipe page.
+  'cart-plus': [P('M2.5 4h2.6l2.2 10.2a1.5 1.5 0 0 0 1.5 1.2h8.6a1.5 1.5 0 0 0 1.5-1.1l.75-2.9'), P('M6.2 8h6.6'), C(9.5, 19.5, 1.4), C(17, 19.5, 1.4), P('M18.2 2.6v6.4M15 5.8h6.4')],
+  // two ticked rows: choose several things from a list (Home's "Select recipes")
+  select: [P('M3.5 7l2 2 3.5-4'), P('M12.5 7h8'), P('M3.5 16.5l2 2 3.5-4'), P('M12.5 16.5h8')],
   // a pantry jar (lid, shoulders, a label band): a staple, a food the household always has
   jar: [['rect', { x: 7.5, y: 3, width: 9, height: 3.5, rx: 1 }], P('M8.5 6.5c0 1.5-2 2-2 4.2V19a2 2 0 0 0 2 2h7a2 2 0 0 0 2-2v-8.3c0-2.2-2-2.7-2-4.2'), P('M6.5 12.5h11M6.5 16.5h11')],
   // up and down arrows: move an item in an order

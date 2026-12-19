@@ -109,3 +109,17 @@ export function relTime(v, now = Date.now()) {
   if (a < 7 * 86400) return plural(Math.round(a / 86400), 'day') + ' ago';
   return fmtDateTime(v);
 }
+
+/**
+ * A message of the server as a sentence: a capital first letter (unless it starts with the name
+ * of a setting, a file or an address, which keep their spelling) and a full stop.
+ * @param {string} message
+ * @returns {string}
+ */
+export function say(message) {
+  const m = String(message || '').trim();
+  if (!m) return 'The server gave no reason.';
+  const first = m.split(/\s/, 1)[0];
+  const name = /[._/\\{}=:@]/.test(first.replace(/[:.,;]$/, ''));
+  return (name ? m : m[0].toUpperCase() + m.slice(1)) + (/[.!?]$/.test(m) ? '' : '.');
+}

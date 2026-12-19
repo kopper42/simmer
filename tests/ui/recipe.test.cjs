@@ -109,13 +109,13 @@ test('ingredient ticks: kept for the tab per recipe, counted, and cleared with "
     assert.equal(await page.locator('ul.ingredients input:checked').count(), 0, 'clearing is remembered too');
   }));
 
-test('logged in: the "More" menu has Download .cook, Edit and Delete', () =>
+test('logged in: the "More" menu has Make a variation, Download .cook, Edit and Delete', () =>
   withPage({ login: 'alice', hash: '#/r/bread' }, async ({ page }) => {
     await page.getByRole('heading', { name: 'Bread', level: 1 }).waitFor();
     const menu = await openMore(page);
-    assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), ['Download .cook', 'Share', 'Print', 'History', 'Edit', 'Delete']);
+    assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), ['Make a variation', 'Download .cook', 'Share', 'Print', 'History', 'Edit', 'Delete']);
     assert.equal(await menu.getByRole('menuitem', { name: 'Edit' }).getAttribute('href'), '#/r/0e2a9b71-8c6d-5cd5-9b75-116c4a2a1fe8/edit');
-    assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Download .cook', 'focus moves into the menu');
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Make a variation', 'focus moves into the menu');
   }));
 
 test('a stale recipe shows a banner with the diagnostic', () =>
@@ -255,7 +255,7 @@ test('print: when the QR encoder cannot be loaded the visitor is told, and the p
     assert.equal(await page.locator('.recipe-print-links .print-link-url').count(), 1, 'the address is written out under where the code would be');
   }));
 
-test('the sheets behind Scale, Ask, Variation and History load on first use; one that cannot be loaded is said and works on the next try', () =>
+test('the sheets behind Scale, Ask, Make a variation and History load on first use; one that cannot be loaded is said and works on the next try', () =>
   withPage({ login: 'alice', allowConsole: [/ERR_FAILED/] }, async ({ page }) => {
     let fail = true;
     await page.route('**/js/views/recipe-history.js', (route) => (fail ? route.abort() : route.continue()));

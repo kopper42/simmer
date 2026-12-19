@@ -756,14 +756,19 @@ pub fn parse_quantity(q: &str) -> Option<f64> {
             }
             Some(a / b)
         } else {
-            s.trim().replace(',', ".").parse().ok()
+            let s = s.trim();
+            // a decimal comma ("1,5") only costs a copy when there is one
+            if s.contains(',') { s.replace(',', ".").parse().ok() } else { s.parse().ok() }
         }
     }
-    let parts: Vec<&str> = q.split_whitespace().collect();
-    match parts.len() {
-        1 => frac(parts[0]),
-        2 => Some(frac(parts[0])? + frac(parts[1])?),
-        _ => None,
+    let mut parts = q.split_whitespace();
+    let (first, second) = (parts.next()?, parts.next());
+    if parts.next().is_some() {
+        return None;
+    }
+    match second {
+        None => frac(first),
+        Some(second) => Some(frac(first)? + frac(second)?),
     }
 }
 
@@ -1021,8 +1026,13 @@ impl Recipe {
     }
 
     pub fn steps(&self) -> Vec<StepView> {
+        self.steps_with_pictures(&crate::images::pictures_of(self))
+    }
+
+    /// As [`Self::steps`], with the recipe's pictures already worked out by
+    /// [`crate::images::pictures_of`] (a caller that needs them anyway reads the metadata once).
+    pub fn steps_with_pictures(&self, pics: &crate::images::RecipePictures) -> Vec<StepView> {
         let mut out = vec![];
-        let pics = crate::images::pictures_of(self);
         for section in &self.sections {
             for item in &section.items {
                 if let Item::Step { segments } = item {
@@ -1616,6 +1626,8 @@ mod tests {
         let r = parse("---\ntitle: A\ntags: a\n---\n>> title: B\n>> tags: b\nS\n");
         assert_eq!(r.metadata["title"], "A");
         assert_eq!(r.derive("x.cook").tags, ["a", "b"]);
+        // the singular `>> tag:` is a tag key too
+        assert_eq!(parse("---\ntags: a\n---\n>> tag: b\nS\n").derive("x.cook").tags, ["a", "b"]);
         // block scalars and nested maps read as before
         let r = parse("---\nd: |\n  a\n  b\nsource:\n  name: G\n---\nS\n");
         assert_eq!(r.metadata["d"], "a\nb");

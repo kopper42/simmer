@@ -1,8 +1,7 @@
-//! `readiness`, `sync_status` and `tag_listing` read the index state with fewer statements and
-//! one `git rev-parse` (plan 2.3.2). Their bodies must be what the old reads gave in every
-//! state: each test computes the old answer with the old reads (one `get_state` per key,
-//! `count_recipes` and `count_stale`, one `git rev-parse --verify` per name) and compares the
-//! serialized bodies. Needs `TEST_DATABASE_URL` (skips without it) and the `git` CLI.
+//! `readiness`, `sync_status` and `tag_listing` read the index state with few statements and
+//! one `git rev-parse` (plan 2.3.2). Each test walks the states the index and the clone can be
+//! in and asserts, in each, every field these bodies take from the database or the clone.
+//! Needs `TEST_DATABASE_URL` (skips without it) and the `git` CLI.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -97,169 +96,136 @@ impl Env {
         db::testing::execute(&self.pool, "INSERT INTO repo_state (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", &[key, value]).await;
     }
 
-    /// The old `git_rev`: `rev-parse --verify --quiet <rev>^{commit}`, one name at a time.
-    fn old_rev(&self, rev: &str) -> Option<String> {
-        let out = Command::new("git").arg("-C").arg(&self.svc.cfg.repo_dir).args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    /// The commit at the tip of the test's own branch (what was pushed last).
+    fn pushed(&self) -> String {
+        git(&self.work, &["rev-parse", "HEAD"])
     }
 
-    fn old_refs(&self) -> (Option<String>, Option<String>) {
-        (self.old_rev("HEAD"), self.old_rev(&format!("origin/{}", self.svc.cfg.repo_branch)))
+    /// The fields of `readiness` and `sync_status` that come from the database or the clone
+    /// (the rest is in-memory state these reads do not touch). Timestamps as whether they are
+    /// set; diagnostics as their paths.
+    async fn reads(&self) -> Value {
+        let (ready, r) = self.svc.readiness().await;
+        assert_eq!(json!(ready), r["ready"]);
+        let s = self.svc.sync_status().await.unwrap();
+        let (c, i) = (&r["checks"]["clone"], &r["checks"]["index"]);
+        let paths = |v: &Value| v.as_array().unwrap().iter().map(|d| d["path"].clone()).collect::<Vec<_>>();
+        json!({
+            "ready": ready,
+            "status": r["status"],
+            "degraded": r["degraded"],
+            "database": r["checks"]["database"]["ok"],
+            "clone": [c["ok"], c["head"], c["remote_head"]],
+            "index": [i["ok"], i["indexed_head"], i["caught_up"], i["stored_format_version"]],
+            "heads": [s["indexed_head"], s["local_head"], s["remote_head"], s["remote_head_known"]],
+            "in_sync": s["in_sync"],
+            "indexing_pending": s["indexing_pending"],
+            "stored_index_format_version": s["stored_index_format_version"],
+            "recipes": s["recipes"],
+            "stale_recipes": s["stale_recipes"],
+            "diagnostics": paths(&s["diagnostics"]),
+            "identity_diagnostics": s["identity_diagnostics"],
+            "synced_at": s["last_successful_sync_at"].is_string(),
+            "indexed_at": s["last_indexed_at"].is_string(),
+        })
     }
 
-    /// `readiness` as the old reads give it: the new body with every field that comes from
-    /// the database or the clone replaced by the old reads' value (the rest is the in-memory
-    /// state, which the change does not touch).
-    async fn check_readiness(&self) -> Value {
-        let (ready, body) = self.svc.readiness().await;
-        let db_ok = db::ping(&self.pool).await.is_ok();
-        let (local, remote) = self.old_refs();
-        let (indexed, stored_ver) = if db_ok {
-            (db::get_state(&self.pool, "indexed_head").await.ok().flatten(), db::get_state(&self.pool, "index_format_version").await.ok().flatten())
-        } else {
-            (None, None)
-        };
-        let version_current = stored_ver.as_deref() == Some(db::INDEX_FORMAT_VERSION.to_string().as_str());
-        let target = remote.clone().or_else(|| local.clone());
-        let caught_up = indexed.is_some() && indexed == target && version_current;
-        let (clone_ok, index_ok) = (local.is_some(), indexed.is_some());
-        let old_ready = db_ok && clone_ok && index_ok;
-        let mut want = body.clone();
-        want["ready"] = json!(old_ready);
-        want["checks"]["database"] = json!({ "ok": db_ok });
-        want["checks"]["clone"] = json!({ "ok": clone_ok, "head": local, "remote_head": remote });
-        want["checks"]["index"]["ok"] = json!(index_ok);
-        want["checks"]["index"]["indexed_head"] = json!(indexed);
-        want["checks"]["index"]["caught_up"] = json!(caught_up);
-        want["checks"]["index"]["stored_format_version"] = json!(stored_ver);
-        let degraded = old_ready && !body["checks"]["remote"]["ok"].as_bool().unwrap();
-        want["degraded"] = json!(degraded);
-        let startup = body["startup"]["state"].as_str();
-        let status = if degraded {
-            "degraded"
-        } else if old_ready {
-            "ready"
-        } else if !db_ok {
-            "database_unavailable"
-        } else if matches!(startup, Some("fetching" | "indexing" | "indexing_local_clone")) || (clone_ok && !index_ok && body["checks"]["remote"]["ok"] == true) {
-            "indexing"
-        } else {
-            "not_ready"
-        };
-        want["status"] = json!(status);
-        assert_eq!(ready, old_ready);
-        assert_eq!(serde_json::to_string(&body).unwrap(), serde_json::to_string(&want).unwrap());
-        body
-    }
-
-    /// `sync_status` as the old reads give it (see [`Env::check_readiness`]).
-    async fn check_sync_status(&self) -> Value {
-        let body = self.svc.sync_status().await.unwrap();
-        let get = |k: &'static str| db::get_state(&self.pool, k);
-        let indexed = get("indexed_head").await.unwrap();
-        let stored = get("index_format_version").await.unwrap();
-        let last_ok_at = get("last_successful_sync_at").await.unwrap();
-        let last_indexed_at = get("last_indexed_at").await.unwrap();
-        let (local, remote) = self.old_refs();
-        let version_current = stored.as_deref() == Some(db::INDEX_FORMAT_VERSION.to_string().as_str());
-        let target = remote.clone().or_else(|| local.clone());
-        let mut want = body.clone();
-        want["indexed_head"] = json!(indexed);
-        want["local_head"] = json!(local);
-        want["remote_head"] = json!(remote);
-        want["remote_head_known"] = json!(remote);
-        want["in_sync"] = json!(indexed.is_some() && indexed == local);
-        want["indexing_pending"] = json!(indexed.is_none() || indexed != target || !version_current);
-        want["stored_index_format_version"] = json!(stored);
-        want["recipes"] = json!(db::count_recipes(&self.pool).await.unwrap());
-        want["stale_recipes"] = json!(db::count_stale(&self.pool).await.unwrap());
-        want["diagnostics"] = serde_json::to_value(db::list_diagnostics(&self.pool).await.unwrap()).unwrap();
-        want["identity_diagnostics"] = serde_json::to_value(db::list_identity_diagnostics(&self.pool).await.unwrap()).unwrap();
-        want["last_successful_sync_at"] = json!(last_ok_at);
-        want["last_indexed_at"] = json!(last_indexed_at);
-        assert_eq!(serde_json::to_string(&body).unwrap(), serde_json::to_string(&want).unwrap());
-        body
-    }
-
-    /// `tag_listing` for tags and categories: the definitions and the groups as the old reads
-    /// (one `get_state` per key) give them.
-    async fn check_tag_listing(&self) {
+    /// `tag_listing` for tags and for categories: the definitions' state, the groups and the
+    /// items.
+    async fn listings(&self) -> Value {
+        let mut out = serde_json::Map::new();
         for kind in ["tag", "category"] {
             let l = self.svc.tag_listing(kind).await.unwrap();
-            let get = |k: &'static str| db::get_state(&self.pool, k);
-            let source = get(taxonomy::STATE_SOURCE).await.unwrap().unwrap_or_default();
-            let stale = get(taxonomy::STATE_STALE).await.unwrap().as_deref() == Some("true");
-            let error = get(taxonomy::STATE_ERROR).await.unwrap().filter(|e| !e.is_empty());
-            let revision = match get(taxonomy::STATE_REVISION).await.unwrap() {
-                Some(r) if !r.is_empty() => r,
-                _ => match get("indexed_head").await.unwrap() {
-                    Some(h) => taxonomy::read_at(&self.svc.cfg.repo_dir, &h).await.map(|s| s.revision()).unwrap_or_else(|_| taxonomy::ABSENT_REVISION.into()),
-                    None => taxonomy::ABSENT_REVISION.into(),
-                },
-            };
             let d = &l.definitions;
-            assert_eq!(d.revision, revision);
-            assert_eq!(d.exists, revision != taxonomy::ABSENT_REVISION);
-            assert_eq!((d.valid, d.stale, &d.error), (error.is_none(), stale, &error));
-            assert_eq!(d.source, if source == "file" { "file" } else { "legacy" });
-            let groups = if kind == "category" { vec![] } else { taxonomy::groups_from_state(get(taxonomy::STATE_GROUPS).await.unwrap().as_deref()) };
-            assert_eq!(l.groups.len(), groups.len());
-            for (a, b) in l.groups.iter().zip(&groups) {
-                assert_eq!(a.name, b.name);
-                let lower = |v: &Vec<String>| v.iter().map(|t| t.to_lowercase()).collect::<Vec<_>>();
-                assert_eq!(lower(&a.tags), lower(&b.tags));
-            }
-            let items: Vec<_> = db::list_tags(&self.pool, kind)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|mut t| {
-                    t.group = l.items.iter().find(|i| i.name == t.name).and_then(|i| i.group.clone());
-                    t
-                })
-                .collect();
-            assert_eq!(serde_json::to_string(&l.items).unwrap(), serde_json::to_string(&items).unwrap());
+            out.insert(
+                kind.into(),
+                json!({
+                    "definitions": [json!(d.revision), json!(d.exists), json!(d.valid), json!(d.stale), json!(d.error), json!(d.source)],
+                    "groups": l.groups.iter().map(|g| json!([g.name, g.tags])).collect::<Vec<_>>(),
+                    "items": l.items.iter().map(|t| json!([t.name, t.recipes, t.defined, t.group])).collect::<Vec<_>>(),
+                }),
+            );
         }
-    }
-
-    async fn check_all(&self) -> (Value, Value) {
-        let r = self.check_readiness().await;
-        let s = self.check_sync_status().await;
-        self.check_tag_listing().await;
-        (r, s)
+        Value::Object(out)
     }
 }
 
 #[tokio::test]
-async fn bodies_are_the_old_reads_in_every_state() {
+async fn the_bodies_report_every_state_of_the_index_and_the_clone() {
     let _g = DB_LOCK.lock().await;
     let env = env_or_skip!();
+    let fmt = db::INDEX_FORMAT_VERSION.to_string();
+    let absent = taxonomy::ABSENT_REVISION;
+    // no definitions file in any state: the definitions are absent and valid, from the database
+    let no_definitions = json!({
+        "tag": { "definitions": [absent, false, true, false, null, "legacy"], "groups": [], "items": [] },
+        "category": { "definitions": [absent, false, true, false, null, "legacy"], "groups": [], "items": [] },
+    });
+    let c1 = env.pushed();
 
     // not cloned yet, nothing indexed
-    let (r, s) = env.check_all().await;
-    assert_eq!((r["checks"]["clone"]["ok"].clone(), s["local_head"].clone(), s["remote_head"].clone()), (json!(false), Value::Null, Value::Null));
+    assert_eq!(
+        env.reads().await,
+        json!({
+            "ready": false, "status": "not_ready", "degraded": false, "database": true,
+            "clone": [false, null, null], "index": [false, null, false, null],
+            "heads": [null, null, null, null], "in_sync": false, "indexing_pending": true,
+            "stored_index_format_version": null, "recipes": 0, "stale_recipes": 0,
+            "diagnostics": [], "identity_diagnostics": [], "synced_at": false, "indexed_at": false,
+        })
+    );
+    assert_eq!(env.listings().await, no_definitions);
 
     // cloned and indexed: caught up, one `rev-parse` gives both names
     env.svc.init_repo().await.unwrap();
-    let (r, s) = env.check_all().await;
-    assert_eq!(r["checks"]["index"]["caught_up"], true);
-    assert_eq!(s["in_sync"], true);
-    assert!(s["remote_head"].is_string());
+    assert_eq!(
+        env.reads().await,
+        json!({
+            "ready": true, "status": "ready", "degraded": false, "database": true,
+            "clone": [true, c1, c1], "index": [true, c1, true, fmt],
+            "heads": [c1, c1, c1, c1], "in_sync": true, "indexing_pending": false,
+            "stored_index_format_version": fmt, "recipes": 1, "stale_recipes": 0,
+            "diagnostics": [], "identity_diagnostics": [], "synced_at": true, "indexed_at": true,
+        })
+    );
+    let mut quick = no_definitions.clone();
+    quick["tag"]["items"] = json!([["Quick", 1, false, null]]);
+    assert_eq!(env.listings().await, quick);
 
-    // the index is behind a fetched remote commit
+    // the index is behind a fetched remote commit: still ready, in step with HEAD, not caught up
     env.commit("b.cook", GOOD_B.as_bytes(), "add b");
     env.fetch();
-    let (r, s) = env.check_all().await;
-    assert_eq!((r["checks"]["index"]["caught_up"].clone(), s["indexing_pending"].clone()), (json!(false), json!(true)));
-    assert_ne!(s["local_head"], s["remote_head"]);
+    let c2 = env.pushed();
+    assert_eq!(
+        env.reads().await,
+        json!({
+            "ready": true, "status": "ready", "degraded": false, "database": true,
+            "clone": [true, c1, c2], "index": [true, c1, false, fmt],
+            "heads": [c1, c1, c2, c2], "in_sync": true, "indexing_pending": true,
+            "stored_index_format_version": fmt, "recipes": 1, "stale_recipes": 0,
+            "diagnostics": [], "identity_diagnostics": [], "synced_at": true, "indexed_at": true,
+        })
+    );
+    assert_eq!(env.listings().await, quick);
 
-    // a stale row and a diagnostic
+    // a stale row and a diagnostic: the broken a.cook keeps its row (and its tag), marked stale
     env.svc.sync_inner(false, "test").await.unwrap();
     env.commit("a.cook", BAD, "break a");
     env.svc.sync_inner(false, "test").await.unwrap();
-    let (_, s) = env.check_all().await;
-    assert_eq!(s["stale_recipes"], 1, "{s}");
-    assert_eq!(s["diagnostics"].as_array().map(Vec::len), Some(1), "{s}");
+    let c3 = env.pushed();
+    assert_eq!(
+        env.reads().await,
+        json!({
+            "ready": true, "status": "ready", "degraded": false, "database": true,
+            "clone": [true, c3, c3], "index": [true, c3, true, fmt],
+            "heads": [c3, c3, c3, c3], "in_sync": true, "indexing_pending": false,
+            "stored_index_format_version": fmt, "recipes": 2, "stale_recipes": 1,
+            "diagnostics": ["a.cook"], "identity_diagnostics": [], "synced_at": true, "indexed_at": true,
+        })
+    );
+    let mut both = no_definitions.clone();
+    both["tag"]["items"] = json!([["Quick", 1, false, null], ["slow", 1, false, null]]);
+    assert_eq!(env.listings().await, both);
 
     // an old index format and every taxonomy state key
     env.set_state("index_format_version", "0").await;
@@ -268,21 +234,44 @@ async fn bodies_are_the_old_reads_in_every_state() {
     env.set_state(taxonomy::STATE_ERROR, "bad yaml").await;
     env.set_state(taxonomy::STATE_REVISION, "").await;
     env.set_state(taxonomy::STATE_GROUPS, r#"[{"name":"Speed","tags":["quick","SLOW"]}]"#).await;
-    let (r, s) = env.check_all().await;
-    assert_eq!((r["checks"]["index"]["caught_up"].clone(), s["indexing_pending"].clone()), (json!(false), json!(true)));
-    let l = env.svc.tag_listing("tag").await.unwrap();
-    assert_eq!(l.groups[0].tags, vec!["Quick".to_string(), "slow".to_string()], "members show the index's names");
+    let old_format = json!({
+        "ready": true, "status": "ready", "degraded": false, "database": true,
+        "clone": [true, c3, c3], "index": [true, c3, false, "0"],
+        "heads": [c3, c3, c3, c3], "in_sync": true, "indexing_pending": true,
+        "stored_index_format_version": "0", "recipes": 2, "stale_recipes": 1,
+        "diagnostics": ["a.cook"], "identity_diagnostics": [], "synced_at": true, "indexed_at": true,
+    });
+    assert_eq!(env.reads().await, old_format);
+    // an empty revision falls back to the definitions at the indexed head (there are none);
+    // the group's members show the index's names
+    let invalid = json!({
+        "tag": {
+            "definitions": [absent, false, false, true, "bad yaml", "file"],
+            "groups": [["Speed", ["Quick", "slow"]]],
+            "items": [["Quick", 1, false, "Speed"], ["slow", 1, false, "Speed"]],
+        },
+        "category": { "definitions": [absent, false, false, true, "bad yaml", "file"], "groups": [], "items": [] },
+    });
+    assert_eq!(env.listings().await, invalid);
 
     // the remote-tracking ref is missing: reported missing, HEAD still found
     git(&env.svc.cfg.repo_dir, &["update-ref", "-d", "refs/remotes/origin/main"]);
-    let (r, s) = env.check_all().await;
-    assert_eq!((r["checks"]["clone"]["remote_head"].clone(), s["remote_head"].clone()), (Value::Null, Value::Null));
-    assert!(s["local_head"].is_string());
+    let mut no_remote = old_format.clone();
+    no_remote["clone"] = json!([true, c3, null]);
+    no_remote["heads"] = json!([c3, c3, null, null]);
+    assert_eq!(env.reads().await, no_remote);
+    assert_eq!(env.listings().await, invalid);
 
-    // the clone is gone
+    // the clone is gone: not ready; the index state is still reported
     std::fs::remove_dir_all(&env.svc.cfg.repo_dir).unwrap();
-    let (r, s) = env.check_all().await;
-    assert_eq!((r["checks"]["clone"]["head"].clone(), s["local_head"].clone()), (Value::Null, Value::Null));
+    let mut no_clone = old_format.clone();
+    no_clone["ready"] = json!(false);
+    no_clone["status"] = json!("not_ready");
+    no_clone["clone"] = json!([false, null, null]);
+    no_clone["heads"] = json!([c3, null, null, null]);
+    no_clone["in_sync"] = json!(false);
+    assert_eq!(env.reads().await, no_clone);
+    assert_eq!(env.listings().await, invalid);
 }
 
 #[tokio::test]
@@ -292,13 +281,18 @@ async fn a_database_that_cannot_be_asked() {
     env.svc.init_repo().await.unwrap();
     let before = env.svc.sync_status().await.unwrap();
     assert!(before["recipes"].is_number());
+    let c1 = env.pushed();
     env.pool.close().await;
-    let r = env.check_readiness().await;
-    assert_eq!((r["status"].clone(), r["checks"]["index"]["indexed_head"].clone()), (json!("database_unavailable"), Value::Null));
-    assert!(r["checks"]["clone"]["head"].is_string(), "the refs are still read");
-    // the same error as the first of the old reads (`get_state`) gives
+    let (ready, r) = env.svc.readiness().await;
+    assert!(!ready);
+    assert_eq!((r["status"].clone(), r["degraded"].clone(), r["checks"]["database"]["ok"].clone()), (json!("database_unavailable"), json!(false), json!(false)));
+    let (c, i) = (&r["checks"]["clone"], &r["checks"]["index"]);
+    assert_eq!([c["ok"].clone(), c["head"].clone(), c["remote_head"].clone()], [json!(true), json!(c1), json!(c1)], "the refs are still read");
+    assert_eq!([i["ok"].clone(), i["indexed_head"].clone(), i["caught_up"].clone(), i["stored_format_version"].clone()], [json!(false), Value::Null, json!(false), Value::Null]);
+    // the database's own error, passed on unchanged
     let old = db::get_state(&env.pool, "indexed_head").await.unwrap_err();
     let new = env.svc.sync_status().await.unwrap_err();
+    assert_eq!(new.code(), "database_error");
     assert_eq!((new.code(), new.to_string()), (old.code(), old.to_string()));
     let new = env.svc.tag_listing("tag").await.unwrap_err();
     let old = db::list_tags(&env.pool, "tag").await.unwrap_err();

@@ -136,6 +136,11 @@ pub struct GitRepo {
     /// Commits this process pushed (newest last, bounded), so the push webhook can tell our
     /// own pushes from foreign ones by commit id rather than by the (forgeable) author email.
     pushed: Arc<std::sync::Mutex<VecDeque<String>>>,
+    /// The bytes of `.git/config` as they were when [`LockedRepo::verify_ownership`] last read
+    /// an `origin` equal to `REPO_URL` with git, so later holds of the lock compare the file
+    /// (one read, no process) instead of starting `git config` again. Any change to the
+    /// file (another `origin`, a new setting) makes the next check ask git again.
+    origin_verified: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
 }
 
 /// Exclusive access to the clone (in-process and cross-process). Dropping it
@@ -143,6 +148,7 @@ pub struct GitRepo {
 pub struct LockedRepo<'a> {
     cfg: &'a Config,
     pushed: &'a std::sync::Mutex<VecDeque<String>>,
+    origin_verified: &'a std::sync::Mutex<Option<Vec<u8>>>,
     _guard: MutexGuard<'a, ()>,
     // The flock is tied to this open file description; closing it releases it.
     // Rust opens files with O_CLOEXEC, so git child processes never inherit it.
@@ -153,6 +159,9 @@ pub struct LockedRepo<'a> {
     /// Objects never change, so [`LockedRepo::resolve_commit`] returns these without asking
     /// git again; anything else (refs, abbreviations, other spellings) is still resolved.
     commits: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Committer time (unix seconds) of the commits [`LockedRepo::commit`] made during this
+    /// hold, read with the commit's sha ([`LockedRepo::known_commit_time`]).
+    commit_times: std::sync::Mutex<HashMap<String, i64>>,
 }
 
 /// Files and directories in `.git` that mean a rebase, merge, cherry-pick, revert or other
@@ -278,6 +287,9 @@ pub struct FileAt {
     /// The tree entry listed for `path` (`None` inside: absent); `None` when it was not
     /// listed and [`FileAt::read`] reads the file itself.
     entry: Option<Option<TreeEntry>>,
+    /// The blob of `entry`, already read by whoever listed it (for example the id lookup of
+    /// the write path); [`FileAt::read`] then starts no `git cat-file`.
+    bytes: Option<Vec<u8>>,
 }
 
 impl FileAt {
@@ -288,7 +300,8 @@ impl FileAt {
         let Some(entry) = &self.entry else {
             return repo.read_file_at(&self.rev, &self.path).await;
         };
-        match repo.blob_of_entry(&self.path, entry.clone(), Some(repo.cfg.security.index_max_file_bytes)).await? {
+        let max = Some(repo.cfg.security.index_max_file_bytes);
+        match repo.blob_of_entry_with(&self.path, entry.clone(), max, self.bytes.as_deref()).await? {
             Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| not_utf8_error(&self.path)),
             None => Ok(None),
         }
@@ -461,7 +474,12 @@ pub fn local_remote_path(repo_url: &str) -> Option<PathBuf> {
 
 impl GitRepo {
     pub fn new(cfg: Config) -> Self {
-        Self { cfg, lock: Mutex::new(()), pushed: Arc::new(std::sync::Mutex::new(VecDeque::new())) }
+        Self {
+            cfg,
+            lock: Mutex::new(()),
+            pushed: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            origin_verified: Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     /// Whether this process pushed `commit` (one of the last few hundred pushes).
@@ -507,7 +525,7 @@ impl GitRepo {
         .await
         .map_err(|e| AppError::Internal(format!("lock task failed: {e}")))?
         .map_err(|e| AppError::Git(format!("cannot lock {}: {e}", Self::lock_path(&self.cfg.repo_dir).display())))?;
-        Ok(LockedRepo::new(&self.cfg, &self.pushed, guard, file))
+        Ok(LockedRepo::new(&self.cfg, &self.pushed, &self.origin_verified, guard, file))
     }
 
     /// Like [`GitRepo::lock`] but returns `Ok(None)` immediately when another
@@ -521,7 +539,7 @@ impl GitRepo {
         match f.try_lock() {
             Ok(()) => {
                 clear_stale_git_locks(&self.cfg.repo_dir);
-                Ok(Some(LockedRepo::new(&self.cfg, &self.pushed, guard, f)))
+                Ok(Some(LockedRepo::new(&self.cfg, &self.pushed, &self.origin_verified, guard, f)))
             }
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(AppError::Git(format!("cannot lock: {e}"))),
@@ -947,8 +965,23 @@ pub fn ssh_command(cfg: &Config) -> String {
 // ----- the locked repository -------------------------------------------------------
 
 impl<'a> LockedRepo<'a> {
-    fn new(cfg: &'a Config, pushed: &'a std::sync::Mutex<VecDeque<String>>, guard: MutexGuard<'a, ()>, file: File) -> Self {
-        LockedRepo { cfg, pushed, _guard: guard, _file: file, owner_ok: Default::default(), commits: Default::default() }
+    fn new(
+        cfg: &'a Config,
+        pushed: &'a std::sync::Mutex<VecDeque<String>>,
+        origin_verified: &'a std::sync::Mutex<Option<Vec<u8>>>,
+        guard: MutexGuard<'a, ()>,
+        file: File,
+    ) -> Self {
+        LockedRepo {
+            cfg,
+            pushed,
+            origin_verified,
+            _guard: guard,
+            _file: file,
+            owner_ok: Default::default(),
+            commits: Default::default(),
+            commit_times: Default::default(),
+        }
     }
 }
 
@@ -1159,7 +1192,9 @@ impl LockedRepo<'_> {
     /// Cheap check that `repo_dir` is the application-owned clone: it must have
     /// its own `.git` directory and its `origin` URL must equal the configured
     /// `REPO_URL` exactly. Every destructive operation calls this first. The `origin` is
-    /// read with git once per [`LockedRepo`]; the `.git` directory is checked every time.
+    /// read with git once per [`LockedRepo`], and not again while `.git/config` stays
+    /// byte for byte what it was when git last confirmed it (the file is read and compared on
+    /// each first check of a hold); the `.git` directory is checked every time.
     pub async fn verify_ownership(&self) -> AppResult<()> {
         use std::sync::atomic::Ordering;
         if !self.cfg.repo_dir.join(".git").is_dir() {
@@ -1170,9 +1205,20 @@ impl LockedRepo<'_> {
         if self.owner_ok.load(Ordering::Acquire) {
             return Ok(());
         }
+        // read before git is asked, so a change made in between is seen by the next check
+        let config = tokio::fs::read(self.cfg.repo_dir.join(".git").join("config")).await.ok();
+        if let Some(c) = &config
+            && self.origin_verified.lock().is_ok_and(|v| v.as_deref() == Some(c.as_slice()))
+        {
+            self.owner_ok.store(true, Ordering::Release);
+            return Ok(());
+        }
         let (ok, url, _) = self.run_raw(&["config", "--get", "remote.origin.url"]).await?;
         let url = url.trim();
         if !ok || url != self.cfg.repo_url {
+            if let Ok(mut v) = self.origin_verified.lock() {
+                *v = None;
+            }
             // the origin of an old clone may carry a user name and password; this message is logged
             let shown = match url::Url::parse(url) {
                 Ok(u) if !u.username().is_empty() || u.password().is_some() => crate::draft::fetch::loggable(&u),
@@ -1182,6 +1228,9 @@ impl LockedRepo<'_> {
                 "refusing to touch {}: its origin is {shown:?}, not the configured repository",
                 self.cfg.repo_dir.display()
             )));
+        }
+        if let Ok(mut v) = self.origin_verified.lock() {
+            *v = config;
         }
         self.owner_ok.store(true, Ordering::Release);
         Ok(())
@@ -1511,7 +1560,7 @@ impl LockedRepo<'_> {
 
     /// The tree entry at `path` in `rev` (Git objects only), `None` when absent. Fails if
     /// `rev` is unknown.
-    async fn entry_at(&self, rev: &str, path: &str) -> AppResult<Option<TreeEntry>> {
+    pub(crate) async fn entry_at(&self, rev: &str, path: &str) -> AppResult<Option<TreeEntry>> {
         let commit = self.resolve_commit(rev).await?;
         let path = path.trim_start_matches('/');
         if path.is_empty() {
@@ -1562,16 +1611,34 @@ impl LockedRepo<'_> {
         if p.is_empty() || p.contains('\n') {
             // `blob_sha_at` and `read_file_at` treat these differently: keep both as they are
             let sha = self.blob_sha_at(rev, path).await?;
-            return Ok(FileAt { sha, rev: rev.to_string(), path: path.to_string(), entry: None });
+            return Ok(FileAt { sha, rev: rev.to_string(), path: path.to_string(), entry: None, bytes: None });
         }
         let entry = self.entry_at(rev, p).await?;
+        Self::file_of_entry(rev, path, entry, None)
+    }
+
+    /// [`LockedRepo::file_at`] when the tree entry at `path` in `rev` is already known
+    /// (`entry`, `None` when absent; listed at exactly that revision), so the tree is not
+    /// listed again; `bytes`, when given, is the content of that entry's blob, which
+    /// [`FileAt::read`] then uses instead of reading it (the same refusals still apply).
+    /// Paths `file_at` treats specially (empty, or with a newline) go through `file_at`.
+    pub async fn file_from_entry(&self, rev: &str, path: &str, entry: Option<TreeEntry>, bytes: Option<Vec<u8>>) -> AppResult<FileAt> {
+        let p = path.trim_start_matches('/');
+        if p.is_empty() || p.contains('\n') {
+            return self.file_at(rev, path).await;
+        }
+        let bytes = bytes.filter(|_| entry.as_ref().is_some_and(|e| e.is_regular_file()));
+        Self::file_of_entry(rev, path, entry, bytes)
+    }
+
+    fn file_of_entry(rev: &str, path: &str, entry: Option<TreeEntry>, bytes: Option<Vec<u8>>) -> AppResult<FileAt> {
         let sha = match &entry {
             None => None,
             Some(e) if e.kind == "tree" => None,
             Some(e) if e.is_regular_file() => Some(e.sha.clone()),
             Some(e) => return Err(not_regular_error(path, e)),
         };
-        Ok(FileAt { sha, rev: rev.to_string(), path: path.to_string(), entry: Some(entry) })
+        Ok(FileAt { sha, rev: rev.to_string(), path: path.to_string(), entry: Some(entry), bytes })
     }
 
     /// Whether anything other than a directory exists at `path` in `rev` (Git objects only):
@@ -1609,6 +1676,12 @@ impl LockedRepo<'_> {
 
     /// The rest of [`LockedRepo::blob_at`] once the tree entry at `path` is known.
     async fn blob_of_entry(&self, path: &str, entry: Option<TreeEntry>, max: Option<u64>) -> AppResult<Option<Vec<u8>>> {
+        self.blob_of_entry_with(path, entry, max, None).await
+    }
+
+    /// [`LockedRepo::blob_of_entry`]; `known` is the blob's content when the caller already
+    /// read it (the same checks run first, and no git process is started).
+    async fn blob_of_entry_with(&self, path: &str, entry: Option<TreeEntry>, max: Option<u64>, known: Option<&[u8]>) -> AppResult<Option<Vec<u8>>> {
         let Some(entry) = entry else {
             return Ok(None);
         };
@@ -1629,6 +1702,9 @@ impl LockedRepo<'_> {
                 entry.size.unwrap_or_default()
             )));
         }
+        if let Some(b) = known {
+            return Ok(Some(b.to_vec()));
+        }
         let out = self.output(&["cat-file", "blob", &entry.sha], true, None).await.map_err(AppError::Git)?;
         if !out.status.success() {
             return Err(AppError::Git(format!("cat-file blob {}: {}", entry.sha, String::from_utf8_lossy(&out.stderr).trim())));
@@ -1644,6 +1720,21 @@ impl LockedRepo<'_> {
         Ok(ls_tree_records(&out)
             .filter(|(_, e)| e.kind != "tree" && !e.is_regular_file())
             .collect())
+    }
+
+    /// [`Self::ls_tree_entries`] and [`Self::special_entries_at`] from one `git ls-tree`.
+    pub async fn ls_tree_entries_and_special(&self, rev: &str) -> AppResult<(HashMap<String, TreeEntry>, HashMap<String, TreeEntry>)> {
+        let out = self.run(&["ls-tree", "-r", "-z", "--long", "--full-tree", rev]).await?;
+        let (mut cook, mut special) = (HashMap::new(), HashMap::new());
+        for (p, e) in ls_tree_records(&out).filter(|(_, e)| e.kind != "tree") {
+            if !e.is_regular_file() {
+                special.insert(p.clone(), e.clone());
+            }
+            if p.ends_with(".cook") {
+                cook.insert(p, e);
+            }
+        }
+        Ok((cook, special))
     }
 
     /// Blob sha of `path` at HEAD (see [`LockedRepo::blob_sha_at`]).
@@ -1891,9 +1982,27 @@ impl LockedRepo<'_> {
         if !ok {
             return Err(AppError::Git(format!("commit failed: {}", err.trim())));
         }
-        // the same sha as `rev-parse HEAD`, and remembered as a commit for the reads after
-        // the push
-        Ok(Some(self.resolve_commit("HEAD").await?))
+        // the sha (`rev-parse HEAD`) and the committer time in one process; the sha is
+        // remembered as a commit for the reads after the push, the time for the operation record
+        let out = self.run(&["show", "-s", "--no-show-signature", "--format=%H%n%ct", "HEAD"]).await?;
+        let mut lines = out.lines().map(str::trim);
+        let sha = lines.next().unwrap_or_default().to_string();
+        if !is_full_sha(&sha) {
+            return Ok(Some(self.resolve_commit("HEAD").await?));
+        }
+        self.note_commit(&sha);
+        if let Some(t) = lines.next().and_then(|t| t.parse::<i64>().ok())
+            && let Ok(mut m) = self.commit_times.lock()
+        {
+            m.insert(sha.clone(), t);
+        }
+        Ok(Some(sha))
+    }
+
+    /// Committer time (unix seconds) of `commit` when [`LockedRepo::commit`] made it during
+    /// this hold, without asking git.
+    pub fn known_commit_time(&self, commit: &str) -> Option<i64> {
+        self.commit_times.lock().ok()?.get(commit).copied()
     }
 
     /// Attempt a fast-forward push of HEAD to `origin/<branch>`. Never forces and
@@ -1904,6 +2013,13 @@ impl LockedRepo<'_> {
             Ok(h) => h,
             Err(e) => return PushOutcome::Unknown(format!("cannot resolve HEAD: {e}")),
         };
+        self.push_commit(&head).await
+    }
+
+    /// [`LockedRepo::push`] when HEAD is already known: `head` must be the full sha HEAD names
+    /// (what [`LockedRepo::commit`] just returned), so `git rev-parse HEAD` is not run again.
+    pub async fn push_commit(&self, head: &str) -> PushOutcome {
+        let head = head.to_string();
         let dst = format!("refs/heads/{}", self.cfg.repo_branch);
         let refspec = format!("{head}:{dst}");
         let out = match self.output(&["push", "--porcelain", "--no-verify", "origin", &refspec], true, None).await {
@@ -1949,7 +2065,7 @@ impl LockedRepo<'_> {
         let Some(commit) = self.commit(message, created_by, op).await? else {
             return Ok(None);
         };
-        match self.push().await {
+        match self.push_commit(&commit).await {
             PushOutcome::Pushed(c) => Ok(Some(c)),
             PushOutcome::Rejected => {
                 tracing::warn!(%commit, "push rejected: remote advanced; discarding local commit");
@@ -2579,6 +2695,29 @@ impl HistoryReader<'_> {
         let commit = self.resolve_commit(rev).await?;
         let out = self.run(&["ls-tree", "-r", "-z", "--long", "--full-tree", &commit]).await?;
         Ok(ls_tree_records(&out).filter(|(p, e)| p.ends_with(".cook") && e.kind != "tree" && e.is_regular_file()).map(|(p, e)| (p, e.sha)).collect())
+    }
+
+    /// The clone this reads.
+    pub fn dir(&self) -> &Path {
+        self.dir
+    }
+
+    /// [`LockedRepo::ls_tree_entries_and_special`]: the `.cook` entries (any mode) and the
+    /// entries that are neither regular files nor directories (any name) at `rev`, from one
+    /// `git ls-tree`.
+    pub async fn ls_tree_entries_and_special(&self, rev: &str) -> AppResult<(HashMap<String, TreeEntry>, HashMap<String, TreeEntry>)> {
+        let commit = self.resolve_commit(rev).await?;
+        let out = self.run(&["ls-tree", "-r", "-z", "--long", "--full-tree", &commit]).await?;
+        let (mut cook, mut special) = (HashMap::new(), HashMap::new());
+        for (p, e) in ls_tree_records(&out).filter(|(_, e)| e.kind != "tree") {
+            if !e.is_regular_file() {
+                special.insert(p.clone(), e.clone());
+            }
+            if p.ends_with(".cook") {
+                cook.insert(p, e);
+            }
+        }
+        Ok((cook, special))
     }
 
     /// Every non-directory entry under `images/` at `rev` ([`LockedRepo::ls_tree_pictures`]).

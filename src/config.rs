@@ -567,7 +567,7 @@ pub struct ImageConfig {
     pub pending_max_bytes: u64,
     /// `IMAGE_CACHE_BYTES` (default 16777216, about five pictures of the default
     /// `IMAGE_MAX_BYTES`; 0 turns it off): memory for picture bytes kept between requests.
-    /// Only files up to 512 KiB (and a quarter of this) are kept.
+    /// Only files up to 1 MiB (and a quarter of this) are kept.
     pub cache_bytes: usize,
     /// `IMAGE_READERS` (default 2, 1 to 16): persistent `git cat-file` processes reading
     /// pictures (docs/IMAGES.md "Serving").

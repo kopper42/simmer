@@ -125,7 +125,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::items::{running_low, store_line};
+use super::items::{running_low, store_line, Loaded};
 use super::suggest::{self, Asks};
 use super::view::{self, Knowledge};
 use super::*;
@@ -397,7 +397,7 @@ struct ListState {
 }
 
 impl ListState {
-    async fn load(pool: &Pool, conn: &mut Conn, list: ListRow, entries: &[Entry], skip: Option<bool>) -> AppResult<ListState> {
+    async fn load(conn: &mut Conn, list: ListRow, entries: &[Entry], skip: Option<bool>) -> AppResult<ListState> {
         let aisles = view::store_aisles(&list, &q::aisles(conn).await?);
         let items = q::items_of_list(conn, list.id, true).await?;
         let sources = q::sources_of_list(conn, list.id).await?;
@@ -424,7 +424,7 @@ impl ListState {
         let learned = q::food_aisles(conn, &keys).await?;
         let ids: Vec<Uuid> = items.iter().map(|i| i.id).collect();
         let kept_apart = q::kept_apart(conn, &ids).await?;
-        let know = Knowledge::load(pool, conn, &foods).await?;
+        let know = Knowledge::load(conn, &foods).await?;
         Ok(ListState { list, aisles, items, sources, recipes, staples, staple_rows, skip, learned, kept_apart, know })
     }
 
@@ -955,10 +955,11 @@ fn recipe_source(item: Uuid, list_recipe_id: Uuid, l: &PLine, position: i64) -> 
 }
 
 impl AppService {
-    /// The aisle of a new line of `food`: learned, else the rule's (stored as learned, `rule`),
-    /// else the model's from `ai` (stored, `ai`), else Other.
-    async fn aisle_of_new(&self, conn: &mut Conn, aisles: &[AisleRow], food: &str, ai: &HashMap<String, String>) -> AppResult<Option<Uuid>> {
-        let learned = q::food_aisles(conn, &[food.to_string()]).await?;
+    /// The aisle of a new line of `food`: learned (`learned` holds the learned rows of the foods
+    /// of the write, read once), else the rule's (stored as learned, `rule`), else the model's
+    /// from `ai` (stored, `ai`), else Other. Each food of a write is asked for once, so what this
+    /// stores is never asked for again in it.
+    async fn aisle_of_new(&self, conn: &mut Conn, aisles: &[AisleRow], food: &str, ai: &HashMap<String, String>, learned: &HashMap<String, FoodAisleRow>) -> AppResult<Option<Uuid>> {
         if let Some(a) = learned.get(food).and_then(|l| view::aisle_named(aisles, &l.aisle_name)) {
             return Ok(Some(a.id));
         }
@@ -984,10 +985,27 @@ impl AppService {
                 foods.push(&l.line.food_key);
             }
         }
-        for food in foods {
+        // read once for every food: its lines (each food's target is found among them; writing
+        // one food's lines never changes another food's), the learned aisles of the foods that
+        // get a new line, and where the sources of an existing target go next
+        let keys: Vec<String> = foods.iter().map(|f| f.to_string()).collect();
+        let items = q::items_of_foods(conn, list.id, &keys).await?;
+        let targets: Vec<Target> = foods.iter().map(|f| target_of(items.iter(), f)).collect();
+        let new_foods: Vec<String> = foods.iter().zip(&targets).filter(|(_, t)| matches!(t, Target::New)).map(|(f, _)| f.to_string()).collect();
+        let learned = q::food_aisles(conn, &new_foods).await?;
+        let existing: Vec<Uuid> = targets
+            .iter()
+            .filter_map(|t| match t {
+                Target::Merge(id) | Target::Removed(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut next_source = q::next_source_positions(conn, &existing).await?;
+        // the position of the next new line, read when the first is made
+        let mut next_pos: Option<f64> = None;
+        for (food, target) in foods.into_iter().zip(targets) {
             let mine: Vec<&WLine> = lines.iter().filter(|l| l.line.food_key == food).collect();
-            let items = q::items_of_food(conn, list.id, food).await?;
-            let item = match target_of(items.iter(), food) {
+            let item = match target {
                 Target::Merge(id) => id,
                 Target::Removed(id) => {
                     if !mine.iter().any(|l| l.bring_back) {
@@ -1000,7 +1018,11 @@ impl AppService {
                 }
                 Target::Extra(of) => {
                     let ticked = items.iter().find(|i| i.id == of).expect("the target is one of the lines");
-                    let pos = q::next_position(conn, list.id).await?;
+                    let pos = match next_pos {
+                        Some(p) => p,
+                        None => q::next_position(conn, list.id).await?,
+                    };
+                    next_pos = Some(pos.floor() + 1.0);
                     let mut row = ItemRow::new(list.id, food, &mine[0].line.name, ticked.aisle_id, pos, by);
                     row.extra_of = Some(of);
                     q::insert_item(conn, &row).await?;
@@ -1008,15 +1030,20 @@ impl AppService {
                     row.id
                 }
                 Target::New => {
-                    let aisle = self.aisle_of_new(conn, &aisles, food, ai).await?;
-                    let pos = q::next_position(conn, list.id).await?;
+                    let aisle = self.aisle_of_new(conn, &aisles, food, ai, &learned).await?;
+                    let pos = match next_pos {
+                        Some(p) => p,
+                        None => q::next_position(conn, list.id).await?,
+                    };
+                    next_pos = Some(pos.floor() + 1.0);
                     let row = ItemRow::new(list.id, food, &mine[0].line.name, aisle, pos, by);
                     q::insert_item(conn, &row).await?;
                     w.created.insert(row.id);
                     row.id
                 }
             };
-            let mut pos = q::next_source_position(conn, item).await?;
+            // a new line has no sources yet
+            let mut pos = next_source.remove(&item).unwrap_or(0);
             for l in &mine {
                 q::insert_source(conn, &recipe_source(item, l.list_recipe_id, l.line, pos)).await?;
                 pos += 1;
@@ -1035,11 +1062,16 @@ impl AppService {
         let mut changed: Vec<Uuid> = vec![];
         let mut ticked: Vec<ItemRow> = vec![];
         let mut seen = HashSet::new();
-        for id in touched {
-            if !seen.insert(*id) {
-                continue;
-            }
-            let Some(row) = q::item_get(conn, *id, true).await? else { continue };
+        let ids: Vec<Uuid> = touched.iter().copied().filter(|id| seen.insert(*id)).collect();
+        // every line, locked, with its sources, the list's recipes and what is known of the
+        // foods, read once (after the write that touched them, so as the tables hold them now)
+        let mut rows: HashMap<Uuid, ItemRow> = q::items_by_ids(conn, &ids, true).await?.into_iter().map(|r| (r.id, r)).collect();
+        let present: Vec<ItemRow> = ids.iter().filter_map(|id| rows.get(id)).filter(|r| r.removed_at.is_none()).cloned().collect();
+        let mut ld = Loaded::load(conn, list.id, &present, &[]).await?;
+        for id in &ids {
+            // the line as it is now: settling an earlier one may have deleted the line it was
+            // extra for (`delete_items` clears `extra_of`)
+            let Some(row) = rows.get(id).cloned() else { continue };
             if row.removed_at.is_some() {
                 continue;
             }
@@ -1047,11 +1079,18 @@ impl AppService {
                 ticked.push(row);
                 continue;
             }
-            self.settle_open(conn, row, !created.contains(id)).await?;
+            if self.settle_open_with(conn, row, !created.contains(id), &mut ld).await? {
+                rows.remove(id);
+                for r in rows.values_mut() {
+                    if r.extra_of == Some(*id) {
+                        r.extra_of = None;
+                    }
+                }
+            }
             changed.push(*id);
         }
         for l in ticked {
-            for id in self.fix_extra(conn, list, &l, by).await? {
+            for id in self.fix_extra(conn, list, &l, by, &mut ld).await? {
                 if !changed.contains(&id) {
                     changed.push(id);
                 }
@@ -1063,23 +1102,34 @@ impl AppService {
     /// Settle one open line: it goes when it has no source left and no `override_text`, else it
     /// is computed again.
     async fn settle_open(&self, conn: &mut Conn, row: ItemRow, bump: bool) -> AppResult<()> {
-        let has_sources = !q::sources_of_items(conn, &[row.id]).await?.remove(&row.id).unwrap_or_default().is_empty();
+        let mut ld = Loaded::load(conn, row.list_id, std::slice::from_ref(&row), &[]).await?;
+        self.settle_open_with(conn, row, bump, &mut ld).await.map(|_| ())
+    }
+
+    /// [`settle_open`] with what `ld` holds (the line's sources read when it does not hold
+    /// them). True when the line was deleted.
+    async fn settle_open_with(&self, conn: &mut Conn, row: ItemRow, bump: bool, ld: &mut Loaded) -> AppResult<bool> {
+        ld.sources_for(conn, &[row.id]).await?;
+        let has_sources = !ld.sources_of(row.id).is_empty();
         if !has_sources && row.override_text.as_deref().map(str::trim).filter(|t| !t.is_empty()).is_none() {
             q::delete_items(conn, &[row.id]).await?;
+            ld.forget(&[row.id]);
+            Ok(true)
         } else {
-            store_line(&self.pool, conn, row, bump).await?;
+            ld.store(conn, row, bump).await?;
+            Ok(false)
         }
-        Ok(())
     }
 
     /// Put the extra demand of a ticked line on its open extra line, or take it away (see the
-    /// module documentation). The ids of the lines changed.
-    async fn fix_extra(&self, conn: &mut Conn, list: &ListRow, ticked: &ItemRow, by: &str) -> AppResult<Vec<Uuid>> {
-        let sources = q::sources_of_items(conn, &[ticked.id]).await?.remove(&ticked.id).unwrap_or_default();
-        let recipes: HashMap<Uuid, ListRecipeRow> = q::list_recipes(conn, list.id).await?.into_iter().map(|r| (r.id, r)).collect();
-        let know = Knowledge::load(&self.pool, conn, &[(ticked.name.clone(), ticked.food_key.clone())]).await?;
-        let line = view::line_of(ticked, &sources, &recipes, &know);
-        let state = shopping::ticked_state(&view::bought_of(ticked), &line, &know.of(&ticked.name, &ticked.food_key));
+    /// module documentation). The ids of the lines changed. The ticked line's sources, the
+    /// list's recipes and its food are taken from `ld`; the extra lines, whose sources this
+    /// changes, are read here.
+    async fn fix_extra(&self, conn: &mut Conn, list: &ListRow, ticked: &ItemRow, by: &str, ld: &mut Loaded) -> AppResult<Vec<Uuid>> {
+        ld.sources_for(conn, &[ticked.id]).await?;
+        ld.know_foods(conn, &[(ticked.name.clone(), ticked.food_key.clone())]).await?;
+        let line = view::line_of(ticked, ld.sources_of(ticked.id), &ld.recipes, &ld.know);
+        let state = shopping::ticked_state(&view::bought_of(ticked), &line, &ld.know.of(&ticked.name, &ticked.food_key));
         let want = match state {
             TickedState::Extra { extra, .. } => Some(extra.amount),
             _ => None,
@@ -1104,6 +1154,7 @@ impl AppService {
                 };
                 // one extra source, on one line
                 q::delete_extra_sources(conn, &ids).await?;
+                ld.forget(&ids);
                 let pos = q::next_source_position(conn, item.id).await?;
                 let s = SourceRow {
                     id: Uuid::new_v4(),
@@ -1122,7 +1173,7 @@ impl AppService {
                 };
                 q::insert_source(conn, &s).await?;
                 let fresh = q::item_get(conn, item.id, true).await?.unwrap_or(item);
-                store_line(&self.pool, conn, fresh, !created).await?;
+                store_line(conn, fresh, !created).await?;
                 changed.push(s.item_id);
                 // another line that held it before
                 for e in extras.iter().filter(|e| e.id != s.item_id && ext_sources.get(&e.id).is_some_and(|v| v.iter().any(is_extra_source))) {
@@ -1136,6 +1187,7 @@ impl AppService {
                 let holders: Vec<Uuid> = extras.iter().filter(|e| ext_sources.get(&e.id).is_some_and(|v| v.iter().any(is_extra_source))).map(|e| e.id).collect();
                 if !holders.is_empty() {
                     q::delete_extra_sources(conn, &holders).await?;
+                    ld.forget(&holders);
                     for h in holders {
                         if let Some(r) = q::item_get(conn, h, true).await? {
                             self.settle_open(conn, r, true).await?;
@@ -1153,7 +1205,7 @@ impl AppService {
         let Some(row) = q::item_get(conn, item, true).await? else { return Ok(()) };
         let sources = q::sources_of_items(conn, &[row.id]).await?.remove(&row.id).unwrap_or_default();
         let recipes: HashMap<Uuid, ListRecipeRow> = q::list_recipes(conn, row.list_id).await?.into_iter().map(|r| (r.id, r)).collect();
-        let know = Knowledge::load(&self.pool, conn, &[(row.name.clone(), row.food_key.clone())]).await?;
+        let know = Knowledge::load(conn, &[(row.name.clone(), row.food_key.clone())]).await?;
         let fk = know.of(&row.name, &row.food_key);
         let engine = view::engine_sources(&sources, &recipes);
         let done = shopping::apply_answer(&engine, &fk, answer);
@@ -1178,7 +1230,7 @@ impl AppService {
             Answer::Text { .. } => "text",
         };
         q::insert_history(conn, row.id, row.list_id, by, "local", "answer", None, Some(word)).await?;
-        store_line(&self.pool, conn, new, false).await?;
+        store_line(conn, new, false).await?;
         Ok(())
     }
 
@@ -1253,7 +1305,7 @@ impl AppService {
         let (first, aisles) = {
             let mut c = db::acquire(&self.pool).await?;
             let row = self.shopping_list_row(&mut c, list, false).await?;
-            let state = ListState::load(&self.pool, &mut c, row, &entries, req.skip_staples).await?;
+            let state = ListState::load(&mut c, row, &entries, req.skip_staples).await?;
             let p = plan(&state, &entries, req, &Learned::default());
             let aisles = state.aisles.clone();
             (if p.asks.is_empty() { Ok(p) } else { Err((p.asks, state)) }, aisles)
@@ -1289,7 +1341,7 @@ impl AppService {
         let by = self.shopping_by();
         let mut tx = db::begin(&self.pool).await?;
         let row = self.shopping_list_row(&mut tx, list, true).await?;
-        let state = ListState::load(&self.pool, &mut tx, row.clone(), &entries, req.skip_staples).await?;
+        let state = ListState::load(&mut tx, row.clone(), &entries, req.skip_staples).await?;
         let first = plan(&state, &entries, req, &Learned::default());
         let learned = suggest::validate(&first.asks, &state.aisles, req.learned.as_ref().unwrap_or(&Learned::default()));
         let p = if first.asks.is_empty() { first } else { plan(&state, &entries, req, &learned) };
@@ -1388,13 +1440,13 @@ impl AppService {
                 .collect();
             q::set_skipped_staples(&mut tx, *id, &skipped).await?;
         }
-        touched.extend(running_low(&self.pool, &mut tx, &row, &by).await?);
+        touched.extend(running_low(&mut tx, &row, &by).await?);
         q::bump_list(&mut tx, row.id).await?;
         let mut seen = HashSet::new();
         touched.retain(|id| seen.insert(*id));
         let change = outbox(&mut tx, row.id, "recipes_added", &touched, &by).await?;
         let fresh = q::list_get(&mut tx, row.id, false).await?.ok_or_else(|| AppError::Internal("the list is not there".into()))?;
-        let detail = view::detail(&self.pool, &mut tx, &fresh, self.cfg.shopping.unit_hint).await?;
+        let detail = view::detail(&mut tx, &fresh, self.cfg.shopping.unit_hint).await?;
         let mut skipped: Vec<Value> = w.skipped.iter().map(|(l, i)| json!({"line_id": l, "item_id": i.to_string(), "reason": "removed"})).collect();
         for l in p.lines.iter().filter(|l| ids.contains_key(&l.entry) && !include.contains(l.id.as_str()) && !exclude.contains(l.id.as_str())) {
             if let Some(i) = l.held_back {
@@ -1415,7 +1467,7 @@ impl AppService {
 
     async fn detail_now(&self, conn: &mut Conn, list: Uuid) -> AppResult<ListDetail> {
         let fresh = q::list_get(conn, list, false).await?.ok_or_else(|| AppError::Internal("the list is not there".into()))?;
-        view::detail(&self.pool, conn, &fresh, self.cfg.shopping.unit_hint).await
+        view::detail(conn, &fresh, self.cfg.shopping.unit_hint).await
     }
 
     /// `PATCH /api/shopping/lists/{list}/recipes/{list_recipe}`: `{"detail", "rescaled", "change"}`.
@@ -1633,7 +1685,7 @@ impl AppService {
                 r
             }
         };
-        let stored = store_line(&self.pool, &mut tx, target, true).await?;
+        let stored = store_line(&mut tx, target, true).await?;
         q::bump_list(&mut tx, list.id).await?;
         let mut ids = vec![stored.id];
         if stored.id != row.id {
@@ -1641,7 +1693,7 @@ impl AppService {
         }
         let change = outbox(&mut tx, list.id, "item_restored", &ids, &by).await?;
         let fresh = q::item_get(&mut tx, stored.id, false).await?.ok_or_else(|| AppError::Internal("the line is not there".into()))?;
-        let out = view::render_items(&self.pool, &mut tx, &list, &[fresh], self.cfg.shopping.unit_hint).await?.remove(0);
+        let out = view::render_items(&mut tx, &list, &[fresh], self.cfg.shopping.unit_hint).await?.remove(0);
         self.shopping_finish(tx, &idem, json!({"item": out, "change": change})).await
     }
 

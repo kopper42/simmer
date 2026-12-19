@@ -66,7 +66,10 @@ API fields: list items and the detail have `image` (or `null`); the detail has `
 none); the preview has the same fields for unsaved text, with pending uploads resolved; an old
 version from the history has them too, each picture with `available`. Each picture is `{path, url, thumb_url, width, height}` (`thumb_url`,
 `width`, `height` are `null` when unknown, e.g. a reference to a file that is not in the
-repository). The main picture additionally has `"generated": true` when the recipe marks it as
+repository). The `thumb_url` of a thumbnail in the repository ends in `?v=` and the first 12 hex
+digits of its Git blob id, so the address changes when the thumbnail's bytes do (see "Serving");
+a pending thumbnail's has no `?v=`. Clients use `thumb_url` as given and build no address of
+their own. The main picture additionally has `"generated": true` when the recipe marks it as
 made by AI (front matter `image_generated: true`, see "Pictures made by AI"); the key is absent
 otherwise. `GET /api/me` has `images` with the limits and `generate` (true when a picture-making AI
 model is set up). Structured create/update requests may
@@ -145,7 +148,13 @@ first. Open like every other read.
 | | read open to `anyone` | read not open to `anyone` |
 |---|---|---|
 | full picture (committed or pending: the path is the hash of its bytes) | `public, max-age=31536000, immutable` | `private, max-age=31536000, immutable` |
-| thumbnail (committed or pending: the path is the hash of the *full* picture, so its bytes can change) | `no-cache` | `private, no-cache` |
+| thumbnail in the index at its versioned address (`?v=` and the first 12 hex digits of its blob id, as `thumb_url` gives it) | `public, max-age=31536000, immutable` | `private, max-age=31536000, immutable` |
+| any other thumbnail (no `?v=`, a `v` that does not match its blob, or a pending file: the path is the hash of the *full* picture, so its bytes can change) | `no-cache` | `private, no-cache` |
+
+The version makes a thumbnail address as fixed as a full picture's: when the thumbnail changes,
+the index has a new blob id and the API a new `thumb_url`, so a page never shows an old thumbnail
+from its cache. Every other query parameter is ignored. The `ETag` is the same with or without
+`?v=`.
 
 `private` keeps pictures of a closed server out of shared caches (proxies, CDNs). A browser still
 keeps a full picture it was shown for a year without asking again, also after the session ends;
@@ -162,7 +171,7 @@ same `Cache-Control`.
 | `SIMMER_IMAGES_PENDING_DIR` | `<data dir>/pending-images` | where uploads wait; under the example systemd unit that is `/var/lib/simmer/pending-images`, inside `ReadWritePaths` |
 | `SIMMER_IMAGES_PENDING_TTL_SECS` | 86400 | uploads not committed by then are deleted |
 | `SIMMER_IMAGES_PENDING_MAX_BYTES` | 268435456 | total size of the pending area (503 `unavailable` above) |
-| `SIMMER_IMAGE_CACHE_BYTES` | 16777216 | memory for picture files kept between requests; 0 turns it off, at most 1 GiB. The default (16 MiB) is about five pictures of the default `SIMMER_IMAGE_MAX_BYTES`, but only files up to 512 KiB (and a quarter of the cache) are kept, so in practice thumbnails and small pictures |
+| `SIMMER_IMAGE_CACHE_BYTES` | 16777216 | memory for picture files kept between requests; 0 turns it off, at most 1 GiB. The default (16 MiB) is about five pictures of the default `SIMMER_IMAGE_MAX_BYTES`, but only files up to 1 MiB (and a quarter of the cache) are kept, so in practice thumbnails and small pictures |
 | `SIMMER_IMAGE_READERS` | 2 | `git cat-file` processes kept running to read pictures (1 to 16) |
 
 The upload route has its own body limit (picture plus thumbnail in base64, plus 16 KiB).
@@ -393,7 +402,7 @@ index format version 7, so the first start after the upgrade is a full reindex),
 the detail and the preview return `"generated": true` on the main picture reference:
 
 ```json
-{ "path": "images/ac/ac6a….jpg", "url": "/images/ac/ac6a….jpg", "thumb_url": "/images/ac/ac6a….thumb.jpg",
+{ "path": "images/ac/ac6a….jpg", "url": "/images/ac/ac6a….jpg", "thumb_url": "/images/ac/ac6a….thumb.jpg?v=3f2a91c0d4b7",
   "width": 1536, "height": 1024, "generated": true }
 ```
 

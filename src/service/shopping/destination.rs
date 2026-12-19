@@ -144,9 +144,9 @@ impl Wanted {
 
 /// Every line of a list (removed ones included) as Simmer would send it, and the aisle names
 /// of the list's store (for reading an aisle prefix back).
-pub async fn wanted(pool: &Pool, conn: &mut Conn, list: &ListRow, s: &DestinationSettings, caps: &Capabilities, hint: crate::features::UnitHint) -> AppResult<(Vec<Wanted>, Vec<String>)> {
+pub async fn wanted(conn: &mut Conn, list: &ListRow, s: &DestinationSettings, caps: &Capabilities, hint: crate::features::UnitHint) -> AppResult<(Vec<Wanted>, Vec<String>)> {
     let items = q::items_of_list(conn, list.id, true).await?;
-    let r = view::Render::load(pool, conn, list, &items, hint).await?;
+    let r = view::Render::load(conn, list, &items, hint).await?;
     let sources = q::sources_of_list(conn, list.id).await?;
     let aisles: Vec<String> = r.aisles.iter().map(|a| a.name.clone()).collect();
     let out = items
@@ -243,7 +243,7 @@ impl AppService {
                         let mut new = row.clone();
                         new.override_text = Some(text.clone());
                         new.changed_remote = !same_food;
-                        store_line(&self.pool, &mut tx, new, true).await?;
+                        store_line(&mut tx, new, true).await?;
                         q::insert_history(&mut tx, row.id, list.id, &by, "remote", "override_text", row.override_text.as_deref(), Some(text)).await?;
                         out.changed.push(row.id);
                     }
@@ -275,7 +275,7 @@ impl AppService {
                 let item = ItemRow::new(list.id, &ft.food_key, &ft.name, aisle, pos, &by);
                 q::insert_item(&mut tx, &item).await?;
                 q::insert_source(&mut tx, &remote_source(item.id, &ft)).await?;
-                let item = store_line(&self.pool, &mut tx, item, false).await?;
+                let item = store_line(&mut tx, item, false).await?;
                 let link = LinkRow {
                     item_id: item.id,
                     remote_list: remote_list.to_string(),
@@ -317,7 +317,7 @@ impl AppService {
     async fn remote_tick(&self, conn: &mut Conn, row: &ItemRow, by: &str) -> AppResult<()> {
         let sources = q::sources_of_items(conn, &[row.id]).await?.remove(&row.id).unwrap_or_default();
         let recipes = q::list_recipes(conn, row.list_id).await?.into_iter().map(|r| (r.id, r)).collect();
-        let know = Knowledge::load(&self.pool, conn, &[(row.name.clone(), row.food_key.clone())]).await?;
+        let know = Knowledge::load(conn, &[(row.name.clone(), row.food_key.clone())]).await?;
         let line = view::line_of(row, &sources, &recipes, &know);
         let bought = Bought::of(&line);
         let a = bought.amount.as_ref();
@@ -343,7 +343,7 @@ impl AppService {
             let ids: Vec<Uuid> = extras.iter().map(|e| e.id).collect();
             q::delete_items(conn, &ids).await?;
             fresh.checked_at = None;
-            store_line(&self.pool, conn, fresh, true).await?;
+            store_line(conn, fresh, true).await?;
         }
         Ok(())
     }
@@ -448,8 +448,10 @@ fn sync_error(e: sync::SyncError) -> AppError {
 
 impl AppService {
     /// The destination of the current settings, or why there is none.
+    /// Built once per settings and shared ([`AppService::shopping_dest`]), so these endpoints
+    /// reuse one HTTP client and its pooled connections.
     fn shopping_destination(&self) -> AppResult<std::sync::Arc<dyn sync::Destination>> {
-        match sync::build(&self.cfg.shopping_destination) {
+        match self.shopping_dest.get(&self.cfg.shopping_destination) {
             Ok(Some(d)) => Ok(d),
             Ok(None) => Err(AppError::BadRequest("no destination is set (shopping.destination.type is none)".into())),
             Err(e) => Err(AppError::BadRequest(e)),
@@ -461,7 +463,8 @@ impl AppService {
         self.shopping_ready().await?;
         let s = &self.cfg.shopping_destination;
         ensure_identity(&self.pool, s).await?;
-        let built = sync::build(s);
+        // the shared destination: no HTTP client is made for a status read
+        let built = self.shopping_dest.get(s);
         let (configured, caps, problem) = match &built {
             Ok(Some(d)) => (true, Some(d.capabilities()), None),
             Ok(None) => (false, None, None),

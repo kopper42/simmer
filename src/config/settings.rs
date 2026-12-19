@@ -732,7 +732,7 @@ pub const SETTINGS: &[Setting] = &[
         "IMAGE_CACHE_BYTES",
         Int,
         "16777216",
-        "Memory for picture files kept between requests (files up to 512 KiB). 0 turns it off; at most 1 GiB.",
+        "Memory for picture files kept between requests (files up to 1 MiB). 0 turns it off; at most 1 GiB.",
     ),
     s("images.readers", "IMAGE_READERS", Int, "2", "Git processes kept running to read pictures (1 to 16)."),
     // ----- [import] ----------------------------------------------------------------------------
