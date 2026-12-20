@@ -530,6 +530,11 @@ pub struct StagedPicture {
     /// Repository path (`images/ab/<hash>.jpg`).
     pub path: String,
     pub file: String,
+    /// A thumbnail the server made for a full picture of the upload that came without one
+    /// (`AppService::add_staged_thumbnails`); not part of the upload, so not held by its limits
+    /// and not in its digest. Never written beside a thumbnail the repository already has.
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -618,6 +623,9 @@ pub struct Staged {
     pub notes: Vec<StagedNote>,
     /// Entries left out beyond the ones listed in `notes`.
     pub more_notes: usize,
+    /// The thumbnails missing from the upload were made (`AppService::add_staged_thumbnails`).
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    pub thumbnails_made: bool,
 }
 
 /// The staging area: one directory per upload below `dir`.
@@ -819,6 +827,26 @@ impl Staging {
     /// Where a file of an upload is (`file` comes from [`Staged`], never from a request).
     pub fn file(&self, id: &str, file: &str) -> PathBuf {
         self.dir.join(id).join(file)
+    }
+
+    /// Write a file the server made for the upload `id` (a thumbnail): private, in one step
+    /// (an earlier copy of the same name is replaced). `file` is chosen by the server.
+    pub fn put_file(&self, id: &str, file: &str, bytes: &[u8]) -> AppResult<()> {
+        if !valid_id(id) {
+            return Err(Self::not_found());
+        }
+        replace_private(&self.file(id, file), bytes)?;
+        Ok(())
+    }
+
+    /// Write `upload.json` of `staged` again, in one step (after files were added to it).
+    pub fn save(&self, staged: &Staged) -> AppResult<()> {
+        if !valid_id(&staged.id) || !self.dir.join(&staged.id).is_dir() {
+            return Err(Self::not_found());
+        }
+        let text = serde_json::to_vec(staged).map_err(|e| AppError::Internal(format!("upload index: {e}")))?;
+        replace_private(&self.dir.join(&staged.id).join("upload.json"), &text)?;
+        Ok(())
     }
 
     pub fn remove(&self, id: &str) {
@@ -1046,7 +1074,7 @@ impl Stager<'_> {
         }
         let file = format!("p{}", self.pictures.len());
         self.keep_hashed("picture", path, &file, &bytes, hash)?;
-        self.pictures.push(StagedPicture { path: path.to_string(), file });
+        self.pictures.push(StagedPicture { path: path.to_string(), file, generated: false });
         Ok(())
     }
 
@@ -1763,6 +1791,7 @@ impl Pending {
                 shopping: st.shopping.take(),
                 notes: std::mem::take(&mut st.notes),
                 more_notes: st.more_notes,
+                thumbnails_made: false,
             };
             let _ = std::fs::remove_dir_all(self.dir.join("raw"));
             let text = serde_json::to_vec(&staged).map_err(|e| AppError::Internal(format!("upload index: {e}")))?;

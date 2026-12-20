@@ -86,8 +86,10 @@ in `core/router.js` (section 5). It exports:
   file. For a computed value, set a custom property: `node.style.setProperty('--x', v)` is allowed
   under the CSP.
 - Use the shared components (section 4) and the tokens. Do not invent colours.
-- Every page is a `.page` with `pageHead()` first, so the back link, the heading and its size sit
-  in the same place on every screen. Do not change the width, padding or heading size of `.page`
+- Every page is a `.page` with `pageHead()` first, so the heading and its size sit in the same
+  place on every screen. Its back link is not shown in the page: the shell lifts every `.back-link`
+  in `#main` into the top bar's arrow (`watchBack` in `shell.js`), so give the way back to
+  `pageHead()` and do not draw one yourself. Do not change the width, padding or heading size of `.page`
   or `.page-head` in a view's CSS; give a narrower measure to the blocks inside instead (the Add
   chooser and panels do this). Recipe titles use `titleClass: 'title-xl'`; other pages keep `h1`.
   The one wider page is the home screen (Cards, and List from 1680px), which sets the `--content` token at
@@ -192,6 +194,7 @@ create `css/pantry.css` and link it from `index.html`.
 | `user()` / `loggedIn()` / `isAdmin()` / `csrf()` | Shortcuts into the session. |
 | `can(group)` | May this visitor use the access group (`read`, `add`, `modify`, `remove`, `note`, `ai`, `admin`, `shopping_read`, `shopping_write`)? The server's answer (`GET /api/me` `can`). Show every control by this, never by `loggedIn()`. |
 | `shopping()` / `shoppingOn()` | GET /api/me `shopping` (`{ enabled, unit_hint, offline }`, off when the server does not say) / the switch is on and the visitor has `shopping_read`. |
+| `shoppingChanged()` / `onShoppingChanged(fn)` | A shopping list may have changed (core/api.js says so after every change sent to `/api/shopping/`) / listen for it. |
 | `offlineSession()` | True while the session is the saved answer of `GET /api/me`, used at a start without the server (core/offline.js). It has no CSRF token: write nothing while it is true. |
 | `aiOn(feature)` | The AI feature (`ask`, `smart_scale`, `drafts`, `picture_gen`) is available and the visitor may use the AI. |
 | `variationsOffered()` | May the visitor make a variation (Ask and AI drafts on, `can.add`)? |
@@ -264,7 +267,7 @@ create `css/pantry.css` and link it from `index.html`.
 | `disclosure({ summary, body, open, plain })` | `<details>` with the house style. |
 | `segmented({ label, options, value, onChange })` | A radio-group switch. |
 | `emptyState({ icon, title, message, actions })` | A friendly empty page. |
-| `pageHead({ title, back, lead, titleClass })` | The page's `<h1>`, with an optional back link and lead. |
+| `pageHead({ title, back, lead, titleClass })` | The page's `<h1>`, with an optional lead and way back (shown as the top bar's arrow). |
 | `withModule(load, use, still)` | Loads a module on first use (`load` is `() => import('./x.js')`, kept at module level) and calls `use(module)`; a second call while it loads does nothing; `still()` false skips `use`. A module that cannot be loaded (offline, or a page opened before an upgrade) gets an error toast with "Reload page", and the next call tries again. |
 
 ### core/format.js
@@ -398,6 +401,22 @@ main.js calls `replay()` at the start, at a login, when a request succeeds again
 browser says it is online and when the page comes into view; views/shopping-list.js calls it
 before every full read.
 
+### core/shop-count.js
+
+The number on the top bar's cart: how many lines of the default list are still to buy, or null
+while it is not known or the visitor may not see the lists. It is read from
+`GET /api/shopping/lists` (`counts.open` of the default list): for a new session, a moment
+after every change the page sent to the shopping API (`state.onShoppingChanged`, which
+core/api.js emits), and by `refreshIfOld()`. Without the server it is the number of the kept copy
+(core/offline.js) with the ticks that wait. While the list page shows the default list, the page
+says the number (`show(detail)`) and nothing is asked.
+
+| Export | What it does |
+|---|---|
+| `get()` / `onCount(fn)` | The number or null / be told when it changes. |
+| `refresh()` / `refreshSoon()` / `refreshIfOld()` | Read it now / in `SOON_MS` (300 ms; several calls read once) / when the last answer is older than `OLD_MS` (30 s; the shell calls it on a page change and when the page is looked at again). |
+| `show(detail)` / `leave()` | The list page shows this ListDetail (the default list: its open lines are the number, at once) / it no longer shows the default list. |
+
 ### core/timers.js
 
 | Export | What it does |
@@ -476,7 +495,9 @@ the theme (`initTheme()`). `loadFooter()` reloads the footer line. `main.js` exp
 nothing. The menu's dialogs (Theme, Open on phone, Connect an AI assistant, Change password) and "Start a
 timer" (`views/timer-new.js`, `openTimerDialog()`, an icon button in the bar for anyone who may
 read; an item of the menu under 360px, where CSS hides the button) are loaded when they are opened
-(`withModule`), not with the shell.
+(`withModule`), not with the shell. "Install app" is the exception in part: `core/install.js` is
+imported with the shell, so the browser's `beforeinstallprompt` is kept from the start, and only
+the iPhone and iPad sheet (`views/install.js`, `openInstallSheet()`) is loaded on first use.
 
 Without the server (core/offline.js, docs/SHOPPING_LISTS.md section 8a): `main.js` calls
 `offline.init()` before the session is loaded, fetches the default shopping list in the
@@ -690,7 +711,9 @@ The lists of docs/SHOPPING_LISTS.md against docs/SHOPPING_API.md. Everything fol
 `feature: 'shopping'`: while the switch is off the router shows "Not available" ("The shopping
 lists are switched off on this server…") to everyone, before any login. The shell has "Shopping
 list" (`.shop-link`, icon `cart`, icon only: the name is its tooltip and accessible name) in the
-bar from 600px and as an item of the menu.
+bar from 600px and as an item of the menu. Both carry the number of lines still to buy on the
+default list when there are any (core/shop-count.js): `.shop-link-count` in the icon's corner
+("99+" from 100), "Shopping list, 7 to buy" as the link's name, and the menu item's `count`.
 
 - `views/shopping-common.js`: the paths (`listPath`, `itemPath`), `write()` (JSON with an
   `Idempotency-Key`), `apartWords(reason)` (the words for `apart`, the engine's first reason:
@@ -761,15 +784,31 @@ bar from 600px and as an item of the menu.
   plain action row from 600px; under a picture it is a third, icon-only column beside Cook and
   Scale (`.recipe-actions.has-shop`, `1fr 1fr auto`); on a phone without a picture it is icon only
   in the first row beside Cook (Cook spans two columns), so the header gets no taller. The dialog:
+  - Opening: the first preview is sent at once for the list `default`, while `GET
+    /api/shopping/lists` fills the picker; once the lists are in, the default list's id is used.
+    A second preview is asked only when the preview's `list.id` is not that list. A failed list
+    read shows its `errorBanner`; the picker stays disabled. The dialog does not read `GET
+    /api/shopping/staples`: the household setting comes with the preview
+    (`skip_staples_default`). The preview is a read-only POST (`READ_ONLY_POST` in `core/api.js`):
+    it forgets no cached read and does not make the top bar's cart count read the lists again.
   - `.shop-add-head`: the title and "Adds to" (a `select()` of the lists that are not archived,
     the default one chosen and marked "(default)"; disabled with one list). Below, "Servings"
     (Fewer/More around a number, hint "The recipe makes N.") starting at `startingAmount(r)`: the
     Scale sheet's last choice for the recipe in this tab (`simmer-scale:<id>`, servings or
     factor × servings), else the recipe's; a recipe without numeric servings gets "Factor"
-    instead (0.05 to 20). A change waits `PREVIEW_DELAY` (300 ms), shows `.shop-add-busy`
+    instead (0.05 to 20). A change waits `PREVIEW_DELAY` (300 ms) after typing and `STEP_DELAY`
+    (120 ms) after Fewer/More (quick clicks still make one request), shows `.shop-add-busy`
     "Updating…" and dims `.shop-add-lines` (`is-updating`, `aria-busy`), and sends a new preview;
     only the newest answer is shown (a number per request and an `AbortController`). Add is
     disabled while a preview is out. A value out of range is marked on the field and not sent.
+  - A preview with `suggesting: true` (the server still asks the AI about aisles or amounts) is
+    asked for again, quietly, after `FOLLOW_DELAYS` (2.5 s, then 4, 6 and 8 s while it still says
+    `suggesting`; at most four in a row). No "Updating…", no dimming, Add stays enabled; the
+    answer is shown like any preview, the focus put back by `data-fkey`, and "Preview updated" is
+    announced only when the count changes. A change of servings, list, staples or an expansion,
+    Add, a staple marking and closing stop it (the same request number and `AbortController`). It
+    waits (`FOLLOW_WAIT`, 1 s, then looks again) while a text box of the lines has the focus or
+    "Servings of <title>" is open. A failed follow-up is ignored.
   - "Will be added · amounts for N servings (×f)" and `ul.shop-add-items`: per line
     `li.shop-add-item[data-line-id][data-effect]` with `label.shop-add-tick` (a checkbox starting
     at `selected`, the amount in bold, the name, `.shop-add-tag` "optional" / "staple"), the aisle
@@ -786,7 +825,9 @@ bar from 600px and as an item of the menu.
     `question_id`)
     (`fieldset.shop-add-question` "Combine … ?": "Use “…”" (preselected; `.shop-add-tag.is-ai`
     "suggested by AI" when its source is `ai`), "Keep apart", "Type it:" with a box "What to buy of
-    <name>"; nothing is sent until Add, an empty typed answer is refused there), and for a
+    <name>"; nothing is sent until Add, an empty typed answer is refused there; an answer the
+    visitor has not touched is set again from each new preview, so it follows a suggestion that
+    arrives later, while a chosen one stays), and for a
     reference `.shop-add-ref` "You have a recipe: <title>. Add its ingredients instead" (with
     `needs_servings` it first asks "Servings of <title>" inline). An expanded reference's box is
     disabled and struck through; its recipe's lines follow in `.shop-add-sub` with a heading
@@ -814,8 +855,8 @@ bar from 600px and as an item of the menu.
     are never sent in `exclude`/`include`.
   - `section.shop-add-staples` "Staples, left out" (the filled jar in front, decorative): a dashed `.shop-add-chip` per skipped staple
     ("Add <name> (<amount>) back", which moves it into the list ticked and focuses it), and the
-    switch "Skip staples for this add" (starts at the household setting, `GET
-    /api/shopping/staples`; sent as `skip_staples` only once changed).
+    switch "Skip staples for this add" (starts at the household setting, the preview's
+    `skip_staples_default`; sent as `skip_staples` only once changed).
   - The foot: "Edit staples" (link), Cancel, and "Add N items" (primary). The commit sends the
     preview's request again with `preview_token`, `answers` (every question: the choice shown),
     `exclude`/`include` (only where the visitor changed `selected`) and the preview's `learned`
@@ -949,7 +990,9 @@ or `stub.seedShopping()` (lists with items of any shape), `stub.shopState()`, an
 line of every kind. "Recipes on a list" too: preview, commit, rescale, remove, refresh,
 `GET /api/shopping/foods` and restore; the lines a preview offers are seeded per recipe
 (`offers`, else read from the recipe's ingredients), `foods` seeds food aisles with their source,
-`stub.shopExpirePreviews(n)` makes the next commits answer `preview_expired`; `OFFERS` and
+`stub.shopExpirePreviews(n)` makes the next commits answer `preview_expired`,
+`stub.shopSuggesting(n, { aisles, suggestions })` makes the next previews say `suggesting` and
+the ones after bring the AI's answers; `OFFERS` and
 `ADD_SAMPLE` give Garlic Pasta a line of every kind.
 
 ### Scale sheet (views/recipe-scale.js)
@@ -1160,7 +1203,7 @@ Tests: `weights_page.test.cjs`, `scale_weights.test.cjs`, `cook_mode.test.cjs`.
 ### Share (recipe page)
 
 The recipe page's "More" menu has, for every visitor, **Share** between "Download .cook" and
-"Print" (menu order: Download .cook, Share, Print, History, Keep screen on, then Edit and Delete).
+"Print" (menu order: Download .cook, Share, Print, History, Keep screen on, then Delete; Edit is a button before the menu).
 Simmer usually runs on a home network, so a link to the page leads nowhere for someone outside:
 Share sends a copy of the recipe instead. It opens `views/recipe-share.js` (loaded on first use,
 `withModule`; not `views/share.js`, which is the home page's QR dialog), `openShare(r, { print })`:
@@ -1274,7 +1317,9 @@ The router does the following on every navigation:
 - closes open dialogs;
 - sets `data-route` and `data-chrome` on `<html>`;
 - shows a skeleton, then calls `show()`;
-- restores the scroll position on Back/Forward and goes to the top otherwise;
+- restores the scroll position on Back/Forward and goes to the top otherwise (the position noted for
+  that history entry is read before `show()`: while the view loads, its skeleton can make the page
+  shorter, and the scroll that causes is not taken as the entry's position);
 - moves focus to the `<h1>`, except on the first load or while the user is typing in the search box.
 
 A view that throws gets an error banner instead of a blank page.

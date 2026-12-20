@@ -68,7 +68,7 @@ function mcpFrom(mcp, user) {
   if (mcp && typeof mcp === 'object') return { mode: typeof mcp.mode === 'string' ? mcp.mode : 'read-write', token: mcp.token !== false, connect: mcp.connect === true, oidc: mcp.oidc === true, known: true };
   return { mode: 'read-write', token: true, connect: !!user, oidc: false, known: false };
 }
-const listeners = { session: new Set(), connection: new Set(), data: new Set(), setup: new Set() };
+const listeners = { session: new Set(), connection: new Set(), data: new Set(), setup: new Set(), shopping: new Set() };
 let connection = 'ok';
 let authGen = 0;
 let needsSetup = false;
@@ -389,6 +389,22 @@ export function dataChanged() { emit('data'); }
 export function onDataChanged(fn) {
   listeners.data.add(fn);
   return () => listeners.data.delete(fn);
+}
+
+/**
+ * Tell the app that a shopping list may have changed: core/api.js says so after every change it
+ * sent to the shopping API. The number on the top bar's cart is read again (core/shop-count.js).
+ */
+export function shoppingChanged() { emit('shopping'); }
+
+/**
+ * Listen for shoppingChanged().
+ * @param {() => void} fn
+ * @returns {() => void} unsubscribe
+ */
+export function onShoppingChanged(fn) {
+  listeners.shopping.add(fn);
+  return () => listeners.shopping.delete(fn);
 }
 
 /**

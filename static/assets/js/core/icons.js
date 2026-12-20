@@ -85,6 +85,11 @@ const DEFS = {
   swap: [P('M4 8h14'), P('M14 4l4 4-4 4'), P('M20 16H6'), P('M10 12l-4 4 4 4')],
   // three joined points: send something to someone (More > Share on the recipe page)
   share: [C(17.5, 5.5, 2.5), C(6.5, 12, 2.5), C(17.5, 18.5, 2.5), P('M8.7 10.7l6.6-3.9M8.7 13.3l6.6 3.9')],
+  // a box open at the top with an arrow out of it: the Share button of iPhone and iPad (the steps
+  // of "Install app" there, views/install.js; `share` above is the glyph Simmer uses itself)
+  'share-ios': [P('M8.5 9.5H7a1.5 1.5 0 0 0-1.5 1.5v8A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5v-8A1.5 1.5 0 0 0 17 9.5h-1.5'), P('M12 3v11'), P('M8.5 6.5L12 3l3.5 3.5')],
+  // a rounded square with a plus: "Add to Home Screen" of iPhone and iPad (views/install.js)
+  'add-square': [['rect', { x: 4, y: 4, width: 16, height: 16, rx: 3.5 }], P('M12 8.5v7M8.5 12h7')],
   // three lines that narrow: filters (Home's Filters button on a phone)
   filter: [P('M4 6.5h16'), P('M7 12h10'), P('M10 17.5h4')],
   grid: [['rect', { x: 4, y: 4, width: 6.5, height: 6.5, rx: 1.5 }], ['rect', { x: 13.5, y: 4, width: 6.5, height: 6.5, rx: 1.5 }], ['rect', { x: 4, y: 13.5, width: 6.5, height: 6.5, rx: 1.5 }], ['rect', { x: 13.5, y: 13.5, width: 6.5, height: 6.5, rx: 1.5 }]],

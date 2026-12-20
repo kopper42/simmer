@@ -557,6 +557,42 @@ pub async fn delete_list_recipe(conn: &mut Conn, id: Uuid) -> AppResult<bool> {
     Ok(on_conn!(conn, |c| sqlx::query(q).bind(id.to_string()).execute(&mut *c).await?.rows_affected()) == 1)
 }
 
+/// The recipe entries of a list that a live line (open or ticked, not removed) has a source of.
+pub async fn live_list_recipe_ids(conn: &mut Conn, list_id: Uuid) -> AppResult<HashSet<Uuid>> {
+    let q = sql(
+        conn.backend(),
+        "SELECT DISTINCT s.list_recipe_id FROM {item_source} s JOIN {item} i ON i.id = s.item_id \
+         WHERE i.list_id = $1::uuid AND i.removed_at IS NULL AND s.list_recipe_id IS NOT NULL",
+    );
+    Ok(on_conn!(conn, |c| sqlx::query(q).bind(list_id.to_string()).fetch_all(&mut *c).await?.iter().map(|r| r.uuid("list_recipe_id")).collect()))
+}
+
+/// The removed lines that have a source of one of these recipe entries.
+pub async fn removed_items_of_list_recipes(conn: &mut Conn, list_recipe_ids: &[Uuid]) -> AppResult<Vec<Uuid>> {
+    if list_recipe_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let q = sql(
+        conn.backend(),
+        "SELECT DISTINCT i.id FROM {item} i JOIN {item_source} s ON s.item_id = i.id \
+         WHERE i.removed_at IS NOT NULL AND s.list_recipe_id IN {IDS:1}",
+    );
+    Ok(on_conn!(conn, |c| sqlx::query(q).bind(ids_json(list_recipe_ids)).fetch_all(&mut *c).await?.iter().map(|r| r.uuid("id")).collect()))
+}
+
+/// Of these lines, the removed ones that have no source left.
+pub async fn sourceless_removed_items(conn: &mut Conn, ids: &[Uuid]) -> AppResult<Vec<Uuid>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let q = sql(
+        conn.backend(),
+        "SELECT i.id FROM {item} i WHERE i.id IN {IDS:1} AND i.removed_at IS NOT NULL \
+         AND NOT EXISTS (SELECT 1 FROM {item_source} s WHERE s.item_id = i.id) ORDER BY i.position, i.id",
+    );
+    Ok(on_conn!(conn, |c| sqlx::query(q).bind(ids_json(ids)).fetch_all(&mut *c).await?.iter().map(|r| r.uuid("id")).collect()))
+}
+
 /// A staple left out when a recipe was added (`skipped_staples` of a list).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkippedStaple {

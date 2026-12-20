@@ -849,7 +849,10 @@ export async function show(ctx) {
     clearTimeout(dirtyTimer);
     dirtyTimer = setTimeout(() => { dirtyTimer = null; if (form.isConnected) idleBar(); }, DIRTY_CHECK_MS);
   };
-  form.addEventListener('input', edited);
+  // A name being typed in Tags or Categories is not part of the recipe until it becomes a chip
+  // (which fires `change`). A preview for it would paint the same page again beside the browser's
+  // open list of names, which makes that list flicker.
+  form.addEventListener('input', (e) => { if (e.target !== tags.input && e.target !== cats.input) edited(); });
   form.addEventListener('change', edited);
 
   // ---- saving ----

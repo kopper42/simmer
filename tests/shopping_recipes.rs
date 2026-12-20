@@ -4,9 +4,10 @@
 //! it stores; the merge table of section 4.3 through real recipes; answers; include and
 //! exclude; raise and again), the preview token (expiry, what spoils it and what does not),
 //! rescale, remove and refresh against untouched, ticked, overridden and removed lines (the
-//! table of section 4.4), the AI at add time against a stub model (on, off, busy, slow,
-//! garbage), the foods with a learned aisle, restoring a removed line, idempotent replay and
-//! conflicts.
+//! table of section 4.4), a recipe leaving the list with its last line (clear, delete, shared
+//! lines, sub-recipes, removed lines, adding it again), the AI at add time against a stub
+//! model (on, off, busy, slow, garbage), the foods with a learned aisle, restoring a removed
+//! line, idempotent replay and conflicts.
 //!
 //! Needs TEST_DATABASE_URL (skips without it). The tests share the database, so each holds
 //! `DB_LOCK` and starts by emptying the shopping tables.
@@ -26,6 +27,7 @@ use serde_json::{json, Value};
 use simmer::config::Config;
 use simmer::db::testing;
 use simmer::db::Pool;
+use simmer::service::shopping::SuggestTimes;
 use simmer::service::AppService;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
@@ -431,12 +433,17 @@ async fn staples_are_skipped_unless_included_or_the_switch_is_off() {
     assert_eq!(skipped, vec!["salt"], "an included staple is not listed as skipped");
 
     // the request may switch skipping off, and so may the household
+    assert_eq!(p["skip_staples_default"], json!(true), "the household's setting");
     let p = w.preview(json!({"recipes": [{"recipe": "leek-soup"}], "skip_staples": false})).await;
     assert_eq!(pline(&p, "salt")["selected"], json!(true));
     assert_eq!(p["skipped_staples"], json!([]));
+    assert_eq!(p["skip_staples_default"], json!(true), "the household's setting, whatever the request says");
     w.ok("PUT", "/api/shopping/settings", json!({"skip_staples": false})).await;
     let p = w.preview(json!({"recipes": [{"recipe": "leek-soup"}]})).await;
     assert_eq!(pline(&p, "salt")["selected"], json!(true));
+    assert_eq!(p["skip_staples_default"], json!(false));
+    let p = w.preview(json!({"recipes": [{"recipe": "leek-soup"}], "skip_staples": true})).await;
+    assert_eq!((pline(&p, "salt")["selected"].clone(), p["skip_staples_default"].clone()), (json!(false), json!(false)));
 }
 
 // ----- references ------------------------------------------------------------------------------
@@ -556,6 +563,7 @@ async fn a_token_expires_and_is_spoiled_by_what_the_preview_showed_but_not_by_a_
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     let fresh = v["error"]["preview"].clone();
     assert_eq!(s(&pline(&fresh, "leek")["before_text"]), "3 leeks", "the fresh preview shows the list as it is");
+    assert_eq!((fresh["suggesting"].clone(), fresh["skip_staples_default"].clone()), (json!(false), json!(true)), "{fresh}");
     let (st, v) = w.commit(&body, &fresh, json!({})).await;
     assert_eq!(st, StatusCode::OK, "the fresh preview's token is good: {v}");
 
@@ -748,6 +756,262 @@ async fn a_commit_replays_with_its_key() {
     assert_eq!((st, s(&v["error"]["code"])), (StatusCode::UNPROCESSABLE_ENTITY, "idempotency_key_reused".into()));
 }
 
+// ----- a recipe leaves the list with its last line --------------------------------------------
+
+impl Web {
+    async fn clear(&self) -> Value {
+        self.ok("POST", "/api/shopping/lists/default/clear-checked", Value::Null).await
+    }
+
+    async fn remove(&self, id: &str) -> Value {
+        self.ok("DELETE", &format!("/api/shopping/items/{id}"), Value::Null).await
+    }
+
+    /// Tick every open line whose food is not one of `keep`.
+    async fn tick_all_but(&self, keep: &[&str]) {
+        let d = self.detail().await;
+        for i in d["items"].as_array().unwrap() {
+            if i["checked"] == json!(false) && !keep.contains(&i["food_key"].as_str().unwrap()) {
+                self.tick(&s(&i["id"]), true).await;
+            }
+        }
+    }
+}
+
+/// The titles of the recipes on a list, sorted (those of one add share their time).
+fn recipe_titles(detail: &Value) -> Vec<String> {
+    let mut t: Vec<String> = detail["recipes"].as_array().unwrap().iter().map(|r| s(&r["recipe_title"])).collect();
+    t.sort();
+    t
+}
+
+fn entry_of(detail: &Value, title: &str) -> String {
+    s(&detail["recipes"].as_array().unwrap().iter().find(|r| r["recipe_title"] == title).unwrap_or_else(|| panic!("no recipe {title}: {}", detail["recipes"]))["id"])
+}
+
+#[tokio::test]
+async fn adding_a_recipe_again_after_its_lines_were_cleared_adds_it_anew() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let v = w.add_recipes(json!({"recipes": [{"recipe": "onion-stew", "servings": 2}]})).await;
+    let entry = entry_of(&v["detail"], "Onion stew");
+    let first: Vec<String> = lines(&v["detail"]).into_iter().map(|l| l.0).collect();
+    assert!(first.len() >= 2, "{first:?}");
+    w.tick_all_but(&[]).await;
+    let c = w.clear().await;
+    assert_eq!((c["removed"].as_u64(), c["recipes_removed"].clone()), (Some(first.len() as u64), json!([entry])), "{c}");
+    let d = w.detail().await;
+    assert_eq!((d["recipes"].clone(), d["items"].clone(), d["skipped_staples"].clone()), (json!([]), json!([]), json!([])));
+    assert_eq!(outbox_kinds(&fx.svc.pool).await.last().map(String::as_str), Some("cleared"), "one row, as before");
+    assert_eq!(count(&fx.svc.pool, "list_recipe", "").await, 0);
+    // a clear with nothing ticked changes nothing and names no recipe
+    let again = w.clear().await;
+    assert_eq!((again["removed"].as_u64(), again["recipes_removed"].clone(), again["change"].clone()), (Some(0), json!([]), c["change"].clone()));
+
+    // the next add is an add, at the servings asked, with every line
+    let body = json!({"recipes": [{"recipe": "onion-stew", "servings": 2}]});
+    let p = w.preview(body.clone()).await;
+    let r = &p["recipes"][0];
+    assert_eq!((s(&r["action"]), r["present"].clone(), r["factor"].as_f64()), ("add".into(), Value::Null, Some(1.0)), "{r}");
+    let (st, v) = w.commit(&body, &p, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!((v["added"].as_array().unwrap().len(), v["raised"].as_array().unwrap().len()), (1, 0), "{v}");
+    let d = &v["detail"];
+    assert_eq!(d["recipes"][0]["servings"].as_f64(), Some(2.0));
+    let again: Vec<String> = lines(d).into_iter().map(|l| l.0).collect();
+    assert_eq!(again, first);
+}
+
+#[tokio::test]
+async fn a_recipe_stays_while_a_line_of_it_is_open_or_ticked() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let v = w.add_recipes(json!({"recipes": [{"recipe": "leek-soup", "servings": 4}]})).await;
+    let entry = entry_of(&v["detail"], "Leek soup");
+    // one line open: the clear leaves the recipe
+    w.tick_all_but(&["leek"]).await;
+    let c = w.clear().await;
+    assert_eq!(c["recipes_removed"], json!([]), "{c}");
+    let d = w.detail().await;
+    assert_eq!(recipe_titles(&d), vec!["Leek soup"]);
+    let leek = s(&item_of(&d, "leek")["id"]);
+    assert_eq!(d["recipes"][0]["item_ids"], json!([leek.clone()]));
+    // every line ticked but not cleared: it stays, and unticking still works
+    w.tick(&leek, true).await;
+    assert_eq!(recipe_titles(&w.detail().await), vec!["Leek soup"]);
+    w.tick(&leek, false).await;
+    let d = w.detail().await;
+    assert_eq!((item_of(&d, "leek")["checked"].clone(), recipe_titles(&d)), (json!(false), vec!["Leek soup".to_string()]));
+    w.tick(&leek, true).await;
+    let c = w.clear().await;
+    assert_eq!(c["recipes_removed"], json!([entry]), "{c}");
+    assert_eq!(w.detail().await["recipes"], json!([]));
+}
+
+#[tokio::test]
+async fn lines_removed_by_hand_go_with_their_recipe_and_come_back_with_the_next_add() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let pool = &fx.svc.pool;
+    let v = w.add_recipes(json!({"recipes": [{"recipe": "leek-soup", "servings": 4}]})).await;
+    let d = &v["detail"];
+    let entry = entry_of(d, "Leek soup");
+    let first: Vec<String> = lines(d).into_iter().map(|l| l.0).collect();
+    let (butter, cream) = (s(&item_of(d, "butter")["id"]), s(&item_of(d, "cream")["id"]));
+    // removed by hand while other lines are open: the recipe stays
+    assert_eq!(w.remove(&butter).await["recipes_removed"], json!([]));
+    assert_eq!(w.remove(&cream).await["recipes_removed"], json!([]));
+    assert_eq!(recipe_titles(&w.detail().await), vec!["Leek soup"]);
+    let p = w.preview(json!({"recipes": [{"recipe": "leek-soup", "servings": 4, "if_present": "again"}]})).await;
+    assert_eq!(s(&pline(&p, "butter")["effect"]), "removed", "a removed line holds its food back while the recipe is there");
+    // the rest ticked and cleared: the recipe goes, and its removed lines with it
+    w.tick_all_but(&[]).await;
+    let c = w.clear().await;
+    assert_eq!(c["recipes_removed"], json!([entry]), "{c}");
+    assert_eq!(count(pool, "item", "").await, 0, "no removed line is left behind");
+    assert_eq!(count(pool, "item_source", "").await, 0);
+    // the next add offers and adds every line, those removed before too
+    let body = json!({"recipes": [{"recipe": "leek-soup", "servings": 4}]});
+    let p = w.preview(body.clone()).await;
+    assert_eq!(s(&p["recipes"][0]["action"]), "add");
+    for food in ["butter", "cream"] {
+        let l = pline(&p, food);
+        assert_eq!((s(&l["effect"]), l["selected"].as_bool()), ("new".into(), Some(true)), "{l}");
+    }
+    let (st, v) = w.commit(&body, &p, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(lines(&v["detail"]).into_iter().map(|l| l.0).collect::<Vec<_>>(), first);
+}
+
+#[tokio::test]
+async fn removing_the_last_line_by_hand_removes_the_recipe() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let pool = &fx.svc.pool;
+    let v = w.add_recipes(json!({"recipes": [{"recipe": "garlic-pasta", "servings": 2}]})).await;
+    let entry = entry_of(&v["detail"], "Garlic pasta");
+    let ids: Vec<String> = v["detail"]["items"].as_array().unwrap().iter().map(|i| s(&i["id"])).collect();
+    let (last, rest) = ids.split_last().unwrap();
+    // a ticked line keeps it too
+    w.tick(&rest[0], true).await;
+    for id in rest.iter().skip(1) {
+        assert_eq!(w.remove(id).await["recipes_removed"], json!([]));
+    }
+    w.tick(&rest[0], false).await;
+    assert_eq!(w.remove(&rest[0]).await["recipes_removed"], json!([]));
+    assert_eq!(recipe_titles(&w.detail().await), vec!["Garlic pasta"]);
+    let uri = format!("/api/shopping/items/{last}");
+    let (st, v) = w.send("DELETE", &uri, &[("idempotency-key", "rm-last")], Value::Null).await;
+    assert_eq!((st, v["recipes_removed"].clone(), s(&v["removed"])), (StatusCode::OK, json!([entry]), last.clone()), "{v}");
+    assert_eq!(outbox_kinds(pool).await.last().map(String::as_str), Some("item_removed"));
+    let d = w.detail().await;
+    assert_eq!((d["recipes"].clone(), d["items"].clone()), (json!([]), json!([])));
+    assert_eq!(count(pool, "item", "").await, 0, "the removed lines went with the recipe");
+    // a replay answers what it answered
+    let (st, again) = w.send("DELETE", &uri, &[("idempotency-key", "rm-last")], Value::Null).await;
+    assert_eq!((st, again["replayed"].as_bool(), again["recipes_removed"].clone(), again["change"].clone()), (StatusCode::OK, Some(true), json!([entry]), v["change"].clone()));
+    // the line is gone for good: nothing to restore
+    let (st, _) = w.call("POST", &format!("/api/shopping/items/{last}/restore"), Value::Null).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_recipe_and_its_sub_recipe_leave_together() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let v = w.add_recipes(json!({"recipes": [{"recipe": "pesto-pasta", "servings": 2, "expand": ["./sauces/pesto"]}]})).await;
+    let d = &v["detail"];
+    let (parent, sub) = (entry_of(d, "Pesto pasta"), entry_of(d, "Pesto"));
+    // the sub-recipe's lines cleared, the parent's open: both stay
+    w.tick_all_but(&["spaghetti"]).await;
+    assert_eq!(w.clear().await["recipes_removed"], json!([]));
+    assert_eq!(recipe_titles(&w.detail().await), vec!["Pesto", "Pesto pasta"]);
+    // the parent's last line goes: both go
+    w.tick_all_but(&[]).await;
+    let c = w.clear().await;
+    assert_eq!(c["recipes_removed"], json!([parent, sub]), "{c}");
+    assert_eq!(w.detail().await["recipes"], json!([]));
+
+    // the other way round: the parent's line cleared while the sub-recipe has a line
+    w.add_recipes(json!({"recipes": [{"recipe": "pesto-pasta", "servings": 2, "expand": ["./sauces/pesto"]}]})).await;
+    let d = w.detail().await;
+    w.tick(&s(&item_of(&d, "spaghetti")["id"]), true).await;
+    assert_eq!(w.clear().await["recipes_removed"], json!([]));
+    assert_eq!(recipe_titles(&w.detail().await), vec!["Pesto", "Pesto pasta"], "the parent stays for its sub-recipe");
+    // its lines removed by hand, the last one takes both
+    let d = w.detail().await;
+    let ids: Vec<String> = d["items"].as_array().unwrap().iter().map(|i| s(&i["id"])).collect();
+    let (last, rest) = ids.split_last().unwrap();
+    for id in rest {
+        assert_eq!(w.remove(id).await["recipes_removed"], json!([]));
+    }
+    assert_eq!(w.remove(last).await["recipes_removed"].as_array().unwrap().len(), 2);
+    assert_eq!(count(&fx.svc.pool, "item", "").await, 0);
+}
+
+#[tokio::test]
+async fn a_line_two_recipes_share_keeps_both_until_each_has_no_line_left() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let pool = &fx.svc.pool;
+    w.add_recipes(json!({"recipes": [{"recipe": "garlic-pasta", "servings": 2}, {"recipe": "garlic-toast", "servings": 2}]})).await;
+    let d = w.detail().await;
+    let (pasta, toast) = (entry_of(&d, "Garlic pasta"), entry_of(&d, "Garlic toast"));
+    let garlic = item_of(&d, "garlic");
+    assert_eq!(garlic["sources"].as_array().unwrap().len(), 2, "one line for both: {garlic}");
+    let garlic = s(&garlic["id"]);
+    // the shared line cleared: each recipe has another line
+    w.tick(&garlic, true).await;
+    assert_eq!(w.clear().await["recipes_removed"], json!([]));
+    assert_eq!(recipe_titles(&w.detail().await), vec!["Garlic pasta", "Garlic toast"]);
+
+    // again, with the shared line removed by hand this time
+    w.ok("DELETE", &format!("/api/shopping/lists/default/recipes/{pasta}"), Value::Null).await;
+    w.ok("DELETE", &format!("/api/shopping/lists/default/recipes/{toast}"), Value::Null).await;
+    let v = w.add_recipes(json!({"recipes": [{"recipe": "garlic-pasta", "servings": 2}, {"recipe": "garlic-toast", "servings": 2}]})).await;
+    let d = &v["detail"];
+    let (pasta, toast) = (entry_of(d, "Garlic pasta"), entry_of(d, "Garlic toast"));
+    let garlic = s(&item_of(d, "garlic")["id"]);
+    let bread = s(&item_of(d, "bread")["id"]);
+    w.remove(&garlic).await;
+    // everything but the toast's bread cleared: the pasta goes, the toast stays, and the removed
+    // shared line stays for the toast
+    w.tick_all_but(&["bread"]).await;
+    let c = w.clear().await;
+    assert_eq!(c["recipes_removed"], json!([pasta]), "{c}");
+    assert_eq!(recipe_titles(&w.detail().await), vec!["Garlic toast"]);
+    assert_eq!(count(pool, "item", &format!("id = '{garlic}' AND removed_at IS NOT NULL")).await, 1);
+    assert_eq!(count(pool, "item_source", &format!("item_id = '{garlic}'")).await, 1, "the toast's source is left");
+    // the toast's last line removed: it goes, and the shared removed line with it
+    assert_eq!(w.remove(&bread).await["recipes_removed"], json!([toast]));
+    assert_eq!(count(pool, "item", "").await, 0);
+}
+
+#[tokio::test]
+async fn extra_demand_does_not_keep_a_recipe_and_hand_lines_stay() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let v = w.add_recipes(json!({"recipes": [{"recipe": "leek-soup", "servings": 4}]})).await;
+    let entry = entry_of(&v["detail"], "Leek soup");
+    w.add("paper towels").await;
+    let butter = s(&item_of(&v["detail"], "butter")["id"]);
+    w.tick(&butter, true).await;
+    // up: the ticked butter needs more, which goes on an extra line
+    w.ok("PATCH", &format!("/api/shopping/lists/default/recipes/{entry}"), json!({"servings": 8})).await;
+    let d = w.detail().await;
+    let extra = items_of(&d, "butter").into_iter().find(|i| !i["extra_of"].is_null()).unwrap().clone();
+    // every line of the recipe ticked and cleared, the extra line and the hand line left open
+    w.tick_all_but(&["butter", "paper towel"]).await;
+    let c = w.clear().await;
+    assert_eq!(c["recipes_removed"], json!([entry]), "the extra line holds no source of the recipe: {c}");
+    let d = w.detail().await;
+    assert_eq!(d["recipes"], json!([]));
+    let e = items_of(&d, "butter");
+    assert_eq!(e.len(), 1);
+    assert_eq!((s(&e[0]["id"]), e[0]["extra_of"].clone(), s(&e[0]["display_text"])), (s(&extra["id"]), Value::Null, s(&extra["display_text"])), "{}", e[0]);
+    assert!(!items_of(&d, "paper towel").is_empty());
+}
+
 // ----- the AI at add time ----------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -755,6 +1019,8 @@ enum Answer {
     Json(Value),
     Text(&'static str),
     Slow,
+    /// The JSON, after a wait of so many milliseconds.
+    Late(u64, Value),
     Status(u16),
 }
 
@@ -775,6 +1041,10 @@ async fn model(answer: Answer) -> (String, Arc<Mutex<Vec<String>>>) {
                     Answer::Slow => {
                         tokio::time::sleep(Duration::from_secs(20)).await;
                         "{}".to_string()
+                    }
+                    Answer::Late(ms, v) => {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        v.to_string()
                     }
                     Answer::Status(code) => {
                         return (axum::http::StatusCode::from_u16(code).unwrap(), [("content-type", "application/json")], "{\"error\": \"busy\"}".to_string());
@@ -871,4 +1141,117 @@ async fn without_a_usable_model_the_preview_goes_on_with_the_rules() {
         assert_eq!(st, StatusCode::OK, "{what}: {v}");
         assert_eq!(count(&fx.svc.pool, "food_conversion", "").await, 0, "{what}");
     }
+}
+
+/// The waits of the suggestion memory, short for a test.
+fn times(wait_ms: u64, limit_ms: u64, backoff_ms: u64) -> SuggestTimes {
+    SuggestTimes { wait: Duration::from_millis(wait_ms), limit: Duration::from_millis(limit_ms), backoff: Duration::from_millis(backoff_ms) }
+}
+
+#[tokio::test]
+async fn the_model_is_asked_once_about_a_food_and_its_answer_is_remembered() {
+    let answer = json!({
+        "aisles": [{"food": "yuzu kosho", "aisle": "International"}],
+        "conversions": [{"food": "onions", "from_unit": "piece", "factor": 1, "to_unit": "cup"}]
+    });
+    let (url, prompts) = model(Answer::Json(answer)).await;
+    let (fx, _g) = fixture!(with_model(url, true));
+    let w = web(&fx.svc);
+    let body: Value = serde_json::from_str(BODY_AI).unwrap();
+    let first = w.preview(body.clone()).await;
+    assert_eq!(first["suggesting"], json!(false), "the answer came in time");
+    let second = w.preview(body.clone()).await;
+    assert_eq!(prompts.lock().unwrap().len(), 1, "the second preview asks nothing");
+    assert_eq!(second["learned"], first["learned"], "what is remembered is sent back as if the model had said it");
+    assert_eq!((s(&pline(&second, "yuzu kosho")["aisle"]), s(&pline(&second, "yuzu kosho")["aisle_source"])), ("International".into(), "ai".into()));
+    assert_eq!(second["questions"][0]["suggestion"]["source"], json!("ai"));
+    assert_eq!(second["suggesting"], json!(false));
+    // another servings asks the same questions: still nothing asked
+    let more = json!({"recipes": [{"recipe": "leek-soup", "servings": 8}, {"recipe": "onion-stew"}, {"recipe": "bread"}]});
+    let third = w.preview(more.clone()).await;
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+    let (st, v) = w.commit(&more, &third, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "a preview made from memory commits: {v}");
+    assert_eq!(count(&fx.svc.pool, "food_aisle", "food_key = 'yuzu kosho' AND source = 'ai'").await, 1);
+}
+
+#[tokio::test]
+async fn what_the_model_did_not_know_is_remembered_too() {
+    let (url, prompts) = model(Answer::Json(json!({"aisles": [], "conversions": []}))).await;
+    let (fx, _g) = fixture!(with_model(url, true));
+    let w = web(&fx.svc);
+    let body: Value = serde_json::from_str(BODY_AI).unwrap();
+    for _ in 0..2 {
+        let p = w.preview(body.clone()).await;
+        assert_eq!(s(&pline(&p, "yuzu kosho")["aisle_source"]), "none");
+        assert_eq!(p["learned"], json!({"aisles": [], "conversions": []}));
+        assert_eq!(p["suggesting"], json!(false));
+    }
+    assert_eq!(prompts.lock().unwrap().len(), 1, "a food the model did not know is not asked again soon");
+    // forgetting asks again
+    fx.svc.shopping_suggestions.clear();
+    w.preview(body).await;
+    assert_eq!(prompts.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_slow_model_answers_a_later_preview() {
+    let answer = json!({"aisles": [{"food": "yuzu kosho", "aisle": "International"}]});
+    let (url, prompts) = model(Answer::Late(800, answer)).await;
+    let (fx, _g) = fixture!(with_model(url, true));
+    fx.svc.shopping_suggestions.set_times(times(100, 5_000, 60_000));
+    let w = web(&fx.svc);
+    let body: Value = serde_json::from_str(BODY_AI).unwrap();
+    let started = Instant::now();
+    let early = w.preview(body.clone()).await;
+    assert!(started.elapsed() < Duration::from_millis(700), "the preview waits only briefly: {:?}", started.elapsed());
+    assert_eq!(early["suggesting"], json!(true), "{early}");
+    assert_eq!(s(&pline(&early, "yuzu kosho")["aisle_source"]), "none");
+    // while the call runs, a preview does not start another one
+    let meanwhile = w.preview(body.clone()).await;
+    assert_eq!(meanwhile["suggesting"], json!(true));
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+    let until = Instant::now() + Duration::from_secs(5);
+    while fx.svc.shopping_suggestions.in_flight() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let late = w.preview(body.clone()).await;
+    assert_eq!((s(&pline(&late, "yuzu kosho")["aisle"]), s(&pline(&late, "yuzu kosho")["aisle_source"])), ("International".into(), "ai".into()), "{late}");
+    assert_eq!(late["suggesting"], json!(false));
+    assert_eq!(prompts.lock().unwrap().len(), 1, "the late answer came from the first call");
+    // the early preview's token stays good: the commit never asks the model or its memory
+    let (st, v) = w.commit(&body, &early, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(s(&item_of(&v["detail"], "yuzu kosho")["aisle"]), "Other", "the early preview's learned had no aisle");
+}
+
+#[tokio::test]
+async fn after_a_failed_call_the_model_rests() {
+    let (url, prompts) = model(Answer::Status(500)).await;
+    let (fx, _g) = fixture!(with_model(url, true));
+    fx.svc.shopping_suggestions.set_times(times(2_000, 5_000, 400));
+    let w = web(&fx.svc);
+    let body: Value = serde_json::from_str(BODY_AI).unwrap();
+    let p = w.preview(body.clone()).await;
+    assert_eq!((p["suggesting"].clone(), p["learned"].clone()), (json!(false), json!({"aisles": [], "conversions": []})));
+    let p = w.preview(body.clone()).await;
+    assert_eq!(p["suggesting"], json!(false), "resting is not suggesting");
+    assert_eq!(prompts.lock().unwrap().len(), 1, "no call while resting");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    w.preview(body.clone()).await;
+    assert_eq!(prompts.lock().unwrap().len(), 2, "asked again after the rest");
+    // a call cut off by the limit makes it rest too
+    let (url, prompts) = model(Answer::Late(2_000, json!({}))).await;
+    drop((fx, _g));
+    let (fx, _g) = fixture!(with_model(url, true));
+    fx.svc.shopping_suggestions.set_times(times(50, 200, 60_000));
+    let w = web(&fx.svc);
+    assert_eq!(w.preview(body.clone()).await["suggesting"], json!(true));
+    let until = Instant::now() + Duration::from_secs(5);
+    while fx.svc.shopping_suggestions.in_flight() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!fx.svc.shopping_suggestions.in_flight(), "the call ends at its limit");
+    assert_eq!(w.preview(body).await["suggesting"], json!(false));
+    assert_eq!(prompts.lock().unwrap().len(), 1);
 }

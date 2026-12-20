@@ -222,7 +222,7 @@ test('unsaved edits: another page and Back ask too; the tab asks when it is clos
     assert.deepEqual(await shown(page), ['Who may do what']);
     assert.deepEqual(await currentItem(page), ['Who may do what']);
     // another page
-    await page.locator('.settings-page .page-head .back-link').click();
+    await page.locator('.topbar').getByRole('link', { name: 'All recipes', exact: true }).click();
     await leaveDialog(page).getByRole('button', { name: 'Keep editing' }).click();
     await atHash(page, '#/settings/access');
     assert.equal(await addRecipes(page).inputValue(), 'admin');
@@ -290,7 +290,9 @@ test('settings on a phone: #/settings is the menu alone; an item opens its secti
     // the page heading is still there for a screen reader
     assert.equal(await page.getByRole('heading', { name: 'Settings', level: 1 }).count(), 1);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
-    const back = page.getByRole('region', { name: 'Backup' }).getByRole('link', { name: 'Settings', exact: true });
+    // the way back to the menu is the top bar's arrow; the section's own link is not shown twice
+    const back = page.locator('.topbar').getByRole('link', { name: 'Settings', exact: true });
+    assert.equal(await page.getByRole('region', { name: 'Backup' }).getByRole('link', { name: 'Settings', exact: true }).count(), 0);
     assert.ok((await back.boundingBox()).height >= 44);
     await back.click();
     await atHash(page, '#/settings');
@@ -301,12 +303,12 @@ test('settings on a phone: #/settings is the menu alone; an item opens its secti
     // a section with edits asks before the menu takes its place
     await item(page, 'Who may do what').click();
     await editAccess(page);
-    await access(page).getByRole('link', { name: 'Settings', exact: true }).click();
+    await page.locator('.topbar').getByRole('link', { name: 'Settings', exact: true }).click();
     await leaveDialog(page).getByRole('button', { name: 'Keep editing' }).click();
     await atHash(page, '#/settings/access');
     assert.equal(await access(page).isVisible(), true);
     assert.equal(await addRecipes(page).inputValue(), 'admin');
-    await access(page).getByRole('link', { name: 'Settings', exact: true }).click();
+    await page.locator('.topbar').getByRole('link', { name: 'Settings', exact: true }).click();
     await leaveDialog(page).getByRole('button', { name: 'Leave' }).click();
     await atHash(page, '#/settings');
     await item(page, 'Who may do what').waitFor();

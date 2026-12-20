@@ -1,6 +1,7 @@
 //! Recipe pictures (docs/IMAGES.md): upload into the pending area, serving, the picture part
 //! of a recipe save (pending pictures committed with the recipe, unreferenced files removed in
-//! the same commit), the `image_files` projection, and the `gc-images` clean-up.
+//! the same commit), the `image_files` projection, the `gc-images` clean-up and the
+//! `make-thumbnails` pass.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -23,7 +24,8 @@ pub struct ImageUpload {
     pub media_type: String,
     /// The picture, base64 (standard alphabet; a `data:` URL prefix is accepted).
     pub data: String,
-    /// Optional thumbnail (any of the three types).
+    /// Optional thumbnail (any of the three types). Without it the server makes one, unless
+    /// the picture is small enough to be its own.
     pub thumb: Option<ThumbUpload>,
 }
 
@@ -90,6 +92,46 @@ pub struct GcReport {
     pub commit: Option<String>,
     /// Why nothing was removed although files looked unreferenced, if so.
     pub skipped_reason: Option<String>,
+}
+
+/// What `make-thumbnails` made (or, on a dry run, would make) and what it passed over.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ThumbnailsReport {
+    pub dry_run: bool,
+    /// Pictures that got (on a dry run: would get) a thumbnail, in path order.
+    pub made: Vec<ThumbnailMade>,
+    /// Pictures without a thumbnail that get none, with the reason, in path order.
+    pub skipped: Vec<ThumbnailSkipped>,
+    /// The commit that added the thumbnails (not on a dry run, or when none was made).
+    pub commit: Option<String>,
+}
+
+/// One picture `make-thumbnails` made a thumbnail for.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ThumbnailMade {
+    /// The full picture (`images/<hh>/<sha256>.<ext>`).
+    pub path: String,
+    /// The thumbnail's path (`images/<hh>/<sha256>.thumb.jpg`).
+    pub thumb: String,
+    /// The full picture's size in bytes, width and height (from its header).
+    pub bytes: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One picture without a thumbnail that `make-thumbnails` passed over.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ThumbnailSkipped {
+    pub path: String,
+    pub bytes: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// `small`: the picture is its own thumbnail (at most 480 px and `IMAGE_THUMB_MAX_BYTES`).
+    /// `unreadable`: it cannot be decoded (damaged, too large to decode, not what its name
+    /// says) or read. `changed`: the repository changed while the thumbnails were made (the
+    /// picture is gone or has a thumbnail now). `why` says more.
+    pub reason: &'static str,
+    pub why: String,
 }
 
 /// Picture paths whose file the work tree now holds or no longer holds (part of a save).
@@ -253,10 +295,15 @@ impl AppService {
 
     /// The part of an upload after the checks: is the picture already in the repository (at
     /// the indexed commit)? If not, keep it in the pending area; keep the thumbnail unless the
-    /// picture has one already (in the repository, or pending).
+    /// picture has one already (in the repository, or pending). When the upload has no
+    /// thumbnail and the picture has none either, one is made from the picture
+    /// ([`crate::imagegen::thumbnail`]): `POST /api/images` and `images_upload` without
+    /// `thumb`, and the pictures drafts fetch, all end here. The thumbnail is pending like any
+    /// uploaded one, also for a picture already in the repository (the next save that
+    /// references it commits it).
     ///
     /// The file work (one sweep of the pending area that also yields its total size, the
-    /// stores with their fsync and rename) runs in one call on the blocking pool under a
+    /// stores with their fsync and rename, and making a missing thumbnail) runs in one call on the blocking pool under a
     /// permit of [`crate::blocking::PICTURE`]; no lock is held. A dropped request does not
     /// stop a store that has started; the file is complete or absent either way (temporary
     /// file, fsync, rename), and an unused pending file expires.
@@ -266,6 +313,7 @@ impl AppService {
         let in_repo = db::image_file(&self.pool, &path.repo_path()).await?.is_some();
         let repo_thumb: Option<String> = if in_repo { db::picture_info(&self.pool, &[path.repo_path()]).await?.remove(&path.repo_path()).and_then(|i| i.thumb) } else { None };
         let (bytes, width, height) = (full.bytes.len(), full.width, full.height);
+        let max_thumb = self.cfg.images.max_thumb_bytes;
         let store = self.pending_images();
         let p2 = path.clone();
         let thumb_path = crate::blocking::run_or(&crate::blocking::PICTURE, move || -> AppResult<Option<String>> {
@@ -284,23 +332,42 @@ impl AppService {
                 walk_before_new(&p2, &mut total);
                 store.store_counted(&p2, &full.bytes, &mut total)?;
             }
-            drop(full);
             if repo_thumb.is_some() {
                 return Ok(repo_thumb);
             }
-            match thumb {
-                Some(t) => {
-                    // one thumbnail per picture: keep a pending one that is already there
-                    if let Some(existing) = store.thumb_of(&p2.hash) {
-                        store.store_counted(&existing, &[], &mut total)?; // refresh its time (it exists)
-                        return Ok(Some(existing.repo_path()));
-                    }
-                    let tp = PicturePath::thumbnail(&p2.hash, t.media_type);
-                    walk_before_new(&tp, &mut total);
-                    store.store_counted(&tp, &t.bytes, &mut total)?;
-                    Ok(Some(tp.repo_path()))
+            // one thumbnail per picture: keep a pending one that is already there
+            if let Some(existing) = store.thumb_of(&p2.hash) {
+                if thumb.is_some() {
+                    store.store_counted(&existing, &[], &mut total)?; // refresh its time (it exists)
                 }
-                None => Ok(store.thumb_of(&p2.hash).map(|t| t.repo_path())),
+                return Ok(Some(existing.repo_path()));
+            }
+            // the client's thumbnail wins; without one the server makes it from the picture
+            // (which stays as it is). A picture that is its own thumbnail gets none, and one
+            // that cannot be decoded is kept without one.
+            let (tmt, tbytes, made) = match thumb {
+                Some(t) => (t.media_type, t.bytes, false),
+                None => match crate::imagegen::thumbnail(&full.bytes, max_thumb) {
+                    Ok(Some(t)) => (MediaType::Jpeg, t.bytes, true),
+                    Ok(None) => return Ok(None),
+                    Err(why) => {
+                        tracing::info!(path = %p2.repo_path(), why = %why, "no thumbnail was made for the picture");
+                        return Ok(None);
+                    }
+                },
+            };
+            drop(full);
+            let tp = PicturePath::thumbnail(&p2.hash, tmt);
+            walk_before_new(&tp, &mut total);
+            match store.store_counted(&tp, &tbytes, &mut total) {
+                Ok(_) => Ok(Some(tp.repo_path())),
+                // the upload did not ask for a thumbnail: a full pending area costs it the
+                // thumbnail, not the picture
+                Err(e) if made => {
+                    tracing::info!(path = %p2.repo_path(), error = %e, "the thumbnail made for the picture was not stored");
+                    Ok(None)
+                }
+                Err(e) => Err(e),
             }
         }, |e| AppError::Internal(e.to_string()))
         .await??;
@@ -713,6 +780,158 @@ impl AppService {
         Ok(report)
     }
 
+    /// `simmer make-thumbnails`: give every full picture file at the remote head that has no
+    /// thumbnail one, made from it ([`crate::imagegen::thumbnail`]; the picture is not
+    /// changed), all in one commit (trailer `Op-Type: make_thumbnails`); the one-time pass for
+    /// pictures stored before the server made thumbnails itself, or pushed to the git server by
+    /// hand. With `dry_run` nothing is written.
+    ///
+    /// Every picture file matching the path pattern counts, referenced or not: telling them
+    /// apart needs a search of every recipe file, and a picture no recipe uses is `gc-images`'
+    /// business (which removes its thumbnail with it). A picture that is its own thumbnail, or
+    /// that cannot be decoded, is reported in `skipped` and does not fail the run.
+    ///
+    /// The repository lock is held only to fetch and list the pictures, and later to write and
+    /// commit: the pictures are read and their thumbnails made in between, without the lock,
+    /// one at a time on the blocking pool under a permit of [`crate::blocking::PICTURE`], and
+    /// kept in a private temporary directory under the data directory (never the collection in
+    /// memory). Under the lock again, the fetched head is listed anew and only the thumbnails
+    /// whose picture is still there without a thumbnail are written (the others are `skipped`,
+    /// `changed`). A second run finds nothing to make and commits nothing.
+    pub async fn make_thumbnails(&self, dry_run: bool) -> AppResult<ThumbnailsReport> {
+        let op_id = format!("op-{}", uuid::Uuid::new_v4());
+        let mut report = ThumbnailsReport { dry_run, ..Default::default() };
+        // 1. under the lock: the pictures at the fetched head that have no thumbnail
+        let todo: Vec<(String, PicturePath, TreeEntry)> = {
+            let repo = self.git.lock().await?;
+            self.prepare_clone(&repo, Some(&op_id)).await?;
+            let base = repo.remote_head().await?;
+            without_thumbnail(&repo.ls_tree_pictures(&base).await?)
+        };
+        // 2. without the lock: read each picture and make its thumbnail
+        let tmp = if dry_run || todo.is_empty() {
+            None
+        } else {
+            let data_dir = self.cfg.data_dir.clone();
+            Some(
+                crate::blocking::unbounded(move || -> std::io::Result<tempfile::TempDir> {
+                    std::fs::create_dir_all(&data_dir)?;
+                    tempfile::Builder::new().prefix(".thumbnails-").tempdir_in(&data_dir)
+                })
+                .await??,
+            )
+        };
+        let max_thumb = self.cfg.images.max_thumb_bytes;
+        for (path, pp, entry) in todo {
+            let size = entry.size.unwrap_or(0);
+            let skip = |reason: &'static str, why: String, dims: Option<(u32, u32)>| ThumbnailSkipped { path: path.clone(), bytes: size, width: dims.map(|d| d.0), height: dims.map(|d| d.1), reason, why };
+            if size > images::MAX_PICTURE_BLOB_BYTES {
+                report.skipped.push(skip("unreadable", format!("the file is larger than {} bytes; it is never read", images::MAX_PICTURE_BLOB_BYTES), None));
+                continue;
+            }
+            let bytes = match self.blobs.read(&entry.sha, images::MAX_PICTURE_BLOB_BYTES, false).await {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    report.skipped.push(skip("unreadable", "the file cannot be read from the repository".into(), None));
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(path = %path, error = %e, "make-thumbnails: reading the picture failed");
+                    report.skipped.push(skip("unreadable", "the file cannot be read from the repository".into(), None));
+                    continue;
+                }
+            };
+            let dest = tmp.as_ref().map(|t| t.path().join(format!("{}.jpg", pp.hash)));
+            let expected = pp.media_type;
+            let made = crate::blocking::run(&crate::blocking::PICTURE, move || -> std::io::Result<(Option<(u32, u32)>, Result<bool, String>)> {
+                let dims = images::dimensions(&bytes);
+                if images::sniff(&bytes) != Some(expected) {
+                    return Ok((dims, Err(format!("the file is not a {} picture", expected.ext()))));
+                }
+                Ok(match crate::imagegen::thumbnail(&bytes, max_thumb) {
+                    Ok(Some(t)) => {
+                        if let Some(dest) = dest {
+                            drop(bytes);
+                            std::fs::write(dest, &t.bytes)?;
+                        }
+                        (dims, Ok(true))
+                    }
+                    Ok(None) => (dims, Ok(false)),
+                    Err(why) => (dims, Err(why)),
+                })
+            })
+            .await??;
+            match made {
+                (Some((w, h)), Ok(true)) => {
+                    report.made.push(ThumbnailMade { thumb: PicturePath::thumbnail(&pp.hash, MediaType::Jpeg).repo_path(), path: path.clone(), bytes: size, width: w, height: h })
+                }
+                (dims, Ok(true)) => report.skipped.push(skip("unreadable", "the picture's header cannot be read (width and height)".into(), dims)),
+                (dims, Ok(false)) => report.skipped.push(skip(
+                    "small",
+                    format!("it is its own thumbnail: at most {} px on its longest side and {max_thumb} bytes", crate::imagegen::THUMB_MAX_SIDE),
+                    dims,
+                )),
+                (dims, Err(why)) => {
+                    tracing::info!(path = %path, why = %why, "make-thumbnails: no thumbnail for the picture");
+                    report.skipped.push(skip("unreadable", why, dims));
+                }
+            }
+        }
+        if dry_run || report.made.is_empty() {
+            return Ok(report);
+        }
+        let tmp = tmp.ok_or_else(|| AppError::Internal("make-thumbnails: no temporary directory".into()))?;
+        // 3. under the lock again: write what still fits the head, commit, push, index
+        let repo = self.git.lock().await?;
+        self.prepare_clone(&repo, Some(&op_id)).await?;
+        let head = repo.remote_head().await?;
+        let still: HashSet<String> = without_thumbnail(&repo.ls_tree_pictures(&head).await?).into_iter().map(|(p, _, _)| p).collect();
+        let mut written = Vec::with_capacity(report.made.len());
+        for m in std::mem::take(&mut report.made) {
+            if !still.contains(&m.path) {
+                report.skipped.push(ThumbnailSkipped {
+                    path: m.path,
+                    bytes: m.bytes,
+                    width: Some(m.width),
+                    height: Some(m.height),
+                    reason: "changed",
+                    why: "the repository changed meanwhile: the picture is gone or has a thumbnail now".into(),
+                });
+                continue;
+            }
+            let hash = PicturePath::parse(&m.thumb).map(|p| p.hash).unwrap_or_default();
+            let file = tmp.path().join(format!("{hash}.jpg"));
+            let bytes = tokio::fs::read(&file).await?;
+            repo.write_picture(&m.thumb, &bytes).await?;
+            written.push(m);
+        }
+        report.made = written;
+        report.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        let _ = crate::blocking::unbounded(move || drop(tmp)).await;
+        if report.made.is_empty() {
+            return Ok(report);
+        }
+        let caller = self.caller.clone();
+        let trailers = OpTrailers { op_id: op_id.clone(), caller: caller.principal.clone(), op_type: "make_thumbnails".into(), request_hash: String::new() };
+        let message = format!("Add thumbnails of {} picture(s)", report.made.len());
+        let Some(local) = repo.commit(&message, caller.uid.as_deref(), Some(&trailers)).await? else {
+            return Ok(report);
+        };
+        match self.bulk_push(&repo, &local, &op_id).await? {
+            Some(c) => {
+                report.commit = Some(c);
+                let _ = self.index_after_push(&repo).await;
+            }
+            None => {
+                return Err(AppError::stale(
+                    "the recipe repository changed while adding the thumbnails; nothing was added, run it again",
+                    crate::error::ConflictDetails { reason: "remote_busy".into(), operation_id: Some(op_id), ..Default::default() },
+                ));
+            }
+        }
+        Ok(report)
+    }
+
     /// Picture files to include in an export: every picture in `refs` (the references of the
     /// exported texts) present at the indexed commit, and every thumbnail of the same hashes,
     /// as (repository path, blob sha), in path order.
@@ -729,6 +948,19 @@ impl AppService {
         wanted.sort();
         Ok(wanted)
     }
+}
+
+/// The full pictures among `tree` (regular files) that have no thumbnail of any type there,
+/// in path order.
+fn without_thumbnail(tree: &HashMap<String, TreeEntry>) -> Vec<(String, PicturePath, TreeEntry)> {
+    let mut out: Vec<(String, PicturePath, TreeEntry)> = tree
+        .iter()
+        .filter(|(_, e)| e.is_regular_file())
+        .filter_map(|(p, e)| PicturePath::parse(p).filter(|pp| !pp.thumb).map(|pp| (p.clone(), pp, e.clone())))
+        .filter(|(_, pp, _)| !MediaType::ALL.iter().any(|mt| tree.contains_key(&PicturePath::thumbnail(&pp.hash, *mt).repo_path())))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// The `.cook` files at `rev` (not `exclude`) whose content contains any of `patterns` as a

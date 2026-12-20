@@ -110,8 +110,8 @@ when it started (`docker compose logs simmer`; `docker logs simmer` for section 
 metal: the terminal the server runs in, or `journalctl --user -u simmer`). Then one page asks
 what a new server must be told: the administrator's password, the database and where the
 recipes are kept. The defaults (SQLite, recipes kept on this server, AI and AI assistants off)
-need no typing except the password. "More options" opens everything else as steps (who may do
-what, AI, AI assistants, a directory); all of that can also be changed in Settings later. A
+need no typing except the password. "More options" opens everything else as a menu of steps (who may
+do what, AI, AI assistants, a directory); all of that can also be changed in Settings later. A
 tick box adds twelve sample recipes to explore the app with (ticked for a new repository;
 they are tagged `sample`, and the Import page can add them later too). "Finish setup" saves
 the settings and starts the server with them, without a restart. A restart before that makes

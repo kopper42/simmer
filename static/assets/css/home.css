@@ -193,6 +193,12 @@
  * and the foot (time, servings, labels). Each card spans three rows of the grid as a subgrid, so
  * the heads and feet of one row start at the same height however long the titles are. */
 .recipe-grid { list-style: none; margin: 0; padding: 0; }
+/* under a list with more groups to come (views/home.js, "Paging"): "Show more" and the place for
+ * its error, centred; the IntersectionObserver watches this row */
+.home-more { display: flex; flex-direction: column; align-items: center; gap: var(--s2); margin-top: var(--s5); }
+.home-more[hidden] { display: none; }
+.home-more-msg { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); text-align: center; }
+.home-more-msg:empty { display: none; }
 .recipe-grid > li { display: grid; grid-template-rows: subgrid; grid-row: span 3; row-gap: 0; min-width: 0; }
 .recipe-card { display: grid; grid-template-rows: subgrid; grid-row: span 3; row-gap: var(--s3); min-width: 0; padding: 0 0 var(--s4); overflow: hidden; }
 .recipe-card-media { margin-bottom: var(--s1); min-width: 0; }

@@ -12,7 +12,9 @@
 // - Ticked lines go to "In the cart" with a count, an untick on each and "Clear" (asked first).
 //   A tick is shown at once, sent, and put right with the server's answer; an undo toast follows.
 // - Deleting a line calls the API at once; "Undo" in the toast brings it back as it was, with its
-//   links to recipes (POST /api/shopping/items/{id}/restore).
+//   links to recipes (POST /api/shopping/items/{id}/restore). When it was the last line of a recipe
+//   (none left open or ticked), the recipe left the list with it and the line is gone for good;
+//   "Undo" then adds its text again as a line of its own.
 // - "I always have this" in a line's sheet (a line with a food that is not a staple) makes the food
 //   a staple (PUT /api/shopping/staples/{name}) and then deletes the line as Delete does; "Undo"
 //   restores the line and takes the staple back. A failed delete leaves the staple and says so.
@@ -23,6 +25,8 @@
 //   with sub-recipes asks first, they change with it), refresh from the recipe (when it changed
 //   since it was added), open the recipe, remove it from the list (asked first: its own lines go,
 //   its share comes off shared lines). Each sends the list's revision; a 409 reads the list again.
+//   A recipe leaves the panel by itself once its last line is cleared or deleted (`recipes_removed`
+//   of the answer; on another device, the next read of the list).
 // - "Send": the destination and its sync state (when the list has one), Copy as text, Print.
 // - On paper only, under the last line: a QR code of this list's address and when it was printed
 //   (printFoot).
@@ -49,6 +53,11 @@
 //   change otherwise (offline.saveListSoon), so quick ticks write it once; it is written at once
 //   when the page is left or hidden, and for a tick kept for later.
 // - The page's reads are cancelled when it is left, and an older full read when a newer starts.
+// - On a phone, when Simmer can be installed (core/install.js) and the list comes from the server,
+//   a card fixed to the bottom of the screen says "Keep Simmer on your home screen", with "Not
+//   now" and "Install" (installHint). Either button stores `simmer-install-hint` in this browser
+//   and the card does not come back; "Install" then starts the install. It sits beside the page,
+//   not in it, so a redraw leaves it alone. Without a usable localStorage it is never shown.
 
 import { el, setKids, uid, vh } from '../core/dom.js';
 import { icon } from '../core/icons.js';
@@ -56,6 +65,7 @@ import { api, loadSession } from '../core/api.js';
 import * as state from '../core/state.js';
 import * as offline from '../core/offline.js';
 import * as outbox from '../core/outbox.js';
+import * as shopCount from '../core/shop-count.js';
 import { link, setTitle, setSubject, navigate, reload } from '../core/router.js';
 import { pageHead, button, menu, segmented, toast, dialog, confirmDialog, field, input, banner, errorBanner, loading, skeleton, emptyState, announce, setBusy, withModule } from '../core/ui.js';
 import { fmtDateTime, plural } from '../core/format.js';
@@ -65,6 +75,7 @@ import {
 } from './shopping-common.js';
 import { destinationHeader, syncList, syncResultText } from './shopping-sync.js';
 import { printLink, qrWhenIdle, printWithQr } from '../core/print-links.js';
+import * as install from '../core/install.js';
 
 const loadItemSheet = () => import('./shopping-item.js');
 const capital = (t) => (t ? t.charAt(0).toUpperCase() + t.slice(1) : t);
@@ -80,6 +91,8 @@ let view = null;
 let visitCtl = null;
 let offSession = null;
 let offReplay = null;
+/** Lets go of the install hint's listeners (installHint). */
+let offHint = null;
 /** What a tick answers when it was not sent but kept for later. */
 const LATER = Symbol('later');
 
@@ -154,6 +167,8 @@ export async function show(ctx) {
     // draws); `keepNow`: the next drawing writes the copy at once (the list was just read);
     // `board`, `lead`, `progress`: the parts paintTick() changes in place
     readCtl: null, readSeq: 0, keepNow: true, board: null, lead: null, progress: null,
+    // `hint`: the install hint while it is shown (paintHint); `hintSized`: stops following its size
+    hint: null, hintSized: null,
   };
   buildAddForm();
   render();
@@ -176,6 +191,7 @@ export async function show(ctx) {
     if (!live(v) || v.reading || !ids.includes(v.detail.list.id)) return;
     if (busy(v)) v.pending = true; else refresh(v);
   });
+  watchHint(view);
 }
 
 /** Stop asking for changes when the visitor leaves. */
@@ -198,6 +214,7 @@ function stop() {
   }
   if (offSession) { offSession(); offSession = null; }
   if (offReplay) { offReplay(); offReplay = null; }
+  if (offHint) { offHint(); offHint = null; }
   view = null;
 }
 
@@ -442,6 +459,8 @@ function render() {
   const open = detail.items.filter((i) => !i.checked);
   const ticked = detail.items.filter((i) => i.checked);
   const total = detail.items.length;
+  // the number on the top bar's cart is this list's while it is the default one
+  shopCount.show(detail);
 
   // every list the page draws while the server answers is kept in this browser (core/offline.js):
   // at once after a read, else a moment later (keepCopy)
@@ -485,6 +504,7 @@ function render() {
   v.board = main.querySelector('.shop-board');
   setKids(v.page, head, offlineNote(v), progress, tools, el('div', { class: 'shop-layout' }, main, sidePanel(v)));
   putFocus(v, a, keep);
+  paintHint(v);
 }
 
 /**
@@ -499,6 +519,91 @@ function putFocus(v, a, keep) {
     if (target) { if (target !== document.activeElement) target.focus({ preventScroll: true }); }
     else if (a && !a.isConnected) v.page.querySelector('h1')?.focus({ preventScroll: true });
   }
+}
+
+// ---- the install hint --------------------------------------------------------------------------
+
+/** The key in this browser that says the hint was answered (either button). */
+const HINT_KEY = 'simmer-install-hint';
+/** The phone breakpoint of the CSS. */
+const PHONE = window.matchMedia('(max-width: 599px)');
+/** The app icon, at this build's asset address. */
+const HINT_ICON = new URL('../../img/icon-192.png', import.meta.url).href;
+
+/** Was the hint answered on this device? An unusable localStorage counts as yes: no hint then. */
+function hintAnswered() {
+  try { return localStorage.getItem(HINT_KEY) != null; } catch { return true; }
+}
+
+/**
+ * Show or take away the hint as things stand now: shown on a phone, when Simmer can be installed,
+ * it was not answered before and the list comes from the server. Called by render() and when
+ * one of those changes. The card stays the same element while it is shown.
+ */
+function paintHint(v) {
+  if (!live(v)) return;
+  const want = !v.offline && PHONE.matches && install.available() && !hintAnswered();
+  if (want && !v.hint) {
+    v.hint = installHint(v);
+    // beside the page in #main, so render() never redraws it
+    v.page.after(v.hint);
+    hintSize(v);
+  } else if (!want && v.hint) {
+    dropHint(v);
+  }
+}
+
+/** Follow what may change the hint while the page is open. */
+function watchHint(v) {
+  const again = () => paintHint(v);
+  const off = install.onChange(again);
+  PHONE.addEventListener('change', again);
+  offHint = () => { off(); PHONE.removeEventListener('change', again); dropHint(v); };
+  paintHint(v);
+}
+
+/** The card: the app icon, a title, one sentence and the two buttons. */
+function installHint(v) {
+  const id = uid('shop-install');
+  const answer = (go) => {
+    try { localStorage.setItem(HINT_KEY, go ? 'install' : 'no'); } catch { /* not kept */ }
+    // the button goes with the card: the focus goes to the title, not to the page's top
+    const had = v.hint && v.hint.contains(document.activeElement);
+    dropHint(v);
+    if (had) v.page.querySelector('h1')?.focus({ preventScroll: true });
+    if (go) install.start();
+  };
+  const text = state.shopping().offline ? 'The list opens in one tap and works without a connection.' : 'The list opens in one tap.';
+  return el('section', { class: 'shop-install no-print', 'aria-labelledby': id },
+    el('img', { class: 'shop-install-icon', src: HINT_ICON, alt: '', width: '48', height: '48' }),
+    el('div', { class: 'shop-install-body' },
+      el('h2', { class: 'shop-install-title', id }, 'Keep Simmer on your home screen'),
+      el('p', { class: 'shop-install-text' }, text),
+      el('div', { class: 'shop-install-actions' },
+        button({ label: 'Not now', variant: 'quiet', onClick: () => answer(false), attrs: { 'data-fkey': 'install-no' } }),
+        button({ label: 'Install', variant: 'primary', onClick: () => answer(true), attrs: { 'data-fkey': 'install-yes' } }))));
+}
+
+/**
+ * The page's foot needs room under it while the card is shown: its height goes into
+ * `--shop-install-h` at the root (css/shopping.css), and follows the card's size.
+ */
+function hintSize(v) {
+  const card = v.hint;
+  const root = document.documentElement;
+  const ro = new ResizeObserver(() => requestAnimationFrame(() => {
+    if (card.isConnected) root.style.setProperty('--shop-install-h', Math.ceil(card.getBoundingClientRect().height) + 'px');
+  }));
+  ro.observe(card);
+  v.hintSized = () => { ro.disconnect(); root.style.removeProperty('--shop-install-h'); };
+}
+
+/** Take the card away (nothing is stored). */
+function dropHint(v) {
+  if (!v.hint) return;
+  if (v.hintSized) { v.hintSized(); v.hintSized = null; }
+  v.hint.remove();
+  v.hint = null;
 }
 
 /** " · 3" and, for a screen reader, " lines": the count beside a group's title. */
@@ -554,6 +659,7 @@ function paintCounts(v) {
   const total = v.detail.items.length;
   const done = v.detail.items.filter((i) => i.checked).length;
   const words = `${total - done} to buy · ${done} in the cart`;
+  shopCount.show(v.detail);
   if (v.lead && v.lead.firstChild && v.lead.firstChild.nodeType === Node.TEXT_NODE) v.lead.firstChild.nodeValue = words;
   const p = v.progress;
   if (p) {
@@ -952,18 +1058,45 @@ function openItem(v, it) {
   }), () => live(v)).then((x) => { if (x === undefined && view === v) v.editing.delete(it.id); });
 }
 
-/** Delete a line now; "Undo" brings it back as it was (POST …/restore). */
+/**
+ * Take off the page the recipes a write took off the list (`recipes_removed`: the last line of a
+ * recipe was cleared or deleted), with the staples they skipped. Other devices see it when they
+ * read the list again after the change.
+ */
+function dropRecipes(v, ids) {
+  if (!ids || !ids.length) return false;
+  const gone = new Set(ids);
+  v.detail.recipes = v.detail.recipes.filter((x) => !gone.has(x.id));
+  v.detail.skipped_staples = (v.detail.skipped_staples || []).filter((x) => !gone.has(x.list_recipe_id));
+  return true;
+}
+
+/**
+ * Delete a line now; "Undo" brings it back as it was (POST …/restore). When the line was the last
+ * of a recipe, the recipe left the list with it and the line is gone for good: "Undo" then adds
+ * its text again as a line of its own.
+ */
 async function removeLine(v, it) {
   const next = nextOpen(v, it.id);
   const r = await run(v, () => write(itemPath(it.id), 'DELETE'));
   if (!r || !live(v)) return;
   v.detail.items = v.detail.items.filter((x) => x.id !== it.id);
+  const gone = dropRecipes(v, r.recipes_removed);
   noteChange(v, r.change);
   v.focusKey = next ? 'tick:' + next : 'add';
   render();
   if (v.undo) v.undo.dismiss();
   const text = it.display_text;
-  v.undo = toast(`Deleted “${text}”.`, { action: { label: 'Undo', onClick: () => { v.undo = null; restoreLine(v, it); } } });
+  v.undo = toast(`Deleted “${text}”.`, { action: { label: 'Undo', onClick: () => { v.undo = null; bringBack(v, it, gone); } } });
+}
+
+/** Undo a delete: restore the line, or add its text again when it went with its recipe. */
+async function bringBack(v, it, gone, say = true) {
+  if (!gone) return restoreLine(v, it, say);
+  const ok = await addText(v, it.display_text, { quiet: true });
+  if (!ok || !live(v)) return undefined;
+  if (say) toast(`“${it.display_text}” is back on the list.`);
+  return it;
 }
 
 /**
@@ -989,17 +1122,18 @@ async function removeStapled(v, it) {
   }
   if (!live(v)) return;
   v.detail.items = v.detail.items.filter((x) => x.id !== it.id);
+  const gone = dropRecipes(v, r.recipes_removed);
   noteChange(v, r.change);
   v.focusKey = next ? 'tick:' + next : 'add';
   render();
   if (v.undo) v.undo.dismiss();
-  v.undo = toast(`${capital(name)} is a staple now, and off this list.`, { action: { label: 'Undo', onClick: () => { v.undo = null; unstaple(v, it, name); } } });
+  v.undo = toast(`${capital(name)} is a staple now, and off this list.`, { action: { label: 'Undo', onClick: () => { v.undo = null; unstaple(v, it, name, gone); } } });
 }
 
 /** Undo "I always have this": the line comes back (as Undo of a delete does) and the staple goes. */
-async function unstaple(v, it, name) {
+async function unstaple(v, it, name, gone = false) {
   const [back] = await Promise.all([
-    restoreLine(v, it, false),
+    bringBack(v, it, gone, false),
     write('/api/shopping/staples/' + encodeURIComponent(name), 'DELETE').catch((e) => {
       if (e.status === 404 || !live(v)) return;
       showError(e);
@@ -1032,6 +1166,7 @@ async function clearCart(v, n) {
   const r = await run(v, () => write(listPath(v.detail.list.id, '/clear-checked'), 'POST'));
   if (!r || !live(v)) return;
   v.detail.items = v.detail.items.filter((x) => !x.checked);
+  dropRecipes(v, r.recipes_removed);
   noteChange(v, r.change);
   v.focusKey = 'add';
   render();

@@ -271,7 +271,8 @@ test('a recipe already on the list: "Raise" is the default, "Add a second time" 
     assert.equal(await raise.isChecked(), true);
     await box.getByRole('radio', { name: /Add it a second time/ }).check();
     await page.waitForFunction((n) => document.querySelectorAll('.shop-add-lines.is-updating').length === 0, null);
-    await waitForRequests(stub, 'POST', '/api/shopping/lists/groceries/preview', 2);
+    await waitForRequests(stub, 'POST', /^\/api\/shopping\/lists\/[^/]+\/preview$/, 2);
+    assert.equal(previews(stub).at(-1).path, '/api/shopping/lists/groceries/preview', 'the default list by its id, once the lists are in');
     assert.equal(previews(stub).at(-1).body.recipes[0].if_present, 'again');
     assert.equal(await focused(page), 'present:again', 'the focus stays on the choice');
     await dlg(page).getByRole('button', { name: /^Add \d+ items$/ }).click();
@@ -317,8 +318,8 @@ test('servings: a quick run of changes asks for one preview after a pause, with 
     await openDialog(page, stub);
     const d = dlg(page);
     const n = previews(stub).length;
-    const more = d.getByRole('button', { name: 'More servings' });
-    await more.click(); await more.click(); await more.click();
+    // three quick clicks (in one go: the pause after a click is short)
+    await d.getByRole('button', { name: 'More servings' }).evaluate((b) => { b.click(); b.click(); b.click(); });
     assert.equal(await d.locator('.shop-add-busy').isVisible(), true, 'Updating… shows at once');
     assert.equal(await d.locator('.shop-add-go').isDisabled(), true, 'Add waits');
     await page.waitForFunction(() => !document.querySelector('.shop-add-lines.is-updating'));
@@ -395,7 +396,7 @@ test('keyboard: Enter opens it on the servings, Space ticks, Escape closes and g
     assert.equal(await focused(page), 'Add to list');
     assert.equal(commits(stub).length, 0, 'nothing written');
     // an error
-    stub.override('POST', '/api/shopping/lists/groceries/preview', 500, { error: { code: 'internal', message: 'the database is gone' } });
+    stub.override('POST', /^\/api\/shopping\/lists\/[^/]+\/preview$/, 500, { error: { code: 'internal', message: 'the database is gone' } });
     await page.keyboard.press('Enter');
     const err = dlg(page).locator('.shop-add-msg .banner');
     await err.waitFor();
@@ -416,6 +417,200 @@ test('on a phone the dialog is a bottom sheet with 44px targets and no sideways 
     await settle(page);
     assert.equal(await dlg(page).evaluate((d) => d.scrollWidth - d.clientWidth), 0, 'no sideways scrolling in the sheet');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
+  }));
+
+// ---- loading, and the quiet follow-up of a preview that says `suggesting` ---------------------------------
+
+const PREVIEW_RE = /^\/api\/shopping\/lists\/[^/]+\/preview$/;
+const listReads = (stub) => stub.log.filter((r) => r.method === 'GET' && r.path === '/api/shopping/lists' && !r.query.archived).length;
+/** The page's own constants (views/shopping-add.js). */
+const consts = (page) => page.evaluate(() => import('/assets/js/views/shopping-add.js').then((m) => ({ step: m.STEP_DELAY, follow: [...m.FOLLOW_DELAYS], typed: m.PREVIEW_DELAY })));
+/** Wait until the page has an answer to the nth preview and has had a moment to show it. */
+async function answered(page, stub, n) {
+  await waitForRequests(stub, 'POST', PREVIEW_RE, n);
+  await page.waitForFunction(() => !document.querySelector('.shop-add-lines.is-updating'));
+  await page.waitForTimeout(150);
+}
+
+test('opening: the first preview goes to the default list at once, without waiting for the lists; no staples request', () =>
+  withPage({ hash: '#/r/garlic-pasta', login: 'alice', stub: STUB }, async ({ page, stub }) => {
+    await page.locator('.recipe-actions').first().waitFor();
+    // the lists answer only once the preview is out
+    let held = 0;
+    await page.route('**/api/shopping/lists', async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      held += 1;
+      await waitForRequests(stub, 'POST', PREVIEW_RE);
+      await new Promise((r) => setTimeout(r, 300));
+      return route.continue();
+    });
+    const reads = stub.log.length;
+    await page.getByRole('button', { name: 'Add to list' }).click();
+    await dlg(page).locator('.shop-add-items').first().waitFor();
+    assert.equal(previews(stub)[0].path, '/api/shopping/lists/default/preview');
+    // the lines show while the picker still waits
+    assert.equal(await dlg(page).getByRole('combobox', { name: 'Adds to' }).isDisabled(), true);
+    await page.waitForFunction(() => document.querySelector('.shop-add-list select option:checked')?.textContent === 'Groceries (default)');
+    assert.ok(held >= 1, 'the lists were read');
+    await settle(page);
+    assert.equal(previews(stub).length, 1, 'default is the default list: no second preview');
+    assert.equal(stub.log.slice(reads).filter((r) => r.path === '/api/shopping/staples').length, 0, 'no staples request');
+    // the next one names the list by its id, and Add commits to it
+    await dlg(page).getByRole('button', { name: 'More servings' }).click();
+    await answered(page, stub, 2);
+    assert.equal(previews(stub)[1].path, '/api/shopping/lists/groceries/preview');
+  }));
+
+test('opening: a failing list read shows its error, and the preview of the default list is still shown', () =>
+  withPage({ hash: '#/r/garlic-pasta', login: 'alice', stub: STUB, allowHttp: [500] }, async ({ page, stub }) => {
+    await page.locator('.recipe-actions').first().waitFor();
+    stub.override('GET', '/api/shopping/lists', 500, { error: { code: 'internal', message: 'the lists are away' } });
+    await page.getByRole('button', { name: 'Add to list' }).click();
+    await dlg(page).locator('.shop-add-msg .banner', { hasText: 'the lists are away' }).waitFor();
+    await dlg(page).locator('.shop-add-items').first().waitFor();
+    assert.equal(await dlg(page).getByRole('combobox', { name: 'Adds to' }).isDisabled(), true);
+    assert.equal(await dlg(page).getByRole('button', { name: /^Add \d+ items$/ }).isDisabled(), false);
+  }));
+
+test('"Skip staples" starts at the household setting the preview brings', () =>
+  withPage({ hash: '#/r/garlic-pasta', login: 'alice', stub: { shopping: ON, shoppingSeed: { ...ADD_SAMPLE, skip_staples: false } } }, async ({ page, stub }) => {
+    await openDialog(page, stub);
+    assert.equal(await dlg(page).getByRole('switch', { name: 'Skip staples for this add' }).isChecked(), false);
+    assert.equal(await dlg(page).getByRole('checkbox', { name: '1 tsp kosher salt staple' }).isChecked(), true);
+    assert.equal(previews(stub)[0].body.skip_staples, undefined, 'nothing sent until changed');
+  }).then(() => withPage({ hash: '#/', login: 'alice', stub: STUB }, async ({ page, stub }) => {
+    // skipping, though this recipe has no staple to skip: the switch says the setting
+    addSauceRecipes(stub);
+    await page.evaluate(() => { location.hash = '#/r/pizza'; });
+    await page.getByRole('heading', { name: 'Pizza night', level: 1 }).waitFor();
+    await openDialog(page, stub, null);
+    assert.equal(await dlg(page).getByRole('switch', { name: 'Skip staples for this add' }).isChecked(), true);
+    assert.match(await dlg(page).getByRole('region', { name: /Staples, left out/ }).textContent(), /None of the staples is in this recipe/);
+  })));
+
+test('the stepper asks after a shorter pause than typing; a preview does not read the lists again for the cart count', () =>
+  withPage({ hash: '#/r/garlic-pasta', login: 'alice', stub: STUB }, async ({ page, stub }) => {
+    await openDialog(page, stub);
+    const c = await consts(page);
+    assert.ok(c.step < c.typed, `${c.step} < ${c.typed}`);
+    await page.waitForTimeout(800);
+    const reads = listReads(stub);
+    await dlg(page).getByRole('button', { name: 'More servings' }).click();
+    await answered(page, stub, 2);
+    await page.waitForTimeout(700);
+    assert.equal(listReads(stub), reads, 'no GET /api/shopping/lists after a preview');
+  }));
+
+// onions ask without a suggestion until the AI answers; chicken thighs ask with one (r0-l10, q2);
+// parmesan has no aisle yet
+const ASKING = { 'garlic-pasta': [...OFFERS['garlic-pasta'].map((o) => (o.name === 'onions' ? { ...o, suggestion: undefined, ask: true } : o)),
+  { name: 'chicken thighs', amount: 2, unit: 'lb', suggestion: { text: '1.7 kg chicken thighs', source: 'known' } }] };
+
+test('suggesting: asked again quietly; an aisle and a suggestion arrive, Add stays usable, the focus and the visitor\'s answer stay', () =>
+  withPage({ hash: '#/r/garlic-pasta', login: 'alice', stub: STUB, clock: true }, async ({ page, stub }) => {
+    stub.seedShopping({ offers: ASKING });
+    stub.shopSuggesting(1, { aisles: { parmesan: 'Dairy & eggs' }, suggestions: { onion: '3 onions' } });
+    await openDialog(page, stub);
+    const d = dlg(page);
+    const c = await consts(page);
+    assert.deepEqual(c.follow, [2500, 4000, 6000, 8000]);
+    assert.equal(await item(page, 'r0-l7').locator('.shop-add-aisle').textContent(), 'Other');
+    const onionsQ = item(page, 'r0-l2').getByRole('group', { name: /Combine/ });
+    assert.equal(await onionsQ.getByRole('radio', { name: 'Keep apart' }).isChecked(), true, 'no suggestion yet');
+    // the visitor answers the chicken question and leaves the focus on a box
+    const chickenQ = item(page, 'r0-l10').getByRole('group', { name: /Combine/ });
+    await chickenQ.getByRole('radio', { name: 'Keep apart' }).check();
+    await d.getByRole('checkbox', { name: '30 g parmesan optional' }).check();
+    assert.equal(await focused(page), 'line:r0-l7');
+    // the follow-up is held on its way: nothing looks busy meanwhile
+    let release, out = false;
+    const gate = new Promise((r) => { release = r; });
+    await page.route('**/api/shopping/lists/*/preview', async (route) => { out = true; await gate; await route.continue(); });
+    await page.clock.runFor(c.follow[0]);
+    for (let i = 0; i < 100 && !out; i += 1) await page.waitForTimeout(20);
+    assert.ok(out, 'the follow-up is on its way');
+    await page.waitForTimeout(100);
+    assert.equal(await d.locator('.shop-add-busy').isVisible(), false, 'no "Updating…"');
+    assert.equal(await d.locator('.shop-add-lines.is-updating').count(), 0, 'the lines are not dimmed');
+    assert.equal(await d.locator('.shop-add-go').isDisabled(), false, 'Add stays usable');
+    release();
+    await waitForRequests(stub, 'POST', PREVIEW_RE, 2);
+    await page.waitForFunction(() => document.querySelector('.shop-add-item[data-line-id="r0-l7"] .shop-add-aisle')?.textContent === 'Dairy & eggs, AI guess');
+    assert.equal(previews(stub)[1].body.recipes[0].servings, 4, 'the same request');
+    // the untouched answer follows the new suggestion; the visitor's own stays
+    assert.equal(await onionsQ.getByRole('radio', { name: 'Use “3 onions” suggested by AI' }).isChecked(), true);
+    assert.equal(await chickenQ.getByRole('radio', { name: 'Keep apart' }).isChecked(), true);
+    assert.equal(await d.getByRole('checkbox', { name: '30 g parmesan optional' }).isChecked(), true);
+    assert.equal(await focused(page), 'line:r0-l7', 'the focus stays');
+    assert.equal(await d.locator('.shop-add-busy').isVisible(), false);
+    // it says no more: nothing else is asked
+    await page.clock.runFor(30_000);
+    await settle(page);
+    assert.equal(previews(stub).length, 2);
+    await d.getByRole('button', { name: /^Add \d+ items$/ }).click();
+    await d.waitFor({ state: 'detached' });
+    assert.deepEqual(commits(stub)[0].body.answers, { q1: { use: 'suggestion' }, q2: { use: 'apart' } });
+  }));
+
+test('suggesting: at most four follow-ups in a row, with growing pauses', () =>
+  withPage({ hash: '#/r/garlic-pasta', login: 'alice', stub: STUB, clock: true }, async ({ page, stub }) => {
+    stub.shopSuggesting(100);
+    await openDialog(page, stub);
+    const c = await consts(page);
+    await page.waitForTimeout(150);
+    for (let i = 0; i < c.follow.length; i += 1) {
+      // not before its pause
+      await page.clock.runFor(c.follow[i] - 1000);
+      await page.waitForTimeout(50);
+      assert.equal(previews(stub).length, i + 1, `follow-up ${i + 1} waits ${c.follow[i]} ms`);
+      await page.clock.runFor(1000);
+      await answered(page, stub, i + 2);
+    }
+    await page.clock.runFor(60_000);
+    await settle(page);
+    assert.equal(previews(stub).length, 1 + c.follow.length);
+  }));
+
+test('suggesting: a servings change, closing or a text box with the focus stop or hold the follow-up', () =>
+  withPage({ hash: '#/r/garlic-pasta', login: 'alice', stub: STUB, clock: true }, async ({ page, stub }) => {
+    // a change before the pause: its own answer says no more, so nothing follows
+    stub.shopSuggesting(1);
+    await openDialog(page, stub);
+    await dlg(page).getByRole('button', { name: 'More servings' }).click();
+    await answered(page, stub, 2);
+    await page.clock.runFor(30_000);
+    await settle(page);
+    assert.equal(previews(stub).length, 2, 'the waiting follow-up went with the change');
+    // closing
+    await page.keyboard.press('Escape');
+    await dlg(page).waitFor({ state: 'detached' });
+    stub.shopSuggesting(100);
+    await openDialog(page, stub, null);
+    const n = previews(stub).length;
+    await page.keyboard.press('Escape');
+    await dlg(page).waitFor({ state: 'detached' });
+    await page.clock.runFor(30_000);
+    await settle(page);
+    assert.equal(previews(stub).length, n, 'nothing after closing');
+    // typing in an answer: the follow-up waits, the text and the caret stay
+    stub.shopSuggesting(1, { suggestions: { onion: '2 big onions' } });
+    await openDialog(page, stub, null);
+    const m = previews(stub).length;
+    const q = item(page, 'r0-l2').getByRole('group', { name: /Combine/ });
+    await q.getByRole('radio', { name: 'Type it:' }).check();
+    const box = q.getByRole('textbox', { name: 'What to buy of onions' });
+    await box.fill('4 on');
+    await page.clock.runFor(10_000);
+    await settle(page);
+    assert.equal(previews(stub).length, m, 'held while the box has the focus');
+    assert.equal(await box.inputValue(), '4 on');
+    assert.equal(await focused(page), 'qtext:q1');
+    await page.keyboard.type('ions');
+    await dlg(page).getByRole('checkbox', { name: '30 g parmesan optional' }).focus();
+    await page.clock.runFor(1500);
+    await answered(page, stub, m + 1);
+    assert.equal(await box.inputValue(), '4 onions', 'the typed answer stays');
+    assert.equal(await q.getByRole('radio', { name: 'Type it:' }).isChecked(), true);
   }));
 
 // ---- on the list page --------------------------------------------------------------------------------------

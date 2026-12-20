@@ -181,7 +181,11 @@ export async function api(path, opts = {}) {
   // before it is not shown again without asking
   try {
     return result(await exchange(path, { method, headers, body, signal: opts.signal, ...(opts.keepalive ? { keepalive: true } : {}) }), opts);
-  } finally { forgetReads(); }
+  } finally {
+    forgetReads();
+    // the number on the top bar's cart follows the lists (core/shop-count.js)
+    if (path.startsWith('/api/shopping/')) state.shoppingChanged();
+  }
 }
 
 /**
@@ -307,8 +311,12 @@ export function apiUpload(path, form, opts = {}) {
 
 /** How many answers of each kind are kept. */
 const READ_LIMITS = Object.freeze({ list: 12, detail: 8, scale: 8 });
-/** POSTs that change nothing (no read is forgotten for them). */
-const READ_ONLY_POST = /^\/api\/(recipes\/preview|recipes\/[^/?]+\/scale|facets)(\?|$)/;
+/**
+ * POSTs that change nothing (no read is forgotten for them, and a shopping one does not count as a
+ * change of the lists): a recipe's preview, a conversion by weight, the facets, and the preview of
+ * adding recipes to a shopping list.
+ */
+const READ_ONLY_POST = /^\/api\/(recipes\/preview|recipes\/[^/?]+\/scale|facets|shopping\/lists\/[^/?]+\/preview)(\?|$)/;
 const SCALE_PATH = /^\/api\/recipes\/[^/?]+\/scale$/;
 const LIST_PATH = /^\/api\/recipes\?/;
 const DETAIL_PATH = /^\/api\/recipes\/[^/?]+$/;

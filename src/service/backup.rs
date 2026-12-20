@@ -34,14 +34,14 @@ use super::{commit_text, ensure_newline, import_path, AppService};
 use crate::config::Config;
 use crate::backup::{
     merge_definitions, picture_index, ArchiveWriter, Choice, Choices, Conversion, DefinitionsReport, ExistingRecipe, ItemReport, Limits, Manifest, Origin, Pending, PictureProblem, PicturesReport,
-    Source, Staged, StagedNote, Staging, Summary,
+    Source, Staged, StagedNote, StagedPicture, Staging, Summary,
 };
 use crate::cooklang;
 use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::git::{safe_rel_path, TreeEntry};
 use crate::identity::{self, DeclaredId};
-use crate::images::{self, PicturePath};
+use crate::images::{self, MediaType, PicturePath};
 use crate::models::{BulkOptions, Outcome};
 use crate::taxonomy::{self, Definitions, FileState, DEFINITIONS_PATH};
 
@@ -72,6 +72,8 @@ pub(super) struct Input {
     pub pictures: HashMap<String, PathBuf>,
     /// Picture hash -> the repository paths of its thumbnails in the upload.
     pub thumbs: HashMap<String, Vec<String>>,
+    /// The thumbnails of `thumbs` the server made (not in the upload itself).
+    pub generated: HashSet<String>,
     pub picture_problems: Vec<PictureProblem>,
     /// The upload's definitions file: parsed, or why it cannot be read.
     pub definitions: Option<Result<Definitions, String>>,
@@ -505,7 +507,10 @@ impl AppService {
         for r in &refs {
             let Some(pp) = PicturePath::parse(r).filter(|pp| !pp.thumb) else { continue };
             let mut wanted: Vec<&String> = vec![r];
-            wanted.extend(input.thumbs.get(&pp.hash).into_iter().flatten());
+            // a thumbnail the server made is written only where the repository has none (one
+            // thumbnail per picture); one that came with the upload is written as before
+            let tree_has_thumb = MediaType::ALL.iter().any(|mt| tree_pictures.contains_key(&PicturePath::thumbnail(&pp.hash, *mt).repo_path()));
+            wanted.extend(input.thumbs.get(&pp.hash).into_iter().flatten().filter(|t| !(tree_has_thumb && input.generated.contains(*t))));
             for (i, p) in wanted.into_iter().enumerate() {
                 match (tree_pictures.get(p), input.pictures.get(p)) {
                     (Some(e), _) if e.is_regular_file() => {
@@ -775,6 +780,7 @@ impl AppService {
             more_notes: staged.more_notes,
             pictures: by_path.iter().map(|(p, s)| (p.to_string(), staging.file(&staged.id, &s.file))).collect(),
             thumbs: thumbs.into_iter().map(|(h, v)| (h, v.into_iter().map(|s| s.path.clone()).collect())).collect(),
+            generated: staged.pictures.iter().filter(|p| p.generated).map(|p| p.path.clone()).collect(),
             picture_problems: staged.picture_problems.clone(),
             definitions,
             may_define,
@@ -806,6 +812,7 @@ impl AppService {
         }
         let staging = self.import_staging();
         let staged = staging.load_async(id, &self.caller.principal).await?;
+        let staged = self.add_staged_thumbnails(&staging, staged).await?;
         if let Some(i) = req.choices.items.keys().find(|i| **i >= staged.recipes.len()) {
             return Err(AppError::BadRequest(format!("choices names recipe number {i}, which this upload does not have")));
         }
@@ -960,6 +967,73 @@ impl AppService {
             rep.shopping = shopping;
         }
         Ok(rep)
+    }
+
+    /// Make the thumbnails an upload lacks, once per upload (`thumbnails_made`): every full
+    /// picture in it without a thumbnail beside it, and without one in the index, gets one made
+    /// from it ([`crate::imagegen::thumbnail`]; the picture itself is not changed), written to
+    /// the upload's directory and listed as a `generated` staged picture, so the import writes it
+    /// in the same commit as the picture. This covers every kind of import (backup, files,
+    /// other apps' exports, git, folder, web addresses, samples), which all end in
+    /// [`Self::backup_import_with`].
+    ///
+    /// The made thumbnails are not part of the upload: they are not held by the import limits
+    /// (entries, unpacked bytes, files; each is at most `IMAGE_THUMB_MAX_BYTES`), so they never
+    /// make a valid import fail, and they are not in its digest. A picture that is its own
+    /// thumbnail gets none; one that cannot be decoded is imported without one (an `info` log
+    /// line). One picture at a time, each on the blocking pool under a permit of
+    /// [`crate::blocking::PICTURE`]; no lock is held. Two requests on the same upload at once
+    /// write the same files (the same names and bytes, each in one step), and a request that
+    /// ended half-way leaves the thumbnails it made for the next one.
+    async fn add_staged_thumbnails(&self, staging: &Staging, mut staged: Staged) -> AppResult<Staged> {
+        if staged.thumbnails_made {
+            return Ok(staged);
+        }
+        let with_thumb: HashSet<String> = staged.pictures.iter().filter_map(|p| PicturePath::parse(&p.path).filter(|pp| pp.thumb).map(|pp| pp.hash)).collect();
+        let want: Vec<(String, String, String)> = staged
+            .pictures
+            .iter()
+            .filter_map(|p| PicturePath::parse(&p.path).filter(|pp| !pp.thumb && !with_thumb.contains(&pp.hash)).map(|pp| (p.path.clone(), p.file.clone(), pp.hash)))
+            .collect();
+        if !want.is_empty() {
+            let paths: Vec<String> = want.iter().map(|(p, _, _)| p.clone()).collect();
+            let known = db::picture_info(&self.pool, &paths).await?;
+            let max_thumb = self.cfg.images.max_thumb_bytes;
+            for (path, file, hash) in want {
+                if known.get(&path).is_some_and(|i| i.thumb.is_some()) {
+                    continue;
+                }
+                let name = format!("t{hash}");
+                let (staging2, id, name2) = (staging.clone(), staged.id.clone(), name.clone());
+                let made = crate::blocking::run(&crate::blocking::PICTURE, move || -> AppResult<Result<bool, String>> {
+                    // made by an earlier request on this upload that ended before `upload.json`
+                    // was saved (written in one step, so a file that is there is whole)
+                    if staging2.file(&id, &name2).is_file() {
+                        return Ok(Ok(true));
+                    }
+                    let bytes = std::fs::read(staging2.file(&id, &file))?;
+                    Ok(match crate::imagegen::thumbnail(&bytes, max_thumb) {
+                        Ok(Some(t)) => {
+                            drop(bytes);
+                            staging2.put_file(&id, &name2, &t.bytes)?;
+                            Ok(true)
+                        }
+                        Ok(None) => Ok(false),
+                        Err(why) => Err(why),
+                    })
+                })
+                .await??;
+                match made {
+                    Ok(true) => staged.pictures.push(StagedPicture { path: PicturePath::thumbnail(&hash, MediaType::Jpeg).repo_path(), file: name, generated: true }),
+                    Ok(false) => {}
+                    Err(why) => tracing::info!(path = %path, why = %why, "import: no thumbnail was made for the picture"),
+                }
+            }
+        }
+        staged.thumbnails_made = true;
+        let (staging2, saved) = (staging.clone(), staged.clone());
+        crate::blocking::unbounded(move || staging2.save(&saved)).await??;
+        Ok(staged)
     }
 
     /// Import one file from the server's disk (the `simmer import` command): a backup

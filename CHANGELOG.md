@@ -10,12 +10,109 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+### Added
+
+- **Simmer says that it can be installed as an app.** The menu has "Install app" where the
+  browser allows it. In Chrome, Edge and Samsung Internet it opens the browser's own install
+  dialog. On an iPhone or iPad, where Apple offers no install dialog, it opens the steps:
+  Share, then Add to Home Screen, then Add. On a phone the shopping list also shows a card
+  "Keep Simmer on your home screen" once, with "Install" and "Not now"; either button ends it
+  for good on that device. Browsers with no way to install (Firefox, Safari on a Mac) and the
+  installed app itself show neither the item nor the card.
+- **The recipe list on Home reaches every recipe.** It showed the first 100 and said "showing
+  the first 100"; the rest could only be found by searching or filtering. Now the next 100
+  come in as you scroll near the end of the list, or with "Show more" under it, and the line
+  above the list says "Showing 200 of 250 recipes" until all are there. Back from a recipe
+  returns to the same place in the list, with as many recipes as before; that place is also
+  kept now when the list had to be loaded again and the recipe page had been scrolled.
+- **The cart in the top bar shows how much is left to buy.** While the default shopping list
+  has lines that are not ticked, their number is in the corner of the cart icon and beside
+  "Shopping list" in the menu. An empty or fully ticked list shows no number. It follows
+  ticks at once, lines added from a recipe within a moment, and changes from another device
+  at the next page change.
+
+### Changed
+
+- **Every picture gets a small thumbnail, so Home loads faster.** Recipe cards show a
+  picture's thumbnail when it has one, but only pictures added in the editor or made by AI
+  had one; a picture from a web page, a video, an import, the MCP tool `images_upload` or a
+  push to the git server was loaded in full on every card, sometimes several megabytes. The
+  server now makes the thumbnail (a JPEG of at most 480 pixels) whenever a picture comes
+  without one; the picture itself is stored as it came. A picture that is already that small
+  needs none, and one that cannot be read is kept without one, as before. New command
+  `simmer make-thumbnails` makes the missing thumbnails of the pictures already in the
+  collection, in one commit ([docs/IMAGES.md](docs/IMAGES.md#thumbnails)).
+- **Adding a recipe to the shopping list no longer waits on the AI model.** The dialog used to
+  show "Updating…" for up to four seconds at every change when a food had no known aisle. The
+  server now remembers what the model said (in memory, until a restart), waits two seconds at
+  most, and lets a slow answer arrive in the background: the dialog then fills the aisles in
+  quietly, with "Add" usable all the while. After a failed call the model is left alone for a
+  minute. The dialog also opens with one request less, and a preview no longer re-reads the
+  cart's number. `Preview` has two new fields, `suggesting` and `skip_staples_default`
+  ([docs/SHOPPING_API.md](docs/SHOPPING_API.md)).
+- **The shopping list knows the aisle of many more foods** (Asian, Indian, Mexican and Middle
+  Eastern pantry, baking, cuts of meat, fish), so adding a recipe rarely needs the AI model.
+  Some wrong guesses are fixed: "crushed red pepper" is a spice, "cashew butter" is not dairy.
+- **Edit is a button on the recipe page.** A pencil between Ask and the "More actions" menu
+  opens the editor in one step; its name is the tooltip. Edit is no longer an item of the
+  menu, which keeps Delete.
+- **The way back is an arrow in the top bar.** Every page that had a link such as "All recipes"
+  above its title now shows it as an arrow at the left of the top bar, before the Simmer mark; its
+  tooltip says where it leads. The bar stays on screen, so the way back is always in reach, and
+  the page starts with its title. On a recipe with a picture the title is level with the top of
+  the picture, with Ask, Edit and the menu at its right. On a phone the bar shows the mark without the
+  word "Simmer" while the arrow is there.
+- **The steps of setup are a menu on the left.** "More options" on the setup screen lists
+  its nine steps down the left side, and any of them can be opened at once; before, they were
+  a row above the step and a later step opened only after the ones before it. "Finish setup"
+  still checks every step and opens the one with something missing. "Back to quick setup" is
+  under the menu. On a narrow screen the menu stays above the step, and on a phone it shows
+  the open step alone.
+
 ### Fixed
 
+- **A recipe leaves the shopping list once its last line is gone.** After every line of a
+  recipe was ticked and the cart cleared, the recipe stayed under "Recipes on this list" with
+  no lines, and adding it again the next week only raised its servings and put nothing on the
+  list. Now a recipe leaves the list by itself when none of its lines is open or ticked any
+  more: when the cart is cleared, when its last line is deleted, or when that line is deleted
+  in the linked app. Its lines deleted earlier go with it, so the next "Add to list" adds the
+  recipe as new, with all its lines. A recipe with a sub-recipe stays while either has a line
+  left. Unticking a line still works until the cart is cleared. Deleting the last line of a
+  recipe can still be undone; the line then comes back as a line of its own. The answers of
+  clear-checked and of deleting a line name the recipes that left in `recipes_removed`
+  ([docs/SHOPPING_API.md](docs/SHOPPING_API.md)). A recipe left empty earlier goes at the next
+  clear or deleted line.
+- **Cookware whose name starts with a number is shown as cookware.** A step such as "butter a
+  #9-inch springform pan{}" showed the raw text on the recipe page; it now shows "9-inch
+  springform pan" as cookware, as the sample cheesecake, apple pie and apple crisp intended.
+  Such a name needs the braces, so a bare "#1" in a sentence ("my #1 tip") is still plain text.
+- **The list of names under Tags or Categories no longer flickers while typing.** In the
+  editor, every letter typed in either field asked for a new preview, although a name is not
+  part of the recipe until it becomes a tag; the preview painted again beside the open list
+  and the browser redrew the list. The preview now waits until the name is added.
 - **A test of the "server cannot be reached" banner failed now and then.** Since 0.1.0-rc.9 a
   recipe page asks for the recipe list alongside the recipe; the test failed the recipe's
   request only, and when the list's answer came second it took the banner away. The test now
   fails every request, as an outage does. The program is unchanged.
+- **The status document said the test workflow had never run on a runner.** It runs on
+  GitHub's runners for every push, tag and pull request; only the Forgejo copy is untried.
+  [docs/STATUS.md](docs/STATUS.md) says so now, and that `scripts/install-release.sh` is in
+  use on one systemd server.
+- **The install guide for assistants covers a machine that has only root.** An assistant
+  that followed [docs/AI_INSTALL.md](docs/AI_INSTALL.md) from source on a new Debian
+  container had to ask how to run the service, because the guide knew only a service of the
+  person's own user. It now gives the system service for that case, `apt update` before the
+  packages, and the rustup command to run as written.
+
+### Upgrading
+
+- Pictures already in the collection keep loading in full until they have a thumbnail. Run
+  `simmer make-thumbnails --dry-run` to see which would get one, then `simmer make-thumbnails`
+  once (under systemd `sudo simmer-admin make-thumbnails`; with Docker Compose
+  `docker compose exec simmer simmer make-thumbnails`): it adds them all in one commit and the
+  lists use them at once. Nothing else to do;
+  the database and the index format do not change.
 
 ## [0.1.0-rc.9] - 2026-12-19
 

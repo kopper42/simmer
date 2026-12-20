@@ -7,6 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use super::suggest::{SuggestCache, SuggestTimes};
+
 // ----- inputs -------------------------------------------------------------------------------
 
 /// `POST /api/shopping/lists`.
@@ -599,6 +601,15 @@ pub struct Preview {
     pub skipped_staples: Vec<PreviewSkipped>,
     /// What the AI model proposed; send it back unchanged with the commit.
     pub learned: Learned,
+    /// A call to the AI model that may still add aisles or conversion suggestions to this
+    /// preview is running: ask for the preview again a little later to get them. Not covered
+    /// by the token.
+    #[serde(default)]
+    pub suggesting: bool,
+    /// The household's "skip staples" setting (`skip_staples` of `GET /api/shopping/staples`),
+    /// whatever the request's own `skip_staples` says. Not covered by the token.
+    #[serde(default)]
+    pub skip_staples_default: bool,
 }
 
 /// A food with a learned aisle (`GET /api/shopping/foods`).

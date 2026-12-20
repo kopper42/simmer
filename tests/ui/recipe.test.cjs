@@ -109,12 +109,16 @@ test('ingredient ticks: kept for the tab per recipe, counted, and cleared with "
     assert.equal(await page.locator('ul.ingredients input:checked').count(), 0, 'clearing is remembered too');
   }));
 
-test('logged in: the "More" menu has Make a variation, Download .cook, Edit and Delete', () =>
+test('logged in: Edit is a pencil button before the "More" menu, which has Make a variation, Download .cook and Delete', () =>
   withPage({ login: 'alice', hash: '#/r/bread' }, async ({ page }) => {
     await page.getByRole('heading', { name: 'Bread', level: 1 }).waitFor();
     const menu = await openMore(page);
-    assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), ['Make a variation', 'Download .cook', 'Share', 'Print', 'History', 'Edit', 'Delete']);
-    assert.equal(await menu.getByRole('menuitem', { name: 'Edit' }).getAttribute('href'), '#/r/0e2a9b71-8c6d-5cd5-9b75-116c4a2a1fe8/edit');
+    assert.deepEqual(await menu.getByRole('menuitem').allTextContents(), ['Make a variation', 'Download .cook', 'Share', 'Print', 'History', 'Delete']);
+    const edit = page.getByRole('link', { name: 'Edit', exact: true });
+    assert.equal(await edit.getAttribute('href'), '#/r/0e2a9b71-8c6d-5cd5-9b75-116c4a2a1fe8/edit');
+    assert.equal(await edit.getAttribute('title'), 'Edit', 'icon only: the name is the tooltip');
+    assert.equal((await edit.textContent()).trim(), '');
+    assert.equal(await edit.evaluate((a) => a.nextElementSibling.querySelector('.btn').getAttribute('aria-label')), 'More actions', 'right before the menu');
     assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Make a variation', 'focus moves into the menu');
   }));
 

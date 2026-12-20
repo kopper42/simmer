@@ -273,6 +273,9 @@ async function render({ force = false, first = false } = {}) {
   }
   const { idx, traversal } = entryIndex();
   entryId = idx;
+  // the position to go back to is read now: while the view loads, the page under the window gets
+  // shorter (the loading skeleton) and the scroll listener would note that as this entry's position
+  const y = traversal ? scrollByEntry.get(idx) || 0 : 0;
 
   let m = match(hash);
   if (!m) m = { route: { name: 'not-found', view: null, title: 'Not found', keys: [] }, params: {}, query: {} };
@@ -309,7 +312,7 @@ async function render({ force = false, first = false } = {}) {
     currentView = { route, params, query, module: null, hash };
     for (const fn of [...routeListeners]) { try { fn(current()); } catch (e) { console.error(e); } }
     setKids(main, notAllowed(null, 'The shopping lists are switched off on this server. An administrator can switch them on in Settings.'));
-    afterShow({ first, traversal, idx, mine });
+    afterShow({ first, y });
     return;
   }
 
@@ -318,14 +321,14 @@ async function render({ force = false, first = false } = {}) {
     currentView = { route, params, query, module: null, hash };
     for (const fn of [...routeListeners]) { try { fn(current()); } catch (e) { console.error(e); } }
     setKids(main, notAllowed(lacks));
-    afterShow({ first, traversal, idx, mine });
+    afterShow({ first, y });
     return;
   }
 
   if (!route.view) {
     currentView = { route, params, query, module: null, hash };
     setKids(main, notFound());
-    afterShow({ first, traversal, idx, mine });
+    afterShow({ first, y });
     return;
   }
 
@@ -355,7 +358,7 @@ async function render({ force = false, first = false } = {}) {
     reportViewError(e, ctxCurrent);
   }
   if (!ctxCurrent()) return;
-  afterShow({ first, traversal, idx, mine });
+  afterShow({ first, y });
 }
 
 function reportViewError(e, isCurrent) {
@@ -364,10 +367,9 @@ function reportViewError(e, isCurrent) {
   setKids(main, el('div', { class: 'page' }, errorBanner(e.status != null ? e : Object.assign(new Error('Something went wrong showing this page. Reload the page to try again.'), { status: -1 }))));
 }
 
-function afterShow({ first, traversal, idx }) {
-  // scroll: the old position on back/forward, else the top
-  const y = traversal ? scrollByEntry.get(idx) : 0;
-  window.scrollTo(0, y || 0);
+function afterShow({ first, y }) {
+  // scroll: the old position on back/forward (read by render() before the view was shown), else the top
+  window.scrollTo(0, y);
   // focus: the page heading, unless the user is typing somewhere outside the page (search) or
   // the view focused a control itself; not on the very first load
   if (first) return;

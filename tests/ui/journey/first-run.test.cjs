@@ -255,8 +255,7 @@ step('create: a recipe typed in the editor is saved, opened and listed on Home',
 
 step('edit: the recipe changed in the editor is saved and shown changed', {}, async () => {
   await openRecipe();
-  await page.getByRole('button', { name: 'More actions' }).click();
-  await page.getByRole('menu', { name: 'More actions' }).getByRole('menuitem', { name: 'Edit' }).click();
+  await page.getByRole('link', { name: 'Edit', exact: true }).click();
   await page.getByRole('heading', { name: 'Edit recipe', level: 1 }).waitFor();
   await page.waitForFunction((t) => document.querySelector('input[name=title]')?.value === t, TITLE);
   await page.getByRole('textbox', { name: 'Description' }).fill('Thick, lemony and ready in half an hour.');

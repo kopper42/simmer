@@ -79,10 +79,13 @@ Install what the build needs. This is the only step that uses root; ask before y
 | System | Command |
 |---|---|
 | Arch, Omarchy | `sudo pacman -S --needed rust base-devel pkgconf openssl git` |
-| Debian, Ubuntu | `sudo apt install build-essential pkg-config libssl-dev git`, and Rust from <https://rustup.rs> (the distribution's Rust may be too old) |
+| Debian, Ubuntu | `sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev git curl`, then Rust from rustup (the distribution's Rust may be too old): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh -s -- -y && . "$HOME/.cargo/env"` |
 | Fedora | `sudo dnf install rust cargo gcc pkgconf-pkg-config openssl-devel git` |
 
 Rust must be a current stable release (the project is built with 1.100; `rustc --version`).
+If you are root already (a new container or virtual machine with no other user), leave out
+`sudo`. The build has been done with 4 GB of memory and used about 4 GB of disk; it took ten minutes
+on four cores.
 
 ```bash
 git clone --branch v0.1.0-rc.9 https://github.com/kopper42/simmer.git simmer && cd simmer
@@ -117,6 +120,25 @@ journalctl --user -u simmer | grep -o 'setup code: [A-Z0-9-]*' | tail -n 1
 
 - The data lives in `~/.local/share/simmer` (or `$XDG_DATA_HOME/simmer`).
 - The binary must stay where it was built, or change `ExecStart` to where you move it.
+
+**On a machine that has only root** (a new container or virtual machine: `whoami` says `root`
+and `systemctl --user status` fails with "Failed to connect to user scope bus"), there is no
+user to run a user service for. Install the system service instead, with a user of its own.
+Tell the person that this is what you are doing; it needs no further question. From the clone:
+
+```bash
+useradd --system --home-dir /var/lib/simmer --create-home --shell /usr/sbin/nologin simmer
+install -m 755 target/release/simmer /usr/local/bin/simmer
+install -m 644 deploy/simmer.service /etc/systemd/system/simmer.service
+install -d -m 755 /etc/simmer && install -m 600 /dev/null /etc/simmer/env
+# for "this computer only" (question 1); leave the line out for the home network on port 8080
+echo 'SIMMER_BIND=127.0.0.1:8080' >> /etc/simmer/env
+systemctl daemon-reload && systemctl enable --now simmer
+journalctl -u simmer | grep -o 'setup code: [A-Z0-9-]*' | tail -n 1
+```
+
+- The data lives in `/var/lib/simmer`, and the service starts with the machine.
+- Wherever a later section says `systemctl --user` or `journalctl --user`, leave out `--user`.
 
 ## 4. Check that it works
 

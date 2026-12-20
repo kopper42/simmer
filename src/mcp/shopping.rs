@@ -545,7 +545,7 @@ impl RecipeMcp {
     }
 
     #[tool(
-        description = "Remove one line from a shopping list (`item`: its id); to mark it bought, use shopping_lists_check instead. A recipe rescaled or added later does not bring the food back (a preview shows it as `removed`); adding the food by hand does, and shopping_lists_restore_item brings back the line itself.",
+        description = "Remove one line from a shopping list (`item`: its id); to mark it bought, use shopping_lists_check instead. A recipe rescaled or added later does not bring the food back (a preview shows it as `removed`); adding the food by hand does, and shopping_lists_restore_item brings back the line itself. When the line was the last one of a recipe on the list (none open or ticked), the recipe leaves the list too and the answer names it in `recipes_removed`; then the line cannot be restored, and adding the recipe again offers all its lines.",
         annotations(destructive_hint = true)
     )]
     async fn shopping_lists_delete_item(&self, Parameters(p): Parameters<ItemParams>) -> Result<CallToolResult, McpError> {
@@ -571,7 +571,7 @@ impl RecipeMcp {
     }
 
     #[tool(
-        description = "Clear the cart after shopping: delete every ticked line of a shopping list, with its sources. To remove a single line use shopping_lists_delete_item.",
+        description = "Clear the cart after shopping: delete every ticked line of a shopping list, with its sources. A recipe on the list with no line left open or ticked leaves the list too (`recipes_removed` in the answer), so adding it again later adds it anew. To remove a single line use shopping_lists_delete_item.",
         annotations(destructive_hint = true)
     )]
     async fn shopping_lists_clear_checked(&self, Parameters(p): Parameters<ListWriteParams>) -> Result<CallToolResult, McpError> {

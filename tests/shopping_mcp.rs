@@ -242,11 +242,11 @@ async fn every_tool_works_and_answers_what_the_web_api_answers() {
     let v = call(&app, "shopping_lists_update_item", json!({"list": "Groceries", "item": towels, "note": "two-ply", "expected_revision": rev})).await;
     assert_eq!(s(&v["item"]["note"]), "two-ply", "{v}");
     let v = call(&app, "shopping_lists_delete_item", json!({"item": towels})).await;
-    assert_eq!(s(&v["removed"]), towels);
+    assert_eq!((s(&v["removed"]), v["recipes_removed"].clone()), (towels.clone(), json!([])));
     let v = call(&app, "shopping_lists_restore_item", json!({"item": towels})).await;
     assert_eq!(s(&v["item"]["id"]), towels);
     let v = call(&app, "shopping_lists_clear_checked", json!({})).await;
-    assert_eq!(v["removed"], 1, "{v}");
+    assert_eq!((v["removed"].clone(), v["recipes_removed"].clone()), (json!(1), json!([])), "{v}");
 
     // an item of another list, when the list is named
     let e = fail(&app, "shopping_lists_update_item", json!({"list": "Party food", "item": towels, "note": "x"})).await;
@@ -272,6 +272,18 @@ async fn every_tool_works_and_answers_what_the_web_api_answers() {
     assert_eq!(s(&item_of(&v["detail"], "leek")["display_text"]), "6 leeks", "{v}");
     let v = call(&app, "shopping_lists_remove_recipe", json!({"list_recipe": entry})).await;
     assert_eq!(v["detail"]["recipes"], json!([]), "{v}");
+    // a recipe whose last line is cleared leaves the list, and the answer names it
+    let mut p = call(&app, "shopping_lists_preview_add", body.clone()).await;
+    let mut commit = body.clone();
+    commit["preview_token"] = p["preview_token"].take();
+    commit["learned"] = p["learned"].take();
+    let v = call(&app, "shopping_lists_add_recipes", commit).await;
+    let entry = s(&v["added"][0]);
+    let mine: Vec<Value> = v["detail"]["items"].as_array().unwrap().iter().filter(|i| !i["sources"].as_array().unwrap().is_empty() && i["sources"][0]["kind"] == "recipe").map(|i| json!({"id": i["id"], "checked": true})).collect();
+    call(&app, "shopping_lists_check", json!({"items": mine})).await;
+    let v = call(&app, "shopping_lists_clear_checked", json!({})).await;
+    assert_eq!(v["recipes_removed"], json!([entry]), "{v}");
+    assert_eq!(call(&app, "shopping_lists_get", json!({})).await["recipes"], json!([]));
 
     // staples
     let v = call(&app, "staples_list", json!({})).await;

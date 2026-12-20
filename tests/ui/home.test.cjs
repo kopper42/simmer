@@ -344,7 +344,7 @@ const measure = (page) => page.evaluate(() => {
     // where the top bar's content starts and ends: its box without the gutters
     topbarLeft: innerBox.left + parseFloat(pad.paddingLeft),
     topbarRight: innerBox.right - parseFloat(pad.paddingRight),
-    topbarFirstLeft: box(inner.firstElementChild).left,
+    topbarFirstLeft: box([...inner.children].find((c) => !c.hidden)).left,
     pillLeft: pill ? box(pill).left : null,
     overflow: document.documentElement.scrollWidth > window.innerWidth,
   };
@@ -778,4 +778,235 @@ test('Cards: the labels keep to one line and "+N" counts the rest; List wraps th
     assert.equal(await more.locator('span').first().textContent(), '+2');
     await page.getByRole('group', { name: 'Layout' }).getByRole('button', { name: 'Cards', exact: true }).click();
     await fits();
+  }));
+
+// ---- more than one group: "Show more", the end of the list, Back -------------------------------
+// 250 recipes "Many 001" … after Bread and Garlic Pasta and before Old Soup (the stub sorts by
+// title): 253 in all, so three groups of 100.
+
+/** `n` recipes `Many 001` … tagged `tag`. */
+function addMany(stub, n, tag = 'bulk') {
+  for (let i = 1; i <= n; i++) {
+    const k = String(i).padStart(3, '0');
+    stub.addRecipe(detailFromSource({ id: `many-${k}`, path: `many-${k}.cook`, slug: `many-${k}`, blob_sha: 'b' + k },
+      `---\ntitle: Many ${k}\ntags: [${tag}]\n---\n\nStir @water{1%l}.\n`));
+  }
+}
+const showMore = (page) => page.getByRole('button', { name: 'Show more' });
+const status = (page) => page.locator('main .result-count');
+const statusIs = (page, text) => page.waitForFunction((t) => document.querySelector('main .result-count')?.textContent === t, text);
+/** The list requests that asked for a group after the first (`offset` given). */
+const groupRequests = (stub) => listRequests(stub).filter((r) => r.query.offset != null);
+/** Hold the list requests matching `pred` until the returned function is called. */
+async function holdLists(page, pred) {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  await page.route((u) => u.pathname === '/api/recipes' && pred(u.searchParams), async (route) => {
+    await gate;
+    try { await route.continue(); } catch { /* the page gave up on it */ }
+  });
+  return release;
+}
+
+test('more than 100 recipes: the first 100, "Showing 100 of …" and Show more', () =>
+  withPage({}, async ({ page, stub }) => {
+    addMany(stub, 250);
+    await page.reload();
+    await cardCount(page, 100);
+    assert.equal(await status(page).textContent(), 'Showing 100 of 253 recipes');
+    assert.equal(await showMore(page).isVisible(), true);
+    assert.equal(await page.locator('.home-more.no-print').count(), 1, 'the row is not printed');
+    // with a filter the words read the same way
+    await page.goto('/#/?tags=bulk');
+    await statusIs(page, 'Showing 100 of 250 recipes tagged bulk');
+    await cardCount(page, 100);
+    assert.deepEqual(groupRequests(stub), [], 'nothing past the first group is asked for before it is needed');
+  }));
+
+test('Show more appends the next group to the list; when everything is in the button goes and focus moves to the first new card', () =>
+  withPage({}, async ({ page, stub }) => {
+    addMany(stub, 250);
+    await page.reload();
+    await cardCount(page, 100);
+    // the cards on screen are kept, not painted again
+    await page.evaluate(() => { document.querySelector('.recipe-grid > li').dataset.mark = 'first'; });
+    await showMore(page).click();
+    await cardCount(page, 200);
+    const first = groupRequests(stub)[0].query;
+    assert.equal(first.offset, '100');
+    assert.equal(first.limit, '100');
+    assert.equal(await page.locator('.recipe-grid > li[data-mark="first"]').count(), 1, 'the first cards stay');
+    assert.equal(await page.locator('ul.recipe-grid').count(), 1, 'one list');
+    assert.equal(await page.locator('.recipe-grid > li').nth(100).locator('h2').textContent(), 'Many 099');
+    assert.equal(await status(page).textContent(), 'Showing 200 of 253 recipes');
+    assert.ok(await page.evaluate(() => document.activeElement.textContent === 'Show more'), 'focus stays on Show more');
+
+    await page.keyboard.press('Enter');
+    await cardCount(page, 253);
+    assert.equal(await status(page).textContent(), '253 recipes');
+    assert.equal(await showMore(page).isVisible(), false);
+    assert.equal(await page.evaluate(() => document.activeElement.closest('li')?.dataset.title), 'Many 199', 'focus on the first card added');
+    assert.equal(await page.locator('.recipe-grid > li').last().locator('h2').textContent(), 'Old Soup');
+    assert.deepEqual(groupRequests(stub).map((r) => r.query.offset), ['100', '200']);
+    // no card twice
+    const ids = await page.locator('.recipe-grid > li').evaluateAll((lis) => lis.map((li) => li.dataset.id));
+    assert.equal(new Set(ids).size, 253);
+  }));
+
+test('scrolling near the end of the list loads the next group, without the button', () =>
+  withPage({}, async ({ page, stub }) => {
+    addMany(stub, 250);
+    await page.reload();
+    await cardCount(page, 100);
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await cardCount(page, 200);
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await cardCount(page, 253);
+    assert.equal(await status(page).textContent(), '253 recipes');
+    assert.deepEqual(groupRequests(stub).map((r) => r.query.offset), ['100', '200']);
+    assert.equal(await showMore(page).isVisible(), false);
+    // a group already added never comes again
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await page.waitForTimeout(150);
+    assert.equal(groupRequests(stub).length, 2);
+  }));
+
+test('another search starts with the first group again; a group answer that arrives late is not added to it', () =>
+  withPage({}, async ({ page, stub }) => {
+    addMany(stub, 250);
+    await page.reload();
+    await cardCount(page, 100);
+    await showMore(page).click();
+    await cardCount(page, 200);
+    // a filter: the first 100 of it, no offset (from the top: at the end of the list the next group
+    // of the new list would be asked for at once)
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.goto('/#/?tags=bulk');
+    await statusIs(page, 'Showing 100 of 250 recipes tagged bulk');
+    await cardCount(page, 100);
+    const q = listRequests(stub).at(-1).query;
+    assert.equal(q.tags || q.tag, 'bulk');
+    assert.equal(q.offset, undefined);
+
+    // the next group is held; a search meanwhile cancels it, and its answer is not added
+    const release = await holdLists(page, (p) => p.get('offset') === '100');
+    await showMore(page).click();
+    await page.waitForFunction(() => document.querySelector('.home-more-btn')?.getAttribute('aria-busy') === 'true');
+    await page.fill('#q', 'Many 25');
+    await statusIs(page, '1 recipe tagged bulk for “Many 25”');
+    await cardCount(page, 1);
+    release();
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator(cards).count(), 1);
+    assert.equal(await page.locator(`${cards} h2`).textContent(), 'Many 250');
+    assert.equal(await status(page).textContent(), '1 recipe tagged bulk for “Many 25”');
+    assert.equal(await showMore(page).isVisible(), false);
+  }));
+
+test('Back from a recipe of the second group: the same recipes on screen, scrolled to where they were', () =>
+  withPage({}, async ({ page, stub }) => {
+    addMany(stub, 250);
+    await page.reload();
+    await cardCount(page, 100);
+    await showMore(page).click();
+    await cardCount(page, 200);
+    const card150 = page.locator('.recipe-grid > li[data-title="Many 150"] .recipe-card');
+    await card150.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(150); // the router notes the position after 80ms
+    const y = await page.evaluate(() => window.scrollY);
+    assert.ok(y > 2000, 'scrolled well down: ' + y);
+    await card150.click();
+    await page.getByRole('heading', { name: 'Many 150', level: 1 }).waitFor();
+    const before = listRequests(stub).length;
+    // the restore must not depend on how far the recipe page was scrolled
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await page.goBack();
+    await cardCount(page, 200);
+    await page.waitForFunction((y) => Math.abs(window.scrollY - y) < 2, y);
+    const box = await card150.boundingBox();
+    const vh = await page.evaluate(() => innerHeight);
+    assert.ok(box && box.y >= 0 && box.y + box.height <= vh, 'the opened card is in view: ' + JSON.stringify(box));
+    assert.equal(await status(page).textContent(), 'Showing 200 of 253 recipes');
+    // the first group again (revalidated), then the rest in one request
+    const again = listRequests(stub).slice(before);
+    assert.deepEqual(again.map((r) => [r.query.limit, r.query.offset]), [['100', undefined], ['100', '100']]);
+    assert.equal(await showMore(page).isVisible(), true);
+
+    // again, with the list read too long ago to be painted at once (Home shows its skeleton, which
+    // is shorter than the recipe page was scrolled), and slow answers: the router still restores
+    // the position Home had, not the one the page jumped to while loading (core/router.js render)
+    await card150.click();
+    await page.getByRole('heading', { name: 'Many 150', level: 1 }).waitFor();
+    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      const tall = document.createElement('div');
+      tall.style.height = '5000px';
+      document.querySelector('main').append(tall);
+      window.scrollTo(0, 3000);
+    });
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => window.scrollY), 3000);
+    await page.clock.setFixedTime(Date.now() + 11 * 60_000);
+    await page.route((u) => u.pathname === '/api/recipes', async (route) => {
+      await new Promise((r) => setTimeout(r, 300));
+      try { await route.continue(); } catch { /* the page gave up on it */ }
+    });
+    await page.goBack();
+    await cardCount(page, 200);
+    await page.waitForTimeout(400);
+    assert.equal(await page.evaluate(() => window.scrollY), y);
+  }));
+
+test('select mode: the cards added have checkboxes, and Select all counts every recipe', () =>
+  withPage({ login: 'alice' }, async ({ page, stub }) => {
+    const bar = page.getByRole('region', { name: 'Selected recipes' });
+    addMany(stub, 250);
+    await page.reload();
+    await cardCount(page, 100);
+    await page.getByRole('button', { name: 'Select recipes', exact: true }).click();
+    await bar.waitFor();
+    await showMore(page).click();
+    await cardCount(page, 200);
+    assert.equal(await page.getByRole('checkbox').count(), 200, 'a checkbox on every card added');
+    assert.equal(await page.locator('.recipe-card[href]').count(), 0, 'no card added is a link');
+    // a click on a card added ticks it
+    await page.locator('.recipe-card', { hasText: 'Many 150' }).click();
+    assert.equal(await page.getByRole('checkbox', { name: 'Many 150' }).isChecked(), true);
+    await bar.getByRole('button', { name: 'Select all 253' }).click();
+    await bar.getByText('253 recipes selected').waitFor();
+    assert.equal(await page.locator('li.is-selected').count(), 200);
+    // the last group comes in chosen; focus goes to its first checkbox
+    await showMore(page).click();
+    await cardCount(page, 253);
+    assert.equal(await page.locator('li.is-selected').count(), 253);
+    assert.equal(await page.getByRole('checkbox').count(), 253);
+    assert.ok(await page.evaluate(() => document.activeElement.type === 'checkbox' && document.activeElement.closest('li').dataset.title === 'Many 199'), 'focus on the first checkbox added');
+  }));
+
+test('a group that fails says so under the list; Show more asks again', () =>
+  withPage({ allowHttp: [503] }, async ({ page, stub }) => {
+    addMany(stub, 250);
+    await page.reload();
+    await cardCount(page, 100);
+    let fail = 1;
+    await page.route((u) => u.pathname === '/api/recipes' && u.searchParams.get('offset') === '100', (route) => {
+      if (fail-- > 0) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'unavailable', message: 'database unavailable' } }) });
+      return route.continue();
+    });
+    await showMore(page).click();
+    const msg = page.locator('.home-more-msg');
+    await msg.filter({ hasText: 'More recipes could not be loaded.' }).waitFor();
+    assert.equal(await page.locator(cards).count(), 100, 'the list stays');
+    assert.equal(await page.locator('.banner').count(), 0, 'no error banner in place of the list');
+    assert.equal(await showMore(page).isEnabled(), true);
+    assert.ok(await page.evaluate(() => document.activeElement.textContent === 'Show more'), 'focus stays on Show more');
+    // scrolling does not ask again after a failure; the button does
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator(cards).count(), 100);
+    await showMore(page).click();
+    await cardCount(page, 200);
+    assert.equal(await msg.textContent(), '');
+    assert.equal(await status(page).textContent(), 'Showing 200 of 253 recipes');
   }));

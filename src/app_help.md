@@ -20,7 +20,7 @@ Simmer is a recipe collection that runs on the household's own server. Recipes a
 - "Start a timer" (the timer button) starts a kitchen timer of any length; see Timers. On a very narrow screen it is in the menu instead.
 - "Add recipe" opens the Add screen.
 - "Shopping list" opens the shopping list (where the lists are on).
-- The menu (top right) holds: Shopping list, Library, Theme (colour palette and light, dark or match device), "Open on phone" (a QR code of the page you are on, to open it on a phone or print as a label), Settings (administrators), "Connect an AI assistant" (where it is offered), "Change password" (local accounts), and Log in or Log out.
+- The menu (top right) holds: Shopping list, Library, Theme (colour palette and light, dark or match device), "Open on phone" (a QR code of the page you are on, to open it on a phone or print as a label), "Install app" (where the browser can install Simmer as an app; on an iPhone or iPad it shows the steps: Share, then Add to Home Screen, then Add), Settings (administrators), "Connect an AI assistant" (where it is offered), "Change password" (local accounts), and Log in or Log out.
 
 ## Home: the recipe list
 - Home lists every recipe as cards or as a list (a switch; the choice is kept in this browser).
@@ -37,7 +37,7 @@ The Ask button on Home answers general cooking questions and questions about usi
 - Ingredients are a checklist: tap to tick (ticks last for this tab; "Clear" under the list resets them). On a phone the list folds away.
 - Method steps show ingredient, cookware and timer chips. Tapping a timer chip starts a timer in the timer dock at the bottom of the screen (see Timers); tapping the chip again pauses or resumes it, and once it is done, resets it.
 - Buttons: Cook, Scale, and depending on what is on and allowed: "Add to list" (a cart with a plus; beside a picture and on a phone it is that icon alone), Ask.
-- The "More actions" menu (the … button): "Make a variation" (first, where the AI may write new recipes for you), Download .cook, Share, Print, History, "Keep screen on", and for those who may change recipes, Edit and Delete.
+- The "More actions" menu (the … button): "Make a variation" (first, where the AI may write new recipes for you), Download .cook, Share, Print, History, "Keep screen on", and for those who may delete recipes, Delete. Those who may change recipes have an Edit button (a pencil) just before this menu.
 - "Add a note" under the method (logged in) adds a dated remark with your name to a Notes section of the recipe, without opening the editor. To change or remove a note, edit the recipe.
 - Variations of the recipe are listed under the method. "Original pictures" (the card or page a recipe was read from) are a small row near the end.
 - The raw recipe file is in a disclosure at the end of the page.
@@ -86,6 +86,7 @@ In the editor, "Mark as a variation of…" (under Advanced for a new recipe, und
 - More actions → Print prints a clean page.
 - More actions → Download .cook saves the recipe file.
 - "Open on phone" in the main menu shows a QR code of the page.
+- "Install app" in the main menu puts Simmer on the home screen as an app, with its own icon and window. It shows only where the browser can do that: Chrome, Edge and Samsung Internet open their own install dialog, and an iPhone or iPad shows the steps instead, because Apple offers no install dialog. Firefox, Safari on a Mac and the installed app itself have no such item. On a phone the shopping list (where the lists are on) offers it once too ("Keep Simmer on your home screen"). The installed app keeps its own sign-in, so you log in there once more.
 
 ## History and restoring
 More actions → History lists every saved version of the recipe, newest first, with the date and who saved it. Open a version to see the recipe as it was, "Show changes" to see what that save changed, and "Restore this version" (for those who may edit) to bring it back. Restoring saves the old text as a new version, so nothing is lost.
@@ -116,7 +117,7 @@ From a picture: take or upload photos of a recipe card, a cookbook page or a scr
 A link to a cooking video (YouTube, Instagram, TikTok, Facebook, Vimeo, Dailymotion) pasted into the web address field is read as a video and turned into a draft by the AI. Hashtags in the video's caption that name a category or tag the collection already has (#mealprep for "meal-prep", #soup for "Soups") are put on the draft; other hashtags are left out. A draft also opens with the category and tags the collection already has that fit the recipe, marked as suggested with a dashed outline; remove one with its ×, or all of them with "Remove all" in the notice above the form.
 
 ## The editor
-"Edit" (More actions menu) or a new recipe opens the editor: "About" (title, description, servings, times, source, author, categories, tags, pictures) and "Ingredients and steps" written in Cooklang, with an insert toolbar and a help disclosure that explains the notation (for example: Cook @spaghetti{200%g} in a #large pot{} for ~{9%minutes}.). A live preview shows the result (on a phone, switch between Form and Preview). "Suggestions" under the steps point out possible mistakes but never block saving. Pictures can be uploaded in the Pictures section or placed in a step with the toolbar's Picture button. Leaving with unsaved changes asks first.
+"Edit" (the pencil button on a recipe's page, before the More actions menu) or a new recipe opens the editor: "About" (title, description, servings, times, source, author, categories, tags, pictures) and "Ingredients and steps" written in Cooklang, with an insert toolbar and a help disclosure that explains the notation (for example: Cook @spaghetti{200%g} in a #large pot{} for ~{9%minutes}.). A live preview shows the result (on a phone, switch between Form and Preview). "Suggestions" under the steps point out possible mistakes but never block saving. Pictures can be uploaded in the Pictures section or placed in a step with the toolbar's Picture button. Leaving with unsaved changes asks first.
 
 ## Pictures made by AI
 <!-- needs: picture_gen -->
@@ -137,7 +138,7 @@ The Library (main menu) shows the sync state, any recipe files that could not be
 <!-- needs: shopping_lists -->
 - On a recipe, "Add to list" shows a preview before anything is written: pick the list and the servings, untick lines you don't need, answer questions about amounts that cannot simply be added, and add sub-recipes' ingredients. Staples (things you always have) are left out; one tap adds one back. Then "Add".
 - The list (the cart icon in the top bar, or Shopping list in the menu) groups lines by aisle in your store's order, or by recipe. Tick a line to move it to "In the cart"; "Clear" empties the cart. Type in the field to add items (a pasted text of several lines adds each line). A line's menu edits it, deletes it (with Undo), or marks it "I always have this" to make it a staple.
-- The side panel lists the recipes on the list: change their servings, refresh one that changed, or remove it.
+- The side panel lists the recipes on the list: change their servings, refresh one that changed, or remove it. A recipe leaves the panel by itself once its last line is cleared from the cart or deleted, so adding it again next time starts fresh.
 - The list picker beside the title makes a new list; the list menu renames, sets the default, archives or deletes lists.
 - "Send": copy the list as text, print it (with a QR code back to the list), or see its sync state with a linked app.
 - "Staples and aisles" (from the list menu): your staples (with synonyms and "Running low"), "Skip staples when adding recipes", the order of the store's aisles (drag or use the arrow keys), and which aisle each food goes in.

@@ -31,7 +31,11 @@
 // token looks stateless and expires when a line it touched or the list's revision changed, when
 // the request differs, or when a test calls `stub.shopExpirePreviews(n)`. The commit, rescale,
 // remove and refresh keep each source's unscaled amount, so shares follow the factor. `foods`
-// in the seed is `[{ name, aisle, source }]`.
+// in the seed is `[{ name, aisle, source }]`. Every preview carries `skip_staples_default` (the
+// household setting) and `suggesting`: false, unless a test called `stub.shopSuggesting(n, {
+// aisles, suggestions })`: then the next `n` previews say `suggesting: true`, and the ones after
+// them give the AI's answers: `aisles` ({ food key: aisle }) for lines without a known aisle
+// (`aisle_source` "ai", in `learned`), `suggestions` ({ food key: text }) for questions without one.
 //
 // The answers follow the real server (checked against it by tests/ui/real/shopping.test.cjs):
 // line ids 1-based (`r0-l1`, a raise's lines `r0-s1`), questions `q1`, `q2` …, `learned` always
@@ -40,7 +44,9 @@
 // `skipped`), `amount_text` "" when there is none, conflicts with `reason`, `changes` of an
 // unknown list answering `{change: 0, changed: false}`, and the text export's format. A deleted
 // line (`removed`, restorable) is kept apart from one that is gone for good (`gone`: cleared,
-// joined, or left without sources); restore joins the open line of the food. Stores: the seed's
+// joined, or left without sources); restore joins the open line of the food. A clear or a delete
+// that leaves a recipe with no open or ticked line takes the recipe off (`recipes_removed`, and
+// its removed lines with no other source go for good). Stores: the seed's
 // `stores: [{ id, name, aisles: [names] }]` adds stores after the first;
 // `PATCH`/`DELETE /api/shopping/stores/{id}` refuse as the server does.
 
@@ -77,6 +83,7 @@ function state(stub) {
       offers: new Map(),      // recipe id, slug or path -> the lines a preview offers (seeded)
       expire: 0,              // the next n commits answer preview_expired (stub.shopExpirePreviews)
       previews: 0,
+      suggest: null,          // stub.shopSuggesting: { left, aisles, suggestions }
       idem: new Map(),
     };
     DEFAULT_AISLES.forEach((name, i) => s.aisles.push({ id: 'aisle-' + (i + 1), store_id: 'store-1', name, position: i + 1 }));
@@ -365,10 +372,11 @@ function targetOf(s, list, key) {
 }
 
 /**
- * Work out a preview of an AddRequest (nothing is written). Returns `{ out }` (the Preview; its
+ * Work out a preview of an AddRequest (nothing is written; `asked`: for POST …/preview, which
+ * counts down stub.shopSuggesting). Returns `{ out }` (the Preview; its
  * lines carry stub-only fields the commit uses) or `{ error }`.
  */
-function buildPreview(stub, s, list, body) {
+function buildPreview(stub, s, list, body, asked = false) {
   if (!Array.isArray(body.recipes) || !body.recipes.length) return { error: err(400, 'bad_request', 'give the recipes to add') };
   const skip = body.skip_staples === undefined ? s.skip_staples : !!body.skip_staples;
   const recipes = [], skipped = [], learned = { aisles: [], conversions: [] }, touched = {};
@@ -500,6 +508,21 @@ function buildPreview(stub, s, list, body) {
       if (l.staple && skip) skipped.push({ line_id: l.id, food_key: key, name: l.name, amount_text: l.amount_text });
     }
   }
+  // the AI still being asked (stub.shopSuggesting), or its answers once it is done
+  let suggesting = false;
+  const sg = s.suggest;
+  if (sg && sg.left > 0) { if (asked) sg.left -= 1; suggesting = true; } else if (sg) {
+    for (const l of lines) {
+      const a = (sg.aisles || {})[l.food_key];
+      if (!a || l.aisle_source !== 'none') continue;
+      l.aisle = a; l.aisle_source = 'ai';
+      if (!learned.aisles.some((x) => x.food_key === l.food_key)) learned.aisles.push({ food_key: l.food_key, aisle: a });
+    }
+    for (const q of questions) {
+      const t = (sg.suggestions || {})[q.food_key];
+      if (t && !q.suggestion) q.suggestion = { text: t, source: 'ai' };
+    }
+  }
   const shape = JSON.stringify({ recipes: body.recipes, skip_staples: body.skip_staples });
   // the staples and the skip setting in force are part of the digest, as on the server
   const staples = stapleDigest(s, skip);
@@ -508,6 +531,7 @@ function buildPreview(stub, s, list, body) {
     preview_token: token, expires_at: '2026-12-12T09:15:00Z',
     list: { id: list.id, name: list.name, revision: list.revision },
     recipes, questions, skipped_staples: skipped, learned,
+    suggesting, skip_staples_default: s.skip_staples,
   } };
 }
 
@@ -701,6 +725,31 @@ function rescale(s, list, lr, body) {
   return { status: 200, body: { detail: detail(s, list), rescaled: ids, change: touch(s, list) } };
 }
 
+/**
+ * Take off the list every recipe (with its sub-recipes) that no live line, open or ticked, belongs
+ * to, as the server does after a clear or a delete; a removed line left with no source goes for
+ * good. The ids of the recipes taken off.
+ */
+function pruneRecipes(s, list) {
+  const all = listRecipes(s, list);
+  const live = itemsOf(s, list);
+  const owns = (id) => live.some((it) => it.sources.some((src) => src.list_recipe_id === id) || (all.find((x) => x.id === id) || { item_ids: [] }).item_ids.includes(it.id));
+  const gone = [];
+  for (const top of all.filter((x) => !x.parent_id || !all.some((p) => p.id === x.parent_id))) {
+    const family = [top.id, ...all.filter((x) => x.parent_id === top.id).map((x) => x.id)];
+    if (!family.some(owns)) gone.push(...family);
+  }
+  if (!gone.length) return [];
+  for (const it of s.items.values()) {
+    if (it.list_id !== list.id || !it.removed || it.gone || !it.sources.some((src) => gone.includes(src.list_recipe_id))) continue;
+    it.sources = it.sources.filter((src) => !gone.includes(src.list_recipe_id));
+    if (!it.sources.length) it.gone = true;
+  }
+  s.recipes.set(list.id, all.filter((x) => !gone.includes(x.id)));
+  s.skipped.set(list.id, (s.skipped.get(list.id) || []).filter((x) => !gone.includes(x.list_recipe_id)));
+  return gone;
+}
+
 function removeRecipe(s, list, lr, u) {
   const rev = u.searchParams.get('expected_revision');
   const c = stale(rev == null ? null : { expected_revision: Number(rev) }, list); if (c) return c;
@@ -857,14 +906,17 @@ function handle(stub, s, method, p, u, body, actor) {
       return { status: 200, body: { applied: applied.map(itemOut), ambiguous, not_found: notFound, change: s.dirty ? touch(s, list) : list.change } };
     }
     if (sub === '/preview' && method === 'POST') {
-      const built = buildPreview(stub, s, list, body);
+      const built = buildPreview(stub, s, list, body, true);
       return built.error || { status: 200, body: previewOut(built.out) };
     }
     if (sub === '/recipes' && method === 'POST') return commitAdd(stub, s, list, body, actor);
     if (sub === '/clear-checked' && method === 'POST') {
       let n = 0;
       for (const it of itemsOf(s, list)) if (it.checked) { it.gone = true; n += 1; }
-      return { status: 200, body: { removed: n, change: touch(s, list) } };
+      if (!n) return { status: 200, body: { removed: 0, recipes_removed: [], change: list.change } };
+      for (const lr of listRecipes(s, list)) lr.item_ids = lr.item_ids.filter((x) => { const i = s.items.get(x); return i && !i.gone; });
+      const gone = pruneRecipes(s, list);
+      return { status: 200, body: { removed: n, recipes_removed: gone, change: touch(s, list) } };
     }
     return err(404, 'not_found', 'no such endpoint');
   }
@@ -944,7 +996,8 @@ function handle(stub, s, method, p, u, body, actor) {
     if (!m[2] && method === 'DELETE') {
       it.removed = true;
       for (const lr of listRecipes(s, list)) lr.item_ids = lr.item_ids.filter((x) => x !== it.id);
-      return { status: 200, body: { removed: it.id, change: touch(s, list) } };
+      const gone = pruneRecipes(s, list);
+      return { status: 200, body: { removed: it.id, recipes_removed: gone, change: touch(s, list) } };
     }
   }
   // ---- staples, settings, aisles, foods ----
@@ -1115,6 +1168,8 @@ function install(Stub) {
   Stub.prototype.shopState = function () { return state(this); };
   /** The next `n` commits answer 409 preview_expired (with a fresh preview), as if the list had moved on. */
   Stub.prototype.shopExpirePreviews = function (n = 1) { state(this).expire = n; };
+  /** The next `n` previews say `suggesting: true`; the ones after give `aisles`/`suggestions` (see the top of the file). */
+  Stub.prototype.shopSuggesting = function (n = 1, answers = {}) { state(this).suggest = { left: n, aisles: answers.aisles || {}, suggestions: answers.suggestions || {} }; };
   Stub.prototype.shopEdit = function (listId, fn) {
     const s = state(this);
     const list = findList(s, listId);

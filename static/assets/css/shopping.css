@@ -5,6 +5,17 @@
 /* the top bar link: from 600px (on a phone the menu has it) */
 .topbar .shop-link[hidden] { display: none; }
 @media (max-width: 599px) { .topbar .shop-link { display: none; } }
+/* the number of lines still to buy, in the icon's corner (shell.js paintShopCount); the ring in
+ * the bar's colour sets it off from the icon */
+.shop-link { position: relative; }
+.shop-link-count {
+  position: absolute; top: 2px; right: 0; box-sizing: border-box; min-width: 18px; height: 18px; padding: 0 4px;
+  display: inline-flex; align-items: center; justify-content: center; border-radius: var(--r-pill);
+  background: var(--accent); color: var(--accent-ink); border: 2px solid var(--paper);
+  font-size: 11px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+.shop-link-count[hidden] { display: none; }
+@media (forced-colors: active) { .shop-link-count { background: Highlight; color: HighlightText; border-color: Canvas; } }
 
 /* ---------- the list page ---------- */
 .shop-title-row { display: flex; align-items: center; gap: var(--s1); flex-wrap: wrap; }
@@ -22,6 +33,23 @@
 /* the note above a kept copy, while the server gives no answer (core/offline.js); never printed */
 .shop-offline { margin: calc(-1 * var(--s2)) 0 var(--s5); }
 @media print { .shop-offline { display: none; } }
+
+/* the install hint on a phone (views/shopping-list.js installHint): fixed above the timer dock and
+   the phone's safe area, 12px from the sides; never printed */
+.shop-install {
+  position: fixed; z-index: 50; left: var(--s3); right: var(--s3);
+  bottom: calc(var(--s3) + var(--dock-h) + env(safe-area-inset-bottom, 0px));
+  display: flex; align-items: flex-start; gap: var(--s3); padding: var(--s4);
+  border: 1px solid var(--line); border-radius: 14px; background: var(--surface); color: var(--ink); box-shadow: var(--float);
+}
+.shop-install-icon { flex: none; width: 48px; height: 48px; border-radius: var(--r); box-shadow: 0 0 0 1px var(--line); } /* the ring keeps the dark tile visible on a dark card */
+.shop-install-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: var(--s1); }
+.shop-install-title { margin: 0; font-family: var(--font-ui); font-size: var(--fs-md); font-weight: 600; }
+.shop-install-text { margin: 0; color: var(--ink-2); font-size: var(--fs-sm); }
+.shop-install-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--s2); margin-top: var(--s2); }
+/* room under the page's foot, so the last line and the foot scroll clear of the card */
+html:has(.shop-install) .footer { padding-bottom: calc(var(--s5) + var(--dock-h) + env(safe-area-inset-bottom, 0px) + var(--shop-install-h, 180px)); }
+@media print { .shop-install { display: none; } }
 
 .shop-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-bottom: var(--s4); }
 .shop-tools .segmented { margin-right: auto; }
@@ -168,6 +196,9 @@ body.aisle-drag-on { cursor: grabbing; user-select: none; -webkit-user-select: n
   .recipe-head:not(.has-hero) .recipe-actions.has-shop .recipe-cook { grid-column: 1 / 3; }
   .recipe-head:not(.has-hero) .recipe-actions.has-shop .recipe-shop { grid-column: 3; grid-row: 1; padding: 0; width: var(--tap); }
   .recipe-actions.has-shop .recipe-shop > span { display: none; }
+  /* with Edit the row under Cook has four columns: the cart keeps the last one */
+  .recipe-head:not(.has-hero) .recipe-actions.has-shop.has-edit .recipe-cook { grid-column: 1 / 4; }
+  .recipe-head:not(.has-hero) .recipe-actions.has-shop.has-edit .recipe-shop { grid-column: 4; }
 }
 
 .shop-add-dialog.dialog-wide { width: min(680px, calc(100vw - 2 * var(--s4))); }

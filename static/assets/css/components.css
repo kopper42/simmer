@@ -432,6 +432,9 @@
   color: var(--ink); text-decoration: none; font-family: var(--font-display); font-size: 1.5rem; font-weight: 600; letter-spacing: -0.01em;
 }
 .wordmark:hover { color: var(--ink); text-decoration: none; }
+/* the page's way back, before the wordmark; it hangs into the gutter so the wordmark moves less */
+.topbar-back { flex: none; margin-left: calc(-1 * var(--s2)); }
+.topbar-back[hidden] { display: none; }
 .wordmark .mark { width: 26px; height: 26px; color: var(--accent); stroke-width: 1.9; }
 .topbar-search { flex: 1 1 auto; max-width: 520px; margin-left: var(--s4); }
 .topbar-search .input { min-height: 40px; border-color: var(--field-line); background: var(--surface); border-radius: var(--r-pill); } /* a field's edge needs 3:1 (WCAG 1.4.11) */
@@ -457,6 +460,9 @@
 @media (max-width: 599px) {
   .topbar-inner { gap: var(--s1); }
   .wordmark { font-size: 1.375rem; }
+  /* with a way back the bar keeps the mark and drops the word, so every button still fits */
+  .topbar.has-back .wordmark > span { display: none; }
+  .topbar.has-back.is-searching .topbar-back { display: none; }
   /* "Add recipe" stays in the bar as a round +: a button fixed to the bottom of the screen can end
      up behind the browser's own toolbar on phones, and was missing on a recipe's page */
   .topbar .add-recipe { width: var(--tap); padding: 0; border-radius: 50%; }
@@ -492,6 +498,16 @@
 .share-url { overflow-wrap: anywhere; text-align: center; font-size: var(--fs-sm); }
 .share-rule { margin: var(--s1) 0; }
 .share-print strong { color: var(--ink); }
+/* "Install app" on an iPhone or iPad (views/install.js): the app's icon beside a short lead, then
+ * three numbered steps whose button names carry the glyph of that button */
+.install-dialog { width: min(440px, calc(100% - 2 * var(--gutter))); }
+.install-intro { display: flex; align-items: center; gap: var(--s3); }
+.install-icon { flex: none; width: 56px; height: 56px; border-radius: 13px; box-shadow: var(--lift), 0 0 0 1px var(--line); }
+.install-lead { margin: 0; }
+.install-steps { margin: 0; padding-left: 1.5em; display: flex; flex-direction: column; gap: var(--s2); line-height: var(--lh-ui); }
+.install-steps li::marker { font-weight: 600; color: var(--ink-2); }
+.install-control { white-space: nowrap; color: var(--ink); }
+.install-glyph { display: inline-block; width: 1.15em; height: 1.15em; margin-right: 0.2em; vertical-align: -0.2em; color: var(--accent); }
 /* Connect an AI assistant (views/mcp-connect.js) */
 .mcp-dialog { width: min(560px, calc(100% - 2 * var(--gutter))); }
 .mcp-details { display: flex; flex-direction: column; gap: var(--s3); }

@@ -69,8 +69,11 @@ following with stand-ins only:
   changes.
 - **Backup archives near the size limits**, and the password prompt of
   `simmer set-admin-password` on a terminal.
-- **The test workflow** in `.forgejo/workflows/` has never run on a Forgejo or GitHub runner.
-  Its jobs can be run on a developer machine (`scripts/ci/run-local.sh`).
-- **The release scripts for a systemd host** (`scripts/install-release.sh` and its
-  companions) are tested with stand-ins for systemd; the scripts that talk to a live server
-  (`scripts/e2e_live.py`, `scripts/mcp_live.py`) have not been run against this version.
+- **The test workflow on a Forgejo runner.** The workflows run on GitHub's runners for every
+  push, tag and pull request ([CI.md](CI.md)). The copy in `.forgejo/workflows/` has never run
+  on a Forgejo runner; its jobs can be run on a developer machine (`scripts/ci/run-local.sh`).
+- **The release scripts for a systemd host.** `scripts/install-release.sh` installs each
+  version on one Debian server with systemd. Its companions (`rollback.sh`,
+  `rebuild-index.sh`) are tested with stand-ins for systemd only, and the scripts that talk to
+  a live server (`scripts/e2e_live.py`, `scripts/mcp_live.py`) have not been run against this
+  version.

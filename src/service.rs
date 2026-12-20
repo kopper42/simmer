@@ -125,6 +125,9 @@ pub struct AppService {
     /// a settings change that alters `[shopping.destination]` gives the next snapshot a new one
     /// ([`crate::service::live`]).
     pub shopping_dest: Arc<crate::shopping_sync::DestinationCache>,
+    /// What the AI model said at add time, remembered in memory, and its call in flight
+    /// (service/shopping/suggest.rs). A change of the model's settings starts an empty one.
+    pub shopping_suggestions: Arc<shopping::SuggestCache>,
 }
 
 /// File name stem for a new recipe: lowercase ASCII letters and digits, other runs become
@@ -1175,6 +1178,7 @@ impl AppService {
             ytdlp,
             shopping_defaults_made: Arc::default(),
             shopping_dest: Arc::default(),
+            shopping_suggestions: Arc::default(),
         }
     }
 

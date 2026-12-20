@@ -23,7 +23,9 @@
 //! change; each row also says `"origin": "remote"`), and stores the remote state in the links in
 //! the same transaction, so the next comparison finds nothing to send back. Ticks follow the
 //! rules of section 4.4 as a tick in Simmer does (the bought snapshot, extra lines joined on
-//! untick, a staple running low cleared).
+//! untick, a staple running low cleared). A line deleted there is removed here, and a recipe
+//! left with no open or ticked line leaves the list as it does when the line is removed in
+//! Simmer (`recipes.rs`, "A recipe with no line left"); the `item_removed` row covers it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -195,6 +197,8 @@ pub struct Applied {
     pub changed: Vec<Uuid>,
     pub removed: Vec<Uuid>,
     pub added: Vec<Uuid>,
+    /// Recipe entries taken off the list because a line removed there was their last live line.
+    pub recipes_removed: Vec<Uuid>,
     /// Links stored or dropped.
     pub links: usize,
     /// The newest outbox id written (none when no line changed).
@@ -294,6 +298,10 @@ impl AppService {
                 out.links += 1;
                 bump = true;
             }
+        }
+        if !out.removed.is_empty() {
+            // a recipe whose last live line went there goes too, as when it goes in Simmer
+            out.recipes_removed = super::recipes::prune_empty_recipes(&mut tx, list.id).await?.recipes;
         }
         if bump {
             q::bump_list(&mut tx, list.id).await?;

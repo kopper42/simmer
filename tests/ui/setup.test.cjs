@@ -455,6 +455,45 @@ test('setup quick: 400% zoom (320px): no sideways scrolling, with everything ope
 
 // ---- the steps ----------------------------------------------------------------------------------
 
+test('setup: the steps are a menu on the left; any step opens at once, and Finish still checks them all', () =>
+  withPage({ ...SETUP, viewport: { width: 1280, height: 900 } }, async ({ page }) => {
+    await open(page);
+    const menu = page.getByRole('navigation', { name: 'Steps' });
+    const links = menu.locator('.setup-step-link');
+    assert.equal(await links.count(), 9);
+    assert.deepEqual(await menu.locator('.setup-step-n').allTextContents(), ['1', '2', '3', '4', '5', '6', '7', '8', '9']);
+    assert.equal(await links.evaluateAll((all) => all.filter((b) => b.disabled).length), 0, 'no step is locked');
+    // the menu stands left of the step, its items one under the other
+    const m = await menu.boundingBox(), st = await step(page).boundingBox();
+    assert.ok(m.x + m.width <= st.x, 'the menu is left of the step');
+    const ys = await links.evaluateAll((all) => all.map((b) => Math.round(b.getBoundingClientRect().top)));
+    assert.deepEqual(ys, [...ys].sort((x, y) => x - y)); assert.equal(new Set(ys).size, 9);
+    if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT, fullPage: true });
+    // straight to a later step, without Continue
+    await menu.getByRole('button', { name: 'AI features' }).click();
+    assert.equal(await stepId(page), 'ai');
+    assert.equal(await menu.locator('[aria-current=step]').textContent(), '6AI features');
+    assert.ok(await step(page).getByRole('heading', { level: 2 }).evaluate((h) => h === document.activeElement));
+    // and to the last one: Finish finds the password that was never given and opens its step
+    await menu.getByRole('button', { name: 'Check and finish' }).click();
+    assert.equal(await stepId(page), 'summary');
+    await step(page).getByRole('button', { name: 'Finish setup' }).click();
+    assert.equal(await stepId(page), 'admin');
+    assert.match(await errorOf(step(page).locator('input[name=admin-password]')), /Enter a password/);
+    // the way back to the quick screen is in the menu
+    await menu.getByRole('button', { name: 'Back to quick setup' }).click();
+    await quick(page).waitFor();
+  }));
+
+test('setup: on a phone the menu is the open step alone, above it', () =>
+  withPage({ ...SETUP, viewport: { width: 390, height: 800 } }, async ({ page }) => {
+    await open(page);
+    const menu = page.getByRole('navigation', { name: 'Steps' });
+    assert.equal(await menu.locator('.setup-step-link:visible').count(), 1);
+    const m = await menu.boundingBox(), st = await step(page).boundingBox();
+    assert.ok(m.y + m.height <= st.y, 'the menu is above the step');
+  }));
+
 test('setup: the steps come in order, each with a heading that takes the focus; Back keeps what was typed', () =>
   withPage(SETUP, async ({ page }) => {
     await open(page);

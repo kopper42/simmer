@@ -260,12 +260,13 @@ the page only avoids offering what would be refused.
 | Menu: Library; the footer line | `can.read` |
 | Menu: Theme | always |
 | Menu: Open on phone | `can.read` |
+| Menu: Install app | always, also behind the login wall, where the browser can install Simmer (its own install dialog, or an iPhone or iPad) and it is not already the installed app; nothing the server says |
 | Menu: Settings (the page itself too) | `can.admin` |
 | Menu: Connect an AI assistant | `mcp.connect` (MCP is not off and the visitor is logged in); the token and its buttons only for administrators ([MCP.md](MCP.md)) |
 | Menu: Log in | `access.login`, and nobody is logged in |
 | Menu: Log out | someone is logged in |
 | "Add recipe" (top bar, the empty collection), the Add pages, the new-recipe editor, "Save as new recipe" after scaling | `can.add` |
-| Edit (a recipe's "More actions"), the editor of an existing recipe, the editor's Pictures section (upload) | `can.modify` |
+| Edit (the pencil button on a recipe's page), the editor of an existing recipe, the editor's Pictures section (upload) | `can.modify` |
 | History (a recipe's "More actions"): the versions, one version, its changes | `can.read` |
 | "Restore this version" in History | `can.modify` |
 | Delete (a recipe's "More actions") | `can.remove` |

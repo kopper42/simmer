@@ -24,6 +24,32 @@ test('search: typing on the list replaces the query; from another page it goes t
     await page.waitForFunction(() => document.querySelector('#q').value === 'pasta garlic');
   }));
 
+test('back arrow: a page\'s way back is the first thing in the top bar, named after it; the list has none', () =>
+  withPage({ login: 'alice', hash: '#/r/bread' }, async ({ page }) => {
+    await page.getByRole('heading', { name: 'Bread', level: 1 }).waitFor();
+    const back = page.locator('.topbar .topbar-back');
+    await back.waitFor();
+    assert.equal(await back.getAttribute('aria-label'), 'All recipes');
+    assert.equal(await back.getAttribute('title'), 'All recipes');
+    assert.equal(await back.getAttribute('href'), '#/');
+    // it comes before the wordmark, and the page does not show the link a second time
+    assert.ok((await back.boundingBox()).x < (await page.locator('.topbar .wordmark').boundingBox()).x);
+    assert.equal(await page.locator('#main .back-link').count(), 1);
+    assert.equal(await page.locator('#main .back-link').isVisible(), false);
+    assert.equal(await page.getByRole('link', { name: 'All recipes', exact: true }).count(), 1);
+    // another page, another way back
+    await page.evaluate(() => { location.hash = '#/new/url'; });
+    await page.waitForFunction(() => document.querySelector('.topbar-back').getAttribute('aria-label') === 'Add a recipe');
+    assert.equal(await back.getAttribute('href'), '#/new');
+    await back.click();
+    await page.waitForFunction(() => location.hash === '#/new' && document.querySelector('.topbar-back').getAttribute('aria-label') === 'All recipes');
+    await back.click();
+    await page.waitForFunction(() => location.hash === '#/');
+    await page.waitForFunction(() => document.querySelector('.topbar-back').hidden);
+    assert.equal(await back.isVisible(), false);
+    assert.equal(await page.locator('.topbar.has-back').count(), 0);
+  }));
+
 test('footer: recipe count and a Library link (the sync state only when something is wrong); the diagnostics link goes to the list in the library', () =>
   withPage({}, async ({ page }) => {
     const link = page.locator('footer a.diag-link');

@@ -52,6 +52,25 @@ test('new recipe: live preview, lint errors mapped to textarea lines, save', () 
     assert.ok(post.headers['x-csrf-token']);
   }));
 
+test('typing in the tags field leaves the preview alone until the name becomes a tag', () =>
+  withPage({ login: 'alice' }, async ({ page, stub }) => {
+    await openEditor(page, 'garlic-pasta');
+    await page.locator('.preview-recipe > *').first().waitFor();
+    const previews = () => stub.log.filter((r) => r.path === '/api/recipes/preview').length;
+    const before = previews();
+    // the browser's list of names is open while typing: a repaint beside it makes it flicker
+    await page.evaluate(() => { document.querySelector('.preview-recipe').firstElementChild.dataset.kept = '1'; });
+    await tagInput(page).pressSequentially('zes', { delay: 30 });
+    await page.waitForTimeout(700);
+    assert.equal(previews(), before, 'no preview was asked for');
+    assert.equal(await page.locator('.preview-recipe > [data-kept]').count(), 1, 'the preview was not painted again');
+    assert.equal(await page.locator('.editor-bar').textContent().then((t) => /Unsaved changes/.test(t)), false, 'nothing of the recipe changed yet');
+    // Enter makes it a tag: now the recipe changed
+    await tagInput(page).press('Enter');
+    await page.locator('.preview-head .tag', { hasText: 'zes' }).waitFor();
+    assert.match(await page.locator('.editor-bar').textContent(), /Unsaved changes/);
+  }));
+
 test('new recipe: integer servings and times are sent as numbers', () =>
   withPage({ login: 'alice' }, async ({ page, stub }) => {
     await openEditor(page, null);

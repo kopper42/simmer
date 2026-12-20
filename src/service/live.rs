@@ -162,6 +162,8 @@ impl AppService {
         let mut next = self.clone();
         if llm_inputs(old) != llm_inputs(&cfg) {
             next.llm = Arc::new(LlmClient::new(&cfg));
+            // what another model said, or did not know, about shopping aisles is not kept
+            next.shopping_suggestions = Arc::default();
         }
         if imagegen_inputs(old) != imagegen_inputs(&cfg) {
             next.imagegen = Arc::new(crate::imagegen::ImageGenClient::for_config(&cfg));

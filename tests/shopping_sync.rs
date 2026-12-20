@@ -32,7 +32,7 @@ use simmer::db::testing;
 use simmer::db::Pool;
 use simmer::service::shopping::destination::MapRequest;
 use simmer::service::AppService;
-use simmer::service::shopping::{CheckRequest, ItemUpdate, ItemsAdd, ListCreate};
+use simmer::service::shopping::{AddRequest, CheckRequest, ItemUpdate, ItemsAdd, ListCreate};
 use simmer::shopping_sync::dispatcher::{Clock, Dispatcher, StepOptions, StepReport};
 use simmer::shopping_sync::fake::{FakeItem, FakeRemote};
 use simmer::shopping_sync::{Capabilities, DestinationSettings, Direction};
@@ -94,12 +94,12 @@ struct Rig {
 }
 
 impl Rig {
-    async fn new(name: &str, lists: &[&str], tweak: impl FnOnce(&mut DestinationSettings)) -> Option<(Rig, tokio::sync::MutexGuard<'static, ()>)> {
+    async fn new(name: &str, lists: &[&str], tweak: impl FnOnce(&mut DestinationSettings), files: &[(&str, &str)]) -> Option<(Rig, tokio::sync::MutexGuard<'static, ()>)> {
         let guard = DB_LOCK.lock().await;
         let remote = FakeRemote::register(name, lists);
         let mut s = fake_settings(&remote);
         tweak(&mut s);
-        let fx = Fx::with::<&str>(&[], |c: &mut Config| {
+        let fx = Fx::with::<&str>(files, |c: &mut Config| {
             c.shopping.enabled = true;
             c.shopping_destination = s;
         })
@@ -184,7 +184,10 @@ macro_rules! rig {
         rig!($name, &[L1_NAME], |_s: &mut DestinationSettings| {})
     };
     ($name:expr, $lists:expr, $tweak:expr) => {
-        match Rig::new($name, $lists, $tweak).await {
+        rig!($name, $lists, $tweak, &[])
+    };
+    ($name:expr, $lists:expr, $tweak:expr, $files:expr) => {
+        match Rig::new($name, $lists, $tweak, $files).await {
             Some(r) => r,
             None => {
                 eprintln!("TEST_DATABASE_URL not set; skipping");
@@ -351,6 +354,33 @@ async fn two_way_takes_ticks_titles_deletes_and_new_items_without_echo() {
     // every remote change is in the outbox with origin remote
     let origins = testing::strings(&r.fx.svc.pool, &format!("SELECT change FROM {}", t(&r.fx.svc.pool, "outbox")), &[]).await;
     assert!(origins.iter().any(|c| c.contains("\"origin\":\"remote\"")), "{origins:?}");
+}
+
+#[tokio::test]
+async fn a_recipe_whose_last_line_is_deleted_there_leaves_the_list() {
+    const STEW: &str = "---\ntitle: Onion stew\nservings: 2\n---\n\nFry @onions{2} with @flour{500%g}.\n";
+    let (r, _g) = rig!("sync-recipe-gone", &[L1_NAME], |_s: &mut DestinationSettings| {}, &[("onion-stew.cook", STEW)]);
+    let svc = r.svc();
+    let req: AddRequest = serde_json::from_value(json!({"recipes": [{"recipe": "onion-stew"}]})).unwrap();
+    let p = svc.shopping_preview("default", &req).await.expect("preview");
+    let commit = AddRequest { preview_token: Some(p.preview_token.clone()), learned: Some(p.learned.clone()), ..req };
+    svc.shopping_recipes_add("default", &commit, None).await.expect("add");
+    r.add("milk").await;
+    r.map("default", L1).await;
+    r.step().await;
+    // one line of the recipe deleted there: the recipe stays for the other
+    r.remote.delete(L1, &r.there("onion").unwrap().id);
+    r.pull().await;
+    assert_eq!(r.detail("default").await["recipes"].as_array().unwrap().len(), 1);
+    // its last line deleted there: the recipe goes, and its removed lines with it
+    r.remote.delete(L1, &r.there("flour").unwrap().id);
+    r.pull().await;
+    let d = r.detail("default").await;
+    assert_eq!(d["recipes"], json!([]), "{d}");
+    assert_eq!(count(&r.fx.svc.pool, "item", "").await, 1, "only the milk is left");
+    assert!(r.line("milk").await.is_some());
+    r.step().await;
+    assert!(r.there("milk").is_some() && r.there("flour").is_none(), "nothing else changes there");
 }
 
 #[tokio::test]

@@ -625,10 +625,13 @@ fn parse_ingredient(s: &str, i: usize, base: usize, marks: &Marks) -> Option<(Se
 fn parse_cookware(s: &str, i: usize, base: usize, marks: &Marks) -> Option<(Segment, usize)> {
     let j = i + 1;
     let first = s[j..].chars().next()?;
-    if !first.is_alphabetic() {
+    // A name led by a letter may be a bare word. One led by a digit (`#9-inch pan{}`) counts
+    // only when braces close it on the same line, so `#1` in prose ("my #1 tip") stays text.
+    let digit_led = first.is_ascii_digit();
+    if !(first.is_alphabetic() || digit_led) {
         return None;
     }
-    let (name, mut end, braced) = scan_name(s, j, true, marks)?;
+    let (name, mut end, braced) = scan_name(s, j, !digit_led, marks)?;
     if name.is_empty() {
         return None;
     }
@@ -1209,7 +1212,9 @@ fn token_ingredient(seg: &Segment, next: Option<char>) -> String {
 fn token_cookware(seg: &Segment, next: Option<char>) -> String {
     let Segment::Cookware { name, quantity, .. } = seg else { return String::new() };
     let next_wordy = next.map(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '\'').unwrap_or(false);
-    if quantity.is_some() || !is_simple_word(name) || next_wordy {
+    // a name led by a digit is cookware only in the braced form (see `parse_cookware`)
+    let digit_led = name.starts_with(|c: char| c.is_ascii_digit());
+    if quantity.is_some() || !is_simple_word(name) || next_wordy || digit_led {
         format!("#{}{{{}}}", name, quantity.clone().unwrap_or_default())
     } else {
         format!("#{}", name)
@@ -1457,10 +1462,11 @@ fn lint_line_tokens(content: &str, line_no: usize, col_base: usize, sink: &mut L
     };
     let text = &content[..usable.min(content.len())];
     // positions of `{` and of token starts in this line, for the look-ahead questions below
-    let (mut braces, mut starts) = (vec![], vec![]);
+    let (mut braces, mut closes, mut starts) = (vec![], vec![], vec![]);
     for (k, &b) in text.as_bytes().iter().enumerate() {
         match b {
             b'{' => braces.push(k),
+            b'}' => closes.push(k),
             b'@' | b'#' | b'~' => starts.push(k),
             _ => {}
         }
@@ -1487,13 +1493,25 @@ fn lint_line_tokens(content: &str, line_no: usize, col_base: usize, sink: &mut L
             let next = rest[j..].chars().next();
             let looks_like_token = match kind {
                 "ingredient" => next.is_some_and(|ch| ch.is_alphanumeric() || ch == '.') || rest[j..].starts_with("./"),
-                "cookware" => next.is_some_and(|ch| ch.is_alphabetic()),
+                "cookware" => next.is_some_and(|ch| ch.is_alphabetic() || ch.is_ascii_digit()),
                 "timer" => next == Some('{') || next.is_some_and(|ch| ch.is_alphabetic() || ch.is_ascii_digit()),
                 _ => false,
             };
             if !looks_like_token {
                 i += c.len_utf8();
                 continue;
+            }
+            if kind == "cookware" && next.is_some_and(|ch| ch.is_ascii_digit()) {
+                // As in the parser, a name led by a digit is cookware only when it runs into a
+                // `{` that a `}` on this line closes; otherwise (`#1`, `#1 thing {`) it is
+                // prose and gets no warning. Name characters hold no token start, so these
+                // scans do not overlap and the line is still read once.
+                let name_end = rest[j..].find(|ch| !name_char_allowed(ch, false)).map_or(text.len(), |k| i + j + k);
+                let closed = text.as_bytes().get(name_end) == Some(&b'{') && Marks::next_in(&closes, name_end).is_some();
+                if !closed {
+                    i += c.len_utf8();
+                    continue;
+                }
             }
             if let Some(brace) = Marks::next_in(&braces, i) {
                 // only treat `{` as this token's quantity if nothing obviously
@@ -1641,4 +1659,65 @@ mod tests {
         assert_eq!(parse(&out).metadata["tags"], serde_json::json!(["#x", "z"]));
     }
 
+    fn cookware_of(step: &str) -> Vec<(String, Option<String>)> {
+        parse(&format!(">> title: X\n\n{step}\n")).cookware().into_iter().map(|c| (c.name, c.quantity)).collect()
+    }
+
+    #[test]
+    fn cookware_led_by_a_digit_needs_braces() {
+        let cw = |n: &str, q: Option<&str>| vec![(n.to_string(), q.map(str::to_string))];
+        assert_eq!(cookware_of("Grease a #9-inch springform pan{}."), cw("9-inch springform pan", None));
+        assert_eq!(cookware_of("Line an #8-inch pie plate{} with crust."), cw("8-inch pie plate", None));
+        assert_eq!(cookware_of("Butter a #9x13 baking dish{}."), cw("9x13 baking dish", None));
+        assert_eq!(cookware_of("Divide between #2 loaf pans{2}."), cw("2 loaf pans", Some("2")));
+        // without braces closing the name on the same line, `#` and a digit is text
+        for prose in ["Use #1 here.", "use pot #2b.", "cost #1.", "Put it in pot #1 and stir.", "my #1 tip {", "#1 thing {\nx}"] {
+            assert_eq!(cookware_of(prose), vec![], "{prose}");
+            assert!(parse(&format!(">> title: X\n\n{prose}\n")).steps()[0].segments.iter().all(|s| matches!(s, Segment::Text { .. })), "{prose}");
+        }
+        // the `{` after `@` belongs to the ingredient, not to `#1`
+        let r = parse(">> title: X\n\nUse #1 and @flour{200%g}.\n");
+        assert!(r.cookware().is_empty());
+        assert_eq!(r.ingredients().iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["flour"]);
+        // led by a letter: as before, bare or braced
+        assert_eq!(cookware_of("Boil in #pot then drain."), cw("pot", None));
+        assert_eq!(cookware_of("Heat a #large pan{}."), cw("large pan", None));
+        assert_eq!(cookware_of("Use #bowls{2}."), cw("bowls", Some("2")));
+    }
+
+    #[test]
+    fn cookware_led_by_a_digit_round_trips() {
+        for step in ["Grease a #9-inch springform pan{}.", "Use #9x13 baking dish{} now.", "Use #2 loaf pans{2}.", "Use #9{} here."] {
+            let a = parse_inline(step, 0);
+            let out = write_segments(&a);
+            let b = parse_inline(&out, 0);
+            let cw = |v: &[Segment]| v.iter().filter_map(|s| match s { Segment::Cookware { name, quantity, .. } => Some((name.clone(), quantity.clone())), _ => None }).collect::<Vec<_>>();
+            assert_eq!(cw(&a).len(), 1, "{step}");
+            assert_eq!(cw(&a), cw(&b), "{step} -> {out}");
+        }
+        // a one-word name of digits alone is written with braces
+        let seg = Segment::Cookware { index: None, name: "9".into(), quantity: None, span: None, braced: false };
+        assert_eq!(write_segments(&[seg]), "#9{}");
+    }
+
+    #[test]
+    fn lint_on_cookware_led_by_a_digit() {
+        let lint_step = |step: &str| lint(&format!(">> title: X\n\n{step}\n"));
+        for quiet in ["Grease a #9-inch springform pan{}.", "Use #2 loaf pans{2}.", "cost #1.", "pot #1 and pot #2b.", "Use #1 and @flour{200%g}.", "my #1 thing {", "my #1 thing { and more"] {
+            assert!(lint_step(quiet).is_empty(), "{quiet}: {:?}", lint_step(quiet));
+        }
+        // a braced digit-led name with a nested `{` is reported like a letter-led one
+        let issues = lint_step("Grease a #9-inch pan{1 {x}.");
+        assert!(issues.iter().any(|i| i.message.contains("unclosed {cookware}")), "{issues:?}");
+        let issues = lint_step("Grease a #large pan{1 {x}.");
+        assert!(issues.iter().any(|i| i.message.contains("unclosed {cookware}")), "{issues:?}");
+    }
+
+    #[test]
+    fn sample_recipes_name_their_sized_cookware() {
+        let names = |src: &str| parse(src).cookware().into_iter().map(|c| c.name).collect::<Vec<_>>();
+        assert!(names(include_str!("../samples/lemon-cheesecake.cook")).contains(&"9-inch springform pan".to_string()));
+        assert!(names(include_str!("../samples/apple-pie.cook")).contains(&"8-inch pie plate".to_string()));
+        assert!(names(include_str!("../samples/apple-crisp.cook")).contains(&"9x13 baking dish".to_string()));
+    }
 }

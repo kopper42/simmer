@@ -9,12 +9,19 @@
 // "Connect an AI assistant" `mcp.connect`, "Log in" `access.login`, "Change password" a session
 // of a local account (`local`; a directory user's password is not kept here). "Add recipe" follows
 // `can.add`, so it shows in a kiosk where anyone may add. "Shopping list" (an icon link in the bar
-// from 600px, and an item of the menu) follows `shopping.enabled` and `can.shopping_read`. Behind the
+// from 600px, and an item of the menu) follows `shopping.enabled` and `can.shopping_read`; both
+// carry the number of lines still to buy on the default list, when there are any
+// (core/shop-count.js). Behind the
 // login wall of a private server (`can.read` false) the bar is the wordmark and the menu with
 // Theme and Log in.
 //
 // "Start a timer" (views/timer-new.js) is an icon button in the bar for everyone who may read.
 // Under 360px the bar has no room for it (CSS hides it), so the menu has it as an item there.
+//
+// "Install app" follows what the browser allows (core/install.js), for every visitor, also behind
+// the login wall: where Chrome, Edge or Samsung Internet offer their own install dialog it opens
+// that, and on an iPhone or iPad it opens a sheet with the Share, "Add to Home Screen" steps
+// (views/install.js). Other browsers and the installed app itself do not show it.
 
 import { el, setKids, debounce } from './core/dom.js';
 import { icon } from './core/icons.js';
@@ -25,6 +32,9 @@ import { button, menu, banner, errorBanner, toast, withModule } from './core/ui.
 import { plural, fmtDateTime } from './core/format.js';
 import { initTheme } from './core/themes.js';
 import * as offline from './core/offline.js';
+import * as shopCount from './core/shop-count.js';
+// loaded with the page, so the browser's `beforeinstallprompt` event is not missed
+import * as install from './core/install.js';
 
 // The menu's dialogs are loaded when they are opened: few visits use them, and "Open on phone"
 // brings a 57 KB encoder (core/ui.js withModule tells the visitor when one cannot be loaded).
@@ -44,6 +54,41 @@ const openTimerDialog = () => withModule(loadTimer, (m) => m.openTimerDialog());
 const NARROW = window.matchMedia('(max-width: 359px)');
 
 let parts = null;
+
+/**
+ * The top bar's back arrow. A page says where "back" leads with a `.back-link` (ui.js pageHead, or
+ * its own); the bar shows that link as an arrow before the wordmark, with the link's text as its
+ * name, and the link itself is taken off the page (`is-lifted`, base.css). Of several, the one the
+ * page's own CSS shows counts (Settings on a phone: "Settings" inside a section, not "All recipes").
+ * Without a top bar (data-chrome none or bare) the link stays where the page put it.
+ * @param {HTMLElement} main
+ * @param {HTMLElement} topbar
+ * @param {HTMLAnchorElement} btn
+ */
+function watchBack(main, topbar, btn) {
+  const sync = () => {
+    const links = [...main.querySelectorAll('.back-link')];
+    const chrome = document.documentElement.dataset.chrome;
+    let src = null;
+    if (links.length && chrome !== 'none' && chrome !== 'bare') {
+      for (const a of links) a.classList.remove('is-lifted');
+      src = links.find((a) => a.getClientRects().length) || null;
+      if (src) for (const a of links) a.classList.add('is-lifted');
+    } else for (const a of links) a.classList.remove('is-lifted');
+    const label = src ? src.textContent.trim() : '';
+    const href = src ? src.getAttribute('href') : null;
+    if (btn.hidden === !src && (!src || (btn.getAttribute('href') === href && btn.getAttribute('aria-label') === label))) return;
+    btn.hidden = !src;
+    topbar.classList.toggle('has-back', !!src);
+    if (src) { btn.setAttribute('href', href); btn.setAttribute('aria-label', label); btn.title = label; }
+  };
+  if (typeof MutationObserver === 'undefined') return;
+  new MutationObserver(sync).observe(main, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'hidden', 'data-chosen'] });
+  new MutationObserver(sync).observe(document.documentElement, { attributes: true, attributeFilter: ['data-chrome'] });
+  let queued = false;
+  window.addEventListener('resize', () => { if (queued) return; queued = true; requestAnimationFrame(() => { queued = false; sync(); }); });
+  sync();
+}
 
 /**
  * Build the shell into index.html's placeholders (#topbar, #footer, #global-banners) and wire
@@ -88,14 +133,21 @@ export function initShell() {
   // the shopping list: an icon in the bar from 600px, named by its tooltip (on a phone the bar has
   // no room left: it is in the menu)
   const shopLink = button({ label: 'Shopping list', icon: 'cart', iconOnly: true, variant: 'quiet', href: router.link.shopping(), class: 'shop-link' });
+  // the number of lines to buy, in the icon's corner; the link's name says it (paintShopCount)
+  const shopBadge = el('span', { class: 'shop-link-count', 'aria-hidden': 'true', hidden: true });
+  shopLink.append(shopBadge);
   // a timer of any length, not from a recipe step
   const timerBtn = button({ label: 'Start a timer', icon: 'timer', iconOnly: true, variant: 'quiet', class: 'timer-new', onClick: openTimerDialog });
+  // the way back of the page on screen (its `.back-link`, see watchBack), first in the bar
+  const backBtn = button({ label: 'Back', icon: 'back', iconOnly: true, variant: 'quiet', href: '#/', class: 'topbar-back', attrs: { hidden: true } });
   setKids(topbar, el('div', { class: 'container topbar-inner' },
+    backBtn,
     el('a', { class: 'wordmark', href: '#/', 'aria-label': 'Simmer, all recipes' }, icon('steam', { class: 'mark' }), el('span', {}, 'Simmer')),
     form, searchClose,
     el('div', { class: 'topbar-end' }, searchToggle, shopLink, timerBtn, addBtn, account)));
 
-  parts = { topbar, footer, banners, account, addBtn, shopLink, timerBtn, q, mainEl, form, searchToggle };
+  parts = { topbar, footer, banners, account, addBtn, shopLink, shopBadge, timerBtn, q, mainEl, form, searchToggle };
+  watchBack(mainEl, topbar, backBtn);
   initTheme();
   renderMenu();
   let couldRead = state.can('read');
@@ -108,6 +160,21 @@ export function initShell() {
   // the timer item of the menu comes and goes at 360px (renderMenu leaves an open menu alone)
   NARROW.addEventListener('change', () => renderMenu());
   state.onConnection(renderConnection);
+  // the number on the cart: read for whoever may see the lists (again for another account, and
+  // when the server is back), and now and then on a page change or when the page is looked at
+  shopCount.onCount(() => { paintShopCount(); renderMenu(); });
+  // "Install app" comes and goes with what the browser allows (renderMenu leaves an open menu alone)
+  install.onChange(() => renderMenu());
+  let countFor;
+  const countAgain = () => {
+    const who = JSON.stringify([state.user(), state.shoppingOn(), state.offlineSession()]);
+    if (who === countFor) return;
+    countFor = who;
+    shopCount.refresh();
+  };
+  state.onSession(countAgain);
+  state.onConnection((c) => { if (c === 'ok') shopCount.refresh(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) shopCount.refreshIfOld(); });
   // the banner names the shopping list only where this browser keeps it, and not on its page
   state.onSession(() => { if (state.getConnection() !== 'ok') renderConnection(state.getConnection()); });
   // a newer build's service worker took over under this page (core/offline.js)
@@ -125,6 +192,9 @@ export function initShell() {
     // "Log in" comes back to the page it was chosen on
     if (!menuCtl || !menuCtl.isOpen()) renderMenu();
     if (state.getConnection() !== 'ok') renderConnection(state.getConnection());
+    // the list page says the number itself while it shows the default list
+    if (!r || r.name !== 'shopping') shopCount.leave();
+    shopCount.refreshIfOld();
   });
   // the footer line is loaded by main.js once the session is known: it needs `read`
 }
@@ -178,16 +248,31 @@ let menuKey = null;
 /** The marker of Settings: a newer yt-dlp is known (administrators only; GET /api/me `ytdlp_update`). */
 const ytdlpMark = (s) => (s.admin && s.ytdlpUpdate ? 'a newer yt-dlp is available' : null);
 
+/** How many lines are still to buy on the default shopping list, when there are any (else null). */
+const toBuy = () => (state.shoppingOn() && shopCount.get()) || null;
+
+/** The cart's number: shown in its corner ("99+" from 100) and said in the link's name. */
+function paintShopCount() {
+  const { shopLink, shopBadge } = parts;
+  const n = toBuy();
+  const name = n ? `Shopping list, ${n} to buy` : 'Shopping list';
+  shopLink.setAttribute('aria-label', name);
+  shopLink.title = name;
+  shopBadge.hidden = !n;
+  shopBadge.textContent = n ? (n > 99 ? '99+' : String(n)) : '';
+}
+
 /** The menu's items for this visitor, in the fixed order, each group divided from the next. */
 function menuItems() {
   const s = state.getSession();
   const groups = [
     s.user ? [{ header: [el('strong', { class: 'menu-user' }, s.user), el('span', { class: 'muted small menu-role' }, s.admin ? 'Administrator' : 'Logged in')] }] : [],
     [NARROW.matches && state.can('read') && { label: 'Start a timer', icon: 'timer', onSelect: openTimerDialog },
-      state.shoppingOn() && { label: 'Shopping list', icon: 'cart', href: router.link.shopping() },
+      state.shoppingOn() && { label: 'Shopping list', icon: 'cart', href: router.link.shopping(), ...(toBuy() ? { count: toBuy() } : {}) },
       state.can('read') && { label: 'Library', icon: 'book', href: '#/library' }],
     [{ label: 'Theme', icon: 'palette', onSelect: () => openThemeDialog() },
-      state.can('read') && { label: 'Open on phone', icon: 'phone', onSelect: openQrDialog }],
+      state.can('read') && { label: 'Open on phone', icon: 'phone', onSelect: openQrDialog },
+      install.available() && { label: 'Install app', icon: 'download', onSelect: () => install.start() }],
     [state.can('admin') && { label: 'Settings', icon: 'settings', href: router.link.settings(), mark: ytdlpMark(s) },
       s.mcp.connect && s.mcp.mode !== 'off' && { label: 'Connect an AI assistant', icon: 'chat', onSelect: openMcpDialog }],
     // the account's own items: its password (a local account only), then the way out
@@ -208,10 +293,11 @@ function renderMenu() {
   const s = state.getSession();
   addBtn.hidden = !state.can('add');
   shopLink.hidden = !state.shoppingOn();
+  paintShopCount();
   timerBtn.hidden = !state.can('read');
   topbar.classList.toggle('is-walled', state.walled());
   // nothing about the menu changed: keep the button (a dialog opened from it returns focus there)
-  const key = JSON.stringify([s.user, s.admin, s.local, s.can, s.mcp, s.shopping.enabled, state.loginPossible(), s.user ? null : loginHref(), ytdlpMark(s), NARROW.matches]);
+  const key = JSON.stringify([s.user, s.admin, s.local, s.can, s.mcp, s.shopping.enabled, state.loginPossible(), s.user ? null : loginHref(), ytdlpMark(s), NARROW.matches, toBuy(), install.available()]);
   if (menuCtl && key === menuKey) return;
   if (menuCtl && menuCtl.isOpen()) { menuStale = true; return; }
   menuStale = false;

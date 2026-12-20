@@ -181,7 +181,8 @@ async function offered(page) {
   await d.waitFor({ state: 'detached' });
   return {
     add: await addButton(page).isVisible(),
-    more: (await moreActions(page)).filter((n) => n === 'Edit' || n === 'Delete'),
+    // Edit is a button of its own before the menu, Delete an item of the menu
+    more: [...(await count(page.locator('.recipe-edit')) ? ['Edit'] : []), ...(await moreActions(page)).filter((n) => n === 'Edit' || n === 'Delete')],
     note: await count(page.getByRole('button', { name: 'Add a note' })),
     ask: await count(page.getByRole('button', { name: 'Ask', exact: true })),
     smart, saveAs,
@@ -428,7 +429,8 @@ test('a refusal is explained and the controls catch up: 403 forbidden, switched_
     stub.opts.access = { levels: { remove: 'admin' } };
     await page.reload();
     await page.getByRole('heading', { name: 'Garlic Pasta', level: 1 }).waitFor();
-    assert.deepEqual((await moreActions(page)).slice(3), ['History', 'Edit']);
+    assert.deepEqual((await moreActions(page)).slice(3), ['History']);
+    assert.equal(await count(page.locator('.recipe-edit')), 1);
     stub.opts.access = {};
     await page.reload();
     await page.getByRole('heading', { name: 'Garlic Pasta', level: 1 }).waitFor();
@@ -459,7 +461,8 @@ test('an older server (no `can` in /api/me) keeps working as before: login decid
     assert.equal(await addButton(page).isVisible(), false);
   }).then(() => withPage({ login: 'alice', hash: '#/r/' + PASTA, stub: { legacyMe: true } }, async ({ page }) => {
     await page.getByRole('heading', { name: 'Garlic Pasta', level: 1 }).waitFor();
-    assert.deepEqual((await moreActions(page)).slice(-3), ['History', 'Edit', 'Delete']);
+    assert.deepEqual((await moreActions(page)).slice(-2), ['History', 'Delete']);
+    assert.equal(await count(page.locator('.recipe-edit')), 1);
     assert.equal(await addButton(page).isVisible(), true);
     assert.equal(await count(page.getByRole('button', { name: 'Ask', exact: true })), 1);
   })));

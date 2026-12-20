@@ -3,16 +3,25 @@
 // would do before anything is written.
 //
 // - The list it adds to (the default list; a picker holds the other lists that are not archived).
+//   The first preview is asked for the list `default` at once, while the lists are read; the
+//   household's "skip staples" setting comes with the preview (`skip_staples_default`).
 // - Servings (a stepper) starting at the servings last chosen in the Scale sheet of this tab
 //   (sessionStorage `simmer-scale:<id>`, written by views/recipe-scale.js), else the recipe's own;
 //   a recipe without numeric servings gets a factor instead. A change asks for a new preview after
-//   a short pause; a quiet "Updating…" shows meanwhile and an older answer is dropped.
+//   a short pause (shorter after Fewer/More than after typing); a quiet "Updating…" shows
+//   meanwhile and an older answer is dropped.
+// - A preview that says `suggesting` (the server is still asking the AI about aisles or amounts)
+//   is asked for again after a pause, quietly: no "Updating…", Add stays usable, the focus stays,
+//   and only a change of the count is announced. At most four times in a row; any other change,
+//   Add, a staple marking or closing stops it, and it waits while a text box of the lines has the
+//   focus. A failed one is ignored.
 // - Every line of the preview: a checkbox (starting at `selected`), the amount, the name and the
 //   aisle (marked when the AI guessed it). A merge shows the line on the list before and after; an
 //   `extra` says the food is already in the cart and this goes on a new line; amounts kept apart
 //   say why (shopping-common.js `apartWords`); an optional ingredient starts unticked and says so.
 // - A question sits at its line: use the suggestion (preselected; "suggested by AI" when it came
-//   from the AI), keep apart, or type a text. Nothing is sent before "Add".
+//   from the AI), keep apart, or type a text. Nothing is sent before "Add". An answer the visitor
+//   has not touched follows a newer preview's suggestion.
 // - A line that is another recipe offers "Add its ingredients" (asking for servings when the
 //   amount cannot be turned into a factor); its ingredients then show nested under it.
 // - Staples left out sit in their own group, one tap adds any back; "Skip staples" can be switched
@@ -39,8 +48,17 @@ import { listPath, write, apartWords } from './shopping-common.js';
 
 const capital = (t) => (t ? t.charAt(0).toUpperCase() + t.slice(1) : t);
 
-/** Milliseconds between the last change of servings and the new preview. */
+/** Milliseconds between the last change of servings typed and the new preview. */
 export const PREVIEW_DELAY = 300;
+/** The same after the last click on Fewer or More servings (several quick clicks make one preview). */
+export const STEP_DELAY = 120;
+/**
+ * Pauses before asking again for a preview that says `suggesting`: one per follow-up in a row,
+ * so there are at most as many follow-ups as pauses.
+ */
+export const FOLLOW_DELAYS = Object.freeze([2500, 4000, 6000, 8000]);
+/** While a text box of the lines has the focus, a follow-up waits this long and looks again. */
+const FOLLOW_WAIT = 1000;
 // the Scale sheet's remembered choice for a recipe (views/recipe-scale.js STORE)
 const SCALE_STORE = 'simmer-scale:';
 
@@ -83,6 +101,7 @@ export function openAddToList(recipe) {
     focusKey: null, // where the next drawing puts the focus (a control's data-fkey)
     marked: null,   // the food just made a staple here: { id, name, stays, inc, exc } (the notice with Undo)
     marking: false, // a staple is being made or taken back
+    follow: { timer: null, n: 0 }, // the quiet follow-up of a `suggesting` preview: its timer, how many in a row
   };
 
   // ---- the fixed part: list, servings ---------------------------------------------------------
@@ -96,7 +115,7 @@ export function openAddToList(recipe) {
     const step = (d) => {
       const v = Number(amountIn.value) > 0 ? Number(amountIn.value) : base;
       amountIn.value = String(Math.max(1, d > 0 ? Math.floor(v) + 1 : Math.ceil(v) - 1));
-      amountChanged();
+      amountChanged(true);
     };
     if (!amountIn.id) amountIn.id = uid('serv');
     const stepper = el('div', { class: 'shop-add-stepper' },
@@ -112,21 +131,24 @@ export function openAddToList(recipe) {
   }
   amountField.classList.add('shop-add-amount');
   const live = debounce(() => refresh(), PREVIEW_DELAY);
-  function amountChanged() {
+  const liveStep = debounce(() => refresh(), STEP_DELAY);
+  /** The servings (or factor) changed: by typing, or by Fewer/More (`stepped`, a shorter pause). */
+  function amountChanged(stepped = false) {
     const v = Number(amountIn.value);
     const ok = base ? v > 0 : v >= 0.05 && v <= 20;
+    live.cancel(); liveStep.cancel();
     if (!amountIn.value.trim() || !ok) {
       amountField.setError(base ? 'Enter a number of servings above 0.' : 'Enter a factor from 0.05 to 20.');
-      live.cancel();
       return;
     }
     amountField.setError(null);
     if (base) st.servings = v; else st.factor = v;
     st.notice = null;
+    stopFollow();
     showBusy(true);
-    live();
+    (stepped ? liveStep : live)();
   }
-  amountIn.addEventListener('input', amountChanged);
+  amountIn.addEventListener('input', () => amountChanged());
 
   const busyNote = el('span', { class: 'shop-add-busy muted small', hidden: true }, spinner(), el('span', {}, 'Updating…'));
   const lines = el('div', { class: 'shop-add-lines', 'aria-live': 'off' }, skeleton('text', { lines: 5 }));
@@ -145,29 +167,32 @@ export function openAddToList(recipe) {
     title: 'Add to shopping list', class: 'shop-add-dialog', body,
     actions: [staplesLink, el('span', { class: 'grow' }), cancel, addBtn],
     initialFocus: amountIn,
-    onClose: () => { live.cancel(); if (st.ctrl) st.ctrl.abort(); },
+    onClose: () => { live.cancel(); liveStep.cancel(); stopFollow(); if (st.ctrl) st.ctrl.abort(); },
   };
   const ctl = phone ? sheet({ ...opts, side: 'bottom' }) : dialog({ ...opts, size: 'wide' });
   staplesLink.addEventListener('click', () => ctl.close());
 
   // ---- loading --------------------------------------------------------------------------------
-  (async () => {
-    try {
-      const [ls, staples] = await Promise.all([api('/api/shopping/lists'), api('/api/shopping/staples').catch(() => null)]);
-      if (!ctl.isOpen()) return;
-      st.lists = ls.lists.filter((l) => !l.archived);
-      st.listId = ls.default_id || (st.lists.find((l) => l.is_default) || st.lists[0] || {}).id || 'default';
-      if (staples) st.householdSkip = !!staples.skip_staples;
-      setKids(listSel, st.lists.map((l) => el('option', { value: l.id, selected: l.id === st.listId }, l.is_default ? `${l.name} (default)` : l.name)));
-      listSel.value = st.listId;
-      listSel.disabled = st.lists.length < 2;
-    } catch (e) {
-      if (!ctl.isOpen()) return;
-      showError(e);
-      return;
-    }
-    refresh();
-  })();
+  // The first preview goes to the list `default` at once; the lists for the picker are read
+  // meanwhile. `default` is the default list, so once both are in, the preview is already the one
+  // of the list the picker shows (else it is asked again for that list).
+  const listsRead = api('/api/shopping/lists');
+  refresh();
+  listsRead.then((ls) => {
+    if (!ctl.isOpen()) return;
+    st.lists = ls.lists.filter((l) => !l.archived);
+    const def = ls.default_id || (st.lists.find((l) => l.is_default) || st.lists[0] || {}).id || 'default';
+    setKids(listSel, st.lists.map((l) => el('option', { value: l.id, selected: l.id === def }, l.is_default ? `${l.name} (default)` : l.name)));
+    listSel.value = def;
+    listSel.disabled = st.lists.length < 2;
+    if (st.listId !== 'default') return;
+    st.listId = def;
+    // the preview in (none while the first is out) was for `default`: is that still this list?
+    if (st.preview && st.preview.list && st.preview.list.id !== def && !st.busy) refresh();
+  }, (e) => {
+    if (!ctl.isOpen()) return;
+    showError(e);
+  });
 
   function resetChoices() {
     st.exclude.clear(); st.include.clear(); st.answers = {}; st.expand.clear(); st.asking = null;
@@ -202,15 +227,19 @@ export function openAddToList(recipe) {
    */
   async function refresh({ keepMark = false, said = null } = {}) {
     if (!keepMark) st.marked = null;
-    live.cancel();
+    live.cancel(); liveStep.cancel();
+    stopFollow();
     if (st.ctrl) st.ctrl.abort();
     const ctrl = st.ctrl = new AbortController();
     const my = ++st.seq;
+    const forList = st.listId;
     showBusy(true);
     setKids(msg);
     try {
-      const p = await api(listPath(st.listId, '/preview'), { method: 'POST', body: request(), signal: ctrl.signal });
+      const p = await api(listPath(forList, '/preview'), { method: 'POST', body: request(), signal: ctrl.signal });
       if (my !== st.seq || !ctl.isOpen()) return;
+      // asked for `default` before the lists were in, and the lists name another list meanwhile
+      if (forList === 'default' && st.listId !== 'default' && p.list && p.list.id !== st.listId) { refresh({ keepMark, said }); return; }
       took(p, said);
     } catch (e) {
       if (e.aborted || my !== st.seq || !ctl.isOpen()) return;
@@ -224,22 +253,75 @@ export function openAddToList(recipe) {
     showBusy(false);
   }
 
-  /** Show a preview; choices about lines that are no longer there are dropped. */
-  function took(p, said = null) {
+  // ---- the quiet follow-up of a preview that says `suggesting` ---------------------------------
+
+  /** Stop a follow-up that waits or is out (its answer is then dropped). */
+  function stopFollow() {
+    clearTimeout(st.follow.timer);
+    st.follow.timer = null;
+    if (st.follow.out) { st.follow.out = false; st.seq += 1; if (st.ctrl) st.ctrl.abort(); }
+  }
+
+  /** After a preview was shown: ask again later while it says `suggesting`, up to the limit. */
+  function planFollow(p, followed) {
+    clearTimeout(st.follow.timer);
+    st.follow.timer = null;
+    st.follow.n = followed ? st.follow.n + 1 : 0;
+    if (!p.suggesting || st.follow.n >= FOLLOW_DELAYS.length) return;
+    st.follow.timer = setTimeout(followUp, FOLLOW_DELAYS[st.follow.n]);
+  }
+
+  /** A text box of the lines (a typed answer, servings of a reference) has the focus, or one is open. */
+  function typing() {
+    const a = document.activeElement;
+    return st.asking != null || !!(a && lines.contains(a) && a.matches('input:not([type=checkbox]):not([type=radio]), textarea'));
+  }
+
+  /** The same preview again, quietly: no busy state, Add stays usable; a failure is ignored. */
+  async function followUp() {
+    st.follow.timer = null;
+    if (!ctl.isOpen() || !st.preview || st.busy || st.adding || st.marking) return;
+    if (typing()) { st.follow.timer = setTimeout(followUp, FOLLOW_WAIT); return; }
+    if (st.ctrl) st.ctrl.abort();
+    const ctrl = st.ctrl = new AbortController();
+    const my = ++st.seq;
+    st.follow.out = true;
+    let p;
+    try {
+      p = await api(listPath(st.listId, '/preview'), { method: 'POST', body: request(), signal: ctrl.signal });
+    } catch {
+      if (my === st.seq) st.follow.out = false;
+      return;
+    }
+    if (my !== st.seq || !ctl.isOpen()) return;
+    st.follow.out = false;
+    // the visitor went into a text box meanwhile: show this one later
+    if (typing()) { st.follow.timer = setTimeout(followUp, FOLLOW_WAIT); return; }
+    took(p, null, true);
+  }
+
+  /**
+   * Show a preview; choices about lines that are no longer there are dropped. An answer the
+   * visitor has not touched is set again from the question (so it follows a newer suggestion).
+   * `followed`: the answer of a quiet follow-up.
+   */
+  function took(p, said = null, followed = false) {
     const had = !!st.preview;
     const was = st.preview ? chosenCount() : null;
     st.preview = p;
     st.listName = p.list ? p.list.name : st.listName;
+    if (typeof p.skip_staples_default === 'boolean') st.householdSkip = p.skip_staples_default;
     const ids = new Set(allLines(p).map((l) => l.id));
     const fixed = raiseIds(p);
     for (const set of [st.exclude, st.include]) for (const id of [...set]) if (!ids.has(id) || fixed.has(id)) set.delete(id);
     const qs = new Set((p.questions || []).map((q) => q.id));
     for (const k of Object.keys(st.answers)) if (!qs.has(k)) delete st.answers[k];
-    for (const q of p.questions || []) if (!st.answers[q.id]) st.answers[q.id] = { use: q.suggestion ? 'suggestion' : 'apart', text: q.suggestion ? q.suggestion.text : '' };
+    for (const q of p.questions || []) if (!st.answers[q.id] || !st.answers[q.id].touched) st.answers[q.id] = { use: q.suggestion ? 'suggestion' : 'apart', text: q.suggestion ? q.suggestion.text : '' };
     render();
     const now = chosenCount();
     if (said) announce(`${said} ${plural(now, 'line')} to add.`);
     else if (had && now !== was) announce(`Preview updated: ${plural(now, 'line')} to add.`);
+    planFollow(p, followed);
   }
 
   const allLines = (p) => (p ? p.recipes.flatMap((x) => x.lines) : []);
@@ -391,12 +473,12 @@ export function openAddToList(recipe) {
     const legendId = uid('ql');
     const radio = (use, label, extra) => {
       const inp = el('input', { type: 'radio', name, value: use, checked: ans.use === use, dataset: { fkey: `q:${q.id}:${use}` } });
-      inp.addEventListener('change', () => { if (inp.checked) { ans.use = use; if (use === 'text') st.focusKey = 'qtext:' + q.id; render(); } });
+      inp.addEventListener('change', () => { if (inp.checked) { ans.use = use; ans.touched = true; if (use === 'text') st.focusKey = 'qtext:' + q.id; render(); } });
       return el('label', { class: 'check shop-add-radio' }, inp, el('span', {}, label, extra || null));
     };
     const typed = input({ name: 'answer', value: ans.text || '', autocomplete: 'off', 'aria-label': `What to buy of ${q.name}`, class: 'shop-add-answer', dataset: { fkey: 'qtext:' + q.id }, placeholder: 'e.g. 4 onions' });
-    typed.addEventListener('input', () => { ans.text = typed.value; if (ans.use !== 'text') { ans.use = 'text'; ctl.el.querySelector(`[data-fkey="${CSS.escape(`q:${q.id}:text`)}"]`).checked = true; } });
-    typed.addEventListener('focus', () => { if (ans.use !== 'text') { ans.use = 'text'; const rb = ctl.el.querySelector(`[data-fkey="${CSS.escape(`q:${q.id}:text`)}"]`); if (rb) rb.checked = true; } });
+    typed.addEventListener('input', () => { ans.text = typed.value; ans.touched = true; if (ans.use !== 'text') { ans.use = 'text'; ctl.el.querySelector(`[data-fkey="${CSS.escape(`q:${q.id}:text`)}"]`).checked = true; } });
+    typed.addEventListener('focus', () => { if (ans.use !== 'text') { ans.use = 'text'; ans.touched = true; const rb = ctl.el.querySelector(`[data-fkey="${CSS.escape(`q:${q.id}:text`)}"]`); if (rb) rb.checked = true; } });
     const ai = q.suggestion && q.suggestion.source === 'ai';
     return el('fieldset', { class: 'shop-question shop-add-question', 'aria-labelledby': legendId },
       el('legend', { class: 'shop-q-text', id: legendId }, `Combine ${q.amounts.join(' and ')} ${q.name}?`, why ? el('span', { class: 'muted small' }, ` (${why})`) : null),
@@ -477,6 +559,7 @@ export function openAddToList(recipe) {
   /** Make a line's food a staple, then show the preview again. */
   async function markStaple(l, btn) {
     if (st.marking || st.busy || st.adding) return;
+    stopFollow();
     // the focus goes to the next line's jar (else the one before, else Undo): the line itself may leave
     const jars = [...ctl.el.querySelectorAll('.shop-add-jar')];
     const at = jars.indexOf(btn);
@@ -510,6 +593,7 @@ export function openAddToList(recipe) {
   async function undoMark(btn) {
     const m = st.marked;
     if (!m || st.marking || st.adding) return;
+    stopFollow();
     st.marking = true;
     btn.disabled = true;
     paintAdd();
@@ -561,6 +645,7 @@ export function openAddToList(recipe) {
     }
     const req = { ...request(), preview_token: p.preview_token, answers, exclude: [...st.exclude], include: [...st.include] };
     if (p.learned !== undefined) req.learned = p.learned;
+    stopFollow();
     st.adding = true;
     setBusy(addBtn, true, 'Adding…');
     setKids(msg);

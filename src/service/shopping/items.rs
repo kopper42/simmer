@@ -20,6 +20,14 @@
 //! staples marked running low that have no open or removed line there are put on it as lines of
 //! their own ([`running_low`]); the mark clears when such a line is ticked.
 //!
+//! # Removing a line, clearing the cart
+//!
+//! Removing a line marks it removed (`removed_at`): its sources stay, so a rescale does not
+//! bring it back. Clearing the cart deletes the ticked lines with their sources. After either,
+//! a recipe on the list that has no open or ticked line left leaves the list
+//! ([`prune_empty_recipes`], `recipes.rs`, "A recipe with no line left"); the answer names it
+//! in `recipes_removed`.
+//!
 //! # Ticks
 //!
 //! A tick sets a state and never fails on a revision. Ticking stores who and when and the bought
@@ -39,6 +47,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use super::recipes::prune_empty_recipes;
 use super::view::{self, Knowledge};
 use super::*;
 use crate::db::shopping::{AisleRow, FoodAisleRow, ItemRow, ListRecipeRow, SourceRow, StapleRow};
@@ -578,8 +587,10 @@ impl AppService {
         self.shopping_finish(tx, &idem, json!({"item": out, "change": change})).await
     }
 
-    /// `DELETE /api/shopping/items/{item}`: `{"removed": id, "change"}`. A line removed already
-    /// answers the same without a new change.
+    /// `DELETE /api/shopping/items/{item}`: `{"removed": id, "recipes_removed", "change"}`. A
+    /// line removed already answers the same without a new change (and no recipe). When the
+    /// line was the last live line of a recipe on the list, the recipe goes with it
+    /// ([`prune_empty_recipes`]); `recipes_removed` names it.
     pub async fn shopping_item_remove(&self, item: &str, key: Option<&str>) -> AppResult<Value> {
         self.shopping_ready().await?;
         let (idem, replay) = self.shopping_idem(key, "item_remove", item, &Value::Null).await?;
@@ -595,13 +606,15 @@ impl AppService {
         let row = q::item_get(&mut tx, id, true).await?.ok_or_else(missing)?;
         if row.removed_at.is_some() {
             let change = q::outbox_latest_on(&mut tx, row.list_id).await?;
-            return self.shopping_finish(tx, &idem, json!({"removed": id.to_string(), "change": change})).await;
+            return self.shopping_finish(tx, &idem, json!({"removed": id.to_string(), "recipes_removed": [], "change": change})).await;
         }
         q::remove_item(&mut tx, id, &by).await?;
         q::insert_history(&mut tx, id, row.list_id, &by, "local", "removed", Some("false"), Some("true")).await?;
+        let pruned = prune_empty_recipes(&mut tx, row.list_id).await?;
         q::bump_list(&mut tx, row.list_id).await?;
         let change = outbox(&mut tx, row.list_id, "item_removed", &[id], &by).await?;
-        self.shopping_finish(tx, &idem, json!({"removed": id.to_string(), "change": change})).await
+        let recipes: Vec<String> = pruned.recipes.iter().map(Uuid::to_string).collect();
+        self.shopping_finish(tx, &idem, json!({"removed": id.to_string(), "recipes_removed": recipes, "change": change})).await
     }
 
     /// `POST /api/shopping/lists/{list}/check`: `{"applied": [Item], "ambiguous", "not_found",
@@ -775,8 +788,9 @@ impl AppService {
         Ok(())
     }
 
-    /// `POST /api/shopping/lists/{list}/clear-checked`: `{"removed": n, "change"}`. The ticked
-    /// lines are deleted with their sources.
+    /// `POST /api/shopping/lists/{list}/clear-checked`: `{"removed": n, "recipes_removed",
+    /// "change"}`. The ticked lines are deleted with their sources, then the recipes left with
+    /// no live line ([`prune_empty_recipes`]); `recipes_removed` names them.
     pub async fn shopping_clear_checked(&self, list: &str, key: Option<&str>) -> AppResult<Value> {
         self.shopping_ready().await?;
         let (idem, replay) = self.shopping_idem(key, "clear_checked", list, &Value::Null).await?;
@@ -787,13 +801,15 @@ impl AppService {
         let mut tx = db::begin(&self.pool).await?;
         let list = self.shopping_list_row(&mut tx, list, true).await?;
         let ids = q::delete_checked(&mut tx, list.id).await?;
+        let mut recipes: Vec<String> = vec![];
         let change = if ids.is_empty() {
             q::outbox_latest_on(&mut tx, list.id).await?
         } else {
+            recipes = prune_empty_recipes(&mut tx, list.id).await?.recipes.iter().map(Uuid::to_string).collect();
             q::bump_list(&mut tx, list.id).await?;
             outbox(&mut tx, list.id, "cleared", &ids, &by).await?
         };
-        self.shopping_finish(tx, &idem, json!({"removed": ids.len(), "change": change})).await
+        self.shopping_finish(tx, &idem, json!({"removed": ids.len(), "recipes_removed": recipes, "change": change})).await
     }
 }
 

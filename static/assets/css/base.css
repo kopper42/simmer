@@ -270,6 +270,8 @@ hr { border: 0; border-top: 1px solid var(--line); margin: var(--s5) 0; }
 }
 .back-link:hover { color: var(--ink); }
 .back-link .icon { width: 18px; height: 18px; }
+/* shown as the top bar's arrow instead (shell.js watchBack) */
+#main .back-link.is-lifted { display: none; }
 html[data-chrome="none"] .topbar, html[data-chrome="none"] .footer,
 html[data-chrome="bare"] .topbar, html[data-chrome="bare"] .footer { display: none; }
 html[data-chrome="wall"] .footer { display: none; }

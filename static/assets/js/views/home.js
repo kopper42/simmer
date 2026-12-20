@@ -44,6 +44,17 @@
 // the sample recipes" is `#/?tags=sample&select=all`); nothing is removed before the dialog's
 // confirm button.
 //
+// Paging: the list is asked for in groups of 100 (`limit`, `offset`). The first group is painted;
+// the next is asked for as the reader nears the end of the list (an IntersectionObserver on the row
+// under the list, with a wide margin, so the cards are usually there before the reader is) or with
+// the "Show more" button in that row, there for the keyboard, screen readers and a browser where
+// the observer does not fire. A group is appended to the list on screen, never repainted, so
+// pictures already loaded stay and the page does not jump; a recipe already on screen is skipped
+// (the collection may change between two requests). The status line says "Showing 100 of 132
+// recipes" until every group is in. How many recipes a history entry had on screen is remembered
+// (module memory, per entry and list), so Back from a recipe asks for as many again before show()
+// returns: the router restores the scroll position after show(), on a page that is tall enough.
+//
 // A slow answer never overwrites a newer one: every show()/update() gets its own route guard
 // (ctx.current) and checks it after each await. The list and facet requests of the last show()/update()
 // are cancelled when the next one starts (typing in the search field) and when the page is left, so a
@@ -51,7 +62,7 @@
 
 import { el, setKids, vh } from '../core/dom.js';
 import { icon } from '../core/icons.js';
-import { api, loadTaxonomy, recentRead, revalidate } from '../core/api.js';
+import { api, loadTaxonomy, recentRead, revalidate, describeError } from '../core/api.js';
 import * as state from '../core/state.js';
 import * as offline from '../core/offline.js';
 import { link, setTitle, setQuery, navigate, reload, onRoute } from '../core/router.js';
@@ -59,6 +70,7 @@ import { pageHead, pill, tag, button, emptyState, errorBanner, loading, skeleton
 import { mins, plural } from '../core/format.js';
 import { pictureFrame } from '../core/pictures.js';
 
+/** How many recipes a group of the list holds: the first group, and each one added at the end. */
 const LIMIT = '100';
 /** How many tags the filter row shows before "More tags" (the most used ones). */
 const TOP_TAGS = 8;
@@ -143,9 +155,13 @@ const chosenTags = (f) => distinct([f.tag, ...(f.tags || [])].filter(Boolean));
  * @param {{ main: HTMLElement, params: object, query: { q?: string, tag?: string, category?: string }, current: () => boolean }} ctx
  */
 export async function show(ctx) {
+  stopMore();
   const signal = freshRequests();
   const f = filtersOf(ctx.query);
   const listKey = listParams(f).toString();
+  const entry = entryOf();
+  // Back to this entry: as many recipes as it had on screen, before the router restores the scroll
+  const want = shownCounts.get(entry + ' ' + listKey) || 0;
   // shown again without leaving (a reload of the route, "Try again"): asked afresh. Otherwise a
   // list read for the same query since the last change here is painted at once (no skeletons)
   // while the server is asked again (core/api.js "recent reads").
@@ -173,7 +189,7 @@ export async function show(ctx) {
   // data-layout is on the page before it is in the DOM: home.css widens the page for the cards
   const page = el('div', { class: 'page home', dataset: { layout } }, pageHead({ title: 'Recipes' }), filters,
     el('div', { class: 'home-toolbar' }, status, ask, selectBtn, toggle), bar.el, results);
-  view = { page, filters, status, toggle, results, layout, taxonomy: state.getTaxonomy(), facets: null, main: ctx.main, selectBtn, bar, total: 0, phone: window.matchMedia(PHONE), filtersButton: null };
+  view = { page, filters, status, toggle, results, layout, taxonomy: state.getTaxonomy(), facets: null, main: ctx.main, selectBtn, bar, total: 0, phone: window.matchMedia(PHONE), filtersButton: null, entry, more: null };
   watchPhone();
   selecting?.abort();
   selecting = null;
@@ -189,7 +205,7 @@ export async function show(ctx) {
   const tax = loadTaxonomy({ maxAge: TAXONOMY_REUSE_MS }).catch(() => state.getTaxonomy());
   // the menus' counts are asked for as soon as the groups are known, next to the list
   const facets = tax.then((t) => (t.groups?.length ? loadFacets(f, signal) : null));
-  if (cached) return showCached(ctx, f, listKey, cached, tax, facets, signal);
+  if (cached) return showCached(ctx, f, listKey, cached, tax, facets, signal, want);
 
   // skeletons until the first answer: a row of pills and card shapes (or rows, in the list layout).
   // Ten card shapes, two rows of the widest grid: home.css hides the ones a narrower grid has no room for.
@@ -229,6 +245,8 @@ export async function show(ctx) {
   paintFilters(f);
   paintResults(data, f);
   showFacets(facets, f, ctx);
+  await restoreMore(want);
+  if (!ctx.current()) return;
   if (sel.all) { sel.all = false; selectAll(); }
 }
 
@@ -246,24 +264,29 @@ let shownHome = false;
  * answer is shown as it would be; no answer leaves the list there is (the shell says the
  * connection is gone).
  */
-async function showCached(ctx, f, listKey, cached, tax, facets, signal) {
+async function showCached(ctx, f, listKey, cached, tax, facets, signal, want) {
   if (early && early.key === listKey) early = null;
   view.taxonomy = state.getTaxonomy();
+  const asked = revalidate('/api/recipes?' + listKey, { signal });
   paintFilters(f);
-  paintResults(cached.data, f);
+  // no group is added before the first one is checked: a changed first group is painted again,
+  // and groups added meanwhile would go with it
+  paintResults(cached.data, f, { gate: asked.catch(() => {}) });
   showFacets(facets, f, ctx);
   followTaxonomy(tax, f, ctx);
   if (sel.all) { sel.all = false; selectAll(); }
   let fresh;
   try {
-    fresh = await revalidate('/api/recipes?' + listKey, { signal });
+    fresh = await asked;
   } catch (e) {
     if (e.aborted || !ctx.current() || e.status === 0) return;
     paintError(e, ctx);
     return;
   }
-  if (!ctx.current() || !view || fresh.text === cached.text) return;
-  paintResults(fresh.data, view.shownFilters || f);
+  if (!ctx.current() || !view) return;
+  if (fresh.text !== cached.text) paintResults(fresh.data, view.shownFilters || f);
+  // before show() returns, so the router restores the scroll on a page that is tall enough
+  await restoreMore(want);
 }
 
 /**
@@ -289,6 +312,9 @@ export async function update(ctx) {
   if (!view || !view.page.isConnected) return show(ctx);
   // the router asked leave() first; the page is still Home
   shownHome = true;
+  // another search or filter starts again with the first group
+  stopMore();
+  view.entry = entryOf();
   const signal = freshRequests();
   const f = filtersOf(ctx.query);
   // a link into select mode while the page is shown (the selection is kept)
@@ -356,6 +382,7 @@ export function leave() {
   requests?.abort();
   requests = null;
   shownHome = false;
+  stopMore();
   // the list on screen is no longer fitted; the next one is watched anew
   labelWatch?.disconnect();
   labelWatch = null;
@@ -815,7 +842,13 @@ function relayout(list) {
 
 // ---- results -------------------------------------------------------------------------------
 
-function paintResults(data, f) {
+/**
+ * Paint a first group (a list answer) as the list on screen, with the paging row under it when
+ * there are more. `gate`: a promise no further group is asked for before (showCached).
+ */
+function paintResults(data, f, { gate = null } = {}) {
+  const hadFocus = !!view.more?.row.contains(document.activeElement);
+  stopMore();
   const recipes = data?.recipes || [];
   const total = data?.total ?? recipes.length;
   view.results.classList.remove('is-updating');
@@ -853,13 +886,196 @@ function paintResults(data, f) {
   view.filters.hidden = false;
   view.status.hidden = false;
   view.status.classList.remove('vh');
-  // the active filters are named here too: on a phone the active pill can be scrolled out of view.
-  // "2 variations in Bread tagged baking for “rye”", "12 recipes tagged quick, variations hidden"
-  view.status.textContent = plural(total, f.variation === 'true' ? 'variation' : 'recipe') + (f.category ? ` in ${f.category}` : '') + (chosen.length ? ` tagged ${sentenceList(chosen)}` : '')
-    + (f.q ? ` for “${f.q}”` : '') + (f.variation === 'false' ? ', variations hidden' : '') + (recipes.length < total ? ` (showing the first ${recipes.length})` : '');
-  setKids(view.results, recipeList(recipes));
+  const list = recipeList(recipes);
+  const st = startMore(list, f, recipes, total, gate);
+  setKids(view.results, list, st.row);
+  paintStatus(st);
   markList();
   paintBar();
+  if (hadFocus) (st.more() ? st.btn : list.querySelector('.recipe-card'))?.focus();
+  watchMore(st);
+}
+
+/**
+ * The status line: how many recipes match, with the active filters named too (on a phone the
+ * active pill can be scrolled out of view): "2 variations in Bread tagged baking for “rye”",
+ * "12 recipes tagged quick, variations hidden"; "Showing 100 of 132 recipes tagged quick" while
+ * there are more. Written once per group: it is a live region, so a group added is announced.
+ */
+function paintStatus(st) {
+  const f = st.f;
+  const chosen = chosenTags(f);
+  const words = plural(st.total, f.variation === 'true' ? 'variation' : 'recipe') + (f.category ? ` in ${f.category}` : '') + (chosen.length ? ` tagged ${sentenceList(chosen)}` : '')
+    + (f.q ? ` for “${f.q}”` : '') + (f.variation === 'false' ? ', variations hidden' : '');
+  view.status.textContent = st.more() ? `Showing ${st.list.children.length} of ${words}` : words;
+}
+
+// ---- more groups -----------------------------------------------------------------------------
+
+/**
+ * How many recipes (the list's position in the server's order) a history entry had on screen, by
+ * `entry + ' ' + list key`: Back to it asks for as many again (restoreMore). Module memory: a
+ * reload starts with the first group, as the router's scroll positions start afresh.
+ */
+const shownCounts = new Map();
+/** How many entries shownCounts keeps (the oldest goes first). */
+const COUNTS_KEPT = 50;
+
+/** The router's id of the history entry shown (core/router.js gives each entry one). */
+const entryOf = () => history.state?.simmerNav || '';
+
+/** Note how far the list on screen goes, for its history entry. */
+function remember(st) {
+  const k = view.entry + ' ' + st.key;
+  shownCounts.delete(k);
+  shownCounts.set(k, st.offset);
+  if (shownCounts.size > COUNTS_KEPT) shownCounts.delete(shownCounts.keys().next().value);
+}
+
+/**
+ * The paging state of a list just painted (view.more): where the next group starts (`offset`, the
+ * position in the server's answer, which counts the recipes skipped as already shown), `total`,
+ * the ids on screen, and the row under the list with "Show more" and the place for an error.
+ * Its requests go with the show()/update() that painted it (`requests`), so the next one and
+ * leave() cancel them; `dead` marks a list that is no longer the one on screen.
+ */
+function startMore(list, f, recipes, total, gate) {
+  const btn = button({ label: 'Show more', variant: 'quiet', class: 'home-more-btn', onClick: () => loadMore(st, { byButton: true }) });
+  const msg = el('p', { class: 'home-more-msg', 'aria-live': 'polite' });
+  const st = {
+    list, f, key: listParams(f).toString(), signal: requests?.signal, gate,
+    offset: recipes.length, total, ids: new Set(recipes.map((r) => r.id)),
+    row: el('div', { class: 'home-more no-print' }, btn, msg), btn, msg,
+    busy: null, byButton: false, failed: false, dead: false, observer: null, restoring: false,
+    // an empty group also ends it: the collection got shorter since the total was counted
+    more: () => !st.dead && st.offset < st.total,
+  };
+  st.row.hidden = !st.more();
+  view.more = st;
+  remember(st);
+  return st;
+}
+
+/** The list on screen is going: no group is asked for or added to it any more. */
+function stopMore() {
+  const st = view?.more;
+  if (!st) return;
+  st.dead = true;
+  st.observer?.disconnect();
+  st.observer = null;
+  view.more = null;
+}
+
+/** The space below the window in which the end of the list starts the next group: one and a half screens. */
+const MORE_MARGIN = '0px 0px 150% 0px';
+
+/**
+ * Ask for the next group when the row under the list comes near the window. The row is watched
+ * again after each group: one still near (a tall window, a short group) asks for the next at once.
+ */
+function watchMore(st) {
+  if (!st.more()) return;
+  if (!st.observer) {
+    if (typeof IntersectionObserver === 'undefined') return; // the button does it
+    st.observer = new IntersectionObserver((entries) => {
+      // after a failure the button asks again, not the scrolling
+      if (entries.some((e) => e.isIntersecting) && !st.failed) loadMore(st);
+    }, { rootMargin: MORE_MARGIN });
+  }
+  st.observer.unobserve(st.row);
+  st.observer.observe(st.row);
+}
+
+/**
+ * Ask for the next group (`limit` recipes from `offset`) and add it to the list. One request at a
+ * time: a second call while one is on its way gets that one. `byButton`: "Show more" asked, so
+ * focus stays on it, or goes to the first card added when it goes away.
+ * @returns {Promise<void>}
+ */
+function loadMore(st, { limit = Number(LIMIT), byButton = false } = {}) {
+  if (!st.more()) return Promise.resolve();
+  // the button pressed while the end of the list already asked: that answer is the button's
+  if (byButton) st.byButton = true;
+  if (st.busy) return st.busy;
+  st.busy = (async () => {
+    if (st.gate) await st.gate;
+    if (!st.more()) return;
+    setKids(st.msg);
+    setBusy(st.btn, true, 'Loading…');
+    const p = filterParams(st.f);
+    p.set('limit', String(limit));
+    p.set('offset', String(st.offset));
+    let d;
+    try {
+      d = await api('/api/recipes?' + p, { signal: st.signal });
+    } catch (e) {
+      if (e.aborted || st.dead) return;
+      st.failed = true;
+      setBusy(st.btn, false);
+      setKids(st.msg, 'More recipes could not be loaded. ', describeError(e));
+      if (st.byButton) st.btn.focus({ preventScroll: true });
+      return;
+    }
+    if (st.dead || view?.more !== st) return;
+    st.failed = false;
+    setBusy(st.btn, false);
+    addGroup(st, d, st.byButton);
+  })().finally(() => { st.busy = null; st.byButton = false; });
+  return st.busy;
+}
+
+/** Append a group's cards (those not on screen yet) as the first ones are: layout, labels, select mode. */
+function addGroup(st, d, byButton) {
+  const got = d?.recipes || [];
+  st.total = d?.total ?? st.total;
+  st.offset = got.length ? st.offset + got.length : st.total;
+  const fresh = got.filter((r) => !st.ids.has(r.id));
+  for (const r of fresh) st.ids.add(r.id);
+  const lis = fresh.map((r) => card(r, PIC[view.layout]));
+  st.list.append(...lis);
+  view.total = st.total;
+  if (lis.length) fitLabels(st.list, lis);
+  markList();
+  // the first variation in a group brings the Variations switch, as in the first group
+  if (!seenVariation && fresh.some((r) => r.variation === true)) {
+    seenVariation = true;
+    paintFilters(view.shownFilters || st.f);
+  }
+  // while Back asks for several groups, the line is written (and announced) once, at the end
+  if (!st.restoring) paintStatus(st);
+  paintBar();
+  remember(st);
+  if (st.more()) {
+    // the button moved down with the cards added: it keeps the focus, and the page stays put
+    if (byButton) st.btn.focus({ preventScroll: true });
+    watchMore(st);
+    return;
+  }
+  // everything is in: the row goes, and focus with it to the first card added
+  const focused = st.row.contains(document.activeElement) || (byButton && document.activeElement === document.body);
+  st.observer?.disconnect();
+  st.observer = null;
+  if (focused) (lis[0]?.querySelector(':scope > .recipe-pick input') || lis[0]?.querySelector('.recipe-card') || st.list.querySelector('.recipe-card'))?.focus();
+  st.row.hidden = true;
+}
+
+/**
+ * Back to a list that had `want` recipes on screen: ask for the groups up to there (pages of up
+ * to 200, in order) before show() returns, so the router restores the scroll position on a page
+ * as tall as the one left.
+ */
+async function restoreMore(want) {
+  const st = view?.more;
+  if (!st || !st.more() || st.offset >= want) return;
+  st.restoring = true;
+  try {
+    while (st.more() && st.offset < want && !st.failed) {
+      const before = st.offset;
+      await loadMore(st, { limit: Math.min(PAGE, want - st.offset) });
+      if (st.offset === before) break;
+    }
+  } finally { st.restoring = false; }
+  if (view?.more === st) paintStatus(st);
 }
 
 function recipeList(recipes) {
@@ -904,10 +1120,14 @@ function watchLabels(list) {
   // there when the labels are first measured
 }
 
-/** Show the labels that fit on one line (always the first), count the rest in "+N". Three passes: write, read, write. */
-function fitLabels(list) {
+/**
+ * Show the labels that fit on one line (always the first), count the rest in "+N". Three passes:
+ * write, read, write. `items`: only these cards of the list (a group just added), else all.
+ */
+function fitLabels(list, items = null) {
   const fit = !list.classList.contains('is-list');
-  const rows = [...list.querySelectorAll('.recipe-card .tags')].map((box) => {
+  const boxes = items ? items.flatMap((li) => [...li.querySelectorAll('.recipe-card .tags')]) : [...list.querySelectorAll('.recipe-card .tags')];
+  const rows = boxes.map((box) => {
     const more = box.querySelector('.tag-more');
     return { box, more, labels: [...box.querySelectorAll('.tag')], rest: moreOf.get(more) || [] };
   }).filter((r) => r.more);
@@ -1036,6 +1256,7 @@ function noResults(f) {
 }
 
 function paintError(e, ctx) {
+  stopMore();
   view.results.classList.remove('is-updating');
   view.results.removeAttribute('aria-busy');
   view.status.hidden = true;

@@ -36,7 +36,8 @@
 //!   the foods first appear, so the ids are stable for the same request. A line changed by hand,
 //!   a line answered "apart" and a ticked line do not ask.
 //! * The aisle of a new line: the learned aisle, else the rules' guess ([`shopping::aisle_for`]),
-//!   else the AI model's (`suggest.rs`), else Other. The preview stores none of them.
+//!   else the AI model's (`suggest.rs`, which remembers the model's answers in memory), else
+//!   Other. The preview stores none of them in the database.
 //!
 //! **A recipe that is on the list already** (`present`) is raised by default (`if_present:
 //! "raise"`): the entry there is rescaled to its factor plus the request's, and the preview's
@@ -51,7 +52,8 @@
 //! `expand`, `skip_staples`), the id and revision of every recipe read (blob sha) and of every
 //! entry a raise rescales (its factor), the staples and the skip setting in force, the id,
 //! revision and removed state of every line of a food of the request (and of each line a raise
-//! touches), and what the model proposed (`learned`). A tick changes none of these, so it does
+//! touches), and what the model proposed (`learned`). `suggesting` and `skip_staples_default` are
+//! not covered. A tick changes none of these, so it does
 //! not spoil a token; a change to a touched line, a recipe or the staples does. The key is the
 //! server's session secret (`auth.session_secret`, which `simmer serve` always has when a login
 //! method is on); without one a fixed key is used, which makes the token forgeable but not
@@ -105,6 +107,22 @@
 //! the old and the new sources are on. Its sub-recipes are not refreshed; a reference the entry
 //! has a sub-recipe of is not added as a line. Outbox rows: `recipe_rescaled`,
 //! `recipe_removed`, `recipe_refreshed`.
+//!
+//! # A recipe with no line left
+//!
+//! An entry leaves the list by itself once no **live** line (open or ticked; not removed) has a
+//! source of it or of its expanded sub-recipes ([`prune_empty_recipes`]): a top-level entry and
+//! its sub-recipes go together, never a sub-recipe alone. The writes that end a line check it in
+//! their transaction: clearing the cart, removing a line by hand (`items.rs`), and a line
+//! removed in the linked app (`destination.rs`). An add, a rescale or a refresh never does, so
+//! an entry added with every line left out stays until the next of those writes. The entry goes
+//! as [`q::delete_list_recipe`] removes it; then its removed lines that have no source left are
+//! deleted for good. Left there, such a line would hold its food back at the next add
+//! (`removed` above), and the entry itself would turn the next add into a raise of an entry
+//! with no lines. A removed line another entry still has a source of stays. An extra line holds
+//! no source of an entry (its source has no `list_recipe_id`), so it keeps none on the list and
+//! stays as a line of its own. The write's own outbox row (`cleared`, `item_removed`) covers
+//! the change; its answer names the entries in `recipes_removed`.
 //!
 //! # Restoring a line, and the foods
 //!
@@ -390,7 +408,10 @@ struct ListState {
     recipes: HashMap<Uuid, ListRecipeRow>,
     staples: Vec<Staple>,
     staple_rows: Vec<(String, Vec<String>)>,
+    /// The skip in force: the request's, else the household's.
     skip: bool,
+    /// The household's setting, whatever the request says.
+    skip_default: bool,
     learned: HashMap<String, FoodAisleRow>,
     kept_apart: HashSet<Uuid>,
     know: Knowledge,
@@ -405,10 +426,8 @@ impl ListState {
         let rows: Vec<q::StapleRow> = q::staples(conn).await?.into_iter().filter(|s| s.state == "staple").collect();
         let staples = rows.iter().map(|s| Staple { food_key: s.food_key.clone(), name: s.name.clone(), synonyms: s.synonyms.clone() }).collect();
         let staple_rows = rows.iter().map(|s| (s.food_key.clone(), s.synonyms.clone())).collect();
-        let skip = match skip {
-            Some(s) => s,
-            None => q::setting_get(conn, "skip_staples").await?.as_deref() != Some("false"),
-        };
+        let skip_default = q::setting_get(conn, "skip_staples").await?.as_deref() != Some("false");
+        let skip = skip.unwrap_or(skip_default);
         let mut foods: Vec<(String, String)> = items.iter().map(|i| (i.name.clone(), i.food_key.clone())).collect();
         for e in entries {
             for off in &e.read.offered {
@@ -425,7 +444,7 @@ impl ListState {
         let ids: Vec<Uuid> = items.iter().map(|i| i.id).collect();
         let kept_apart = q::kept_apart(conn, &ids).await?;
         let know = Knowledge::load(conn, &foods).await?;
-        Ok(ListState { list, aisles, items, sources, recipes, staples, staple_rows, skip, learned, kept_apart, know })
+        Ok(ListState { list, aisles, items, sources, recipes, staples, staple_rows, skip, skip_default, learned, kept_apart, know })
     }
 
     fn item(&self, id: Uuid) -> Option<&ItemRow> {
@@ -884,6 +903,8 @@ fn plan(state: &ListState, entries: &[Entry], req: &AddRequest, learned: &Learne
         questions,
         skipped_staples,
         learned: learned.clone(),
+        suggesting: false,
+        skip_staples_default: state.skip_default,
     };
     Plan { preview, digest, lines, raises, questions: question_of, asks }
 }
@@ -1273,6 +1294,55 @@ fn family_of(all: &[ListRecipeRow], id: Uuid) -> Vec<Uuid> {
     out
 }
 
+/// What [`prune_empty_recipes`] took off a list.
+#[derive(Debug, Default)]
+pub(super) struct Pruned {
+    /// The recipe entries removed, sub-recipes included, in the order they were added.
+    pub recipes: Vec<Uuid>,
+    /// The removed lines deleted for good because they had no source left.
+    pub items: Vec<Uuid>,
+}
+
+/// Take off the list every recipe entry that no live line (open or ticked) has a source of,
+/// with its expanded sub-recipes: a top-level entry and its sub-recipes go together, and only
+/// when no entry of the family has a live line. What [`q::delete_list_recipe`] cleans up goes
+/// with them; then the removed lines that had a source of them and have no source left are
+/// deleted for good, so the next add of the recipe offers those lines again (a removed line
+/// would hold back its food: `removed` in the module documentation). A removed line that
+/// still has another source stays.
+///
+/// Called in the transaction of the write that ended a line (clearing the cart, removing a
+/// line, a line removed in the other app), after that write; never by an add, a rescale or a
+/// refresh. It looks at the whole list, so an entry left empty by an older version goes too.
+pub(super) async fn prune_empty_recipes(conn: &mut Conn, list_id: Uuid) -> AppResult<Pruned> {
+    let mut out = Pruned::default();
+    let all = q::list_recipes(conn, list_id).await?;
+    if all.is_empty() {
+        return Ok(out);
+    }
+    let live = q::live_list_recipe_ids(conn, list_id).await?;
+    let ids: HashSet<Uuid> = all.iter().map(|r| r.id).collect();
+    let mut roots: Vec<Uuid> = vec![];
+    for r in all.iter().filter(|r| r.parent_id.is_none_or(|p| !ids.contains(&p))) {
+        let family = family_of(&all, r.id);
+        if family.iter().any(|id| live.contains(id)) {
+            continue;
+        }
+        roots.push(r.id);
+        out.recipes.extend(family);
+    }
+    if roots.is_empty() {
+        return Ok(out);
+    }
+    let removed = q::removed_items_of_list_recipes(conn, &out.recipes).await?;
+    for id in &roots {
+        q::delete_list_recipe(conn, *id).await?;
+    }
+    out.items = q::sourceless_removed_items(conn, &removed).await?;
+    q::delete_items(conn, &out.items).await?;
+    Ok(out)
+}
+
 fn answer_of(a: &AnswerIn) -> AppResult<Answer> {
     Ok(match a.use_.trim() {
         "suggestion" => Answer::Suggestion,
@@ -1313,10 +1383,12 @@ impl AppService {
         let p = match first {
             Ok(p) => p,
             Err((asks, state)) => {
-                // at most one model call, with no connection held
-                let proposed = self.shopping_suggest(&asks, &aisles).await;
-                let learned = suggest::validate(&asks, &aisles, &proposed);
-                plan(&state, &entries, req, &learned)
+                // what the model said before, and at most one short wait for it, with no
+                // connection held
+                let got = self.shopping_suggest(&asks, &aisles).await;
+                let mut p = plan(&state, &entries, req, &got.learned);
+                p.preview.suggesting = got.suggesting;
+                p
             }
         };
         Ok(self.sealed(p).0)

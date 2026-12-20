@@ -276,7 +276,8 @@ Other rules:
 
 - **Pictures** come along with the recipes that are added or replaced: every picture such a
   recipe references (original pictures included) that is in the upload and not yet in the collection is written in the same
-  commit, with its thumbnails. A picture of the upload is refused when its name is not a picture
+  commit, with its thumbnails; a picture that comes without a thumbnail gets one made by the
+  server, which does not count against the import limits ([IMAGES.md](IMAGES.md#thumbnails)). A picture of the upload is refused when its name is not a picture
   path, its content is not that kind of picture, its content does not match the hash in its
   name, or it is larger than `SIMMER_IMAGE_MAX_BYTES` (`SIMMER_IMAGE_THUMB_MAX_BYTES` for a thumbnail). A
   referenced picture that is in neither place is counted as `missing`; the recipe keeps its
@@ -424,7 +425,8 @@ warning; the recipe is imported without it.
 
 **Pictures** of a converted recipe are written at `images/<hh>/<sha256>.<ext>` and named in its
 `image` line, as a picture uploaded in the editor; they appear in the report's `pictures` like
-the pictures of a backup. No thumbnail is made at import.
+the pictures of a backup. Their thumbnails are made at import, as for every picture that comes
+without one ([IMAGES.md](IMAGES.md#thumbnails)).
 
 **Importing the same export again** gives the same `.cook` texts under the same names, so every
 recipe is found to be already present (`identical`) and nothing is added.

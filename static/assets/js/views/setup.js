@@ -14,7 +14,8 @@
 //    second tick box, unticked, switches on shopping lists (`shopping.enabled = true` in `set`); it
 //    is not shown when a variable gives that setting. "Finish setup" sends it all
 //    (POST /api/setup/finish).
-// 3. "More options" opens the same settings as steps, in this order: how the server is reached,
+// 3. "More options" opens the same settings as steps, listed as a menu on the left in which
+//    every step can be opened at any time, in this order: how the server is reached,
 //    who may do what, the administrator's password, the database, the recipe store, the AI
 //    features, MCP, and the directory (LDAP) folded away as advanced; then a summary and Finish.
 //    Both ways work on one model and on the same panels (views/config/panels.js, over the
@@ -192,7 +193,7 @@ export async function showSetup(main, opts) {
     ].filter(Boolean);
     const allKeys = Object.keys(groups).flatMap((g) => model.keysOf(g));
     let at = 0;
-    let reached = 0;
+    const seen = new Set();     // the steps that were opened: marked in the menu
 
     const nav = el('ol', { class: 'setup-steps' });
     const sections = steps.map((s, i) => {
@@ -211,14 +212,15 @@ export async function showSetup(main, opts) {
 
     function paintNav() {
       setKids(nav, steps.map((s, i) => {
-        const b = el('button', { type: 'button', class: 'setup-step-link', 'aria-current': i === at ? 'step' : null, disabled: i > reached }, el('span', { class: 'setup-step-n', 'aria-hidden': 'true' }, String(i + 1)), el('span', {}, s.title));
+        // a menu: every step can be opened at any time. Finish checks them all (validateAll).
+        const b = el('button', { type: 'button', class: 'setup-step-link', 'aria-current': i === at ? 'step' : null }, el('span', { class: 'setup-step-n', 'aria-hidden': 'true' }, String(i + 1)), el('span', { class: 'setup-step-name' }, s.title));
         b.addEventListener('click', () => go(i));
-        return el('li', { class: i < at ? 'is-done' : null }, b);
+        return el('li', { class: i !== at && seen.has(i) ? 'is-done' : null }, b);
       }));
     }
     function go(i, { focus = true } = {}) {
       at = Math.max(0, Math.min(steps.length - 1, i));
-      reached = Math.max(reached, at);
+      seen.add(at);
       if (steps[at].id === 'summary') paintSummary();
       steps.forEach((s, n) => { s.el.hidden = n !== at; });
       paintNav();
@@ -450,11 +452,14 @@ export async function showSetup(main, opts) {
     finish.addEventListener('click', () => submit(finish));
     quickFinish.addEventListener('click', () => submit(quickFinish));
 
-    const box = el('div', { class: 'setup-wizard' },
+    // the steps: a menu of all of them on the left (above the step on a narrow screen), the
+    // step that is open beside it
+    const box = el('div', { class: 'setup-wizard setup-full' },
       el('h1', { class: 'setup-title', tabindex: '-1' }, 'Set up Simmer'),
-      el('p', { class: 'setup-switch' }, button({ label: 'Back to quick setup', icon: 'back', variant: 'quiet', size: 'sm', onClick: () => showQuick() })),
-      el('nav', { class: 'setup-nav', 'aria-label': 'Steps' }, nav),
-      sections);
+      el('div', { class: 'setup-layout' },
+        el('nav', { class: 'setup-nav', 'aria-label': 'Steps' }, nav,
+          el('p', { class: 'setup-switch' }, button({ label: 'Back to quick setup', icon: 'back', variant: 'quiet', size: 'sm', onClick: () => showQuick() }))),
+        el('div', { class: 'setup-main' }, sections)));
     return {
       show() { if (mode === 'quick') showQuick(); else showFull(); },
     };

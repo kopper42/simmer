@@ -410,16 +410,16 @@ function recipePage(r, keepStatus) {
   const heroBox = hero(r, pics, openAt, offer);
   if (heroBox) {
     // with a picture: Cook and Scale go under it (on phones they keep their place after the facts,
-    // CSS); Ask and the menu go on the top line, right of the back link
+    // CSS); Ask, Edit and the menu go right of the title (the way back is in the top bar)
     const [row, tools] = actionRow(r, status, true);
     parts.splice(3, 1);
     heroBox.append(row);
     // the labels go under the description, before the facts
     parts.splice(1, 0, parts.splice(2, 1)[0]);
-    const back = parts[0].querySelector('.back-link');
+    const h1 = parts[0].querySelector('h1');
     const top = el('div', { class: 'recipe-topline' });
-    back.replaceWith(top);
-    top.append(back, tools);
+    h1.replaceWith(top);
+    top.append(h1, tools);
   }
   // a long description folds to the height of the main picture, with More to open it
   foldLead(ctl, parts[0].querySelector('.lead'), heroBox && heroBox.querySelector('.recipe-hero-btn'));
@@ -788,8 +788,8 @@ export function metaPills(r) {
 }
 
 /**
- * Cook (primary), Scale, Ask and the "More" menu (Make a variation, Download .cook, Share, Print, History,
- * Keep screen on, Edit, Delete). Edit needs `can.modify`, Delete `can.remove`, Ask the `ask` feature and `can.ai`
+ * Cook (primary), Scale, Ask, Edit (a pencil, icon only) and the "More" menu (Make a variation, Download .cook,
+ * Share, Print, History, Keep screen on, Delete). Edit needs `can.modify`, Delete `can.remove`, Ask the `ask` feature and `can.ai`
  * (core/state.js), "Make a variation" also the `drafts` feature and `can.add`; Keep screen on needs a browser with the Screen Wake Lock API.
  * Share is there for every visitor: it sends the recipe as the page shows it (by weight while the
  * page shows weights, see `shown`) and prints for sharing through printRecipe({ sharing: true }).
@@ -811,11 +811,7 @@ function actionRow(r, status, split = false) {
   ];
   // a setting (ticked while the lock is held), so it has the tick's column and no icon of its own
   if (wakeLockSupported()) items.push({ label: AWAKE_LABEL.off, checked: false, toggle: true, onSelect: toggleAwake });
-  const changes = [
-    state.can('modify') && { label: 'Edit', icon: 'edit', href: link.edit(r.id) },
-    state.can('remove') && { label: 'Delete', icon: 'trash', danger: true, onSelect: () => deleteFlow(r, status).run() },
-  ].filter(Boolean);
-  if (changes.length) items.push({ separator: true }, ...changes);
+  if (state.can('remove')) items.push({ separator: true }, { label: 'Delete', icon: 'trash', danger: true, onSelect: () => deleteFlow(r, status).run() });
   const more = menu({ trigger: button({ label: 'More actions', icon: 'more', iconOnly: true }), label: 'More actions', items, align: 'end' });
   const dl = more.list.querySelector('a[href$="/cook"]');
   if (dl) dl.setAttribute('download', (r.slug || r.id) + '.cook');
@@ -830,10 +826,13 @@ function actionRow(r, status, split = false) {
     ? button({ label: 'Add to list', icon: 'cart-plus', class: 'recipe-shop', onClick: () => withModule(loadShopAdd, (m) => m.openAddToList(r), here), attrs: { 'aria-label': 'Add to list', title: 'Add to list' } })
     : null;
   const ask = state.aiOn('ask') ? button({ label: 'Ask', icon: 'ask', onClick: () => withModule(loadAsk, (m) => m.openAsk(r), here), size: split ? 'sm' : undefined }) : null;
-  if (!split) return el('div', { class: ['btn-row recipe-actions no-print', shop && 'has-shop'] }, cook, scale, shop, ask, more.wrap);
-  // with a picture: Cook and Scale under the picture, Ask and the menu at the top beside the back link
+  // Edit is used more than anything in the menu, so it is a button of its own between Ask and the
+  // menu: a pencil explains itself, and without a word the row is no longer on a phone
+  const edit = state.can('modify') ? button({ label: 'Edit', icon: 'edit', iconOnly: true, href: link.edit(r.id), class: 'recipe-edit', size: split ? 'sm' : undefined }) : null;
+  if (!split) return el('div', { class: ['btn-row recipe-actions no-print', shop && 'has-shop', edit && 'has-edit'] }, cook, scale, shop, ask, edit, more.wrap);
+  // with a picture: Cook and Scale under the picture, Ask, Edit and the menu at the top beside the back link
   more.wrap.querySelector('.btn').classList.add('btn-sm');
-  return [el('div', { class: ['btn-row recipe-actions no-print', shop && 'has-shop'] }, cook, scale, shop), el('div', { class: 'recipe-tools no-print' }, ask, more.wrap)];
+  return [el('div', { class: ['btn-row recipe-actions no-print', shop && 'has-shop'] }, cook, scale, shop), el('div', { class: 'recipe-tools no-print' }, ask, edit, more.wrap)];
 }
 
 /**

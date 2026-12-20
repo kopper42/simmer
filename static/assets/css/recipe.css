@@ -36,6 +36,9 @@ a.meta-pill:hover { color: var(--accent-hover, var(--accent)); text-decoration-t
   .recipe-actions { display: grid; grid-template-columns: 1fr 1fr auto; }
   .recipe-actions .recipe-cook { grid-column: 1 / -1; }
   .recipe-actions .btn { padding-inline: var(--s3); }
+  /* Edit (a pencil) has a column of its own before the menu */
+  .recipe-actions.has-edit { grid-template-columns: 1fr 1fr auto auto; }
+  .recipe-actions .btn-icon { padding: 0; }
 }
 .recipe-status:not(:empty), .recipe-stale { margin-bottom: var(--s5); }
 
@@ -54,13 +57,15 @@ a.meta-pill:hover { color: var(--accent-hover, var(--accent)); text-decoration-t
 .recipe-hero > .recipe-actions { margin-top: var(--s2); display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); }
 .recipe-hero > .recipe-actions .btn { padding-inline: var(--s3); min-width: 0; }
 .recipe-hero > .recipe-actions .recipe-cook { grid-column: auto; }
-/* with a picture, Ask and the menu sit on the top line, right of the back link */
-.recipe-topline { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); }
-.recipe-topline .back-link { align-self: center; }
-.recipe-tools { display: flex; align-items: center; gap: var(--s2); }
-/* with a mouse the 32px buttons hang into the space around the line, so the title does not move down */
-@media (pointer: fine) and (min-width: 600px) { .recipe-tools { margin-block: calc((1.5 * var(--fs-sm) - 32px) / 2); } }
+/* with a picture, Ask, Edit and the menu sit right of the title, level with its first line */
+.recipe-topline { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s3); }
+.recipe-topline > h1 { min-width: 0; }
+.recipe-tools { display: flex; align-items: center; gap: var(--s2); flex: none; }
 @media (max-width: 699px) {
+  /* a title too long to share its line gets the full width, with Ask, Edit and the menu on a line above it */
+  .recipe-topline { flex-wrap: wrap-reverse; align-items: center; }
+  .recipe-topline > h1 { max-width: 100%; }
+  .recipe-tools { margin-left: auto; }
   .recipe-head.has-hero .recipe-hero { display: contents; }
   .recipe-hero > .recipe-strip, .recipe-hero > .recipe-hero-ai { margin-top: calc(var(--s2) - var(--s4)); }
   .recipe-hero > .recipe-actions { margin-top: var(--s1); }
@@ -82,7 +87,7 @@ a.meta-pill:hover { color: var(--accent-hover, var(--accent)); text-decoration-t
   .recipe-head.has-hero .page-head .lead { max-width: 52ch; }
   .recipe-head.has-hero .recipe-desc { max-width: 52ch; }
 }
-/* beside the text the picture starts level with the title, under the back link (views/recipe.js alignHero) */
+/* beside the text the picture starts level with the title's letters (views/recipe.js alignHero) */
 @media screen and (min-width: 700px) { .recipe-head.has-hero .recipe-hero { margin-top: var(--hero-top, 0px); } }
 @media (min-width: 900px) {
   /* the same tracks as the body below (ingredients 1fr | gap | method 2fr), with the method column

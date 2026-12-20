@@ -118,16 +118,16 @@ than one item:
 | `POST /api/shopping/lists/{list}/items` | `{"text": "2 lemons\npaper towels"}` or `{"lines": ["2 lemons"]}` | `{"added": [Item], "change"}`. A line that reads as an amount and a food joins the line of that food by the merge rules; other text is kept as typed |
 | `PATCH /api/shopping/items/{item}` | any of `{"name", "amount", "note", "aisle_id", "reset_override": true}`, `expected_revision` (the item's) | `{"item": Item, "change"}`. `name` or `amount` set `override_text`; `aisle_id` also changes the food's aisle for later lists; `reset_override` goes back to the calculated amount |
 | `POST /api/shopping/items/{item}/answer` | `{"use": "suggestion"}`, `{"use": "apart"}` or `{"use": "text", "text": "4 onions"}`, `expected_revision` | `{"item": Item, "change"}` |
-| `DELETE /api/shopping/items/{item}` | | `{"removed": id, "change"}`. The line is marked removed and is not recreated by a rescale or a sync |
+| `DELETE /api/shopping/items/{item}` | | `{"removed": id, "recipes_removed": [ListRecipe ids], "change"}`. The line is marked removed and is not recreated by a rescale or a sync. When it was the last open or ticked line of a recipe on the list, the recipe leaves the list (see "When a recipe leaves the list by itself"); `recipes_removed` names it, else it is `[]`. A line removed already answers `[]` and no new change |
 | `POST /api/shopping/items/{item}/restore` | | `{"item": Item, "change"}`. A removed line comes back with its sources; an unticked one joins the open line of its food when there is one (and the answer is that line). 404 unless the line is removed. Adding the food by hand also brings a removed line back |
 | `POST /api/shopping/lists/{list}/check` | `{"items": [{"id", "checked": bool}]}` or `{"names": ["milk"], "checked": bool}` | `{"applied": [Item], "ambiguous": [{"name", "candidates": [{"id", "display_text"}]}], "not_found": ["…"], "change"}`. A tick sets a state and takes no revision. Unticking joins a line with its extra line |
-| `POST /api/shopping/lists/{list}/clear-checked` | | `{"removed": n, "change"}` |
+| `POST /api/shopping/lists/{list}/clear-checked` | | `{"removed": n, "recipes_removed": [ListRecipe ids], "change"}`. The ticked lines are deleted with their sources; the recipes left with no open or ticked line leave the list (see "When a recipe leaves the list by itself") and `recipes_removed` names them |
 
 ## Recipes on a list
 
 | Method and path | Body | Answer |
 |---|---|---|
-| `POST /api/shopping/lists/{list}/preview` | `AddRequest` | `Preview`. Writes nothing, and stores nothing the model said |
+| `POST /api/shopping/lists/{list}/preview` | `AddRequest` | `Preview`. Writes nothing to the database; what the model said is remembered in memory only (see "The model at add time") |
 | `POST /api/shopping/lists/{list}/recipes` | `AddRequest` plus `preview_token`, `learned`, `answers`, `exclude`, `include` | `{"detail": ListDetail, "added": [ListRecipe ids], "raised": [ListRecipe ids], "skipped": [{"line_id", "item_id", "reason": "removed"}], "change"}`; 409 `preview_expired` when the token is too old or something the preview showed has changed |
 | `PATCH /api/shopping/lists/{list}/recipes/{list_recipe}` | `{"servings": 6}` or `{"factor": 1.5}`, `expected_revision` (the list's) | `{"detail": ListDetail, "rescaled": [ListRecipe ids], "change"}`. An expanded sub-recipe is rescaled with its parent, by the same ratio |
 | `DELETE /api/shopping/lists/{list}/recipes/{list_recipe}` | `?expected_revision=N` | `{"detail": ListDetail, "removed": [ListRecipe ids], "change"}`. An expanded sub-recipe goes with its parent |
@@ -139,6 +139,24 @@ line stays ticked as bought, with the extra on one unticked line (`extra_of`) wh
 needed, and "bought 30 g, now needed 15 g" or "no longer needed" when less is; a line changed
 by hand keeps its text (and stays as a hand-added line when its last source goes); a removed
 line stays removed.
+
+### When a recipe leaves the list by itself
+
+A recipe stays on the list while any of its lines is open or ticked, its expanded sub-recipes'
+lines included. When the last of them goes (the cart is cleared, the last line is deleted, or
+it is deleted in the linked app), the recipe leaves the list with its sub-recipes, as if it had
+been removed: its skipped staples go too. A sub-recipe never leaves on its own while its parent
+stays. The lines of the recipe that were deleted before are then deleted for good, unless
+another recipe on the list still has a share in them, so adding the recipe again later adds it
+as new (not a raise), with all its lines. An extra line (`extra_of`) holds no share of a recipe
+and does not keep one on the list.
+
+This happens in the same write: the answer of clear-checked and of deleting a line names the
+recipes in `recipes_removed`, and the write's one outbox row (`cleared` or `item_removed`) and
+the list's revision cover it, so a reader of `/changes` reads the list again and finds the
+recipes gone. Adding, rescaling and refreshing never take a recipe off, so a recipe added with
+every line left out stays until the next clear or deleted line. A recipe left with no line by
+an older version of Simmer also goes at the next clear or deleted line.
 
 `AddRequest`:
 
@@ -192,7 +210,9 @@ line stays removed.
                       "amount_text": "1 tsp"}],
  "learned": {"aisles": [{"food_key": "yuzu kosho", "aisle": "International"}],
              "conversions": [{"food_key": "onion", "from_unit": "", "to_unit": "cup",
-                              "factor": 1.0}]}}
+                              "factor": 1.0}]},
+ "suggesting": false,
+ "skip_staples_default": true}
 ```
 
 - `index` is the entry's place in `recipes`; `parent` is the `index` of the recipe an expanded
@@ -228,8 +248,14 @@ line stays removed.
   preview). No question is asked for a line changed by hand, a line answered "apart" before or
   a removed line.
 - `skipped_staples`: the selected-but-for-being-a-staple lines.
-- `learned` is what the model proposed and the server accepted (see "The model at add time").
-  It is empty when the model was not asked.
+- `learned` is what the model proposed and the server accepted (see "The model at add time"),
+  now or in an earlier preview. It is empty when the model was not asked or did not know.
+- `suggesting` is true when a call to the model that may still add aisles or suggestions to
+  this preview is running. Ask for the preview again a little later to get them. It is false
+  in every other case, and always in the fresh preview of a 409.
+- `skip_staples_default` is the household's "skip staples" setting (`skip_staples` of `GET
+  /api/shopping/staples`), whatever the request's `skip_staples` says.
+- The token covers neither `suggesting` nor `skip_staples_default`.
 
 The commit sends the same `AddRequest` again with:
 
@@ -263,13 +289,21 @@ preview of the same request, in the error object. A tick does not spoil a token:
 puts the amount on an extra line. A line of another food does not either.
 
 **The model at add time.** With `[ai.features] shopping` on and a model configured, a preview
-asks the model once at most, with a 4 second limit, about what the rules do not know: the aisle
-of each food that would make a new line and has no learned aisle and no rule, and a conversion
-for each `conversion` question without a suggestion. An aisle counts only when it names an aisle
-of the list's store; a conversion only when it is positive and uses the question's units. When
-the feature is off, the model is busy or slow, or its answer is not usable, the preview goes on
-with the rules and says nothing. The commit checks `learned` the same way and never calls the
-model. The caller needs `shopping_write`, not `ai`.
+asks the model about what the rules do not know: the aisle of each food that would make a new
+line and has no learned aisle and no rule, and a conversion for each `conversion` question
+without a suggestion. The server remembers the answers in memory (not in the database) until it
+restarts: an aisle per store and food, a conversion per food and units, for 24 hours, and "the
+model did not know" for one hour. A preview takes what is remembered and asks only about the
+rest, so the same question is not asked twice. It waits for the model 2 seconds at most; a
+slower answer is remembered when it comes (the call may take 30 seconds), and the preview says
+`suggesting: true` meanwhile. Only one call runs at a time; a preview that finds one running does
+not wait for it. After a call that failed (no answer, an error, or too slow) the model is not
+asked for 60 seconds. An aisle counts only when it names an aisle of the list's store; a
+conversion only when it is positive and uses the question's units. When the feature is off, the
+model is busy or slow, or its answer is not usable, the preview goes on with the rules and
+reports no error. The commit checks `learned` the same way and never calls the model or uses
+what the server remembers, so a token stays good when a later preview knows more. The caller
+needs `shopping_write`, not `ai`.
 
 ## Staples, aisles and household settings
 

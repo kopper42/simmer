@@ -70,6 +70,15 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Give every picture file without a thumbnail one, made from it, in one commit; the
+    /// one-time pass for pictures stored before the server made thumbnails itself, or pushed
+    /// to the git server by hand (docs/IMAGES.md). Prints a JSON report.
+    MakeThumbnails {
+        /// List the pictures that would get a thumbnail, and those passed over and why,
+        /// without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Write a backup archive (docs/BACKUP.md) to FILE: every recipe file, the pictures they
     /// use and the tag and category definitions, from the indexed state. Not in it: settings,
     /// tokens, keys and the change history.
@@ -243,7 +252,7 @@ async fn main() -> anyhow::Result<()> {
         }
         // import: the import itself syncs and indexes under the lock, then commits
         // sync: the sync below is the only reset
-        Cmd::ImportDir { .. } | Cmd::Import { .. } | Cmd::Sync { .. } | Cmd::ExportTaxonomy { .. } | Cmd::AssignIds { .. } | Cmd::GcImages { .. } => {
+        Cmd::ImportDir { .. } | Cmd::Import { .. } | Cmd::Sync { .. } | Cmd::ExportTaxonomy { .. } | Cmd::AssignIds { .. } | Cmd::GcImages { .. } | Cmd::MakeThumbnails { .. } => {
             svc.ensure_clone().await?
         }
         // export: reads the index only; the clone is not touched
@@ -294,6 +303,11 @@ async fn main() -> anyhow::Result<()> {
         Cmd::GcImages { dry_run } => {
             let svc = svc.as_caller(simmer::models::Caller::cli());
             let r = svc.gc_images(dry_run).await?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::MakeThumbnails { dry_run } => {
+            let svc = svc.as_caller(simmer::models::Caller::cli());
+            let r = svc.make_thumbnails(dry_run).await?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::ExportBackup { file, with_accounts } => {

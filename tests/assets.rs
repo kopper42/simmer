@@ -275,11 +275,12 @@ fn the_page_preloads_its_start_up_modules_and_not_the_ones_loaded_on_demand() {
         .filter_map(|l| l.strip_suffix(r#"">"#))
         .map(str::to_string)
         .collect();
-    for must in ["js/shell.js", "js/core/api.js", "js/core/router.js", "js/core/state.js", "js/core/ui.js", "js/core/dom.js", "js/core/icons.js", "js/core/pictures.js"] {
+    for must in ["js/shell.js", "js/core/api.js", "js/core/router.js", "js/core/state.js", "js/core/ui.js", "js/core/dom.js", "js/core/icons.js", "js/core/pictures.js", "js/core/install.js"] {
         assert!(preloaded.iter().any(|p| p == must), "{must} is preloaded: {preloaded:?}");
     }
-    // the dialogs of the menu, the QR encoder and the views come later, with import()
-    for never in ["js/views/share.js", "js/views/recipe-share.js", "js/views/mcp-connect.js", "js/views/theme-picker.js", "js/views/password.js", "js/views/timer-new.js", "js/core/qr.js", "js/vendor/qrcode.js", "js/views/recipe.js", "js/views/home.js"] {
+    // the dialogs of the menu (the iPhone steps of "Install app" too), the QR encoder and the
+    // views come later, with import()
+    for never in ["js/views/share.js", "js/views/recipe-share.js", "js/views/mcp-connect.js", "js/views/theme-picker.js", "js/views/password.js", "js/views/timer-new.js", "js/views/install.js", "js/core/qr.js", "js/vendor/qrcode.js", "js/views/recipe.js", "js/views/home.js"] {
         assert!(!preloaded.iter().any(|p| p == never), "{never} is not part of the start-up: {preloaded:?}");
     }
     for p in &preloaded {

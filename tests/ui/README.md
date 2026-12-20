@@ -53,7 +53,7 @@ A test is never skipped or deleted to make a suite pass; when markup changes, ch
 asserts. Do not run `run-real.sh` at the same time as `cargo test` on the same `DEV_DB`.
 
 One file per area: `shell`, `auth`, `security`, `core` (router, dialogs, sheets, menus, toasts,
-cooktext, render), `timers` (the store and the dock: chip and ad-hoc timers, a reload, "Start again", the repeating alarm, the tab title), `timer_new` (the "Start a timer" dialog: presets, own time and name, errors, first focus, the bottom sheet), `share` ("Open on phone": the home page, a recipe and a shopping list, the switch, the printed label), `home`, `tag_groups` (the home filter menus when tag groups are defined; `home` keeps the pill row), `filters_phone` (those menus under 600px: the Filters button, its chips and its sheet), `recipe`, `keep_awake` (the recipe page's "Keep screen on" with a fake wake lock), `recipe_share` (the recipe page's Share: the text, a fake `navigator.share` with and without the picture, a fake clipboard, Save as PDF without this server's code, by weight), `scale_ask`, `cook_mode`, `add`,
+cooktext, render), `timers` (the store and the dock: chip and ad-hoc timers, a reload, "Start again", the repeating alarm, the tab title), `timer_new` (the "Start a timer" dialog: presets, own time and name, errors, first focus, the bottom sheet), `share` ("Open on phone": the home page, a recipe and a shopping list, the switch, the printed label), `install` ("Install app": a faked `beforeinstallprompt`, accepted and dismissed, the iPhone sheet in Safari and Chrome, the installed app), `home`, `tag_groups` (the home filter menus when tag groups are defined; `home` keeps the pill row), `filters_phone` (those menus under 600px: the Filters button, its chips and its sheet), `recipe`, `keep_awake` (the recipe page's "Keep screen on" with a fake wake lock), `recipe_share` (the recipe page's Share: the text, a fake `navigator.share` with and without the picture, a fake clipboard, Save as PDF without this server's code, by weight), `scale_ask`, `cook_mode`, `add`,
 `draft_queue`, `editor`, `library`, `pictures` (recipe pictures on every screen), `originals` (original pictures: a picture draft's `source_images` in the form, the editor's group, the recipe page's row), `quality` (recipe quality: Author, the Suggestions list of preview warnings, suggested labels, the link to the original) and `requests` (how the page talks to the server: shared GETs per auth generation, cancelling per caller, Home's search and the editor's preview cancelled when superseded, no preview while it is off screen, 304 revalidation, picture loading hints, the recipe page's layout observers). Journeys that cross screens are tested through the real views on both
 sides: a draft from `add` saved in the editor (`add.test.cjs`), "Save as new recipe" from Scale
 (`scale_ask.test.cjs`), the editor's form kept across a trip to the Add screens
@@ -109,7 +109,9 @@ Files:
   have any field of the contract's Item); `SAMPLE` holds a line of every kind; `stub.shopEdit(list,
   fn)` changes a list behind the page's back. Previews are worked out from the lines a recipe
   offers (`offers` in the seed, else its ingredients); `stub.shopExpirePreviews(n)` makes the next
-  commits answer `preview_expired`; `OFFERS` / `ADD_SAMPLE` give Garlic Pasta a line of every kind.
+  commits answer `preview_expired`; `stub.shopSuggesting(n, { aisles, suggestions })` makes the next
+  `n` previews say `suggesting: true` and the ones after bring the AI's aisles and suggestions;
+  `OFFERS` / `ADD_SAMPLE` give Garlic Pasta a line of every kind.
   Its answers follow the real server (ids, `learned`, `removed` vs `gone`, conflicts, the text
   export); the seed may give `stores`. Tested in `shopping.test.cjs` and `shopping_add.test.cjs`;
   the import's shopping part (`importShoppingFail` makes it fail) in `backup.test.cjs`.

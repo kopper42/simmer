@@ -16,7 +16,11 @@ images/<first two hex digits>/<sha256 of the FULL picture>.thumb.<jpg|png|webp> 
 ```
 
 The name is the content hash, so a picture is stored once however many recipes use it, and the
-content behind a path never changes. Only paths that match this pattern exactly (lowercase hex,
+content behind a path never changes. A picture has at most one thumbnail; the server makes one
+when a picture comes without it (see "Thumbnails" below), so the optional file is missing only
+for a picture that is its own thumbnail, one that cannot be decoded, or one stored by an
+earlier version (or pushed to the git server by hand) that `simmer make-thumbnails` has not
+been run for. Only paths that match this pattern exactly (lowercase hex,
 directory equal to the first two digits of the hash) count as pictures. Postgres holds only a
 projection (`image_files`: path, blob, size, width and height read from the file header;
 `recipes.image_path`: the main picture; `recipe_images`: the main, gallery and step pictures,
@@ -82,12 +86,15 @@ follows `images` when both are new. Whole-file
 ## Upload and save
 
 1. `POST /api/images` (or the MCP tool `images_upload`) with `{media_type, data (base64), thumb?}`.
-   The server checks the declared type against the magic number (JPEG, PNG, WebP only; no
-   decoding library, no re-encoding), reads width and height from the header, enforces the
+   The server checks the declared type against the magic number (JPEG, PNG, WebP only; the
+   picture is never re-encoded), reads width and height from the header, enforces the
    limits and stores the bytes in the **pending area** (`SIMMER_IMAGES_PENDING_DIR`): a flat directory,
    mode 0700, files 0600 named only from the hash, written to a temporary name, fsynced and
    renamed; symbolic links are never followed. Answer `201` with `pending: true`, or `200` with
-   `pending: false` when the indexed repository already has the picture.
+   `pending: false` when the indexed repository already has the picture. Without `thumb`, the
+   server makes the thumbnail (see "Thumbnails"); the answer's `thumb` names it, and is `null`
+   only when none is needed or none can be made. A `thumb` sent by the client is kept as it is,
+   and a thumbnail the picture already has (in the repository or pending) stays the one.
 2. The client references the returned `path` and saves the recipe. Inside the write lock, after
    the recipe text is checked against the fetched remote head, every referenced picture that is
    not in the tree is copied from the pending area (with its pending thumbnail) into the **same
@@ -105,8 +112,10 @@ follows `images` when both are new. Whole-file
 `POST /api/recipes/draft` with `source: "url"` fetches the picture named by the page's
 schema.org data (`image`: a URL, an ImageObject or a list) through the same fetcher as the page
 (same address rules, redirects re-checked, time limit), at most `SIMMER_IMAGE_MAX_BYTES`, type by magic
-number; it is stored as a pending upload (no thumbnail) and returned as `draft.image`. Any
-failure is a warning and the draft has no `image`.
+number; it is stored as a pending upload, with a thumbnail made by the server as for an upload
+without `thumb`, and returned as `draft.image`. A video's picture (`source: "url"` with a video
+address) is fetched and kept the same way. Any failure is a warning and the draft has no
+`image`.
 
 ### Drafts from pictures
 
@@ -120,6 +129,84 @@ paths are `draft.source_images`, in the request's order; the create request carr
 cannot be decoded, it does not fit the limit, the pending area is full) is a warning on the draft,
 `Picture 2 was not kept with the recipe: <why>.`; the draft is answered anyway. Nothing is kept when
 the request fails, no recipe is found or the answer is a choice of recipes (`kind: "choose"`).
+
+## Thumbnails
+
+Lists and cards show a picture's thumbnail when it has one (`thumb_url`), else the full
+picture. Every way a picture comes in makes the thumbnail when none came with it:
+
+| Way in | Thumbnail |
+|---|---|
+| `POST /api/images`, `images_upload` with `thumb` | the client's, kept as sent |
+| `POST /api/images`, `images_upload` without `thumb`; the picture of a URL or video draft | made by the server, stored pending beside the picture |
+| a picture made by AI, the original pictures of a picture draft | made with the picture ("Pictures made by AI", step 3) |
+| an import (backup, recipe files, other apps' exports, git repository, folder, web addresses, the sample set) | the upload's own when it has one; otherwise made by the server and written in the import's commit, beside the picture |
+| a picture pushed to the git server by hand, or stored by an earlier version | made by `simmer make-thumbnails` (below) |
+
+**How it is made.** From the full picture, which is only read: its bytes, and so its name and
+hash, stay as they are. The bytes must be JPEG, PNG or WebP by magic number and are decoded
+with the limits of "Pictures made by AI", step 3 (at most 8192 px per side, allocation limits;
+the decoder is the `image` crate with its `jpeg`, `png` and `webp` features, so WebP is
+decoded too). The pixels are turned upright as the EXIF orientation says and transparency is
+flattened onto white; the thumbnail is a JPEG with the longest side 480 px (never enlarged),
+quality 80, lowered step by step to fit `SIMMER_IMAGE_THUMB_MAX_BYTES`. It is named after the
+full picture: `images/<hh>/<sha256 of the full picture>.thumb.jpg`. The work runs on the
+blocking pool under the picture permit, one picture at a time per request.
+
+**When none is made.** A picture whose longest side is at most 480 px **and** whose size is at
+most `SIMMER_IMAGE_THUMB_MAX_BYTES` is its own thumbnail: a thumbnail would be neither smaller
+on screen nor lighter to load. A small but heavy picture (a 480x270 PNG of 400 KB, over the default limit of 307200 bytes)
+does get one. A picture that cannot be decoded
+(damaged, larger than the decode limits, not what its name says), or whose thumbnail does not
+fit the limit even at the lowest quality, gets none; that is not an
+error: the picture is stored, imported or kept as before and an `info` log line says why. A
+thumbnail the picture already has, of any type, is never replaced or joined by a second one.
+
+**Imports.** The thumbnails are made once per upload, at its first preview or apply (outside
+the repository lock), for every full picture of the upload that has no thumbnail beside it and
+none in the index. They are kept in the upload's staging directory and are not part of the
+upload: they do not count against `SIMMER_IMPORT_UNPACKED_MAX_BYTES`,
+`SIMMER_IMPORT_ARCHIVE_MAX_ENTRIES` or the other import limits (each is at most
+`SIMMER_IMAGE_THUMB_MAX_BYTES`), so a valid import never fails because of them, and they do not
+change the upload's identity (preview tokens). A made thumbnail is written only with its
+picture's recipe, and not when the repository already has a thumbnail of that picture.
+
+**Pictures already in the repository.** One command, once after upgrading (and again after
+pictures were pushed to the git server by hand):
+
+```bash
+simmer make-thumbnails --dry-run   # JSON: what would get a thumbnail, and what is passed over and why
+simmer make-thumbnails             # adds them in one commit (trailer Op-Type make_thumbnails)
+```
+
+It covers every full picture file at the remote head that matches the path pattern and has no
+thumbnail, whether a recipe references it or not (finding the references would mean reading
+every recipe file; a picture no recipe uses is `gc-images`' business, which removes its
+thumbnail with it). The report:
+
+```json
+{ "dry_run": false,
+  "made": [ { "path": "images/3f/3f2a….jpg", "thumb": "images/3f/3f2a….thumb.jpg", "bytes": 1843021, "width": 4257, "height": 6385 } ],
+  "skipped": [ { "path": "images/0c/0c41….png", "bytes": 4120, "width": 300, "height": 200, "reason": "small", "why": "it is its own thumbnail: …" },
+               { "path": "images/9a/9a07….jpg", "bytes": 52311, "width": 1000, "height": 800, "reason": "unreadable", "why": "the picture cannot be decoded: …" } ],
+  "commit": "5d1e…" }
+```
+
+`bytes`, `width` and `height` are the full picture's (from its header). `reason` is `small`
+(its own thumbnail), `unreadable` (cannot be decoded or read; `width`/`height` are `null` when
+the header cannot be read either) or `changed` (the repository changed while the command ran,
+below). `commit` is `null` on a dry run and when nothing was made. A picture that cannot be
+decoded does not fail the run. A second run makes nothing and commits nothing (the small and
+unreadable pictures are listed again).
+
+The repository lock is held to fetch and list the pictures, then released while the pictures
+are read and the thumbnails made (one picture at a time, kept in a private temporary directory
+under the data directory, never the whole collection in memory), and taken again to write and
+commit: the head is fetched and listed again, and a thumbnail is written only when its picture
+is still there without one (the others are reported as `changed`). So a collection with
+hundreds of large pictures does not keep saves waiting while it is decoded. The commit is
+pushed and indexed like `gc-images`' (the incremental index step reads the new thumbnails'
+headers), so `thumb_url` appears in `GET /api/recipes` at once, without a full reindex.
 
 ## Serving
 
@@ -209,7 +296,10 @@ machine with many pictures.
   simmer gc-images             # removes them in one commit (trailer Op-Type gc_images)
   ```
 
-  It works on the fetched remote head under the write lock, like any other write.
+  It works on the fetched remote head under the write lock, like any other write. Its companion
+  for missing thumbnails is `simmer make-thumbnails` ("Thumbnails" above). Imports are the
+  exception on the adding side: they write the pictures their recipes reference (with
+  thumbnails, made when missing) in their own commit.
 - **Restoring an earlier version** of a recipe (History, `POST /api/recipes/{id}/restore`) brings back
   the picture files that version references and that have since been removed: they are copied from the
   old commit, with their thumbnails, in the restore's own commit. A picture found nowhere is refused
@@ -222,7 +312,8 @@ machine with many pictures.
   such archives (zip exports and backup exports together) are written at once; more wait. **Import** reads `.cook` text only: picture files in an export are
   not imported (picture import is not built), so imported recipes keep their references and the
   pictures appear once the files are pushed to the repository (or the references are removed).
-  Export backup and Import (`/api/backup/...`, [BACKUP.md](BACKUP.md)) do carry the pictures.
+  Export backup and Import (`/api/backup/...`, [BACKUP.md](BACKUP.md)) do carry the pictures,
+  and Import makes the thumbnails a picture comes without ("Thumbnails" above).
 
 ## Pictures made by AI
 

@@ -48,6 +48,24 @@ html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: 
 .setup-card .form-error .banner-msg { white-space: pre-line; }
 /* the quick screen: the parts that are asked, one under the other in one card */
 .setup-switch { margin: 0; display: flex; justify-content: center; }
+/* the steps: a menu of all of them and, next to it, the one that is open. On a narrow screen
+ * the menu is the row of pills above the step; from 900px it stands on the left. */
+.setup-layout { display: flex; flex-direction: column; gap: var(--s4); min-width: 0; }
+.setup-nav { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; }
+.setup-main { min-width: 0; }
+@media (min-width: 900px) {
+  .setup-page:has(.setup-full) { max-width: calc(760px + 15rem + var(--s6) + 2 * var(--gutter)); }
+  .setup-layout { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: var(--s6); align-items: start; }
+  .setup-nav { position: sticky; top: var(--s4); max-height: calc(100vh - 2 * var(--s4)); overflow-y: auto; }
+  .setup-steps { flex-direction: column; flex-wrap: nowrap; justify-content: flex-start; gap: 2px; }
+  .setup-step-link {
+    width: 100%; justify-content: flex-start; text-align: left; padding: var(--s2) var(--s3) var(--s2) var(--s2);
+    border-radius: var(--r-sm); font-size: var(--fs-md); color: var(--ink);
+  }
+  .setup-step-link[aria-current="step"] { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+  .setup-step-name { min-width: 0; overflow-wrap: anywhere; }
+  .setup-switch { justify-content: flex-start; padding-top: var(--s3); border-top: 1px solid var(--line); }
+}
 .setup-part { display: flex; flex-direction: column; gap: var(--s3); min-width: 0; padding-top: var(--s4); border-top: 1px solid var(--line); }
 .setup-part > h2 { font-size: var(--fs-lg); }
 .setup-proxy { padding-top: var(--s4); border-top: 1px solid var(--line); }

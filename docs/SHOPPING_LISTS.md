@@ -319,6 +319,11 @@ One "edited" mark would freeze too much, so three things are kept apart:
   calculated amount. When the last source is removed, the line stays as a hand-added one.
 - **Deleting a line** sets `removed_at`. Nothing recreates it until a person adds that food
   again by hand or adds a recipe and ticks it in the dialog.
+- **A recipe with no line left** leaves "Recipes on this list" by itself: once none of its
+  lines (its sub-recipes' included) is open or ticked, because the cart was cleared or the last
+  line deleted, here or in the linked app. Its deleted lines that no other recipe on the list
+  shares are then deleted for good, so the next "Add to list" of the recipe adds it as new, with
+  all its lines.
 
 A ticked line means "bought". After that:
 
@@ -328,7 +333,7 @@ A ticked line means "bought". After that:
 | A recipe is rescaled up | amount grows | as above |
 | A recipe is rescaled down or removed | amount shrinks, or the line goes | the line stays ticked and shows "bought 4 cups, now needed 3" |
 | Untick | n/a | the line and any extra line for the same food become one again |
-| Clear "In the cart" | n/a | the ticked lines are removed, their sources with them |
+| Clear "In the cart" | n/a | the ticked lines are removed, their sources with them; a recipe left with no line leaves the list |
 
 ### 4.5 Writes from several people
 
@@ -388,9 +393,12 @@ feature switch and `[mcp] mode` decide (section 7).
 **The AI at add time** is a fifth AI feature, `[ai.features] shopping`, under the master switch
 `[ai] enabled`. It guesses the aisle of a new food and suggests results for merges that are
 asked. The call is made by the server as part of the add; the user needs `shopping_write`, not
-`ai`, and is shown a suggestion, never the model's text. When the feature is off, the endpoint
-is unset, a request is already running (`429 busy`) or the answer takes longer than a few
-seconds, the add goes on with rules alone: the food goes to Other and the amounts stay apart.
+`ai`, and is shown a suggestion, never the model's text. The server remembers the answers in
+memory, so a food is asked about once, and a preview waits for the model 2 seconds at most: a
+later answer is used by the next preview. When the feature is off, the endpoint is unset, a
+request is already running (`429 busy`), the model failed a short while ago or the answer is
+not there yet, the add goes on with rules alone: the food goes to Other and the amounts stay
+apart.
 
 Other settings, in the form of [SETTINGS.md](SETTINGS.md): `[shopping] unit_hint` (off, metric,
 us), `[shopping] offline` (section 8a) and the destination's settings in section 6.4.

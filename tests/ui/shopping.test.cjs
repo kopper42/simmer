@@ -40,19 +40,69 @@ test('navigation: with the switch on, "Shopping list" is an icon in the top bar 
     await bar.waitFor();
     assert.equal(await bar.getAttribute('href'), '#/shopping');
     // an icon with no words on the page: the name is the tooltip and the accessible name
-    assert.equal(await bar.textContent(), '');
-    assert.equal(await bar.getAttribute('aria-label'), 'Shopping list');
-    assert.equal(await bar.getAttribute('title'), 'Shopping list');
+    // (the number in its corner says how many lines are to buy, and the name says it too)
+    const badge = bar.locator('.shop-link-count');
+    await badge.waitFor();
+    assert.equal(await bar.textContent(), '7');
+    assert.equal(await badge.getAttribute('aria-hidden'), 'true');
+    assert.equal(await bar.getAttribute('aria-label'), 'Shopping list, 7 to buy');
+    assert.equal(await bar.getAttribute('title'), 'Shopping list, 7 to buy');
     assert.equal(await bar.locator('svg').getAttribute('data-icon'), 'cart');
     assert.ok((await bar.boundingBox()).width <= 44, 'icon only');
-    assert.equal(await page.getByRole('link', { name: 'Shopping list', exact: true }).getAttribute('href'), '#/shopping');
+    // the number sits inside the link's corner
+    const [lb, bb] = [await bar.boundingBox(), await badge.boundingBox()];
+    assert.ok(bb.x >= lb.x && bb.x + bb.width <= lb.x + lb.width + 0.5 && bb.y >= lb.y && bb.y + bb.height <= lb.y + lb.height, JSON.stringify([lb, bb]));
+    assert.equal(await page.getByRole('link', { name: 'Shopping list, 7 to buy', exact: true }).getAttribute('href'), '#/shopping');
     await page.getByRole('button', { name: 'Menu, logged in as alice' }).click();
     const item = page.getByRole('menuitem', { name: 'Shopping list' });
+    assert.equal(await item.locator('.menu-count').textContent(), '7');
     assert.equal(await item.getAttribute('href'), '#/shopping');
     await item.click();
     await ready(page);
     assert.equal(await page.title(), 'Groceries · Simmer');
   }));
+
+test('the cart\'s number: none for an empty list; it follows ticks on the list page at once and lines added elsewhere', () =>
+  withPage({ hash: '#/', login: 'alice', stub: { shopping: ON } }, async ({ page, stub }) => {
+    const bar = page.locator('.topbar .shop-link');
+    await bar.waitFor();
+    await waitForRequests(stub, 'GET', '/api/shopping/lists');
+    await settle(page);
+    // nothing to buy: no number, and the plain name
+    assert.equal(await bar.locator('.shop-link-count').isVisible(), false);
+    assert.equal(await bar.getAttribute('aria-label'), 'Shopping list');
+    assert.equal(await bar.getAttribute('title'), 'Shopping list');
+    await page.getByRole('button', { name: 'Menu, logged in as alice' }).click();
+    assert.equal(await page.getByRole('menuitem', { name: 'Shopping list' }).locator('.menu-count').count(), 0);
+    await page.keyboard.press('Escape');
+  }).then(() => withPage({ hash: '#/shopping', login: 'alice', stub: STUB }, async ({ page, stub }) => {
+    await ready(page);
+    const badge = page.locator('.topbar .shop-link-count');
+    assert.equal(await badge.textContent(), '7');
+    // a tick: one less, said by the list page itself (no read of the lists for it)
+    const countReads = () => stub.log.filter((r) => r.method === 'GET' && r.path === '/api/shopping/lists' && !r.query.archived).length;
+    assert.equal(countReads(), 1, 'one read at the start');
+    const reads = countReads();
+    await line(page, 'towels').getByRole('checkbox').check();
+    assert.equal(await badge.textContent(), '6');
+    await waitForRequests(stub, 'POST', '/api/shopping/lists/groceries/check');
+    await line(page, 'towels').getByRole('checkbox').uncheck();
+    assert.equal(await badge.textContent(), '7');
+    await page.waitForTimeout(500);
+    assert.equal(countReads(), reads);
+    // another list is open: the number is still the default list's
+    await page.evaluate(() => { location.hash = '#/shopping/costco'; });
+    await ready(page, 'Costco run');
+    await settle(page);
+    assert.equal(await badge.textContent(), '7');
+    // on another page, a change this page sends to the lists is followed by a read of the number
+    await page.evaluate(() => { location.hash = '#/'; });
+    await page.locator('.recipe-grid, .empty-state').first().waitFor();
+    stub.shopEdit('groceries', (s, list) => { for (const it of s.items.values()) if (it.list_id === list.id && it.id !== 'onions') it.checked = true; });
+    await page.evaluate(() => import('/assets/js/core/api.js').then((m) => m.api('/api/shopping/lists/costco/items', { method: 'POST', body: { text: 'batteries' } })));
+    await page.waitForFunction(() => document.querySelector('.topbar .shop-link-count').textContent === '1');
+    assert.equal(await page.locator('.topbar .shop-link').getAttribute('aria-label'), 'Shopping list, 1 to buy');
+  })));
 
 test('navigation: a phone has the entry in the menu only; the bar still fits 320px', () =>
   withPage({ hash: '#/', login: 'alice', stub: STUB, viewport: { width: 320, height: 640 } }, async ({ page }) => {
@@ -329,6 +379,56 @@ test('the cart: "Clear" asks, then takes the ticked lines off', () =>
     await waitForRequests(stub, 'POST', '/api/shopping/lists/groceries/clear-checked');
     assert.equal(stub.shopState().items.get('broth').gone, true, 'deleted for good, not removed');
     await page.locator('#toasts .toast', { hasText: 'The cart is cleared (1 line).' }).waitFor();
+  }));
+
+test('the cart: a recipe whose last line is cleared leaves "Recipes on this list" at once', () =>
+  withPage({ hash: '#/shopping', login: 'alice', stub: STUB }, async ({ page, stub }) => {
+    await ready(page);
+    const stew = page.locator('.shop-recipe[data-list-recipe-id="lr-stew"]');
+    await stew.waitFor();
+    // Old Stew is the ticked broth and the onions (shared with Garlic Pasta): tick the onions too
+    await line(page, 'onions').getByRole('checkbox').check();
+    await waitForRequests(stub, 'POST', '/api/shopping/lists/groceries/check');
+    await cart(page).getByRole('button', { name: 'Clear' }).click();
+    await page.getByRole('dialog', { name: 'Clear the cart?' }).getByRole('button', { name: 'Clear' }).click();
+    await stew.waitFor({ state: 'detached' });
+    await page.locator('.shop-recipe[data-list-recipe-id="lr-pasta"]').waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Add kosher salt (1 tsp) to the list' }).count(), 1, 'Garlic Pasta\'s skipped staple stays');
+  }));
+
+test('the cart: cleared on another device, the recipe leaves the panel with the next poll', () =>
+  withPage({ hash: '#/shopping', login: 'alice', stub: STUB, clock: true }, async ({ page, stub }) => {
+    await ready(page);
+    const stew = page.locator('.shop-recipe[data-list-recipe-id="lr-stew"]');
+    await stew.waitFor();
+    stub.shopEdit('groceries', (s) => { s.items.get('onions').checked = true; });
+    // another device clears the cart (a request of its own, not through this page)
+    await page.evaluate(() => import('/assets/js/core/api.js').then((m) => m.api('/api/shopping/lists/groceries/clear-checked', { method: 'POST' })));
+    await page.clock.runFor(5100);
+    await stew.waitFor({ state: 'detached' });
+    assert.equal(await page.locator('.shop-recipe[data-list-recipe-id="lr-pasta"]').count(), 1);
+  }));
+
+test('deleting the last line of a recipe: the recipe leaves the panel; "Undo" adds the text again', () =>
+  withPage({ hash: '#/shopping', login: 'alice', stub: STUB }, async ({ page, stub }) => {
+    await ready(page);
+    const stew = page.locator('.shop-recipe[data-list-recipe-id="lr-stew"]');
+    // the ticked broth cleared: Old Stew keeps the onions
+    await cart(page).getByRole('button', { name: 'Clear' }).click();
+    await page.getByRole('dialog', { name: 'Clear the cart?' }).getByRole('button', { name: 'Clear' }).click();
+    await cart(page).waitFor({ state: 'detached' });
+    await stew.waitFor();
+    const text = stub.shopState().items.get('onions').display_text;
+    await page.getByRole('button', { name: `Change ${text}` }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete' }).click();
+    await waitForRequests(stub, 'DELETE', '/api/shopping/items/onions');
+    await stew.waitFor({ state: 'detached' });
+    await page.locator('.shop-recipe[data-list-recipe-id="lr-pasta"]').waitFor();
+    await page.locator('#toasts .toast', { hasText: `Deleted “${text}”.` }).getByRole('button', { name: 'Undo' }).click();
+    const [req] = await waitForRequests(stub, 'POST', '/api/shopping/lists/groceries/items');
+    assert.deepEqual(req.body, { text });
+    assert.equal(posts(stub, /\/restore$/).length, 0, 'the line is gone for good: nothing to restore');
+    await page.locator('#toasts .toast', { hasText: `“${text}” is back on the list.` }).waitFor();
   }));
 
 test('grouping by recipe, kept in this browser', () =>
