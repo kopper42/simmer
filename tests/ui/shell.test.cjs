@@ -91,12 +91,14 @@ test('offline and unreachable: a banner with "Try again" above the page', () =>
     assert.match(await banner.textContent(), /You are offline\./);
     await context.setOffline(false);
     await page.waitForFunction(() => !document.getElementById('connection-banner'));
-    // a request that cannot reach the server
-    await page.route('**/api/recipes/garlic-pasta', (r) => r.abort('failed'));
+    // the server cannot be reached: every request fails, as in a real outage. (Failing the
+    // recipe alone is not enough: the page also asks for the list, and an answer to that
+    // says the server is there and takes the banner away again.)
+    await page.route('**/api/**', (r) => r.abort('failed'));
     await page.evaluate(() => { location.hash = '#/r/garlic-pasta'; });
     await banner.waitFor();
     assert.match(await banner.textContent(), /The server cannot be reached\./);
-    await page.unroute('**/api/recipes/garlic-pasta');
+    await page.unroute('**/api/**');
     await banner.getByRole('button', { name: 'Try again' }).click();
     await page.getByRole('heading', { name: 'Garlic Pasta', level: 1 }).waitFor();
     assert.equal(await banner.count(), 0);

@@ -10,6 +10,13 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A test of the "server cannot be reached" banner failed now and then.** Since 0.1.0-rc.9 a
+  recipe page asks for the recipe list alongside the recipe; the test failed the recipe's
+  request only, and when the list's answer came second it took the banner away. The test now
+  fails every request, as an outage does. The program is unchanged.
+
 ## [0.1.0-rc.9] - 2026-12-19
 
 A release candidate for 0.1.0: what changed since 0.1.0-rc.8. The database changes (see
