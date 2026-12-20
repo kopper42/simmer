@@ -56,7 +56,8 @@ jobs:
           POSTGRES_DB: ci
     env:
       DATABASE_URL: ${{ matrix.database_url || 'postgres://ci:ci@postgres/ci' }}
-      TEST_DATABASE_URL: ${{ matrix.database_url || 'postgres://ci:ci@postgres/ci' }}
+      # PROOF ONLY, NOT FOR MERGING: the test database is taken away to show that the jobs fail.
+      TEST_DATABASE_URL: ""
       CI_REQUIRE_DB_TESTS: "1"
     steps:
       # What the usual checkout action does, with git alone: fetch the one commit this run is
