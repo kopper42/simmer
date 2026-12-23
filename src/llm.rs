@@ -127,6 +127,24 @@ pub struct HeldSlot {
     deadline: tokio::time::Instant,
 }
 
+/// Who reads an error message of the AI service: anyone who may use an AI feature (`User`),
+/// or an administrator running the settings Test (`Admin`), who also sees the start of the
+/// service's error answer (cleaned, the key masked), since it says why the model failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    User,
+    Admin,
+}
+
+/// Characters of an error answer the log keeps ([`clean_body`]).
+const LOGGED_BODY_CHARS: usize = 500;
+/// Characters of an error answer the settings Test shows.
+const SHOWN_BODY_CHARS: usize = 300;
+/// The message when the AI service's answer could not be read (the detail is logged).
+const UNREADABLE_ANSWER: &str = "The AI service's answer could not be read";
+/// The message when the AI service's answer is not JSON (the detail is logged).
+const NOT_JSON_ANSWER: &str = "The AI service's answer is not JSON";
+
 /// Why one attempt against one endpoint failed.
 enum Attempt {
     /// Upstream answered with a non-success status.
@@ -177,9 +195,12 @@ impl LlmClient {
     }
 
     pub fn with_settings(s: LlmSettings) -> Self {
-        // No overall reqwest timeout: the per-call budget below covers every attempt.
+        // No overall reqwest timeout: the per-call budget below covers every attempt. Never follow
+        // a redirect: a 307 would send the prompt, its pictures and the key to another host
+        // (a redirect answer is an error, see `post_one`).
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15).min(s.budget))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
         Self {
@@ -203,14 +224,14 @@ impl LlmClient {
     }
 
     /// Take the slot, then try the endpoints within one total budget.
-    async fn post_chat(&self, body: Value) -> AppResult<Value> {
+    async fn post_chat(&self, body: Value, detail: Detail) -> AppResult<Value> {
         let _permit = self
             .slot
             .clone()
             .try_acquire_owned()
             .map_err(|_| AppError::Busy("the kitchen brain is already busy; try again in a moment".into()))?;
         let mut body = body;
-        match tokio::time::timeout(self.budget, self.try_endpoints(&mut body)).await {
+        match tokio::time::timeout(self.budget, self.try_endpoints(&mut body, detail)).await {
             Ok(r) => r,
             Err(_) => Err(AppError::Unavailable(format!(
                 "The AI service did not answer within {} s (one budget shared by all endpoints; the model may still be loading, try again)",
@@ -225,14 +246,14 @@ impl LlmClient {
     /// `response_format` for the retry without it. Each is taken out for that request and put
     /// back at its place, so the next endpoint (and the caller) get the body exactly as it
     /// was, without a copy of a conversation that may hold pictures.
-    async fn try_endpoints(&self, body: &mut Value) -> AppResult<Value> {
+    async fn try_endpoints(&self, body: &mut Value, detail: Detail) -> AppResult<Value> {
         if self.endpoints.is_empty() {
             return Err(AppError::Unavailable("the AI features are not set up on this server (no AI endpoint is configured)".into()));
         }
         let mut last = AppError::Unavailable("The AI service is not reachable".into());
         for ep in &self.endpoints {
             let taken = take_fields(body, &ep.quirks.omitted_fields());
-            let r = self.attempt(&ep.url, body).await;
+            let r = self.attempt(&ep.url, body, detail).await;
             put_back(body, taken);
             match r {
                 Ok(v) => return Ok(v),
@@ -251,13 +272,13 @@ impl LlmClient {
     }
 
     /// One endpoint: the request, and on 400 the retry without `response_format`.
-    async fn attempt(&self, url: &str, body: &mut Value) -> Result<Value, Attempt> {
-        match self.post_one(url, body).await {
+    async fn attempt(&self, url: &str, body: &mut Value, detail: Detail) -> Result<Value, Attempt> {
+        match self.post_one(url, body, detail).await {
             Err(Attempt::Status(400, e)) if body.get("response_format").is_some() => {
                 // llama-server may not support response_format; retry this endpoint without it
                 tracing::info!(url = %crate::draft::fetch::loggable_str(url), error = %e, "retrying LLM call without response_format");
                 let taken = take_fields(body, &["response_format"]);
-                let r = self.post_one(url, body).await;
+                let r = self.post_one(url, body, detail).await;
                 put_back(body, taken);
                 r
             }
@@ -265,7 +286,7 @@ impl LlmClient {
         }
     }
 
-    async fn post_one(&self, base: &str, body: &Value) -> Result<Value, Attempt> {
+    async fn post_one(&self, base: &str, body: &Value, detail: Detail) -> Result<Value, Attempt> {
         let url = format!("{base}/chat/completions");
         let mut req = self.http.post(&url).json(body);
         if let Some(k) = &self.api_key {
@@ -273,18 +294,50 @@ impl LlmClient {
         }
         let res = req.send().await.map_err(|e| Attempt::Other(classify_reqwest(e, base)))?;
         let status = res.status();
+        if status.is_redirection() {
+            // the target goes to the log only: users of the AI features see this message, and
+            // the address may name an internal host. Not retried on this endpoint; the
+            // fallback address is still tried, as after any other refusal.
+            let to = res
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|l| res.url().join(l).ok())
+                .map(|u| crate::draft::fetch::loggable(&u))
+                .unwrap_or_default();
+            tracing::warn!(endpoint = %crate::draft::fetch::loggable_str(base), %status, location = %to, "the AI address answered with a redirect, which is not followed");
+            return Err(Attempt::Status(status.as_u16(), AppError::Unavailable(redirect_message(status))));
+        }
         let max = self.limits.max_response_bytes;
         let buf = read_capped(res, max).await.map_err(|e| {
             Attempt::Other(match e {
                 BodyError::TooLarge => AppError::BadGateway(format!("The AI service's response exceeded the {max}-byte limit")),
-                BodyError::Read(e) => AppError::Unavailable(format!("The AI service returned an unreadable body: {}", e.without_url())),
+                BodyError::Read(e) => {
+                    tracing::warn!(endpoint = %crate::draft::fetch::loggable_str(base), %status, error = %e.without_url(), "the AI service's answer could not be read");
+                    AppError::Unavailable(UNREADABLE_ANSWER.into())
+                }
             })
         })?;
         let text = String::from_utf8_lossy(&buf);
+        let key = self.api_key.as_deref();
         if !status.is_success() {
-            return Err(Attempt::Status(status.as_u16(), AppError::Unavailable(format!("The AI service returned {status}: {}", truncate(&text, 300)))));
+            // The body can name internal hosts, echo the prompt or the key: it goes to the log
+            // (cleaned), and to the message only for the administrators' settings Test.
+            tracing::warn!(endpoint = %crate::draft::fetch::loggable_str(base), %status, body = %clean_body(&text, key, LOGGED_BODY_CHARS), "the AI service answered with an error");
+            let message = match detail {
+                Detail::Admin => format!("The AI service returned {status}: {}", clean_body(&text, key, SHOWN_BODY_CHARS)),
+                Detail::User => format!("The AI service returned {status}."),
+            };
+            return Err(Attempt::Status(status.as_u16(), AppError::Unavailable(message)));
         }
-        serde_json::from_str(&text).map_err(|e| Attempt::Other(AppError::BadGateway(format!("The AI service returned non-JSON: {e}"))))
+        serde_json::from_str(&text).map_err(|e| {
+            // a serde error can quote a piece of the body
+            tracing::warn!(endpoint = %crate::draft::fetch::loggable_str(base), %status, error = %e, body = %clean_body(&text, key, LOGGED_BODY_CHARS), "the AI service's answer is not JSON");
+            Attempt::Other(AppError::BadGateway(match detail {
+                Detail::Admin => format!("{NOT_JSON_ANSWER}: {}", clean_body(&e.to_string(), key, SHOWN_BODY_CHARS)),
+                Detail::User => NOT_JSON_ANSWER.into(),
+            }))
+        })
     }
 
     /// Ask for a JSON object. The outer error is transport/availability (429/502/503); the inner
@@ -299,7 +352,7 @@ impl LlmClient {
             "temperature": 0.2,
             "response_format": {"type": "json_object"},
         });
-        let v = self.post_chat(body).await?;
+        let v = self.post_chat(body, Detail::User).await?;
         Ok(extract_json(&v))
     }
 
@@ -362,7 +415,7 @@ impl LlmClient {
             });
             let mut round = 0usize;
             loop {
-                let v = self.try_endpoints(&mut body).await?;
+                let v = self.try_endpoints(&mut body, Detail::User).await?;
                 let parsed = extract_json(&v);
                 let said = message_content(&v).map(|c| strip_think(&c)).unwrap_or_default();
                 match check(parsed) {
@@ -399,7 +452,7 @@ impl LlmClient {
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
         });
-        let v = self.post_chat(body).await?;
+        let v = self.post_chat(body, Detail::Admin).await?;
         let raw = message_content(&v).unwrap_or_default();
         let said = strip_think(&raw);
         let message = &v["choices"][0]["message"];
@@ -422,7 +475,7 @@ impl LlmClient {
             "messages": msgs,
             "temperature": 0.4,
         });
-        let v = self.post_chat(body).await?;
+        let v = self.post_chat(body, Detail::User).await?;
         let answer = strip_think(&message_content(&v)?);
         if answer.trim().is_empty() {
             return Err(AppError::BadGateway("The AI service returned an empty answer".into()));
@@ -478,6 +531,14 @@ fn unique_urls(primary: &str, fallback: &str) -> Vec<String> {
         v.push(fallback.to_string());
     }
     v
+}
+
+/// The error for a redirect from the AI address (shared with the settings Test,
+/// [`crate::setup::probe`]): redirects are not followed, the address must be the final one.
+pub fn redirect_message(status: reqwest::StatusCode) -> String {
+    format!(
+        "The AI service answered with a redirect ({status}); Simmer does not follow redirects, so an administrator must set the address it points to as the AI address"
+    )
 }
 
 /// The endpoint URL and the transport error text are logged, not shown to clients (they
@@ -544,6 +605,18 @@ fn truncate(s: &str, n: usize) -> String {
     t
 }
 
+/// An AI service's error answer made fit for the log: the API key replaced by `***` first (so
+/// the cut cannot leave a part of it), every control character replaced by a blank (one line,
+/// no forged log lines), then cut to `max` characters.
+fn clean_body(text: &str, key: Option<&str>, max: usize) -> String {
+    let masked = match key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => text.replace(k, "***"),
+        None => text.to_string(),
+    };
+    let one_line: String = masked.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    truncate(one_line.trim(), max)
+}
+
 /// Why [`read_capped`] gave up.
 pub(crate) enum BodyError {
     /// More than the cap, by `Content-Length` or while reading.
@@ -605,5 +678,45 @@ mod tests {
         assert_eq!(strip_think("A <think>x</think> B <think>y</think> C"), "A  B  C");
         assert_eq!(strip_think("<think>unclosed"), "");
         assert_eq!(strip_think("just text"), "just text");
+    }
+
+    #[test]
+    fn clean_body_removes_control_characters() {
+        assert_eq!(clean_body("a\nb\r\tc\u{1b}[31md\u{7f}", None, 100), "a b  c [31md");
+        assert_eq!(clean_body("  \n x \n ", None, 100), "x");
+    }
+
+    #[test]
+    fn clean_body_cuts_to_the_length() {
+        let long = "x".repeat(600);
+        let c = clean_body(&long, None, 500);
+        assert_eq!(c.chars().count(), 501, "500 characters and the ellipsis");
+        assert!(c.ends_with('…'));
+        assert_eq!(clean_body("short", None, 500), "short");
+        // characters, not bytes: no panic on a multi-byte cut
+        assert_eq!(clean_body("ééé", None, 2), "éé…");
+    }
+
+    #[test]
+    fn clean_body_masks_the_key() {
+        let key = "sk-secret-0123456789";
+        let body = format!("{{\"error\":\"bad key {key}\", \"again\":\"{key}\"}}");
+        let c = clean_body(&body, Some(key), 500);
+        assert!(!c.contains(key) && !c.contains("sk-secret"), "{c}");
+        assert_eq!(c.matches("***").count(), 2);
+        // no key, an empty key or one of blanks: nothing is masked
+        assert_eq!(clean_body("a b", Some(""), 10), "a b");
+        assert_eq!(clean_body("a b", Some("  "), 10), "a b");
+        assert_eq!(clean_body("a b", None, 10), "a b");
+    }
+
+    #[test]
+    fn clean_body_masks_before_cutting() {
+        // the cut falls inside the key: no part of the key may be left before it
+        let key = "sk-secret-0123456789";
+        let body = format!("{}{key} tail", "y".repeat(10));
+        let c = clean_body(&body, Some(key), 13);
+        assert!(!c.contains("sk-"), "{c}");
+        assert_eq!(c, format!("{}***…", "y".repeat(10)));
     }
 }

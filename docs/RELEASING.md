@@ -141,9 +141,11 @@ git tag -a vX.Y.Z -m "Simmer X.Y.Z" && git push origin vX.Y.Z
 ```
 
 The tag starts `release.yml`. It checks that every place names `X.Y.Z`, refuses an exact image
-tag that exists, builds the image once, runs `scripts/image-test.sh`, the compose drills, the
-journey tests and the image scan on that very image, pushes it as `ghcr.io/kopper42/simmer:X.Y.Z`,
-pulls it back and compares image ids, and drafts the GitHub release with the compose files, the
+tag that exists (without a login: the package is public), builds the image once and records its
+image id, runs `scripts/image-test.sh`, the compose drills, the journey tests (packages from
+`npm ci`) and the image scan on that very image, checking after each that the tag still names
+that id. Only then does it log in to ghcr.io, push that id as `ghcr.io/kopper42/simmer:X.Y.Z`,
+pull it back and compare image ids, and drafts the GitHub release with the compose files, the
 image digest and `SHA256SUMS`. If it fails before the push, fix the cause in the development
 repository and release the next patch (or the next `-rc.N`); a tag is never moved.
 

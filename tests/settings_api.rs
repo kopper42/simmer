@@ -38,6 +38,8 @@ struct Server {
     app: Router,
     admin: Who,
     ldap: Arc<FakeDirectory>,
+    /// The answer of `POST /api/setup/finish`.
+    setup: Value,
     _one: tokio::sync::MutexGuard<'static, ()>,
 }
 
@@ -57,7 +59,7 @@ impl Server {
         let (s, _, v) = call(&app, "POST", "/api/setup/finish", &[("x-setup-code", &code)], json!({ "admin_password": PASSWORD, "set": set })).await;
         assert_eq!(s, 200, "setup: {v}");
         let admin = login(&app, "admin", PASSWORD).await.expect("the administrator logs in");
-        Self { dir, opts, env, app, admin, ldap, _one: one }
+        Self { dir, opts, env, app, admin, ldap, setup: v, _one: one }
     }
 
     fn data(&self) -> PathBuf {
@@ -1203,6 +1205,57 @@ async fn shopping_lists_are_off_after_setup_unless_ticked_and_switch_live() {
     let s = Server::new(&[], json!({ "shopping.enabled": true })).await;
     assert_eq!(s.me(&s.admin).await["shopping"]["enabled"], true);
     assert!(s.config_lines().iter().any(|l| l == "[shopping]"), "{:?}", s.config_lines());
+}
+
+// ----- the meal plan -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_meal_plan_is_off_after_setup_unless_ticked_and_switches_live() {
+    // setup without the tick box: off, the group of its two settings is live, and the access
+    // groups are with the others
+    let s = Server::new(&[], json!({})).await;
+    assert_eq!(s.setup["meal_plan"], json!({ "enabled": false }), "{}", s.setup);
+    let v = s.get().await;
+    let f = field(&v, "meal_plan", "meal_plan.enabled");
+    assert_eq!((&f["value"], &f["source"], &f["applies"], &f["editable"]), (&json!(false), &json!("default"), &json!("live"), &json!(true)), "{f}");
+    assert_eq!(field(&v, "meal_plan", "meal_plan.week_start")["value"], "monday");
+    assert_eq!(field(&v, "access", "access.meal_plan_read")["applies"], "live");
+    assert_eq!(field(&v, "access", "access.meal_plan_write")["applies"], "live");
+    assert_eq!(s.me(&s.admin).await["meal_plan"], json!({ "enabled": false, "week_start": "monday" }));
+    assert!(!s.config_text().contains("[meal_plan]"), "{}", s.config_text());
+
+    // switched on in Settings, with another first day: in the file and in use at once
+    let v = s.change(json!({ "set": { "meal_plan.enabled": true, "meal_plan.week_start": "sunday" } })).await;
+    assert_eq!((&v["changed"], &v["restart_pending"]), (&json!(["meal_plan.enabled", "meal_plan.week_start"]), &json!([])), "{v}");
+    assert!(s.config_lines().iter().any(|l| l == "[meal_plan]") && s.config_lines().iter().any(|l| l == "week_start = \"sunday\""), "{:?}", s.config_lines());
+    assert_eq!(s.me(&s.admin).await["meal_plan"], json!({ "enabled": true, "week_start": "sunday" }));
+    // everyone sees the switch; who may use the plan is in `can`, by the preset like the lists
+    let (_, anon) = s.anon("GET", "/api/me").await;
+    assert_eq!((&anon["meal_plan"]["enabled"], &anon["can"]["meal_plan_read"], &anon["can"]["meal_plan_write"]), (&json!(true), &json!(false), &json!(false)), "{anon}");
+    let bob = s.user("bob").await;
+    let me = s.me(&bob).await;
+    assert_eq!((&me["can"]["meal_plan_read"], &me["can"]["meal_plan_write"]), (&json!(true), &json!(true)), "{me}");
+    let (st, v) = as_user(&s.app, &bob, "GET", "/api/meal-plan/changes?since=0", Value::Null).await;
+    assert_ne!(v["error"]["code"], "feature_off", "{st} {v}");
+    // a first day it does not take
+    let (st, e) = s.put(json!({ "set": { "meal_plan.week_start": "friday" } })).await;
+    assert_eq!((st, &e["error"]["setting"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("meal_plan.week_start")), "{e}");
+    // the access groups change live too, and the plan does not follow the lists
+    s.change(json!({ "set": { "access.meal_plan_write": "admin", "shopping.enabled": false } })).await;
+    let me = s.me(&bob).await;
+    assert_eq!((&me["can"]["meal_plan_write"], &me["can"]["meal_plan_read"], &me["meal_plan"]["enabled"]), (&json!(false), &json!(true), &json!(true)), "{me}");
+    // off again: the routes answer feature_off
+    s.change(json!({ "set": { "meal_plan.enabled": false } })).await;
+    assert_eq!(s.me(&s.admin).await["meal_plan"]["enabled"], false);
+    let (st, v) = as_user(&s.app, &bob, "GET", "/api/meal-plan/changes?since=0", Value::Null).await;
+    assert_eq!((st, &v["error"]["code"], &v["error"]["feature"]), (StatusCode::FORBIDDEN, &json!("feature_off"), &json!("meal_plan")), "{v}");
+    drop(s);
+
+    // setup with the tick box: `set` names meal_plan.enabled = true
+    let s = Server::new(&[], json!({ "shopping.enabled": true, "meal_plan.enabled": true })).await;
+    assert_eq!((&s.setup["meal_plan"], &s.setup["shopping"]), (&json!({ "enabled": true }), &json!({ "enabled": true })), "{}", s.setup);
+    assert_eq!(s.me(&s.admin).await["meal_plan"]["enabled"], true);
+    assert!(s.config_lines().iter().any(|l| l == "[meal_plan]"), "{:?}", s.config_lines());
 }
 
 /// A server like llama-swap behind a proxy: it lists names it does not serve (`org/small`),

@@ -99,6 +99,10 @@ def call(method, path, body=None, token=True, raw=False, headers=None, data=None
             return e.code, b
 
 
+# the logged-in user has the administrator role (a folder on the server needs it)
+IS_ADMIN = [False]
+
+
 def login():
     """Log in as E2E_USER; later calls carry the session cookie, its CSRF token and the Origin."""
     data = json.dumps({"uid": USER, "password": PASSWORD}).encode()
@@ -114,6 +118,7 @@ def login():
     if not cookie or not body.get("csrf"):
         sys.exit(f"login as {USER!r} gave no session cookie or CSRF token")
     SESSION.update({"Cookie": cookie, "X-CSRF-Token": body["csrf"], "Origin": ORIGIN})
+    IS_ADMIN[0] = bool(body.get("admin"))
     print(f"logged in as {body.get('uid')}" + (" (administrator)" if body.get("admin") else ""))
 
 
@@ -357,8 +362,13 @@ check("multipart upload: preview", st == 200 and pv.get("preview_token"), (st, p
 st, up = call("POST", f"/api/import/upload?preview_token={q(pv.get('preview_token') or '')}", data=parts, headers=dict(mh, **key()))
 check("multipart upload of 2 files in one commit", st == 200 and up["created"] == 2 and up["commit"], (st, up))
 st, a = call("POST", "/api/import/dir", {"path": "/etc", "preview": True})
-check("import dir outside IMPORT_ROOTS -> 400", st == 400, (st, a))
-if ARGS.import_dir:
+if IS_ADMIN[0]:
+    check("import dir outside IMPORT_ROOTS -> 400", st == 400, (st, a))
+else:
+    check("import dir by a user who is no administrator -> 403", st == 403 and a.get("error", {}).get("group") == "admin", (st, a))
+if ARGS.import_dir and not IS_ADMIN[0]:
+    print("SKIP import of a server directory (E2E_USER is no administrator)")
+elif ARGS.import_dir:
     _, st, di = bulk("POST", "/api/import/dir", {"path": ARGS.import_dir}, "import dir")
     check("import dir (one commit)", st == 200 and di["commit"] and not di["errors"], (st, di))
     _, st, di2 = bulk("POST", "/api/import/dir", {"path": ARGS.import_dir}, "import dir again")

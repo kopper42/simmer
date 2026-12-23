@@ -603,14 +603,17 @@ impl AppService {
 pub struct ImportRights {
     /// The `modify` group: "use imported", and tag and category definitions.
     pub modify: bool,
-    /// The `admin` group: the accounts part.
+    /// The accounts part: the administrator role (not only the level of the `admin` group,
+    /// which `admin = "user"` gives every user), with `admin` not off.
+    pub accounts: bool,
+    /// Administrator role or local operator, independent of the accounts switch.
     pub admin: bool,
 }
 
 impl ImportRights {
     /// Trusted in-process callers (the command line).
     pub fn all() -> Self {
-        Self { modify: true, admin: true }
+        Self { modify: true, accounts: true, admin: true }
     }
 }
 
@@ -646,6 +649,8 @@ pub struct Can {
     pub accounts: bool,
     /// The shopping part is taken (it is there, and the visitor may change the shopping lists).
     pub shopping: bool,
+    /// The meal plan part is taken (it is there, and the visitor may change the plan).
+    pub meal_plan: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -660,19 +665,32 @@ pub struct AccountsReport {
     pub error: Option<String>,
 }
 
-/// The shopping part of an upload (docs/BACKUP.md, "The shopping part").
+/// The shopping part or the meal plan part of an upload (docs/BACKUP.md, "The shopping part"
+/// and "The meal plan part").
 #[derive(Debug, Clone, Serialize)]
-pub struct ShoppingPartReport {
-    /// The upload has a shopping part.
+pub struct PartReport {
+    /// The upload has the part.
     pub present: bool,
-    /// `absent`, `not_allowed` (present; needs `shopping_write` or an administrator; the part
-    /// is skipped), `available` (present; taken when the import is applied), `imported` or
-    /// `failed`.
+    /// `absent`, `not_allowed` (present; needs `shopping_write`, or `meal_plan_write`, or an
+    /// administrator; the part is skipped), `available` (present; taken when the import is
+    /// applied), `imported` or `failed`.
     pub status: &'static str,
-    /// What the user-state import did (`shopping` of its report: rows per table, skipped rows,
-    /// the default list kept, ...).
+    /// What the user-state import did (`shopping` or `meal_plan` of its report: rows per
+    /// table, skipped rows, the default list kept, ...).
     pub report: Option<Value>,
     pub error: Option<String>,
+}
+
+impl PartReport {
+    /// Before anything is taken: is the part there, and may the visitor take it?
+    fn of(present: bool, allowed: bool) -> Self {
+        let status = match (present, allowed) {
+            (false, _) => "absent",
+            (true, false) => "not_allowed",
+            (true, true) => "available",
+        };
+        Self { present, status, report: None, error: None }
+    }
 }
 
 /// The one report of Import: the preview and the result have the same shape.
@@ -698,7 +716,8 @@ pub struct ImportReport {
     pub pictures: PicturesReport,
     pub definitions: DefinitionsReport,
     pub accounts: AccountsReport,
-    pub shopping: ShoppingPartReport,
+    pub shopping: PartReport,
+    pub meal_plan: PartReport,
 }
 
 impl AppService {
@@ -788,26 +807,28 @@ impl AppService {
         })
     }
 
-    /// [`Self::backup_import_with`] where the shopping part is taken with `rights.admin` (the
-    /// command line and in-process callers, which pass [`ImportRights::all`]).
+    /// [`Self::backup_import_with`] where the shopping and meal plan parts are taken with
+    /// `rights.admin` (the command line and in-process callers, which pass
+    /// [`ImportRights::all`]).
     pub async fn backup_import(&self, id: &str, req: ImportRequest, rights: ImportRights, opts: BulkOptions) -> AppResult<ImportReport> {
-        self.backup_import_with(id, req, rights, rights.admin, opts).await
+        self.backup_import_with(id, req, rights, rights.admin, rights.admin, opts).await
     }
 
     /// Preview (`opts.preview`) or apply the upload `id` with these choices: one commit.
     ///
     /// The route's rule gave the caller `add`. "Use imported" also needs `rights.modify`
-    /// and the accounts part `rights.admin`: asking for either without the right is refused
+    /// and the accounts part `rights.accounts`: asking for either without the right is refused
     /// before anything is read. Definitions are merged only with `rights.modify` and are
     /// reported as left alone otherwise. The shopping part is taken on apply when
     /// `shopping_write` (the `shopping_write` group, or an administrator); otherwise it is
-    /// skipped and reported as `not_allowed`. Accounts and shopping lists are written in one
-    /// transaction, after the recipes are committed.
-    pub async fn backup_import_with(&self, id: &str, req: ImportRequest, rights: ImportRights, shopping_write: bool, opts: BulkOptions) -> AppResult<ImportReport> {
+    /// skipped and reported as `not_allowed`. The meal plan part likewise with
+    /// `meal_plan_write` (the `meal_plan_write` group, or an administrator). Accounts, shopping
+    /// lists and the plan are written in one transaction, after the recipes are committed.
+    pub async fn backup_import_with(&self, id: &str, req: ImportRequest, rights: ImportRights, shopping_write: bool, meal_plan_write: bool, opts: BulkOptions) -> AppResult<ImportReport> {
         if req.choices.replaces() && !rights.modify {
             return Err(AppError::Forbidden("\"use imported\" replaces a recipe, which you may not do on this server (the `modify` group); choose \"keep mine\" or \"keep both\"".into()));
         }
-        if req.accounts && !rights.admin {
+        if req.accounts && !rights.accounts {
             return Err(AppError::Forbidden("only an administrator may take in accounts".into()));
         }
         let staging = self.import_staging();
@@ -824,9 +845,11 @@ impl AppService {
         // before (the accounts part first). No lock is held yet.
         let take_accounts = req.accounts && !opts.preview;
         let take_shopping = shopping_write && !opts.preview;
-        let (accounts_doc, shopping_doc, input) = {
+        // the plan part is read in a preview too, to check it (security wave 3)
+        let take_plan = meal_plan_write;
+        let (accounts_doc, shopping_doc, plan_read, input) = {
             let (staging, staged, choices, id) = (staging.clone(), staged.clone(), req.choices.clone(), id.to_string());
-            crate::blocking::run_or(&crate::blocking::ARCHIVE, move || -> AppResult<(Option<Value>, Option<Value>, Input)> {
+            crate::blocking::run_or(&crate::blocking::ARCHIVE, move || -> AppResult<(Option<Value>, Option<Value>, AppResult<Option<Value>>, Input)> {
                 let part = |file: &Option<String>, take: bool, what: &str| -> AppResult<Option<Value>> {
                     match (file, take) {
                         (Some(file), true) => {
@@ -838,7 +861,9 @@ impl AppService {
                 };
                 let accounts_doc = part(&staged.accounts, take_accounts, "accounts")?;
                 let shopping_doc = part(&staged.shopping, take_shopping, "shopping")?;
-                Ok((accounts_doc, shopping_doc, Self::read_input(&staging, &staged, choices, rights.modify)?))
+                // a plan part that does not read fails that part only (below)
+                let plan_read = part(&staged.meal_plan, take_plan, "meal plan");
+                Ok((accounts_doc, shopping_doc, plan_read, Self::read_input(&staging, &staged, choices, rights.modify)?))
             }, |e| AppError::Internal(format!("reading the upload: {e}")))
             .await??
         };
@@ -864,7 +889,7 @@ impl AppService {
         let present = staged.accounts.is_some();
         let mut accounts = AccountsReport {
             present,
-            status: match (present, rights.admin) {
+            status: match (present, rights.accounts) {
                 (false, _) => "absent",
                 (true, false) => "not_allowed",
                 (true, true) => "available",
@@ -873,18 +898,36 @@ impl AppService {
             error: None,
         };
         let upload = UploadInfo { id: staged.id.clone(), kind: staged.kind.clone(), expires_at: staged.expires_at, manifest: staged.manifest.clone(), origin: staged.origin.clone() };
-        let shopping_present = staged.shopping.is_some();
-        let mut shopping = ShoppingPartReport {
-            present: shopping_present,
-            status: match (shopping_present, shopping_write) {
-                (false, _) => "absent",
-                (true, false) => "not_allowed",
-                (true, true) => "available",
-            },
-            report: None,
-            error: None,
+        let mut shopping = PartReport::of(staged.shopping.is_some(), shopping_write);
+        let mut meal_plan = PartReport::of(staged.meal_plan.is_some(), meal_plan_write);
+        // the plan part meets the rules of the web API, or it is refused as a whole and the
+        // other parts go on (docs/BACKUP.md, "The meal plan part"): the preview checks the file,
+        // the apply also against the stored plan (a merge that is rolled back). Only an
+        // administrator's import keeps the names in `added_by`; anyone else's entries are theirs.
+        let plan_by = (!rights.admin).then(|| self.meal_plan_by());
+        let (mut plan_doc, read_failed) = match plan_read {
+            Ok(d) => (d, None),
+            Err(e) => (None, Some(e)),
         };
-        let can = Can { use_imported: rights.modify, definitions: rights.modify, accounts: rights.admin && present, shopping: shopping_write && shopping_present };
+        let checked = match (&plan_doc, read_failed) {
+            (_, Some(e)) => Err(e),
+            (Some(doc), None) if opts.preview => crate::user_state::check_meal_plan_file(doc, rights.admin),
+            (Some(doc), None) => crate::user_state::check_meal_plan_part(&self.pool, doc, plan_by.as_deref()).await,
+            (None, None) => Ok(()),
+        };
+        if let Err(e) = checked {
+            tracing::info!(caller = %self.caller.principal, error = %e, "the meal plan part of an import was refused");
+            meal_plan.status = "failed";
+            meal_plan.error = Some(e.to_string());
+            plan_doc = None;
+        }
+        let can = Can {
+            use_imported: rights.modify,
+            definitions: rights.modify,
+            accounts: rights.accounts && present,
+            shopping: shopping_write && shopping.present,
+            meal_plan: meal_plan_write && meal_plan.present && meal_plan.status != "failed",
+        };
         let report = |preview: bool, c: &Computed| {
             let r = c.backup.clone().unwrap_or(ImportComputed { items: vec![], pictures: Default::default(), definitions: Default::default() });
             let mut items = r.items;
@@ -912,6 +955,7 @@ impl AppService {
                 definitions: r.definitions,
                 accounts: accounts.clone(),
                 shopping: shopping.clone(),
+                meal_plan: meal_plan.clone(),
             }
         };
         if opts.preview {
@@ -932,13 +976,14 @@ impl AppService {
         rep.changed = done.changed;
         rep.replayed = done.replayed;
         rep.indexed = done.indexed;
-        if accounts_doc.is_some() || shopping_doc.is_some() {
+        if accounts_doc.is_some() || shopping_doc.is_some() || plan_doc.is_some() {
             // the import-user-state rules: every account replaces the stored one of the same
-            // name, a list, line, staple, aisle ... the stored one of the same key, others are
-            // kept; accounts and shopping lists together, all or nothing
-            match crate::user_state::import_parts(&self.pool, accounts_doc.as_ref(), shopping_doc.as_ref()).await {
+            // name, a list, line, staple, aisle, plan entry ... the stored one of the same key,
+            // others are kept; accounts, shopping lists and the plan together, all or nothing
+            match crate::user_state::import_parts_by(&self.pool, accounts_doc.as_ref(), shopping_doc.as_ref(), plan_doc.as_ref(), plan_by.as_deref()).await {
                 Ok(mut r) => {
                     let shop = r.shopping.take();
+                    let plan = r.meal_plan.take();
                     if accounts_doc.is_some() {
                         accounts.status = "imported";
                         accounts.report = serde_json::to_value(&r).ok();
@@ -951,6 +996,13 @@ impl AppService {
                         }
                         shopping.report = Some(shop.map(|s| serde_json::to_value(&s).unwrap_or(Value::Null)).unwrap_or(Value::Null));
                     }
+                    if plan_doc.is_some() {
+                        meal_plan.status = "imported";
+                        if let Some(p) = &plan {
+                            tracing::info!(caller = %self.caller.principal, entries = p.entries.in_file, "meal plan taken in from an import");
+                        }
+                        meal_plan.report = Some(plan.map(|p| serde_json::to_value(&p).unwrap_or(Value::Null)).unwrap_or(Value::Null));
+                    }
                 }
                 Err(e) => {
                     if accounts_doc.is_some() {
@@ -961,11 +1013,16 @@ impl AppService {
                         shopping.status = "failed";
                         shopping.error = Some(e.to_string());
                     }
+                    if plan_doc.is_some() {
+                        meal_plan.status = "failed";
+                        meal_plan.error = Some(e.to_string());
+                    }
                 }
             }
             rep.accounts = accounts;
             rep.shopping = shopping;
         }
+        rep.meal_plan = meal_plan;
         Ok(rep)
     }
 
@@ -981,8 +1038,9 @@ impl AppService {
     /// (entries, unpacked bytes, files; each is at most `IMAGE_THUMB_MAX_BYTES`), so they never
     /// make a valid import fail, and they are not in its digest. A picture that is its own
     /// thumbnail gets none; one that cannot be decoded is imported without one (an `info` log
-    /// line). One picture at a time, each on the blocking pool under a permit of
-    /// [`crate::blocking::PICTURE`]; no lock is held. Two requests on the same upload at once
+    /// line; also one larger than the server decodes, which is imported as it is). One picture
+    /// at a time, each on the picture lane ([`crate::blocking::run_picture`]; a large picture
+    /// alone); no lock is held. Two requests on the same upload at once
     /// write the same files (the same names and bytes, each in one step), and a request that
     /// ended half-way leaves the thumbnails it made for the next one.
     async fn add_staged_thumbnails(&self, staging: &Staging, mut staged: Staged) -> AppResult<Staged> {
@@ -1005,13 +1063,21 @@ impl AppService {
                 }
                 let name = format!("t{hash}");
                 let (staging2, id, name2) = (staging.clone(), staged.id.clone(), name.clone());
-                let made = crate::blocking::run(&crate::blocking::PICTURE, move || -> AppResult<Result<bool, String>> {
-                    // made by an earlier request on this upload that ended before `upload.json`
-                    // was saved (written in one step, so a file that is there is whole)
+                // made by an earlier request on this upload that ended before `upload.json` was
+                // saved (written in one step, so a file that is there is whole); else the picture
+                // is read first, so that its header says how it is admitted to the picture lane
+                // (a large picture alone)
+                let bytes = crate::blocking::unbounded(move || -> std::io::Result<Option<Vec<u8>>> {
                     if staging2.file(&id, &name2).is_file() {
-                        return Ok(Ok(true));
+                        return Ok(None);
                     }
-                    let bytes = std::fs::read(staging2.file(&id, &file))?;
+                    std::fs::read(staging2.file(&id, &file)).map(Some)
+                })
+                .await??;
+                let (staging2, id, name2) = (staging.clone(), staged.id.clone(), name.clone());
+                let gate = bytes.as_deref().map(crate::imagegen::gate_for).unwrap_or(crate::blocking::PictureGate::Ordinary);
+                let made = crate::blocking::run_picture(gate, move || -> AppResult<Result<bool, String>> {
+                    let Some(bytes) = bytes else { return Ok(Ok(true)) };
                     Ok(match crate::imagegen::thumbnail(&bytes, max_thumb) {
                         Ok(Some(t)) => {
                             drop(bytes);
@@ -1057,17 +1123,19 @@ impl AppService {
 
     /// Write a backup archive of the collection at the indexed commit into `out`: every
     /// `.cook` file, the pictures they use (with their thumbnails), the definitions file, the
-    /// shopping lists when there is any shopping-list state and, with `with_accounts`, the
-    /// accounts. Reads Git objects only; the clone is neither fetched nor locked.
+    /// shopping lists when there is any shopping-list state, the meal plan when it has entries
+    /// and, with `with_accounts`, the accounts. Reads Git objects only; the clone is neither
+    /// fetched nor locked.
     pub async fn export_backup<W: Write + Seek + Send + 'static>(&self, out: W, with_accounts: bool) -> AppResult<(Manifest, W)> {
-        self.export_backup_with(out, with_accounts, true).await
+        self.export_backup_with(out, with_accounts, true, true).await
     }
 
     /// [`Self::export_backup`]; `with_shopping` false leaves the shopping part out (a visitor
-    /// who may not see the shopping lists). The feature switch does not matter: the lists are
-    /// kept while it is off, and so is their backup.
-    pub async fn export_backup_with<W: Write + Seek + Send + 'static>(&self, out: W, with_accounts: bool, with_shopping: bool) -> AppResult<(Manifest, W)> {
-        self.export_archive(out, with_accounts, with_shopping, None).await
+    /// who may not see the shopping lists), `with_plan` false the meal plan part (a visitor who
+    /// may not see the plan). The feature switches do not matter: the lists and the plan are
+    /// kept while they are off, and so is their backup.
+    pub async fn export_backup_with<W: Write + Seek + Send + 'static>(&self, out: W, with_accounts: bool, with_shopping: bool, with_plan: bool) -> AppResult<(Manifest, W)> {
+        self.export_archive(out, with_accounts, with_shopping, with_plan, None).await
     }
 
     /// A backup archive of the recipes `refs` names (ids, slugs or paths) only: those `.cook`
@@ -1076,12 +1144,12 @@ impl AppService {
     /// through Import like any backup. An unknown reference refuses the whole request.
     pub async fn export_selection<W: Write + Seek + Send + 'static>(&self, out: W, refs: &[String]) -> AppResult<(Manifest, W)> {
         let paths: HashSet<String> = self.resolve_selection(refs).await?.into_iter().collect();
-        self.export_archive(out, false, false, Some(paths)).await
+        self.export_archive(out, false, false, false, Some(paths)).await
     }
 
     /// The archive writer behind [`Self::export_backup`] and [`Self::export_selection`]:
     /// `selection` limits the recipes to these paths (and leaves out the definitions file).
-    async fn export_archive<W: Write + Seek + Send + 'static>(&self, out: W, with_accounts: bool, with_shopping: bool, selection: Option<HashSet<String>>) -> AppResult<(Manifest, W)> {
+    async fn export_archive<W: Write + Seek + Send + 'static>(&self, out: W, with_accounts: bool, with_shopping: bool, with_plan: bool, selection: Option<HashSet<String>>) -> AppResult<(Manifest, W)> {
         let head = db::get_state(&self.pool, "indexed_head")
             .await?
             .ok_or_else(|| AppError::Unavailable("the collection is not indexed yet; try again when the server is ready".into()))?;
@@ -1121,6 +1189,11 @@ impl AppService {
             true => Some(crate::user_state::export_parts(&self.pool, false, true).await?).filter(|d| !crate::user_state::shopping_is_empty(&d["shopping"])),
             false => None,
         };
+        // the meal plan part: only when the plan has entries
+        let plan = match with_plan {
+            true => Some(crate::user_state::export_with(&self.pool, crate::user_state::Parts { meal_plan: true, ..Default::default() }).await?).filter(|d| d.get("meal_plan").is_some()),
+            false => None,
+        };
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Feed>(8);
         let (refs_tx, refs_rx) = tokio::sync::oneshot::channel::<HashSet<String>>();
@@ -1156,6 +1229,9 @@ impl AppService {
             }
             if let Some(doc) = &shopping {
                 w.add_shopping(doc)?;
+            }
+            if let Some(doc) = &plan {
+                w.add_meal_plan(doc)?;
             }
             w.finish(&subdir)
         })

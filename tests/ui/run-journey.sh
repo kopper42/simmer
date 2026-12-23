@@ -54,15 +54,17 @@ have="$(node -p 'try { require("./node_modules/playwright/package.json").version
 if [ "$have" != "$want" ]; then
   if [ "${JOURNEY_SKIP_INSTALL:-0}" = 1 ]; then
     # as run.sh: the package next to a globally installed playwright CLI
-    pw="$(command -v playwright 2>/dev/null)" || die "playwright not found: run 'npm install' in tests/ui"
+    pw="$(command -v playwright 2>/dev/null)" || die "playwright not found: run 'npm ci' in tests/ui"
     nm="$(cd "$(dirname "$(readlink -f "$pw")")/.." && pwd)"
     [ -d "$nm/playwright" ] || die "playwright CLI found at $pw but no playwright package next to it"
     export NODE_PATH="$nm${NODE_PATH:+:$NODE_PATH}"
     say "using playwright $(node -p 'require("playwright/package.json").version'), not the pinned $want"
   else
     command -v npm >/dev/null 2>&1 || die "npm not found, and tests/ui/node_modules has no playwright $want"
-    say "installing playwright $want"
-    npm install --no-package-lock --no-audit --no-fund --loglevel=error
+    # package-lock.json fixes the whole tree: `npm ci` installs exactly that and fails when
+    # it disagrees with package.json (scripts/ci/ui-tests.sh does the same)
+    say "installing playwright $want (npm ci)"
+    npm ci --no-audit --no-fund --loglevel=error
   fi
 fi
 # the browser build belongs to the playwright version: start it once to know it is there

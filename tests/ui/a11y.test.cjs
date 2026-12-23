@@ -20,7 +20,44 @@ const PRIMARY = '.btn, .pill, .menu-item, .chip-timer, .menu-button';
 const PICS = { pictures: true };
 const GEN = { pictures: true, imageGen: true };
 const SHOP = { shopping: SHOP_ON, shoppingSeed: SHOP_SAMPLE };
+// the meal plan (meal_plan.test.cjs): a week with a card of every kind, on a fixed Wednesday
+const { PLAN_ON } = require('./lib/stub-meal-plan.cjs');
+const PLAN_NOW = '2026-12-16T12:00:00';
+// the week is drawn (on a phone Monday and Tuesday wait behind "Earlier this week")
+const planReady = (p) => p.locator('[data-entry-id="m3"]').waitFor();
+const PLAN = { pictures: true, mealPlan: PLAN_ON, mealPlanSeed: { entries: [
+  { id: 'm1', day: '2026-12-14', recipe: 'winter-stew', servings: 5 },
+  { id: 'l1', day: '2026-12-15', leftover_of: 'm1' },
+  { id: 'm2', day: '2026-12-16', recipe: 'shakshuka' },
+  { id: 'm3', day: '2026-12-17', recipe: 'tomato-soup' },
+  { id: 'n1', day: '2026-12-18', note: 'Eating out' },
+  { id: 'm4', day: '2026-12-19', recipe: 'pancakes', servings: 6 },
+  { id: 'm5', day: '2026-12-19', recipe: 'garlic-pasta', servings: 2 },
+  { id: 'm6', day: '2026-12-20', recipe_id: 'gone-1', recipe_title: 'Shepherd’s Pie' },
+] } };
 const SHOP_ADD = { shopping: SHOP_ON, shoppingSeed: SHOP_ADD_SAMPLE };
+// the shopping list from the plan (meal_plan_list.test.cjs): the week with shopping lists on; a list
+// that holds recipes of the week, so an Update shows every kind of row (one taken off by hand, one
+// bought and cleared, one whose servings changed, one no longer planned, one deleted)
+const PLAN_SHOP = { ...PLAN, shopping: SHOP_ON, shoppingSeed: { lists: [{ id: 'groceries', name: 'Groceries', is_default: true }, { id: 'costco', name: 'Costco run' }] } };
+const PLAN_SRC = (lr, title, amount) => ({ kind: 'recipe', list_recipe_id: lr, recipe_title: title, amount_text: amount });
+const PLAN_UPDATE = { ...PLAN, shopping: SHOP_ON, shoppingSeed: { lists: [{ id: 'groceries', name: 'Groceries', is_default: true,
+  declined: { m1: 'removed', m5: 'emptied' },
+  recipes: [
+    { id: 'lr-shak', recipe_id: 'shakshuka-1', recipe_title: 'Shakshuka', servings: 2, base_servings: 2, scale_factor: 1, plan_entry_id: 'm2', plan_day: '2026-12-16', item_ids: ['eggs'] },
+    { id: 'lr-pan', recipe_id: 'pancakes-1', recipe_title: 'Pancakes', servings: 4, base_servings: 4, scale_factor: 1, plan_entry_id: 'm4', plan_day: '2026-12-19', item_ids: ['flour'] },
+    { id: 'lr-old', recipe_id: 'soup-1', recipe_title: 'Tomato Soup', servings: 4, base_servings: 4, scale_factor: 1, plan_entry_id: 'old-1', plan_day: '2026-12-18', item_ids: ['cream'] },
+  ],
+  items: [
+    { id: 'eggs', name: 'eggs', amount_text: '4', sources: [PLAN_SRC('lr-shak', 'Shakshuka', '4')] },
+    { id: 'flour', name: 'flour', amount_text: '200 g', sources: [PLAN_SRC('lr-pan', 'Pancakes', '200 g')] },
+    { id: 'cream', name: 'heavy cream', amount_text: '200 ml', sources: [PLAN_SRC('lr-old', 'Tomato Soup', '200 ml')] },
+    { id: 'towels', name: 'paper towels', food_key: null, aisle: 'Household' },
+  ] }] } };
+const planBuildOpen = async (p) => {
+  await planReady(p); await p.getByRole('button', { name: 'Build shopping list' }).click();
+  await p.locator('.shop-plan-entries').waitFor(); await p.waitForFunction(() => !document.querySelector('.shop-add-lines.is-updating'));
+};
 const SHOP_FOODS = { shopping: SHOP_ON, shoppingSeed: { ...SHOP_SAMPLE, foods: [{ name: 'tahini', aisle: 'International', source: 'ai' }, { name: 'liquid smoke', aisle: 'Condiments & oils', source: 'user' }] } };
 // Settings → Shopping lists → "Where lists go" (shopping_dest.test.cjs)
 const DEST_LISTS = { lists: [{ ...SHOP_SAMPLE.lists[0] }, { id: 'costco', name: 'Costco run', items: [] }] };
@@ -404,6 +441,61 @@ const STATES = [
     await p.getByRole('button', { name: 'Actions for Garlic Pasta' }).click(); await p.getByRole('menuitem', { name: 'Change servings…' }).click(); await p.getByRole('dialog').waitFor();
   } },
   { name: 'staples and aisles, read only', hash: '#/shopping/aisles', login: true, stub: { ...SHOP, access: { levels: { shopping_write: 'admin' } } }, act: async (p) => { await p.locator('.aisle').first().waitFor(); } },
+  // the meal plan (meal_plan.test.cjs)
+  { name: 'meal plan, the week', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => { await planReady(p); } },
+  { name: 'meal plan, the earlier days shown', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); if (await p.locator('.plan-earlier').isVisible()) await p.locator('.plan-earlier').click();
+  } },
+  { name: 'meal plan, read only', hash: '#/plan', login: true, stub: { ...PLAN, access: { levels: { meal_plan_write: 'admin' } } }, fixedTime: PLAN_NOW, act: async (p) => { await planReady(p); } },
+  { name: 'meal plan, a card\'s menu open', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await p.getByRole('button', { name: 'Actions for Tomato Soup' }).click(); await p.getByRole('menu').waitFor();
+  } },
+  { name: 'meal plan, the Move dialog with the leftovers rule', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); if (await p.locator('.plan-earlier').isVisible()) await p.locator('.plan-earlier').click();
+    await p.locator('[data-entry-id="l1"] .plan-card-more').click(); await p.getByRole('menuitem', { name: 'Move…' }).click(); await p.getByRole('dialog').waitFor();
+  } },
+  { name: 'meal plan, Change servings', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await p.getByRole('button', { name: 'Actions for Tomato Soup' }).click(); await p.getByRole('menuitem', { name: 'Change servings…' }).click(); await p.getByRole('dialog').waitFor();
+  } },
+  { name: 'meal plan, the picker of a day', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p);
+    await p.getByRole('button', { name: 'Add to Thursday 17' }).locator('visible=true').click();
+    await p.getByRole('dialog').getByRole('heading', { name: 'Planned lately' }).waitFor();
+  } },
+  { name: 'meal plan, the picker with a note', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p);
+    await p.getByRole('button', { name: 'Add to Thursday 17' }).locator('visible=true').click();
+    await p.getByRole('button', { name: 'A note instead' }).click(); await p.getByRole('textbox', { name: 'Note' }).fill('Eating out');
+  } },
+  { name: 'meal plan switched off', hash: '#/plan', login: true, act: async (p) => { await p.getByRole('heading', { name: 'Not available', level: 1 }).waitFor(); } },
+  { name: 'recipe, Add to meal plan dialog', hash: '#/r/shakshuka', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Add to meal plan' }).click();
+    await p.getByRole('dialog').getByRole('radio').first().waitFor();
+  } },
+  { name: 'meal plan, the week with Build shopping list', hash: '#/plan', login: true, stub: PLAN_SHOP, fixedTime: PLAN_NOW, act: async (p) => { await planReady(p); await p.getByRole('button', { name: 'Build shopping list' }).waitFor(); } },
+  { name: 'meal plan, Build shopping list, a first build with every line shown', hash: '#/plan', login: true, stub: PLAN_SHOP, fixedTime: PLAN_NOW, act: async (p) => {
+    await planBuildOpen(p); await p.getByRole('button', { name: 'Show every line' }).click();
+  } },
+  { name: 'meal plan, Build shopping list, an Update with recipes that come off, change, stay off and one added again', hash: '#/plan', login: true, stub: PLAN_UPDATE, fixedTime: PLAN_NOW, act: async (p) => {
+    await planBuildOpen(p); await p.getByRole('checkbox', { name: 'Add again: Winter Stew' }).check();
+    await p.waitForFunction(() => document.querySelector('.shop-plan-row[data-entry-id="m1"]')?.dataset.action === 'add');
+    await p.waitForFunction(() => !document.querySelector('.shop-add-lines.is-updating'));
+  } },
+  { name: 'meal plan, Build shopping list, two dates too far apart', hash: '#/plan', login: true, stub: PLAN_SHOP, fixedTime: PLAN_NOW, act: async (p) => {
+    await planBuildOpen(p); await p.getByRole('radio', { name: 'Dates…' }).click();
+    await p.getByLabel('To', { exact: true }).fill('2027-02-01'); await p.locator('.shop-add-lines .banner').waitFor();
+  } },
+  { name: 'meal plan, Build shopping list, nothing to update', hash: '#/plan', login: true, stub: { ...PLAN_UPDATE, shoppingSeed: { lists: [{ id: 'groceries', name: 'Groceries', is_default: true,
+    recipes: [{ id: 'lr-shak', recipe_id: 'shakshuka-1', recipe_title: 'Shakshuka', servings: 2, base_servings: 2, scale_factor: 1, plan_entry_id: 'm2', plan_day: '2026-12-16', item_ids: ['eggs'] }],
+    items: [{ id: 'eggs', name: 'eggs', amount_text: '4', sources: [PLAN_SRC('lr-shak', 'Shakshuka', '4')] }] }] } }, fixedTime: PLAN_NOW, act: async (p) => {
+    await planBuildOpen(p); await p.getByRole('radio', { name: 'Dates…' }).click();
+    await p.getByLabel('From', { exact: true }).fill('2026-12-16'); await p.getByLabel('To', { exact: true }).fill('2026-12-16');
+    await p.locator('.banner', { hasText: 'Nothing to update' }).waitFor();
+  } },
+  { name: 'shopping list with recipes from the plan, by recipe', hash: '#/shopping', login: true, stub: PLAN_UPDATE, fixedTime: PLAN_NOW, act: async (p) => {
+    await p.locator('.shop-plan-day-tag').first().waitFor(); await p.getByRole('radio', { name: 'By recipe' }).click();
+  } },
+  { name: 'settings, Meal plan', hash: '#/settings/meal-plan', login: true, admin: true, stub: { mealPlan: PLAN_ON }, act: async (p) => { await p.getByRole('combobox', { name: 'First day of the week' }).waitFor(); } },
   { name: 'editor, a picture is being made', hash: '#/r/bread/edit', login: true, stub: { imageGen: true }, act: async (p, stub) => {
     stub.holdImageGen(); await p.getByRole('button', { name: 'Create with AI' }).click(); await p.locator('.pics-main .gen-wait').waitFor();
   } },
@@ -429,12 +521,15 @@ const DESKTOP_STATES = new Set(['home', 'home, logged in', 'home, select mode wi
   'shopping list', 'shopping list, a line\'s sheet', 'staples and aisles', 'staples and aisles, Aisle order', 'staples and aisles, Aisle for each food with a new food typed', 'recipe, Add to list dialog', 'recipe, Add to list with ingredients expanded, a staple back and an answer typed', 'recipe, Add to list after marking a staple (the notice with Undo)', 'shopping list, a line\'s sheet with "I always have this"',
   'shopping list, a recipe\'s menu open', 'settings, Shopping lists with Home Assistant and its lists', 'settings, Shopping lists, CalDAV chosen and a failed test',
   'shopping list, Send with a destination, for an administrator (Sync now, Set up in Settings)',
-  'settings, AI assistants with sign-in and a test result']);
+  'settings, AI assistants with sign-in and a test result',
+  'meal plan, the week', 'meal plan, a card\'s menu open', 'meal plan, the Move dialog with the leftovers rule', 'meal plan, the picker of a day', 'recipe, Add to meal plan dialog',
+  'meal plan, the week with Build shopping list', 'meal plan, Build shopping list, a first build with every line shown',
+  'meal plan, Build shopping list, an Update with recipes that come off, change, stay off and one added again', 'shopping list with recipes from the plan, by recipe']);
 for (const st of STATES) {
   for (const phone of [true, false]) {
     if (!phone && !DESKTOP_STATES.has(st.name)) continue;
     test(`generic checks: ${st.name} (${phone ? 'phone, touch' : 'desktop'}, light and dark)`, () =>
-      withPage({ hash: st.hash, login: st.login ? 'alice' : undefined, stub: { ...(st.admin ? { admins: ['alice'] } : {}), ...(st.stub || {}) }, allowHttp: st.allowHttp || [404],
+      withPage({ hash: st.hash, login: st.login ? 'alice' : undefined, stub: { ...(st.admin ? { admins: ['alice'] } : {}), ...(st.stub || {}) }, allowHttp: st.allowHttp || [404], fixedTime: st.fixedTime,
         viewport: phone ? PHONE : { width: 1280, height: 800 }, context: phone ? { hasTouch: true } : {} }, async ({ page, stub }) => {
         await ready(page);
         if (st.act) { await st.act(page, stub); await settle(page); }
@@ -454,15 +549,16 @@ for (const st of STATES) {
 const FOCUS_ROUTES = [
   ['#/', false], ['#/r/' + PASTA, false], ['#/r/' + PASTA + '/cook', false], ['#/new/type', true], ['#/r/' + PASTA + '/edit', true],
   ['#/new/url', true], ['#/new/picture', true], ['#/login', false], ['#/library', true], ['#/settings', true], ['#/import', true],
-  ['#/shopping', true], ['#/shopping/staples', true], ['#/shopping/aisles', true], ['#/shopping/foods', true],
+  ['#/shopping', true], ['#/shopping/staples', true], ['#/shopping/aisles', true], ['#/shopping/foods', true], ['#/plan', true],
 ];
 // every route in light; in dark only these (the focus ring is one token per scheme)
-const FOCUS_DARK = new Set(['#/', '#/r/' + PASTA, '#/r/' + PASTA + '/cook', '#/new/type', '#/shopping']);
+const FOCUS_DARK = new Set(['#/', '#/r/' + PASTA, '#/r/' + PASTA + '/cook', '#/new/type', '#/shopping', '#/plan']);
 for (const [hash, login] of FOCUS_ROUTES) {
   for (const scheme of ['light', 'dark']) {
     if (scheme === 'dark' && !FOCUS_DARK.has(hash)) continue;
     test(`focus is visible on every stop: ${hash} (${scheme})`, () =>
-      withPage({ hash, login: login ? 'alice' : undefined, stub: { admins: ['alice'], ...SHOP }, colorScheme: scheme }, async ({ page }) => {
+      withPage({ hash, login: login ? 'alice' : undefined, stub: { admins: ['alice'], ...SHOP, ...(hash === '#/plan' ? PLAN : {}) }, colorScheme: scheme,
+        ...(hash === '#/plan' ? { fixedTime: PLAN_NOW, allowHttp: [404] } : {}) }, async ({ page }) => {
         await ready(page);
         assert.deepEqual(await focusAudit(page, { max: 140 }), []);
       }));

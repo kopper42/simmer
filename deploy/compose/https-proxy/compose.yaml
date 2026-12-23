@@ -12,6 +12,13 @@
 #      exists at home, see the Caddyfile: one line switches to Caddy's own certificates.
 #   3. docker compose up -d       then open https://<the name>
 #
+# WHO CAN READ: everyone who can reach the name. By default (access.preset "shared") anyone,
+# without logging in, can read every recipe and download the whole collection as an
+# export; changes need a login. For a server reachable from the internet that is usually
+# not what you want: switch on the SIMMER_ACCESS_PRESET line below (or set
+# `[access] preset = "private"` in /data/config.toml) and everything, reading included,
+# needs a login (docs/ACCESS.md).
+#
 # ALREADY RUNNING A PROXY (nginx, Traefik, a NAS's built-in one, another Caddy)? Then you do
 # not need the caddy service: use ../single/, keep it on 127.0.0.1 (or on the network
 # the proxy shares with it), point the proxy at port 8080 and give Simmer these four settings:
@@ -28,7 +35,7 @@
 #   the server understood.
 services:
   simmer:
-    image: ${SIMMER_IMAGE:-ghcr.io/kopper42/simmer:0.1.0-rc.9}
+    image: ${SIMMER_IMAGE:-ghcr.io/kopper42/simmer:0.1.0-rc.10}
     restart: unless-stopped
     # The image carries this check already; it is repeated here because Podman forgets
     # the check of an image stored in OCI format. `docker compose ps` shows "healthy".
@@ -38,6 +45,17 @@ services:
       timeout: 5s
       start_period: 60s
       retries: 3
+    # Hardening: the root file system is read-only (the server writes only /data and /tmp;
+    # /tmp holds yt-dlp's and deno's caches and a video's files while it is read, and is
+    # emptied at each start), no Linux capabilities, and no way to gain privileges (setuid).
+    # scripts/image-test.sh checks that the image runs like this.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     # No ports: only Caddy reaches it, over the network below.
     environment:
       # The address people type. Requests for another name are refused, and logged-in
@@ -50,6 +68,8 @@ services:
       SIMMER_TRUSTED_PROXIES: "172.31.250.2"
       # Refuse a password that did not arrive through the proxy over HTTPS.
       SIMMER_REQUIRE_HTTPS_LOGIN: "true"
+      # Reading only after a login (see WHO CAN READ at the top of this file).
+      #SIMMER_ACCESS_PRESET: "private"
       # At each start the log will carry one CONFIGURATION WARNING that the server listens
       # for plain HTTP on every address. Inside this compose file that is as intended: the
       # only address is the private network below, and no port is published.
@@ -61,8 +81,21 @@ services:
         ipv4_address: 172.31.250.3
 
   caddy:
-    image: caddy:2-alpine
+    # A newer 2.x release (hub.docker.com/_/caddy lists them) is a change of this line and
+    # `docker compose up -d`; the certificates in caddy-data stay.
+    image: caddy:2.11-alpine
     restart: unless-stopped
+    # Hardening. Caddy runs as root inside its container and binds ports 80 and 443, which
+    # needs exactly one capability. It writes only its two volumes and /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       - simmer
     ports:

@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use super::html::{ld_json_scripts, value_text};
+use super::html::{ld_json_scripts, recipe_card_notes, value_text};
 use super::one_line;
 
 /// One block of the method.
@@ -38,9 +38,14 @@ pub struct LdRecipe {
     /// `image`: the first picture address (a URL, an ImageObject's `url` / `contentUrl`),
     /// as written (may be relative to the page).
     pub image: Option<String>,
+    /// The "Notes" of the page's recipe card, which schema.org has no field for: read from
+    /// the page's HTML by [`find_recipe`] ([`super::html::recipe_card_notes`]), one plain
+    /// text per note. Empty for data from anywhere else (a file import).
+    pub notes: Vec<String>,
 }
 
-/// The first schema.org Recipe in the page's JSON-LD (one with ingredients preferred).
+/// The first schema.org Recipe in the page's JSON-LD (one with ingredients preferred), with
+/// the notes of the page's recipe card.
 pub fn find_recipe(html: &str) -> Option<LdRecipe> {
     let mut nodes: Vec<Value> = vec![];
     for script in ld_json_scripts(html) {
@@ -48,7 +53,9 @@ pub fn find_recipe(html: &str) -> Option<LdRecipe> {
         collect_recipes(&v, 0, &mut nodes);
     }
     let pick = nodes.iter().find(|n| n.get("recipeIngredient").or_else(|| n.get("ingredients")).is_some_and(|i| !list_strings(i).is_empty())).or(nodes.first())?;
-    Some(recipe_from_node(pick))
+    let mut r = recipe_from_node(pick);
+    r.notes = recipe_card_notes(html);
+    Some(r)
 }
 
 /// JSON of one script, tolerating the wrappers some sites add (`<!-- -->`, `//<![CDATA[`).
@@ -121,14 +128,17 @@ fn text_of(v: Option<&Value>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Comma separated lists and arrays alike, trimmed, de-duplicated (case-insensitive).
+/// Comma separated lists and arrays alike, trimmed, de-duplicated (case-insensitive). The
+/// parts seen are kept in a set: comparing each part with all before it would cost the square
+/// of their number, and a page may send a hundred thousand.
 fn split_list(v: Option<&Value>) -> Vec<String> {
     let Some(v) = v else { return vec![] };
     let mut out: Vec<String> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for s in list_strings(v) {
         for part in s.split(',') {
             let p = one_line(part);
-            if !p.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&p)) {
+            if !p.is_empty() && seen.insert(p.to_ascii_lowercase()) {
                 out.push(p);
             }
         }
@@ -166,6 +176,7 @@ pub fn recipe_from_node(n: &Value) -> LdRecipe {
         cuisines: split_list(n.get("recipeCuisine")),
         author,
         image: n.get("image").and_then(|v| image_url(v, 0)),
+        notes: vec![],
     }
 }
 
@@ -434,5 +445,16 @@ mod tests {
         assert_eq!(r.instructions, vec![Instruction::Step("Boil the egg.".into())]);
         assert!(find_recipe(r#"<script type="application/ld+json">{"@type":"Article","name":"x"}</script>"#).is_none());
         assert!(find_recipe("<p>no data</p>").is_none());
+    }
+
+    #[test]
+    fn many_keywords_are_deduplicated_with_a_set() {
+        // a hundred thousand different keywords (quadratic de-duplication took minutes here),
+        // case-insensitive duplicates dropped, first spelling kept
+        let kw: Vec<String> = (0..100_000).map(|i| format!("k{i}")).collect();
+        let html = format!(r#"<script type="application/ld+json">{{"@type":"Recipe","name":"x","keywords":"{}, K1, k2","recipeCategory":["A","a"]}}</script>"#, kw.join(","));
+        let r = find_recipe(&html).unwrap();
+        assert_eq!(r.keywords.len(), 100_000);
+        assert_eq!(r.categories, vec!["A"]);
     }
 }

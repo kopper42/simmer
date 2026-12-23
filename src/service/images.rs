@@ -127,9 +127,11 @@ pub struct ThumbnailSkipped {
     pub width: Option<u32>,
     pub height: Option<u32>,
     /// `small`: the picture is its own thumbnail (at most 480 px and `IMAGE_THUMB_MAX_BYTES`).
-    /// `unreadable`: it cannot be decoded (damaged, too large to decode, not what its name
-    /// says) or read. `changed`: the repository changed while the thumbnails were made (the
-    /// picture is gone or has a thumbnail now). `why` says more.
+    /// `too_large`: it is larger than the server decodes (`crate::imagegen::MAX_DECODE_PIXELS`,
+    /// or a kind that needs more memory than the budget); it stays stored and served.
+    /// `unreadable`: it cannot be decoded (damaged, not what its name says) or read. `changed`:
+    /// the repository changed while the thumbnails were made (the picture is gone or has a
+    /// thumbnail now). `why` says more.
     pub reason: &'static str,
     pub why: String,
 }
@@ -303,8 +305,9 @@ impl AppService {
     /// references it commits it).
     ///
     /// The file work (one sweep of the pending area that also yields its total size, the
-    /// stores with their fsync and rename, and making a missing thumbnail) runs in one call on the blocking pool under a
-    /// permit of [`crate::blocking::PICTURE`]; no lock is held. A dropped request does not
+    /// stores with their fsync and rename, and making a missing thumbnail) runs in one call on the blocking pool on
+    /// the picture lane ([`crate::blocking::run_picture`]; alone when a large picture is to be
+    /// decoded for its thumbnail); no lock is held. A dropped request does not
     /// stop a store that has started; the file is complete or absent either way (temporary
     /// file, fsync, rename), and an unused pending file expires.
     async fn keep_checked(&self, checked: CheckedUpload) -> AppResult<(bool, ImageUploaded)> {
@@ -316,7 +319,11 @@ impl AppService {
         let max_thumb = self.cfg.images.max_thumb_bytes;
         let store = self.pending_images();
         let p2 = path.clone();
-        let thumb_path = crate::blocking::run_or(&crate::blocking::PICTURE, move || -> AppResult<Option<String>> {
+        // a thumbnail may be made from the picture: then the work is admitted as its decode
+        // needs (a large picture alone on the lane); a picture over the decode limits is stored
+        // as sent, without a thumbnail
+        let gate = if thumb.is_none() && repo_thumb.is_none() { crate::imagegen::gate_for(&full.bytes) } else { crate::blocking::PictureGate::Ordinary };
+        let thumb_path = crate::blocking::run_picture_or(gate, move || -> AppResult<Option<String>> {
             // at most one walk of the directory, and only when a new file is stored: expired
             // files go, and the total of what stays is the starting point of the size cap for
             // both stores below. An upload that stores nothing new (the picture is in the
@@ -788,12 +795,14 @@ impl AppService {
     ///
     /// Every picture file matching the path pattern counts, referenced or not: telling them
     /// apart needs a search of every recipe file, and a picture no recipe uses is `gc-images`'
-    /// business (which removes its thumbnail with it). A picture that is its own thumbnail, or
-    /// that cannot be decoded, is reported in `skipped` and does not fail the run.
+    /// business (which removes its thumbnail with it). A picture that is its own thumbnail, one
+    /// larger than the server decodes, or one that cannot be decoded, is reported in `skipped`
+    /// and does not fail the run (a dry run reports them the same way).
     ///
     /// The repository lock is held only to fetch and list the pictures, and later to write and
     /// commit: the pictures are read and their thumbnails made in between, without the lock,
-    /// one at a time on the blocking pool under a permit of [`crate::blocking::PICTURE`], and
+    /// one at a time on the blocking pool on the picture lane ([`crate::blocking::run_picture`];
+    /// a large picture alone), and
     /// kept in a private temporary directory under the data directory (never the collection in
     /// memory). Under the lock again, the fetched head is listed anew and only the thumbnails
     /// whose picture is still there without a thumbnail are written (the others are `skipped`,
@@ -843,7 +852,8 @@ impl AppService {
             };
             let dest = tmp.as_ref().map(|t| t.path().join(format!("{}.jpg", pp.hash)));
             let expected = pp.media_type;
-            let made = crate::blocking::run(&crate::blocking::PICTURE, move || -> std::io::Result<(Option<(u32, u32)>, Result<bool, String>)> {
+            let gate = crate::imagegen::gate_for(&bytes);
+            let made = crate::blocking::run_picture(gate, move || -> std::io::Result<(Option<(u32, u32)>, Result<bool, String>)> {
                 let dims = images::dimensions(&bytes);
                 if images::sniff(&bytes) != Some(expected) {
                     return Ok((dims, Err(format!("the file is not a {} picture", expected.ext()))));
@@ -873,7 +883,10 @@ impl AppService {
                 )),
                 (dims, Err(why)) => {
                     tracing::info!(path = %path, why = %why, "make-thumbnails: no thumbnail for the picture");
-                    report.skipped.push(skip("unreadable", why, dims));
+                    // a picture over the decode limits stays as it is (and is served); only its
+                    // thumbnail is not made
+                    let reason = if crate::imagegen::is_too_large(&why) { "too_large" } else { "unreadable" };
+                    report.skipped.push(skip(reason, why, dims));
                 }
             }
         }

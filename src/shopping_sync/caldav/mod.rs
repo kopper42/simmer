@@ -28,8 +28,8 @@
 //!    When that is not found, the address itself is asked.
 //! 2. `PROPFIND` (depth 0) of the address for `current-user-principal`, `calendar-home-set`
 //!    and the properties of a collection. A redirect is followed by Simmer itself, at most 5
-//!    times, and only on the same host and never from https to http: the password is never
-//!    sent to another server. A redirect elsewhere is an error naming where it pointed.
+//!    times, and only to the server of the address (see "The server" below): the password is
+//!    never sent to another server. A redirect elsewhere is an error naming where it pointed.
 //! 3. When the address is not the principal, `PROPFIND` of `current-user-principal` for its
 //!    `calendar-home-set`. An address that is a plain collection without either is taken as
 //!    the calendar home itself.
@@ -94,11 +94,26 @@
 //!   fails the batch. Later in a batch, the item fails and, when unreachable, so does the rest,
 //!   while what was done is answered as done.
 //!
+//! # The server
+//!
+//! Every request goes to the server of `url`: the same scheme, host and port (the default port
+//! of the scheme counts as given), or, from `http://` on its default port, `https://` on its
+//! default port of the same host. [`CalDav::request`] checks this for every address it is
+//! given, because many come from the server's answers (redirects, principal and home, the
+//! hrefs of lists and items, list and item ids stored from earlier answers), and `Url::join`
+//! turns an href such as `//other.example.org/x.ics` into an address on another host. An
+//! address elsewhere is never asked and is a `remote` error; a pull whose answer names an item
+//! elsewhere fails, so no such id is ever stored.
+//!
+//! An answer is read up to [`super::MAX_ANSWER`] (8 MiB; a list that large cannot sync), an
+//! error answer up to [`super::MAX_ERROR_ANSWER`] (the rest is not read).
+//!
 //! # Errors
 //!
 //! 401 and 403 are `refused`; no answer is `unreachable`; other statuses are `remote` with the
-//! status and a short excerpt of the body (tags removed). The password is never in a message:
-//! it travels in a header only, and an excerpt that held it would have it cut out.
+//! status and a short excerpt of the body (tags and control characters removed, one line).
+//! The password is never in a message: it travels in a header only, and an excerpt that held
+//! it would have it cut out.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -110,7 +125,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    http_client, status_error, transport_error, Batch, BoxFut, Capabilities, Destination, DestinationSettings, DestinationType, ErrorKind, ItemOut, ItemResult, Pulled, PushOutcome,
+    http_client, one_line, read_answer, read_error_answer, status_error, transport_error, Batch, BoxFut, Capabilities, Destination, DestinationSettings, DestinationType, ErrorKind, ItemOut, ItemResult, Pulled, PushOutcome,
     RemoteItem, RemoteList, SyncError, TestReport,
 };
 
@@ -133,7 +148,7 @@ pub static TYPE: DestinationType = DestinationType { name: "caldav", title: "Cal
 fn build(s: &DestinationSettings) -> Result<Arc<dyn Destination>, String> {
     let base = Url::parse(s.url.trim()).map_err(|e| format!("the CalDAV address {:?} is not an address: {e}", s.url))?;
     let client = http_client(s, TIMEOUT)?;
-    Ok(Arc::new(CalDav { base, user: s.user.trim().to_string(), secret: s.secret.clone(), client }))
+    Ok(Arc::new(CalDav { base, user: s.user.trim().to_string(), secret: s.secret.clone(), client, answer_limit: s.answer_limit }))
 }
 
 /// The CalDAV destination of the settings.
@@ -142,6 +157,8 @@ pub struct CalDav {
     user: String,
     secret: Option<String>,
     client: reqwest::Client,
+    /// The largest answer read ([`super::MAX_ANSWER`]).
+    answer_limit: usize,
 }
 
 const XML_CT: &str = "application/xml; charset=utf-8";
@@ -250,11 +267,30 @@ fn same_url(a: &Url, b: &Url) -> bool {
     a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default() && canon_path(a.path()).trim_end_matches('/') == canon_path(b.path()).trim_end_matches('/')
 }
 
-/// `to` may be asked with the password that `from` was asked with: the same host, and not from
-/// https down to http.
-fn same_server(from: &Url, to: &Url) -> bool {
-    from.host_str() == to.host_str() && !(from.scheme() == "https" && to.scheme() != "https") && matches!(to.scheme(), "http" | "https")
+/// `to` may be asked with the password meant for the server of `base`: the same scheme, host
+/// and port, or the step from `http://` up to `https://` on the same host with both on their
+/// default ports (a server that sends plain http on to https). Never down to http, never
+/// another port: another port of the same host can be another program.
+fn same_server(base: &Url, to: &Url) -> bool {
+    if base.host_str().is_none() || base.host_str() != to.host_str() || !matches!(to.scheme(), "http" | "https") {
+        return false;
+    }
+    if base.scheme() == to.scheme() {
+        return base.port_or_known_default() == to.port_or_known_default();
+    }
+    base.scheme() == "http" && to.scheme() == "https" && base.port().is_none() && to.port().is_none()
 }
+
+/// The same scheme, host and port.
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// The message of an address on another server, which is never asked. Fixed: the address
+/// came from the answer, and the message is shown to people who can read the list.
+const ELSEWHERE: &str = "the CalDAV server named an address on another server; it was not used";
+/// The same, for an item.
+const ITEM_ELSEWHERE: &str = "the CalDAV server named an item on another server; it was not used";
 
 fn origin(u: &Url) -> String {
     u.origin().ascii_serialization()
@@ -282,14 +318,11 @@ fn excerpt(body: &str, secret: Option<&str>) -> String {
             _ => {}
         }
     }
-    let mut t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut t = one_line(&text, usize::MAX);
     if let Some(s) = secret.filter(|s| s.len() >= 3) {
         t = t.replace(s, "…");
     }
-    if t.chars().count() > 160 {
-        t = t.chars().take(160).collect::<String>() + "…";
-    }
-    t
+    one_line(&t, 160)
 }
 
 // ----- one answer --------------------------------------------------------------------------------
@@ -316,7 +349,7 @@ impl Resp {
     }
 
     fn multistatus(&self) -> Result<xml::Multistatus, SyncError> {
-        xml::multistatus(&self.text()).map_err(|e| SyncError::remote(format!("{WHAT} answered {} with XML Simmer cannot read: {e}", self.url.path())))
+        xml::multistatus(&self.text()).map_err(|e| SyncError::remote(format!("{WHAT} answered {} with XML Simmer cannot read: {}", self.url.path(), one_line(&e, 160))))
     }
 
     fn conditions(&self) -> Vec<String> {
@@ -434,8 +467,17 @@ impl CalDav {
         }
     }
 
-    /// One request to an address of this server.
+    /// `url` is on the server of the settings ([`same_server`]).
+    fn on_server(&self, url: &Url) -> bool {
+        same_server(&self.base, url)
+    }
+
+    /// One request to an address of this server. Every request goes through here, so this is
+    /// where an address on another server is refused: the password goes with every request.
     async fn request(&self, method: &str, url: &Url, depth: Option<&str>, headers: &[(&str, String)], body: Option<(&str, String)>) -> Result<Resp, SyncError> {
+        if !self.on_server(url) {
+            return Err(SyncError::remote(ELSEWHERE));
+        }
         let creds = self.credentials()?;
         let m = Method::from_bytes(method.as_bytes()).map_err(|_| SyncError::remote(format!("bad method {method}")))?;
         let mut rb = self.client.request(m, url.clone());
@@ -454,7 +496,7 @@ impl CalDav {
         let resp = rb.send().await.map_err(|e| transport_error(WHAT, &e))?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let body = resp.bytes().await.map_err(|e| transport_error(WHAT, &e))?.to_vec();
+        let body = if status.is_success() { read_answer(WHAT, resp, self.answer_limit).await? } else { read_error_answer(resp, self.answer_limit).await };
         Ok(Resp { status, headers, body, url: url.clone() })
     }
 
@@ -468,7 +510,7 @@ impl CalDav {
             let Some(next) = r.header("location").and_then(|l| url.join(&l).ok()) else {
                 return Err(status_error(WHAT, r.status, None));
             };
-            if !same_server(&url, &next) {
+            if !self.on_server(&next) {
                 return Err(SyncError::refused(format!(
                     "{WHAT} sent {} on to another server, {}; Simmer sends the password only to the address it was given, so set that address instead",
                     url.path(),
@@ -510,7 +552,7 @@ impl CalDav {
     /// A list id back into its URL; only on this server.
     fn list_url(&self, id: &str) -> Result<Url, SyncError> {
         let mut u = Url::parse(id).map_err(|_| SyncError::settings(format!("{id:?} is not the address of a CalDAV list; map the list again")))?;
-        if u.host_str() != self.base.host_str() {
+        if !self.on_server(&u) {
             return Err(SyncError::settings(format!("the list {id} is not on the server of shopping.destination.url; map the list again")));
         }
         if !u.path().ends_with('/') {
@@ -520,9 +562,32 @@ impl CalDav {
         Ok(u)
     }
 
-    /// The URL of an item (its path) in a list.
+    /// The URL of an item (its path) in a list. Only on the list's server: an id read from an
+    /// answer (or stored from one by an older Simmer) such as `//other.example.org/x.ics` or a
+    /// whole address would otherwise send the password elsewhere.
     fn item_url(list: &Url, id: &str) -> Result<Url, SyncError> {
-        list.join(id).map_err(|_| SyncError::remote(format!("{id:?} is not the path of a CalDAV item")))
+        let u = list.join(id).map_err(|_| SyncError::remote(format!("{WHAT} named an item whose path Simmer cannot read")))?;
+        if !same_origin(&u, list) {
+            return Err(SyncError::remote(ITEM_ELSEWHERE));
+        }
+        Ok(u)
+    }
+
+    /// The id of an item from an href of a list's answer: its path, which must lead back to an
+    /// address on the list's server ([`CalDav::item_url`]); `None` for the list itself.
+    fn href_id(list: &Url, href: &str) -> Result<Option<String>, SyncError> {
+        let u = list.join(href).map_err(|_| SyncError::remote(format!("{WHAT} named an item whose path Simmer cannot read")))?;
+        if !same_origin(&u, list) {
+            return Err(SyncError::remote(ITEM_ELSEWHERE));
+        }
+        if same_url(&u, list) {
+            return Ok(None);
+        }
+        let id = canon_path(u.path());
+        // a path such as `//other.example.org/x.ics` is on this server, but joined to the list
+        // again it names another one
+        Self::item_url(list, &id)?;
+        Ok(Some(id))
     }
 
     // ----- discovery ---------------------------------------------------------------------------
@@ -554,17 +619,17 @@ impl CalDav {
         let headers = r.headers.clone();
         let ms = r.multistatus()?;
         let me = ms.responses.iter().find(|x| start.join(&x.href).is_ok_and(|u| same_url(&u, &start))).or(ms.responses.first());
-        let on_server = |u: Url| same_server(&start, &u).then(|| canon(&u));
+        let on_server = |u: Url| self.on_server(&u).then(|| canon(&u));
         let href_of = |x: &xml::Response, ns: &str, name: &str| x.prop(ns, name).and_then(|p| p.href()).and_then(|h| start.join(&h).ok()).and_then(on_server);
         let principal = me.and_then(|x| href_of(x, DAV, "current-user-principal"));
         let mut home = me.and_then(|x| href_of(x, CALDAV, "calendar-home-set"));
-        let start_coll = me.and_then(|x| coll_of(&start, x)).filter(|c| c.calendar);
+        let start_coll = me.and_then(|x| coll_of(&start, x)).filter(|c| c.calendar && self.on_server(&c.url));
         if home.is_none() {
             if let Some(p) = principal.as_ref().filter(|p| !same_url(p, &start)) {
                 let r = self.check(WHAT, self.follow("PROPFIND", p.clone(), "0", PROPFIND_HOME).await?)?;
                 let at = r.url.clone();
                 let ms = r.multistatus()?;
-                home = ms.responses.iter().find_map(|x| x.prop(CALDAV, "calendar-home-set").and_then(|p| p.href())).and_then(|h| at.join(&h).ok()).and_then(|u| same_server(&at, &u).then(|| canon(&u)));
+                home = ms.responses.iter().find_map(|x| x.prop(CALDAV, "calendar-home-set").and_then(|p| p.href())).and_then(|h| at.join(&h).ok()).and_then(|u| self.on_server(&u).then(|| canon(&u)));
             }
         }
         if home.is_none() && start_coll.is_none() {
@@ -577,7 +642,7 @@ impl CalDav {
             let at = r.url.clone();
             for x in &r.multistatus()?.responses {
                 if let Some(c) = coll_of(&at, x) {
-                    if !same_url(&c.url, h) && same_server(&at, &c.url) {
+                    if !same_url(&c.url, h) && self.on_server(&c.url) {
                         colls.push(c);
                     }
                 }
@@ -606,16 +671,13 @@ impl CalDav {
         })
     }
 
-    /// The items of a REPORT answer, and the hrefs that are gone or not simple tasks.
-    fn items_of(list: &Url, ms: &xml::Multistatus) -> (Vec<RemoteItem>, Vec<String>) {
+    /// The items of a REPORT answer, and the hrefs that are gone or not simple tasks. An href
+    /// on another server fails the whole answer ([`CalDav::href_id`]).
+    fn items_of(list: &Url, ms: &xml::Multistatus) -> Result<(Vec<RemoteItem>, Vec<String>), SyncError> {
         let mut items = vec![];
         let mut gone = vec![];
         for r in &ms.responses {
-            let Ok(u) = list.join(&r.href) else { continue };
-            if same_url(&u, list) {
-                continue;
-            }
-            let href = canon_path(u.path());
+            let Some(href) = Self::href_id(list, &r.href)? else { continue };
             if r.status.is_some_and(|s| s == 404 || s == 410) {
                 gone.push(href);
                 continue;
@@ -626,12 +688,12 @@ impl CalDav {
                 None => gone.push(href),
             }
         }
-        (items, gone)
+        Ok((items, gone))
     }
 
     async fn read_all(&self, list: &Url) -> Result<Vec<RemoteItem>, SyncError> {
         let r = self.check(WHAT, self.request("REPORT", list, Some("1"), &[], Some((XML_CT, CALENDAR_QUERY.into()))).await?)?;
-        Ok(Self::items_of(list, &r.multistatus()?).0)
+        Ok(Self::items_of(list, &r.multistatus()?)?.0)
     }
 
     async fn read_some(&self, list: &Url, hrefs: &[String]) -> Result<(Vec<RemoteItem>, Vec<String>), SyncError> {
@@ -639,7 +701,7 @@ impl CalDav {
         let mut gone = vec![];
         for chunk in hrefs.chunks(MULTIGET) {
             let r = self.check(WHAT, self.request("REPORT", list, Some("1"), &[], Some((XML_CT, multiget(chunk)))).await?)?;
-            let (i, g) = Self::items_of(list, &r.multistatus()?);
+            let (i, g) = Self::items_of(list, &r.multistatus()?)?;
             items.extend(i);
             gone.extend(g);
         }
@@ -677,11 +739,7 @@ impl CalDav {
         let mut changed: Vec<String> = vec![];
         let mut deleted: Vec<String> = vec![];
         for x in &ms.responses {
-            let Ok(u) = list.join(&x.href) else { continue };
-            if same_url(&u, list) {
-                continue;
-            }
-            let href = canon_path(u.path());
+            let Some(href) = Self::href_id(list, &x.href)? else { continue };
             if x.status.is_some_and(|s| s == 404 || s == 410) {
                 deleted.push(href);
             } else {
@@ -974,11 +1032,30 @@ mod tests {
 
     #[test]
     fn the_password_goes_only_to_the_same_server() {
-        let a = Url::parse("http://192.0.2.5:5232/").unwrap();
-        assert!(same_server(&a, &Url::parse("http://192.0.2.5:5232/anna/").unwrap()));
-        assert!(same_server(&a, &Url::parse("https://192.0.2.5/anna/").unwrap()), "up to https on the same host");
-        assert!(!same_server(&Url::parse("https://192.0.2.5/").unwrap(), &Url::parse("http://192.0.2.5/").unwrap()), "never down to http");
-        assert!(!same_server(&a, &Url::parse("http://198.51.100.1/").unwrap()));
+        let u = |s: &str| Url::parse(s).unwrap();
+        let a = u("http://192.0.2.5:5232/");
+        assert!(same_server(&a, &u("http://192.0.2.5:5232/anna/")));
+        assert!(!same_server(&a, &u("http://192.0.2.5:5233/anna/")), "another port");
+        assert!(!same_server(&a, &u("https://192.0.2.5/anna/")), "up to https only from and to the default ports");
+        assert!(same_server(&u("http://192.0.2.5/"), &u("https://192.0.2.5/anna/")), "up to https on the same host");
+        assert!(same_server(&u("http://192.0.2.5/"), &u("http://192.0.2.5:80/anna/")), "the default port counts as given");
+        assert!(!same_server(&u("https://192.0.2.5/"), &u("http://192.0.2.5/")), "never down to http");
+        assert!(!same_server(&a, &u("http://198.51.100.1:5232/")));
+        assert!(!same_server(&a, &a.join("//other.example.org/x.ics").unwrap()));
+    }
+
+    #[test]
+    fn items_stay_on_the_server_of_their_list() {
+        let list = Url::parse("http://192.0.2.5:5232/cal/anna/shop/").unwrap();
+        assert_eq!(CalDav::item_url(&list, "/cal/anna/shop/a.ics").unwrap().as_str(), "http://192.0.2.5:5232/cal/anna/shop/a.ics");
+        for bad in ["//other.example.org/x.ics", "https://other.example.org/x.ics", "http://192.0.2.5:5233/x.ics", "https://192.0.2.5:5232/x.ics"] {
+            assert_eq!(CalDav::item_url(&list, bad).unwrap_err().message, ITEM_ELSEWHERE, "{bad}");
+            assert!(CalDav::href_id(&list, bad).is_err(), "{bad}");
+        }
+        // on the server, but its path names another one when joined again
+        assert!(CalDav::href_id(&list, "http://192.0.2.5:5232//other.example.org/x.ics").is_err());
+        assert_eq!(CalDav::href_id(&list, "/cal/anna/shop/").unwrap(), None);
+        assert_eq!(CalDav::href_id(&list, "a%40b.ics").unwrap().as_deref(), Some("/cal/anna/shop/a@b.ics"));
     }
 
     #[test]
@@ -986,6 +1063,7 @@ mod tests {
         let e = excerpt("<html><body><h1>Oops</h1>\n<p>password hunter2 was wrong</p></body></html>", Some("hunter2"));
         assert_eq!(e, "Oops password … was wrong");
         assert!(excerpt(&"x".repeat(500), None).chars().count() <= 161);
+        assert_eq!(excerpt("<p>bad\x1b[2J\u{202E}thing</p>", None), "bad[2Jthing");
     }
 
     #[test]

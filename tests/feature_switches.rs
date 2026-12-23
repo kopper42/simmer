@@ -206,6 +206,8 @@ async fn me_reports_each_feature_and_keeps_the_fields_the_ui_reads() {
     assert_eq!(v["ai"], json!({"ask": true, "smart_scale": true, "drafts": true, "picture_gen": true, "shopping": true}));
     // shopping lists are a switch of their own, off unless set
     assert_eq!(v["shopping"], json!({"enabled": false, "unit_hint": "off", "offline": false}));
+    // so is the meal plan, with the first day of its week
+    assert_eq!(v["meal_plan"], json!({"enabled": false, "week_start": "monday"}));
     // the fields from before the switches are all still there
     assert_eq!(v["drafts"], json!({"url": true, "text": true, "image": true, "video": false, "max_images": 4, "max_image_bytes": 6291456, "max_text_chars": 60000}));
     assert_eq!(v["images"]["generate"], true);
@@ -239,6 +241,35 @@ async fn me_reports_each_feature_and_keeps_the_fields_the_ui_reads() {
     .await;
     assert_eq!(v["ai"], json!({"ask": false, "smart_scale": false, "drafts": false, "picture_gen": false, "shopping": false}));
     assert_eq!(host.hits(), 0, "reporting never contacts the AI host");
+}
+
+/// The meal plan's switch (`[meal_plan] enabled`): off, every route of the plan answers 403
+/// `feature_off` with `feature: "meal_plan"` before it reads anything (the database here does
+/// not exist); on, the request reaches the database.
+#[tokio::test]
+async fn the_meal_plan_switched_off_answers_feature_off_on_every_route() {
+    let rows: Vec<_> = routes::table().into_iter().map(|(e, _)| e).filter(|e| e.path.starts_with("/api/meal-plan")).collect();
+    assert_eq!(rows.len(), 7, "the routes of the plan");
+    let body = |m: &str, p: &str| match (m, p) {
+        ("POST", "/api/meal-plan/entries") => json!({"day": "2026-12-21", "note": "x"}),
+        ("PATCH", _) => json!({"note": "x"}),
+        _ => Value::Null,
+    };
+    let uri = |p: &str| p.replace("{id}", "11111111-2222-4333-8444-555555555555");
+    for on in [false, true] {
+        let mut cfg = Config::for_tests("postgres://nobody:nothing@127.0.0.1:1/none");
+        cfg.meal_plan.enabled = on;
+        let svc = lazy_service(cfg);
+        for e in &rows {
+            let (st, v) = api(&svc, e.method, &uri(e.path), body(e.method, e.path)).await;
+            if on {
+                assert_ne!(code(&v), "feature_off", "{} {}: {v}", e.method, e.path);
+            } else {
+                assert_eq!((st, code(&v), v["error"]["feature"].as_str()), (StatusCode::FORBIDDEN, "feature_off", Some("meal_plan")), "{} {}: {v}", e.method, e.path);
+                assert!(v["error"]["message"].as_str().unwrap().contains("meal_plan.enabled"), "{v}");
+            }
+        }
+    }
 }
 
 #[test]

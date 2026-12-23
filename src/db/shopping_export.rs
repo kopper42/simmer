@@ -1,6 +1,7 @@
 //! The shopping tables as whole tables, for `simmer export-user-state`, `import-user-state` and
 //! the shopping part of a backup archive (docs/BACKUP.md, "The shopping part"). The merge rules
-//! live in [`crate::user_state`]; this file has only the statements, for both backends.
+//! live in [`crate::user_state`]; this file has only the statements, for both backends. The
+//! same machinery carries the meal plan's entries ([`super::meal_plan_export`]).
 //!
 //! # Which tables
 //!
@@ -22,6 +23,7 @@
 //! * booleans are JSON booleans on both backends (SQLite stores 0 and 1);
 //! * numbers are JSON numbers (integers for the integer columns);
 //! * `staple.synonyms`, stored as JSON text, is a JSON array;
+//! * days (date columns: `meal_plan_entry.day`, `list_recipe.plan_day`) are `YYYY-MM-DD`;
 //! * an empty column is `null`.
 //!
 //! Rows are written in the order of their key (byte order), so two exports of the same state
@@ -29,19 +31,19 @@
 //!
 //! # Statements
 //!
-//! Every statement is written once and filled in for the backend by
-//! [`super::shopping::sql`] (the `{table}` placeholders and `$n::uuid`). Column names are quoted
+//! Every statement is written once and filled in for the backend by [`sql`]: the placeholders
+//! of [`super::shopping::sql`] (`{table}`, `$n::uuid`), `{list_plan_declined}`,
+//! `{meal_plan_entry}` and `$n::date`. Column names are quoted
 //! (`"by"`, `"key"`, `"old"` and `"new"` are words of SQL). Reading casts per backend so that
 //! one row reader serves both: on Postgres a uuid is read as text, an integer as `bigint` and a
 //! time through `to_char`; on SQLite a real column is read through `CAST(... AS REAL)` (a value
 //! stored as an integer would not decode as a float otherwise).
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::backend::{sqlite_ts, Backend, RowX};
-use super::shopping::sql;
 use super::Conn;
 use crate::error::AppResult;
 
@@ -62,24 +64,32 @@ pub enum Kind {
     Int,
     Time,
     OptTime,
+    /// A calendar day, `YYYY-MM-DD` (a `date` on Postgres, text on SQLite).
+    Day,
+    OptDay,
 }
 
 impl Kind {
     pub fn optional(self) -> bool {
-        matches!(self, Kind::OptId | Kind::OptText | Kind::OptReal | Kind::OptTime)
+        matches!(self, Kind::OptId | Kind::OptText | Kind::OptReal | Kind::OptTime | Kind::OptDay)
     }
 }
 
 /// One carried table.
 #[derive(Debug)]
 pub struct Table {
-    /// Its key in the document's `shopping` object.
+    /// The object of the document that holds it: `shopping` or `meal_plan`.
+    pub part: &'static str,
+    /// Its key in that object.
     pub key: &'static str,
-    /// The table's name without `shopping_` (a `{name}` placeholder of [`sql`]).
+    /// The table's name without `shopping_` (a `{name}` placeholder of [`sql`]); the plan's
+    /// table is `meal_plan_entry`.
     pub table: &'static str,
     pub cols: &'static [(&'static str, Kind)],
     /// The columns of its primary key.
     pub pk: &'static [&'static str],
+    /// A condition the exported rows meet (empty: every row).
+    pub only: &'static str,
 }
 
 impl Table {
@@ -91,9 +101,11 @@ impl Table {
 
 use Kind::*;
 
-pub const STORES: Table = Table { key: "stores", table: "store", cols: &[("id", Id), ("name", Text), ("position", Int)], pk: &["id"] };
-pub const AISLES: Table = Table { key: "aisles", table: "aisle", cols: &[("id", Id), ("store_id", Id), ("name", Text), ("position", Int)], pk: &["id"] };
+pub const STORES: Table = Table { part: "shopping", only: "", key: "stores", table: "store", cols: &[("id", Id), ("name", Text), ("position", Int)], pk: &["id"] };
+pub const AISLES: Table = Table { part: "shopping", only: "", key: "aisles", table: "aisle", cols: &[("id", Id), ("store_id", Id), ("name", Text), ("position", Int)], pk: &["id"] };
 pub const LISTS: Table = Table {
+    part: "shopping",
+    only: "",
     key: "lists",
     table: "list",
     cols: &[
@@ -110,6 +122,8 @@ pub const LISTS: Table = Table {
     pk: &["id"],
 };
 pub const LIST_RECIPES: Table = Table {
+    part: "shopping",
+    only: "",
     key: "list_recipes",
     table: "list_recipe",
     cols: &[
@@ -125,10 +139,19 @@ pub const LIST_RECIPES: Table = Table {
         ("plan_entry_id", OptText),
         ("added_by", Text),
         ("added_at", Time),
+        ("plan_day", OptDay),
+        ("plan_factor", OptReal),
     ],
     pk: &["id"],
 };
+/// [`LIST_RECIPES`] as a document older than user-state version 5 has it: without
+/// `plan_day` and `plan_factor` (the last two columns), so its rows leave them as stored.
+pub const LIST_RECIPES_V4: Table = Table { cols: LIST_RECIPES.cols.split_at(LIST_RECIPES.cols.len() - 2).0, ..LIST_RECIPES };
+/// The columns of [`LIST_RECIPES`] that user-state version 5 added.
+pub const PLAN_COLUMNS: &[&str] = &["plan_day", "plan_factor"];
 pub const ITEMS: Table = Table {
+    part: "shopping",
+    only: "",
     key: "items",
     table: "item",
     cols: &[
@@ -164,6 +187,8 @@ pub const ITEMS: Table = Table {
     pk: &["id"],
 };
 pub const ITEM_SOURCES: Table = Table {
+    part: "shopping",
+    only: "",
     key: "item_sources",
     table: "item_source",
     cols: &[
@@ -184,35 +209,54 @@ pub const ITEM_SOURCES: Table = Table {
     pk: &["id"],
 };
 pub const STAPLES: Table = Table {
+    part: "shopping",
+    only: "",
     key: "staples",
     table: "staple",
     cols: &[("food_key", Text), ("name", Text), ("synonyms", JsonText), ("running_low", Bool), ("state", Text), ("updated_at", Time)],
     pk: &["food_key"],
 };
 pub const FOOD_AISLES: Table =
-    Table { key: "food_aisles", table: "food_aisle", cols: &[("food_key", Text), ("aisle_name", Text), ("source", Text), ("updated_at", Time)], pk: &["food_key"] };
+    Table { part: "shopping", only: "", key: "food_aisles", table: "food_aisle", cols: &[("food_key", Text), ("aisle_name", Text), ("source", Text), ("updated_at", Time)], pk: &["food_key"] };
 pub const FOOD_CONVERSIONS: Table = Table {
+    part: "shopping",
+    only: "",
     key: "food_conversions",
     table: "food_conversion",
     cols: &[("food_key", Text), ("from_unit", Text), ("to_unit", Text), ("factor", Real), ("source", Text), ("updated_at", Time)],
     pk: &["food_key", "from_unit", "to_unit"],
 };
 pub const DENSITIES_CONFIRMED: Table = Table {
+    part: "shopping",
+    only: "",
     key: "densities_confirmed",
     table: "density_confirmed",
     cols: &[("food_key", Text), ("confirmed_by", Text), ("confirmed_at", Time)],
     pk: &["food_key"],
 };
-pub const SETTINGS: Table = Table { key: "settings", table: "setting", cols: &[("key", Text), ("value", Text)], pk: &["key"] };
+pub const SETTINGS: Table = Table { part: "shopping", only: "", key: "settings", table: "setting", cols: &[("key", Text), ("value", Text)], pk: &["key"] };
 pub const ITEM_HISTORY: Table = Table {
+    part: "shopping",
+    only: "",
     key: "item_history",
     table: "item_history",
     cols: &[("id", Id), ("item_id", Id), ("list_id", Id), ("at", Time), ("by", Text), ("origin", Text), ("field", Text), ("old", OptText), ("new", OptText)],
     pk: &["id"],
 };
 
+/// The plan entries a list declined (user-state version 5 on): `why` is `removed` or `emptied`.
+pub const PLAN_DECLINED: Table = Table {
+    part: "shopping",
+    only: "",
+    key: "plan_declined",
+    table: "list_plan_declined",
+    cols: &[("list_id", Id), ("plan_entry_id", Text), ("why", Text), ("at", Time)],
+    pk: &["list_id", "plan_entry_id"],
+};
+
 /// Every carried table, parents first: the order an import writes them in.
-pub const TABLES: &[&Table] = &[&STORES, &AISLES, &LISTS, &LIST_RECIPES, &ITEMS, &ITEM_SOURCES, &STAPLES, &FOOD_AISLES, &FOOD_CONVERSIONS, &DENSITIES_CONFIRMED, &SETTINGS, &ITEM_HISTORY];
+pub const TABLES: &[&Table] =
+    &[&STORES, &AISLES, &LISTS, &LIST_RECIPES, &ITEMS, &ITEM_SOURCES, &STAPLES, &FOOD_AISLES, &FOOD_CONVERSIONS, &DENSITIES_CONFIRMED, &SETTINGS, &ITEM_HISTORY, &PLAN_DECLINED];
 
 /// The tables that are never carried (without `shopping_`).
 pub const LEFT_OUT: &[&str] = &["list_destination", "sync_link", "list_write", "outbox", "outbox_cursor"];
@@ -244,6 +288,19 @@ impl Val {
     }
 }
 
+/// `text` with the placeholders of the module documentation filled in for the backend.
+pub(crate) fn sql(backend: Backend, text: &str) -> sqlx::AssertSqlSafe<String> {
+    let pg = backend == Backend::Postgres;
+    let mut s = text.to_string();
+    for (name, table) in [("{list_plan_declined}", "shopping_list_plan_declined"), ("{meal_plan_entry}", "meal_plan_entry")] {
+        s = s.replace(name, &if pg { format!("user_state.{table}") } else { format!("user_state_{table}") });
+    }
+    if !pg {
+        s = s.replace("::date", "");
+    }
+    super::shopping::sql(backend, &s)
+}
+
 /// A time as the document writes it.
 pub fn time_text(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Micros, false)
@@ -253,10 +310,10 @@ pub fn time_text(t: DateTime<Utc>) -> String {
 /// in the migration gets it (booleans false, times now, `revision` 1, `position` 0,
 /// `scale_factor` 1); every other column that may not be empty must be there.
 pub fn parse_row(t: &Table, i: usize, row: &Value) -> Result<Vec<Val>, String> {
-    let obj = row.as_object().ok_or_else(|| format!("shopping.{}[{i}] is not an object", t.key))?;
+    let obj = row.as_object().ok_or_else(|| format!("{}.{}[{i}] is not an object", t.part, t.key))?;
     let mut out = Vec::with_capacity(t.cols.len());
     for (col, kind) in t.cols {
-        let at = || format!("shopping.{}[{i}].{col}", t.key);
+        let at = || format!("{}.{}[{i}].{col}", t.part, t.key);
         let v = obj.get(*col).filter(|v| !v.is_null());
         let val = match (kind, v) {
             (Id | OptId, Some(Value::String(s))) => Val::Text(Some(Uuid::parse_str(s.trim()).map_err(|_| format!("{} must be an id", at()))?.to_string())),
@@ -274,8 +331,13 @@ pub fn parse_row(t: &Table, i: usize, row: &Value) -> Result<Vec<Val>, String> {
             (Time | OptTime, Some(Value::String(s))) => {
                 Val::Time(Some(DateTime::parse_from_rfc3339(s).map(|t| t.with_timezone(&Utc)).map_err(|_| format!("{} must be an RFC 3339 timestamp", at()))?))
             }
+            (Day | OptDay, Some(Value::String(s))) => {
+                Val::Text(Some(NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").map_err(|_| format!("{} must be a day (YYYY-MM-DD)", at()))?.format("%Y-%m-%d").to_string()))
+            }
             (Time, None) => Val::Time(Some(Utc::now())),
-            (OptId | OptText, None) => Val::Text(None),
+            // the texts of a plan entry that are empty by default
+            (Text, None) if t.table == "meal_plan_entry" && matches!(*col, "recipe_id" | "recipe_title" | "note") => Val::Text(Some(String::new())),
+            (OptId | OptText | OptDay, None) => Val::Text(None),
             (OptReal, None) => Val::Real(None),
             (OptTime, None) => Val::Time(None),
             (JsonText, None) if *col == "synonyms" => Val::Text(Some("[]".into())),
@@ -296,6 +358,7 @@ fn kind_words(k: Kind) -> &'static str {
         Real | OptReal => "a number",
         Int => "a whole number",
         Time | OptTime => "an RFC 3339 timestamp",
+        Day | OptDay => "a day (YYYY-MM-DD)",
     }
 }
 
@@ -316,6 +379,7 @@ fn select_list(backend: Backend, t: &Table) -> String {
                 (Id | OptId, true) => format!("{col}::text AS {col}"),
                 (Int, true) => format!("{col}::bigint AS {col}"),
                 (Time | OptTime, true) => format!("to_char({col} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS {col}"),
+                (Day | OptDay, true) => format!("to_char({col}, 'YYYY-MM-DD') AS {col}"),
                 (Real | OptReal, false) => format!("CAST({col} AS REAL) AS {col}"),
                 _ => col,
             }
@@ -328,7 +392,7 @@ fn row_json<R: RowX>(t: &Table, r: &R) -> Map<String, Value> {
     let mut m = Map::new();
     for (c, k) in t.cols {
         let v = match k {
-            Id | OptId | Text | OptText => r.opt_str(c).map(Value::String).unwrap_or(Value::Null),
+            Id | OptId | Text | OptText | Day | OptDay => r.opt_str(c).map(Value::String).unwrap_or(Value::Null),
             JsonText => r.opt_str(c).map(|s| serde_json::from_str(&s).unwrap_or(Value::String(s))).unwrap_or(Value::Null),
             Bool => Value::Bool(r.bool(c)),
             Real | OptReal => r.opt_f64(c).map(Value::from).unwrap_or(Value::Null),
@@ -352,7 +416,8 @@ pub async fn read_table(conn: &mut Conn, t: &Table) -> AppResult<Vec<Value>> {
     // `skipped_staples:` the other way round)
     let pg = conn.backend() == Backend::Postgres;
     let order: Vec<String> = t.pk.iter().map(|c| if pg && t.cols[t.col(c)].1 == Text { format!("{} COLLATE \"C\"", q(c)) } else { q(c) }).collect();
-    let text = format!("SELECT {} FROM {{{}}} ORDER BY {}", select_list(conn.backend(), t), t.table, order.join(", "));
+    let only = if t.only.is_empty() { String::new() } else { format!(" WHERE {}", t.only) };
+    let text = format!("SELECT {} FROM {{{}}}{only} ORDER BY {}", select_list(conn.backend(), t), t.table, order.join(", "));
     let stmt = sql(conn.backend(), &text);
     Ok(on_conn!(conn, |c| sqlx::query(stmt).fetch_all(&mut *c).await?.iter().map(|r| Value::Object(row_json(t, r))).collect()))
 }
@@ -372,7 +437,8 @@ pub fn key_of(t: &Table, row: &[Val]) -> String {
     t.pk.iter().map(|c| row[t.col(c)].text().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\u{1f}")
 }
 
-/// `(id, revision)` of every stored list or item (`t` is [`LISTS`] or [`ITEMS`]).
+/// `(id, revision)` of every stored list, item or plan entry (`t` is [`LISTS`], [`ITEMS`] or
+/// the plan's entries).
 pub async fn revisions(conn: &mut Conn, t: &Table) -> AppResult<std::collections::HashMap<Uuid, i64>> {
     let text = format!("SELECT id, revision FROM {{{}}}", t.table);
     let stmt = sql(conn.backend(), &text);
@@ -421,7 +487,16 @@ pub async fn count(conn: &mut Conn, t: &Table) -> AppResult<i64> {
 /// The upsert of a row of `t`: the row of the same key is replaced, column by column.
 fn upsert_text(t: &Table) -> String {
     let cols: Vec<String> = t.cols.iter().map(|(c, _)| q(c)).collect();
-    let vals: Vec<String> = t.cols.iter().enumerate().map(|(i, (_, k))| if matches!(k, Id | OptId) { format!("${}::uuid", i + 1) } else { format!("${}", i + 1) }).collect();
+    let vals: Vec<String> = t
+        .cols
+        .iter()
+        .enumerate()
+        .map(|(i, (_, k))| match k {
+            Id | OptId => format!("${}::uuid", i + 1),
+            Day | OptDay => format!("${}::date", i + 1),
+            _ => format!("${}", i + 1),
+        })
+        .collect();
     let pk: Vec<String> = t.pk.iter().map(|c| q(c)).collect();
     let set: Vec<String> = t.cols.iter().filter(|(c, _)| !t.pk.contains(c)).map(|(c, _)| format!("{0} = excluded.{0}", q(c))).collect();
     format!("INSERT INTO {{{}}} ({}) VALUES ({}) ON CONFLICT ({}) DO UPDATE SET {}", t.table, cols.join(", "), vals.join(", "), pk.join(", "), set.join(", "))
@@ -491,7 +566,7 @@ mod tests {
         let n = names.len();
         names.dedup();
         assert_eq!(n, names.len());
-        assert_eq!(n, 17, "the seventeen shopping tables of migration 0017");
+        assert_eq!(n, 18, "the seventeen shopping tables of migration 0017 and the declined entries of 0020");
         for t in TABLES {
             for c in t.pk {
                 t.col(c);
@@ -508,6 +583,13 @@ mod tests {
         assert!(lite.contains("user_state_shopping_food_conversion") && lite.contains("ON CONFLICT (\"food_key\", \"from_unit\", \"to_unit\")") && !lite.contains("::"), "{lite}");
         assert!(select_list(Backend::Sqlite, &ITEMS).contains("CAST(\"position\" AS REAL)"));
         assert!(select_list(Backend::Postgres, &LISTS).contains("\"revision\"::bigint"));
+        // days: a date on Postgres, text on SQLite
+        assert!(select_list(Backend::Postgres, &LIST_RECIPES).contains("to_char(\"plan_day\", 'YYYY-MM-DD') AS \"plan_day\""));
+        let pg = sql(Backend::Postgres, &upsert_text(&LIST_RECIPES)).0;
+        assert!(pg.contains("$13::date"), "{pg}");
+        let lite = sql(Backend::Sqlite, &upsert_text(&PLAN_DECLINED)).0;
+        assert!(lite.starts_with("INSERT INTO user_state_shopping_list_plan_declined") && !lite.contains("::"), "{lite}");
+        assert_eq!(LIST_RECIPES_V4.cols.len() + PLAN_COLUMNS.len(), LIST_RECIPES.cols.len());
     }
 
     #[test]
@@ -527,5 +609,9 @@ mod tests {
         let r = parse_row(&ITEM_HISTORY, 0, &json!({"id": id.to_string().to_uppercase(), "item_id": id.to_string(), "list_id": id.to_string(), "at": "2026-01-02T03:04:05Z", "by": "a", "origin": "local", "field": "x"})).unwrap();
         assert_eq!(r[0].id(), Some(id));
         assert_eq!(r[0].text(), Some(id.to_string().as_str()), "ids are stored lower case");
+        let r = parse_row(&LIST_RECIPES, 0, &json!({"id": id.to_string(), "list_id": id.to_string(), "recipe_id": "r", "recipe_title": "R", "recipe_revision": "x", "added_by": "a", "plan_day": "2026-12-21"})).unwrap();
+        assert_eq!((&r[LIST_RECIPES.col("plan_day")], &r[LIST_RECIPES.col("plan_factor")]), (&Val::Text(Some("2026-12-21".into())), &Val::Real(None)));
+        let e = parse_row(&LIST_RECIPES, 2, &json!({"id": id.to_string(), "list_id": id.to_string(), "recipe_id": "r", "recipe_title": "R", "recipe_revision": "x", "added_by": "a", "plan_day": "21.12.2026"})).unwrap_err();
+        assert_eq!(e, "shopping.list_recipes[2].plan_day must be a day (YYYY-MM-DD)");
     }
 }

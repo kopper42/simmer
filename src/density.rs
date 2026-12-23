@@ -437,25 +437,52 @@ pub fn entry(key: &str) -> Option<&'static Entry> {
     TABLE.iter().find(|e| e.key == k)
 }
 
+/// Most words of any name in the table (aliases included), counted the way [`lookup`] counts
+/// them. A run of words longer than this cannot be in the table.
+fn longest_alias_words() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| index().keys().map(|k| k.split(' ').count()).max().unwrap_or(1))
+}
+
 /// The table entry a recipe's ingredient name means, or `None`; see the module documentation.
+///
+/// Linear in the words of the name: only runs of words no longer than the table's longest name
+/// ([`longest_alias_words`]) are tried, so a name of a thousand words costs a thousand short
+/// lookups, not a billion steps; and whether every word outside a run can be ignored is read
+/// from the counts of ignorable words at the start and at the end of the name. The answer is the
+/// one the plain search over every run would give: longer runs first, then from the left.
 pub fn lookup(name: &str) -> Option<&'static Entry> {
     let w = words(name);
     let idx = index();
     let n = w.len();
-    for len in (1..=n).rev() {
-        for start in 0..=n - len {
-            let outside_ok = w[..start].iter().chain(w[start + len..].iter()).all(|x| is_ignorable(x));
-            if !outside_ok {
-                continue;
+    let ignorable: Vec<bool> = w.iter().map(|x| is_ignorable(x)).collect();
+    // every word before `start` and from `end` on must be ignorable
+    let lead = ignorable.iter().take_while(|b| **b).count();
+    let trail = ignorable.iter().rev().take_while(|b| **b).count();
+    let longest = longest_alias_words().min(n);
+    let mut key = String::new();
+    for len in (1..=longest).rev() {
+        // start <= lead and start + len >= n - trail
+        let lo = (n - trail).saturating_sub(len);
+        let hi = lead.min(n - len);
+        for start in lo..=hi {
+            key.clear();
+            for (i, x) in w[start..start + len].iter().enumerate() {
+                if i > 0 {
+                    key.push(' ');
+                }
+                key.push_str(x);
             }
-            if let Some(e) = idx.get(&w[start..start + len].join(" ")) {
+            crate::cooklang::work::WEIGHT_LOOKUP.add(len as u64);
+            if let Some(e) = idx.get(&key) {
                 return Some(e);
             }
         }
     }
     // ignorable words in the middle of a name ("all purpose sifted flour")
-    let kept: Vec<&str> = w.iter().map(String::as_str).filter(|x| !is_ignorable(x)).collect();
+    let kept: Vec<&str> = w.iter().zip(&ignorable).filter(|(_, ig)| !**ig).map(|(x, _)| x.as_str()).collect();
     if kept.len() < n && !kept.is_empty() {
+        crate::cooklang::work::WEIGHT_LOOKUP.add(kept.len() as u64);
         return idx.get(&kept.join(" ")).copied();
     }
     None
@@ -904,12 +931,13 @@ pub fn merge_note(volume: &str, existing: Option<&str>) -> String {
 /// [`name_key`], in recipe order: `(key, first name as written)`. `small` as in [`apply_weights`].
 pub fn unknown_names(result: &ScaleResult, small: bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in &result.ingredients {
         if is_reference(&row.name) || !needs_density(row.fixed, row.scaled_quantity.as_deref(), row.scaled_unit.as_deref(), small) || lookup(&row.name).is_some() || brands(&row.name).is_some() {
             continue;
         }
         let key = name_key(&row.name);
-        if !key.is_empty() && !out.iter().any(|(k, _)| *k == key) {
+        if !key.is_empty() && seen.insert(key.clone()) {
             out.push((key, row.name.clone()));
         }
     }
@@ -935,12 +963,19 @@ pub fn apply_weights_small(result: &mut ScaleResult, mode: WeightMode, small: bo
     let mut recipe = cooklang::parse(&result.cook);
     recipe.finalize();
     let parsed = recipe.ingredients();
+    // the parsed ingredient of each index (the first one, as a search from the start would find)
+    let mut by_index: HashMap<usize, &cooklang::IngredientRef> = HashMap::with_capacity(parsed.len());
+    for p in &parsed {
+        by_index.entry(p.index).or_insert(p);
+    }
     let mut changes: HashMap<usize, (String, String, Option<String>)> = HashMap::new();
     let (mut converted, mut estimated) = (0usize, 0usize);
     let mut unknown: Vec<(String, String)> = vec![];
+    let mut unknown_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for row in result.ingredients.iter_mut() {
+        crate::cooklang::work::WEIGHT_ROWS.add(1);
         // the text the result carries must be the text of this row; anything else is left alone
-        let Some(p) = parsed.iter().find(|p| p.index == row.index).filter(|p| p.name == row.name && p.quantity == row.scaled_quantity && p.unit == row.scaled_unit) else {
+        let Some(p) = by_index.get(&row.index).copied().filter(|p| p.name == row.name && p.quantity == row.scaled_quantity && p.unit == row.scaled_unit) else {
             row.weight = Some(WeightInfo { reason: Some(WeightReason::NoQuantity), ..WeightInfo::default() });
             continue;
         };
@@ -948,7 +983,7 @@ pub fn apply_weights_small(result: &mut ScaleResult, mode: WeightMode, small: bo
         let mut info = d.info;
         if info.reason == Some(WeightReason::UnknownIngredient) {
             let key = name_key(&row.name);
-            if !key.is_empty() && !unknown.iter().any(|(k, _)| *k == key) {
+            if !key.is_empty() && unknown_keys.insert(key.clone()) {
                 unknown.push((key, row.name.clone()));
             }
         }
@@ -1671,6 +1706,49 @@ mod tests {
         assert!(small.cook.contains("@kosher salt{2%tsp}"), "{}", small.cook);
         assert_eq!(brands_of("coarse kosher salt"), None, "another word: not this rule");
         assert_eq!(brands_of("kosher salt, divided").map(|b| b.len()), Some(2));
+    }
+
+    /// The lookup before it was made linear: every run of words, longest first, then from the
+    /// left, whose outside words are all ignorable.
+    fn old_lookup(name: &str) -> Option<&'static Entry> {
+        let w = words(name);
+        let idx = index();
+        let n = w.len();
+        for len in (1..=n).rev() {
+            for start in 0..=n - len {
+                let outside_ok = w[..start].iter().chain(w[start + len..].iter()).all(|x| is_ignorable(x));
+                if outside_ok {
+                    if let Some(e) = idx.get(&w[start..start + len].join(" ")) {
+                        return Some(e);
+                    }
+                }
+            }
+        }
+        let kept: Vec<&str> = w.iter().map(String::as_str).filter(|x| !is_ignorable(x)).collect();
+        if kept.len() < n && !kept.is_empty() {
+            return idx.get(&kept.join(" ")).copied();
+        }
+        None
+    }
+
+    #[test]
+    fn the_linear_lookup_answers_as_the_old_one() {
+        let mut names: Vec<String> = vec![];
+        let pads = ["", "sifted", "finely chopped", "about 2 cups of the", "warm melted", "extra large", "for dusting", "organic store bought"];
+        for e in TABLE {
+            for alias in std::iter::once(&e.key).chain(e.aliases.iter()) {
+                for (a, b) in pads.iter().zip(pads.iter().rev()) {
+                    names.push(format!("{a} {alias} {b}"));
+                    names.push(format!("{a} {alias}, {b} or {alias}"));
+                    names.push(format!("{alias} {a} {alias}"));
+                }
+            }
+        }
+        names.extend(["all purpose sifted flour", "unicorn dust", "", "the", "sifted the flour of the sugar", "brown sugar packed firmly"].map(String::from));
+        for name in &names {
+            assert_eq!(lookup(name).map(|e| e.key), old_lookup(name).map(|e| e.key), "{name:?}");
+        }
+        assert!(names.len() > 1000, "{}", names.len());
     }
 
     fn brands_of(name: &str) -> Option<&'static [(&'static str, &'static str)]> {

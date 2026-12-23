@@ -11,8 +11,9 @@
 //    server whose database and store are both set by variables only the password is left.
 //    A tick box adds the sample recipes (`samples` of finish): ticked for a new repository on
 //    this server, unticked when the repository has recipes already or the store is a git server. A
-//    second tick box, unticked, switches on shopping lists (`shopping.enabled = true` in `set`); it
-//    is not shown when a variable gives that setting. "Finish setup" sends it all
+//    second tick box, unticked, switches on shopping lists (`shopping.enabled = true` in `set`), and
+//    a third, unticked, the meal plan (`meal_plan.enabled = true`); each is not shown when a
+//    variable gives that setting. "Finish setup" sends it all
 //    (POST /api/setup/finish).
 // 3. "More options" opens the same settings as steps, listed as a menu on the left in which
 //    every step can be opened at any time, in this order: how the server is reached,
@@ -278,6 +279,22 @@ export async function showSetup(main, opts) {
         el('div', { class: 'hint', id: `${id}-hint` },
           'A shopping list for the household: add the ingredients of a recipe, tick them off in the store. You can switch it on or off in Settings later.'));
     }
+    // the meal plan: the same as the shopping lists, with `meal_plan.enabled`
+    const PLAN = 'meal_plan.enabled';
+    const canPlan = !!model.field(PLAN) && model.canEdit(PLAN);
+    let wantPlan = false;
+    const planBoxes = [];
+    function planField(id) {
+      if (!canPlan) return null;
+      const box = el('input', { type: 'checkbox', id, name: 'meal-plan', 'aria-describedby': `${id}-hint` });
+      box.checked = wantPlan;
+      box.addEventListener('change', () => { wantPlan = box.checked; for (const b of planBoxes) b.checked = wantPlan; });
+      planBoxes.push(box);
+      return el('div', { class: 'field cfg-check setup-meal-plan', dataset: { part: 'meal-plan' } },
+        el('label', { class: 'check', for: id }, box, el('span', {}, 'Meal plan')),
+        el('div', { class: 'hint', id: `${id}-hint` },
+          'A week of what the household cooks on which day. You can switch it on or off in Settings later.'));
+    }
     // The database is asked unless a variable gives it. The store is asked unless a variable gives
     // its address and nothing else of it is left to choose: a git address from a variable with,
     // say, no key file yet still needs the panel, because these settings cannot be changed later.
@@ -323,6 +340,7 @@ export async function showSetup(main, opts) {
         proxyLine,
         samplesField('setup-quick-samples'),
         shoppingField('setup-quick-shopping'),
+        planField('setup-quick-meal-plan'),
         fixedLines.length ? el('ul', { class: 'setup-fixed', 'aria-label': 'Already set' }, fixedLines) : null,
         el('p', { class: 'cfg-note muted' }, 'The database and the recipe store cannot be changed here after setup. Who may do what, the AI features, MCP and logging in with a directory are under "More options", and in Settings afterwards.'),
         quickErr,
@@ -354,7 +372,7 @@ export async function showSetup(main, opts) {
     function paintSummary() {
       setKids(summary.errBox);
       // the summary's box is made anew each time; the quick screen's stays
-      samplesBoxes.splice(1); samplesNotes.splice(1); shoppingBoxes.splice(1);
+      samplesBoxes.splice(1); samplesNotes.splice(1); shoppingBoxes.splice(1); planBoxes.splice(1);
       setKids(summary.body,
         el('p', { class: 'cfg-lead' }, 'This is what you chose. Nothing is saved until you finish.'),
         el('dl', { class: 'setup-summary' }, steps.filter((s) => s.panel).map((s) => {
@@ -366,6 +384,7 @@ export async function showSetup(main, opts) {
         })),
         samplesField('setup-summary-samples'),
         shoppingField('setup-summary-shopping'),
+        planField('setup-summary-meal-plan'),
         el('p', { class: 'cfg-note muted' }, 'Finishing writes the settings', info.config_file ? [' to ', el('code', {}, info.config_file)] : null,
           ' and starts the server with them: it opens the database and the recipe store, and makes the administrator. That can take a moment.'));
     }
@@ -419,6 +438,7 @@ export async function showSetup(main, opts) {
       if (admin.needed !== false) body.admin_password = first.value();
       body.samples = wantSamples;
       if (canShop && wantShopping) body.set = { ...(body.set || {}), [SHOP]: true };
+      if (canPlan && wantPlan) body.set = { ...(body.set || {}), [PLAN]: true };
       setBusy(btn, true, 'Setting up…');
       try {
         const done = await call('/api/setup/finish', { method: 'POST', body });
@@ -482,6 +502,7 @@ export async function showSetup(main, opts) {
         mcp.mode && mcp.mode !== 'off' ? el('li', { dataset: { report: 'mcp' } }, `AI assistants (MCP): ${mcp.mode}.`,
           mcp.token_generated ? ' An access token was made. Once you are logged in, you find it in the menu under "Connect an AI assistant".' : ' No new access token was made.') : null,
         done.shopping && done.shopping.enabled === true ? el('li', { dataset: { report: 'shopping' } }, 'Shopping lists are on. Who may use them is in Settings, under "Who may do what".') : null,
+        done.meal_plan && done.meal_plan.enabled === true ? el('li', { dataset: { report: 'meal-plan' } }, 'The meal plan is on. Who may use it is in Settings, under "Who may do what".') : null,
         samplesLine(done.samples)),
       pending.length ? banner({ kind: 'warn', role: null, title: 'Restart the server to finish', message: ['These settings are saved and apply after the server is restarted: ', el('code', {}, pending.join(', ')), '. Until then the server keeps running as it was started.'] }) : null,
       warnings.length ? el('div', { class: 'setup-warnings' }, el('h2', {}, 'Notes from the server'), el('ul', {}, warnings.map((w) => el('li', {}, say(w))))) : null,

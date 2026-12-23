@@ -18,13 +18,14 @@ const AS_ALICE = { login: 'alice', hash: '#/settings', stub: { admins: ['alice']
 const MENU = [
   ['People & access', ['People', 'Who may do what', 'Logging in']],
   ['AI', ['AI features', 'AI assistants']],
-  ['Shopping', ['Shopping lists']],
+  ['Shopping and meals', ['Shopping lists', 'Meal plan']],
   ['Server', ['Reaching it', 'Database & store', 'Backup', 'Recently deleted', 'Video import tools', 'Logs', 'Other settings']],
 ];
 // id in the address, name in the menu, heading of the section
 const SECTIONS = [
   ['people', 'People', 'People'], ['access', 'Who may do what', 'Who may do what'], ['login', 'Logging in', 'Logging in'],
   ['ai', 'AI features', 'AI features'], ['mcp', 'AI assistants', 'AI assistants (MCP)'], ['shopping', 'Shopping lists', 'Shopping lists'],
+  ['meal-plan', 'Meal plan', 'Meal plan'],
   ['reach', 'Reaching it', 'How this server is reached'], ['storage', 'Database & store', 'Database and recipe store'],
   ['backup', 'Backup', 'Backup'], ['deleted', 'Recently deleted', 'Recently deleted recipes'], ['video-tools', 'Video import tools', 'Video import tools'], ['logs', 'Logs', 'Server logs'], ['other', 'Other settings', 'Other settings'],
 ];
@@ -412,7 +413,7 @@ test('restart marker: the menu does not wait for the settings', () =>
     await page.route('**/api/settings', async (route) => { await held; await route.continue(); });
     await goTo(page, '#/settings');
     await ready(page);
-    assert.equal(await nav(page).getByRole('link').count(), 13, 'the menu is there while the answer is on its way');
+    assert.equal(await nav(page).getByRole('link').count(), 14, 'the menu is there while the answer is on its way');
     release();
   }));
 

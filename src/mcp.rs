@@ -32,6 +32,9 @@
 //! shopping tool runs on, are read per call ([`RecipeMcp::current`]), so a change applies to an
 //! open session without a restart. `simmer mcp-stdio` is its own process and keeps the settings
 //! it started with.
+//!
+//! The meal plan's two tools are in [`meal_plan`] (a third `#[tool_router]` block) and follow
+//! `[meal_plan] enabled` in the same way, with `feature: "meal_plan"`.
 
 
 use std::sync::OnceLock;
@@ -58,6 +61,7 @@ use crate::models::*;
 use crate::service::live::Live;
 use crate::service::AppService;
 
+mod meal_plan;
 mod shopping;
 
 #[derive(Clone)]
@@ -610,9 +614,40 @@ impl RecipeMcp {
         }
     }
 
-    /// Every tool: the recipe tools of this block and the shopping tools of [`shopping`].
+    /// Is the meal plan switched on, now?
+    fn meal_plan_on(&self) -> bool {
+        match &self.live {
+            Some(l) => l.cfg().meal_plan.enabled,
+            None => self.svc.meal_plan_enabled(),
+        }
+    }
+
+    /// Why a tool is not offered now although the mode has it: the shopping lists or the meal
+    /// plan it belongs to are switched off (403 `feature_off`).
+    fn switched_off(&self, name: &str) -> Option<AppError> {
+        if Self::is_shopping_tool(name) && !self.shopping_on() {
+            Some(crate::features::shopping_off())
+        } else if Self::is_meal_plan_tool(name) && !self.meal_plan_on() {
+            Some(crate::features::meal_plan_off())
+        } else {
+            None
+        }
+    }
+
+    /// Every tool: the recipe tools of this block, the shopping tools of [`shopping`] and the
+    /// meal plan's of [`meal_plan`].
     fn all_tools() -> ToolRouter<Self> {
-        Self::tool_router() + Self::shopping_tool_router()
+        Self::tool_router() + Self::shopping_tool_router() + Self::meal_plan_tool_router()
+    }
+
+    /// The names of the meal plan's tools, which follow `[meal_plan] enabled`, sorted.
+    pub fn meal_plan_tool_names() -> &'static [String] {
+        static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+        NAMES.get_or_init(|| Self::meal_plan_tool_router().list_all().into_iter().map(|t| t.name.to_string()).collect())
+    }
+
+    fn is_meal_plan_tool(name: &str) -> bool {
+        Self::meal_plan_tool_names().iter().any(|n| n == name)
     }
 
     /// The names of the shopping tools, which follow `[shopping] enabled`, sorted.
@@ -650,7 +685,7 @@ impl RecipeMcp {
         tools
     }
 
-    /// Every tool's name, the shopping tools included whatever the switch, sorted.
+    /// Every tool's name, the shopping and meal plan tools included whatever the switches, sorted.
     pub fn tool_names() -> Vec<String> {
         Self::mode_tools(McpMode::ReadWrite).offered.clone()
     }
@@ -669,13 +704,11 @@ impl RecipeMcp {
             .clone()
     }
 
-    /// The tools listed and accepted in this server's mode, with the shopping switch as it is
-    /// now, sorted by name.
+    /// The tools listed and accepted in this server's mode, with the shopping and meal plan
+    /// switches as they are now, sorted by name.
     pub fn offered(&self) -> Vec<String> {
         let mut names = Self::mode_tools(self.mode).offered.clone();
-        if !self.shopping_on() {
-            names.retain(|n| !Self::is_shopping_tool(n));
-        }
+        names.retain(|n| self.switched_off(n).is_none());
         names
     }
 
@@ -692,7 +725,7 @@ impl RecipeMcp {
     // ----- recipes ------------------------------------------------------------------
 
     #[tool(
-        description = "Find recipes: full-text search (`q`) and filters, paginated. Use it for recipes with a tag or in a category, recipes that use an ingredient (`ingredient`), and variations (`variation`, `adapted_from`). Each summary has the recipe's `id`; pass it to recipes_get for the whole recipe.",
+        description = "Find recipes: full-text search (`q`: at most 256 characters, 32 terms and 8 alternatives joined with `or`, else a bad_request error) and filters, paginated. Use it for recipes with a tag or in a category, recipes that use an ingredient (`ingredient`), and variations (`variation`, `adapted_from`). Each summary has the recipe's `id`; pass it to recipes_get for the whole recipe.",
         annotations(read_only_hint = true)
     )]
     async fn recipes_search(&self, Parameters(q): Parameters<ListQuery>) -> Result<CallToolResult, McpError> {
@@ -1018,12 +1051,13 @@ Multi-file operations (said in their descriptions): call with `preview: true`, s
 History: recipes_history, recipes_history_get and recipes_restore for old versions; recipes_deleted and recipes_undelete for deleted recipes.\n\
 Labels: tags and categories share the labels_* tools; pass `kind: tag` or `kind: category`.\n\
 Shopping lists, when switched on (kept by the server, not in Git): shopping_lists_*, staples_* and aisles_*. Add recipes with shopping_lists_preview_add, ask the person the preview's questions, then call shopping_lists_add_recipes.\n\
+Meal plan, when switched on (kept by the server, not in Git): meal_plan_get reads the days, meal_plan_set adds, moves and removes entries. Send dates (YYYY-MM-DD) worked out from the person's today.\n\
 The server may be read-only: then only the tools that change nothing are listed, and the others answer mcp_read_only."
 )]
 impl ServerHandler for RecipeMcp {
     /// The tools of this request's mode (over `/mcp` the lower of the token's grant and the
-    /// server's mode), without the shopping tools while shopping lists are switched off (read
-    /// now: the switch is live).
+    /// server's mode), without the shopping tools while shopping lists are switched off and
+    /// without the meal plan's while it is (read now: the switches are live).
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
@@ -1031,11 +1065,9 @@ impl ServerHandler for RecipeMcp {
     ) -> Result<rmcp::model::ListToolsResult, McpError> {
         let this = self.for_request(&context)?;
         let mut tools = this.tools.list_all();
-        if !this.shopping_on() {
-            tools.retain(|t| !Self::is_shopping_tool(&t.name));
-        }
+        tools.retain(|t| this.switched_off(&t.name).is_none());
         // as the generated method does: newer clients may cache the list, but not for long,
-        // since the mode and the shopping switch can change it. Over `/mcp` the list depends
+        // since the mode and the switches can change it. Over `/mcp` the list depends
         // on the token as well, so a shared cache must not keep it.
         let scope = if self.needs_identity { rmcp::model::CacheScope::Private } else { rmcp::model::CacheScope::Public };
         let supports_cache_hints = context.protocol_version().is_some_and(|v| v >= rmcp::model::ProtocolVersion::V_2026_07_28);
@@ -1053,7 +1085,7 @@ impl ServerHandler for RecipeMcp {
     // tool's schema), so it answers for the server's mode, not for the token's grant. That is
     // harmless: call_tool decides with the request's identity and refuses what it does not allow.
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        if Self::is_shopping_tool(name) && !self.shopping_on() {
+        if self.switched_off(name).is_some() {
             return None;
         }
         self.tools.get(name).cloned()
@@ -1066,9 +1098,10 @@ impl ServerHandler for RecipeMcp {
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
         // the tool runs on the copy for this request: its caller, its mode, its tools
         let this = self.for_request(&context)?;
-        // a shopping tool while shopping lists are off: not listed, and refused before it runs
-        if Self::is_shopping_tool(&request.name) && !this.shopping_on() {
-            return Ok(CallToolResult::structured_error(crate::features::shopping_off().to_json()).into());
+        // a shopping tool while shopping lists are off, or a meal plan tool while the plan is:
+        // not listed, and refused before it runs
+        if let Some(e) = this.switched_off(&request.name) {
+            return Ok(CallToolResult::structured_error(e.to_json()).into());
         }
         // a tool that exists but is not offered in this mode: say why, do not run it
         if !this.tools.has_route(&request.name) && Self::mode_tools(McpMode::ReadWrite).router.has_route(&request.name) {
@@ -1171,7 +1204,11 @@ pub fn http_router(live: Live) -> Router {
     let service = StreamableHttpService::new(move || Ok(RecipeMcp::new(current.current()).following(current.clone()).expecting_identity()), LocalSessionManager::default().into(), config);
     // route_layer: the guard is for `/mcp` only. As a plain layer it would also wrap this router's
     // fallback, and an unknown path anywhere on the server would answer 403 `mcp_off` while MCP is off.
-    Router::new().route_service("/mcp", service).route_layer(axum::middleware::from_fn_with_state(live, http_guard))
+    // the body cap (src/overload.rs) inside the guard: a request the guard refuses is not read
+    Router::new()
+        .route_service("/mcp", service)
+        .route_layer(axum::middleware::from_fn_with_state(live.clone(), crate::overload::mcp_body_cap))
+        .route_layer(axum::middleware::from_fn_with_state(live, http_guard))
 }
 
 /// May `simmer mcp-stdio` start with these settings? Not while MCP is switched off.

@@ -100,9 +100,19 @@ PGDATABASE="$drill_db" q \
         ('5d000000-0000-4000-8000-000000000001', '$list_id', 'leek', 'leeks', '3 leeks', 'alice', NULL, now()),
         ('5d000000-0000-4000-8000-000000000002', '$list_id', 'butter', 'butter', '60 g butter', 'alice', now(), NULL)" \
   -c "INSERT INTO user_state.shopping_setting (key, value) VALUES ('keep_apart:5d000000-0000-4000-8000-000000000001', '1')"
+# a meal plan: a meal, its leftovers and a removed entry (not exported), and an entry the list declined
+PGDATABASE="$drill_db" q \
+  -c "INSERT INTO user_state.meal_plan_entry (id, day, kind, recipe_id, recipe_title, added_by, leftover_of, removed_at) VALUES
+        ('7d000000-0000-4000-8000-000000000001', '2026-12-21', 'recipe', 'r', 'Soup', 'alice', NULL, NULL),
+        ('7d000000-0000-4000-8000-000000000002', '2026-12-22', 'leftover', 'r', 'Soup', 'alice', '7d000000-0000-4000-8000-000000000001', NULL),
+        ('7d000000-0000-4000-8000-000000000003', '2026-12-23', 'note', '', '', 'alice', NULL, now())" \
+  -c "INSERT INTO user_state.shopping_list_plan_declined (list_id, plan_entry_id, why) VALUES ('$list_id', '7d000000-0000-4000-8000-000000000001', 'emptied')"
 rs_cli "$drill_db" export-user-state > "$W/user-state.json"
 assert_contains "$W/user-state.json" '"display_text": "60 g butter"' "export-user-state writes the shopping lists"
 assert_contains "$W/user-state.json" '"name": "Alice"' "export-user-state writes the accounts"
+assert_contains "$W/user-state.json" '"version": 5' "with a meal plan, user-state version 5"
+assert_contains "$W/user-state.json" '"leftover_of": "7d000000-0000-4000-8000-000000000001"' "export-user-state writes the meal plan"
+assert_not_contains "$W/user-state.json" '7d000000-0000-4000-8000-000000000003' "a removed plan entry is not exported"
 assert_not_contains "$W/user-state.json" 'user_preferences' "no saved preferences in the export"
 # a row that exists only in the drill database: --reset must not drop it (only public is dropped)
 PGDATABASE="$rebuild_db" q -c "INSERT INTO user_state.accounts (name_key, name, password_hash, role) VALUES ('zed', 'zed', '$acct_hash', 'user')"
@@ -112,7 +122,9 @@ assert_eq 0 "$RC" "drill with --user-state passes"
 assert_contains "$W/drill-us/report/SUMMARY.txt" "PASS  user state: all 2 account(s) of the backup restored" "every backed-up account restored exactly"
 assert_contains "$W/drill-us/report/SUMMARY.txt" "WARN  user state: 1 account(s) in $rebuild_db that the backup does not have" "extra accounts reported"
 assert_not_contains "$W/drill-us/report/SUMMARY.txt" "no --user-state given" "no warning about missing user state"
-assert_contains "$W/drill-us/report/SUMMARY.txt" "PASS  user state: all 1 shopping list(s) and 2 line(s) of the backup restored (4 shopping row(s) in all" "the shopping lists survive the drill"
+assert_contains "$W/drill-us/report/SUMMARY.txt" "PASS  user state: all 1 shopping list(s) and 2 line(s) of the backup restored (5 shopping row(s) in all" "the shopping lists survive the drill"
+assert_contains "$W/drill-us/report/SUMMARY.txt" "PASS  user state: all 2 meal plan entries of the backup restored" "the meal plan survives the drill"
+assert_eq "2" "$(PGDATABASE="$rebuild_db" q -c "SELECT count(*) FROM user_state.meal_plan_entry WHERE removed_at IS NULL")" "the plan is in the restored database"
 assert_eq "Groceries true 2" "$(PGDATABASE="$rebuild_db" q -c "SELECT name || ' ' || is_default || ' ' || revision FROM user_state.shopping_list WHERE id = '$list_id'")" "the list is in the restored database, with a raised revision"
 assert_eq "1" "$(PGDATABASE="$rebuild_db" q -c "SELECT count(*) FROM user_state.shopping_item WHERE removed_at IS NOT NULL")" "the removed line came along"
 assert_eq "Alice admin" "$(PGDATABASE="$rebuild_db" q -c "SELECT name || ' ' || role FROM user_state.accounts WHERE name_key = 'alice'")" "alice's account is in the restored database"

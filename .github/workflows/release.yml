@@ -4,10 +4,13 @@
 # The only publisher of images. For a tag vX.Y.Z (or vX.Y.Z-pre) it:
 #   1. checks that the tag, Cargo.toml, Cargo.lock, the compose files and the guides name the
 #      same version (scripts/release-version.sh) and that CHANGELOG.md has its entry;
-#   2. refuses when ghcr.io/<owner>/simmer:X.Y.Z exists already: an exact tag never changes;
-#   3. builds the image once, tests that very image (scripts/image-test.sh and the compose
-#      drills), pushes it under the exact version only, pulls it back and checks that the
-#      registry holds the image that was tested (same image id);
+#   2. refuses when ghcr.io/<owner>/simmer:X.Y.Z exists already: an exact tag never changes
+#      (asked without a login: the package is public);
+#   3. builds the image once and records its image id at once (TESTED_ID), tests that very
+#      image (scripts/image-test.sh, the compose drills, the journey tests, the Trivy scan)
+#      and checks after each test that the tag still names that id; only then logs in to
+#      ghcr.io, pushes that id under the exact version only, pulls it back and checks that
+#      the registry holds the image that was tested (same image id), and logs out;
 #   4. drafts the GitHub release with the compose files, the image digest and SHA256SUMS.
 # It never moves X.Y or latest: that is promote.yml, run by hand once the release is checked.
 # Publishing the drafted release is done by hand too.
@@ -54,36 +57,66 @@ jobs:
           echo "VERSION=$v" >> "$GITHUB_ENV"
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      - name: Log in to ghcr.io
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-
+      # No login yet: nothing before the push step has a token for the registry, so no test
+      # or package it installs could push or re-tag anything there.
       - name: Refuse an exact tag that exists
         run: |
-          if docker manifest inspect "$IMAGE:$VERSION" >/dev/null 2>&1; then
+          set -u
+          # The package is public, so this is asked without a login. "manifest unknown" is the
+          # only answer that means "not there"; any other failure (denied, no network) stops
+          # the release rather than being read as "not there".
+          if out="$(docker manifest inspect "$IMAGE:$VERSION" 2>&1 >/dev/null)"; then
             echo "$IMAGE:$VERSION exists already. An exact tag is never replaced; release a new version."
             exit 1
           fi
+          case "$out" in
+            *"manifest unknown"*) echo "$IMAGE:$VERSION does not exist yet" ;;
+            *) echo "cannot tell whether $IMAGE:$VERSION exists: $out"; exit 1 ;;
+          esac
 
       - name: Build once
-        run: scripts/build-image.sh -t simmer:release
+        run: |
+          set -eu
+          scripts/build-image.sh -t simmer:release
+          # Recorded before anything else runs: every later step checks against this id.
+          echo "TESTED_ID=$(docker image inspect -f '{{.Id}}' simmer:release)" >> "$GITHUB_ENV"
 
       - name: Test the image that will be published
         run: |
           set -eu
-          scripts/image-test.sh simmer:release
-          python3 scripts/compose-drill.py --image simmer:release --backend sqlite --scenario backup
-          python3 scripts/compose-drill.py --image simmer:release --backend postgres --scenario backup
-          python3 scripts/compose-drill.py --image simmer:release --backend sqlite --scenario project
-          SIMMER_IMAGE=simmer:release bash tests/ui/run-journey.sh
-          bash scripts/ci/audit.sh image simmer:release
-          echo "TESTED_ID=$(docker image inspect -f '{{.Id}}' simmer:release)" >> "$GITHUB_ENV"
+          # simmer:release must still be the image that was built, before and after each test
+          same() {
+            got="$(docker image inspect -f '{{.Id}}' simmer:release)"
+            [ "$got" = "$TESTED_ID" ] || { echo "simmer:release is now $got, not the image built ($TESTED_ID)"; exit 1; }
+          }
+          same
+          scripts/image-test.sh simmer:release; same
+          python3 scripts/compose-drill.py --image simmer:release --backend sqlite --scenario backup; same
+          python3 scripts/compose-drill.py --image simmer:release --backend postgres --scenario backup; same
+          python3 scripts/compose-drill.py --image simmer:release --backend sqlite --scenario project; same
+          # installs exactly tests/ui/package-lock.json (npm ci)
+          SIMMER_IMAGE=simmer:release bash tests/ui/run-journey.sh; same
+          # Trivy reads a saved copy of the image, with no docker socket
+          bash scripts/ci/audit.sh image simmer:release; same
 
-      - name: Push the exact version and check what the registry holds
+      - name: Log in, push the tested image and check what the registry holds
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          docker tag simmer:release "$IMAGE:$VERSION"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          # The tag may have appeared while the tests ran: ask again, now with the login.
+          if out="$(docker manifest inspect "$IMAGE:$VERSION" 2>&1 >/dev/null)"; then
+            echo "$IMAGE:$VERSION exists already. An exact tag is never replaced; release a new version."
+            exit 1
+          fi
+          case "$out" in
+            *"manifest unknown"*) ;;
+            *) echo "cannot tell whether $IMAGE:$VERSION exists: $out"; exit 1 ;;
+          esac
+          # the id, not the name simmer:release: what is pushed is what was tested
+          docker tag "$TESTED_ID" "$IMAGE:$VERSION"
           docker push "$IMAGE:$VERSION"
           docker image rm "$IMAGE:$VERSION" simmer:release >/dev/null
           docker pull -q "$IMAGE:$VERSION"

@@ -1,6 +1,6 @@
 [package]
 name = "simmer"
-version = "0.1.0-rc.9"
+version = "0.1.0-rc.10"
 edition = "2024"
 # The Rust the project is built and tested with (the Dockerfile, scripts/build-release.sh,
 # dev/cargo.sh and the test workflows name the same release). An older cargo says so and stops.
@@ -24,6 +24,11 @@ anyhow = "1.0.105"
 # `http2`: `axum::serve` then also speaks HTTP/2 over cleartext (h2c, prior knowledge) beside
 # HTTP/1.1 on the same port, so a reverse proxy can multiplex requests to Simmer on one connection.
 axum = { version = "0.8.9", features = ["multipart", "http2"] }
+# The accept loop of `simmer serve` (src/listen.rs): axum::serve gives no way to set hyper's
+# header-read timeout or to cap open connections, so the server builds each connection with
+# hyper-util's auto builder itself, as axum::serve does. Both are in the tree already through axum.
+hyper = { version = "1.13", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.21", features = ["server-auto", "tokio", "service"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive"] }
 hex = "0.4.3"
@@ -41,7 +46,9 @@ tower-http = { version = "0.7.1", features = ["cors", "trace", "compression-gzip
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v5", "v4", "serde"] }
-zip = "9.9.0"
+# Stored and deflate entries only (docs/BACKUP.md): no AES, bzip2, deflate64, LZMA, PPMd, xz or
+# zstd decoders for whoever may upload an archive. `time` dates the entries Export writes.
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
 flate2 = "1.1"
 ldap3 = { version = "0.11", default-features = false, features = ["tls-native"] }
 native-tls = "0.2"
@@ -85,7 +92,7 @@ futures-util = { version = "0.3", default-features = false }
 # The mock Home Assistant of tests/shopping_ha.rs serves its WebSocket with axum.
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
 # Decoding compressed responses in tests/compression.rs (both already in the tree: brotli
-# through tower-http, zstd through tower-http and zip).
+# through tower-http, zstd through tower-http).
 brotli = "9.1.5"
 zstd = "0.14.5"
 

@@ -15,6 +15,8 @@
 //! shopping/user-state.json        when there is shopping-list state and the exporter may see
 //!                                 the lists: the `shopping` of `simmer export-user-state`
 //!                                 (no accounts); format version 2 on
+//! meal-plan/user-state.json       when the plan has entries and the exporter may see it: the
+//!                                 `meal_plan` of `simmer export-user-state`; version 3 on
 //! ```
 //!
 //! Unpacked, `recipes/` is a usable folder of Cooklang files.
@@ -22,8 +24,12 @@
 //! # Versions
 //!
 //! Version 1 had the recipe and accounts parts. Version 2 added the shopping part and the
-//! manifest's `shopping` field. A reader takes every version up to [`VERSION`] and refuses a
-//! newer one; a version 1 archive has no shopping part, so nothing happens to the lists.
+//! manifest's `shopping` field. Version 3 added the meal plan part and the manifest's
+//! `meal_plan` field; an archive is written as version 3 only when it holds the plan part or a
+//! shopping part of user-state version 5 (a list built from the plan), and as version 2
+//! otherwise, so the release before the meal plan reads it. A reader takes every version up to
+//! [`VERSION`] and refuses a newer one; a version 1 archive has no shopping part, so nothing
+//! happens to the lists, and an archive older than version 3 leaves the plan alone.
 //!
 //! # Reading an upload
 //!
@@ -61,8 +67,11 @@ use crate::taxonomy::{self, Definitions, TagGroup, DEFINITIONS_PATH};
 
 /// `format` of the manifest.
 pub const FORMAT: &str = "simmer-backup";
-/// `version` of the manifest this server writes, and the newest it reads.
-pub const VERSION: u64 = 2;
+/// `version` of the manifest this server writes when the archive holds anything of the meal
+/// plan, and the newest it reads.
+pub const VERSION: u64 = 3;
+/// `version` of an archive that holds nothing of the meal plan.
+pub const VERSION_WITHOUT_PLAN: u64 = 2;
 /// The manifest's name in the archive.
 pub const MANIFEST_PATH: &str = "simmer-backup.json";
 /// The directory of the recipe part in the archive.
@@ -71,12 +80,16 @@ pub const RECIPES_DIR: &str = "recipes";
 pub const ACCOUNTS_PATH: &str = "accounts/user-state.json";
 /// The shopping part (format version 2 on).
 pub const SHOPPING_PATH: &str = "shopping/user-state.json";
+/// The meal plan part (format version 3 on).
+pub const MEAL_PLAN_PATH: &str = "meal-plan/user-state.json";
 /// Largest manifest read.
 const MANIFEST_MAX_BYTES: usize = 64 * 1024;
 /// Largest accounts part read.
 const ACCOUNTS_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Largest shopping part read (lists keep their removed and ticked lines and their history).
 const SHOPPING_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Largest meal plan part read (a year of dinners is a few hundred entries).
+const MEAL_PLAN_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// At most this many entries that were left out are listed one by one; the rest are counted.
 const MAX_NOTES: usize = 200;
 /// Why a file of an upload is not taken.
@@ -112,6 +125,10 @@ pub struct Manifest {
     /// Whether `shopping/user-state.json` is in the archive (false in a version 1 manifest).
     #[serde(default)]
     pub shopping: bool,
+    /// Whether `meal-plan/user-state.json` is in the archive. Left out when false, so an
+    /// archive without a plan has the manifest of version 2.
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    pub meal_plan: bool,
 }
 
 /// Writes an archive. Files are added one at a time, so the caller never has to hold more
@@ -122,15 +139,68 @@ pub struct ArchiveWriter<W: Write + Seek> {
     counts: Counts,
     accounts: bool,
     shopping: bool,
+    meal_plan: bool,
+    /// The shopping part is a user-state document of version 5 (it has plan values).
+    shopping_plan: bool,
 }
 
 fn zip_err(e: zip::result::ZipError) -> AppError {
     AppError::Internal(format!("writing the backup archive failed: {e}"))
 }
 
+/// Why an archive entry is not read, or `None` when it is a standard one: Import reads stored
+/// and deflate entries without a password only (the zip crate is built without its other
+/// decoders). Every zip reader asks this before it opens an entry, from the central directory
+/// alone, so nothing of such an entry is decoded.
+pub(crate) fn nonstandard_entry(entry: &str, method: zip::CompressionMethod, encrypted: bool) -> Option<String> {
+    // the number itself: the crate's constants for the methods it is built without are all
+    // `Unsupported(n)`, so a match on them could not tell bzip2 from zstd
+    #[allow(deprecated)]
+    let n = method.to_u16();
+    let what = if n == 99 {
+        "is AES-encrypted".to_string()
+    } else if encrypted {
+        "is encrypted with a password".to_string()
+    } else {
+        let name = match n {
+            0 | 8 => return None,
+            1 => "shrink",
+            2..=5 => "reduce",
+            6 => "implode",
+            9 => "deflate64",
+            10 => "PKWARE DCL implode",
+            12 => "bzip2",
+            14 => "LZMA",
+            16 => "IBM z/OS CMPSC",
+            18 => "IBM TERSE",
+            19 => "IBM LZ77",
+            20 | 93 => "zstd",
+            94 => "MP3",
+            95 => "xz",
+            96 => "JPEG",
+            97 => "WavPack",
+            98 => "PPMd",
+            _ => return Some(nonstandard_text(entry, &format!("uses compression method {n}, which Import does not know"))),
+        };
+        format!("is compressed with {name}")
+    };
+    Some(nonstandard_text(entry, &what))
+}
+
+fn nonstandard_text(entry: &str, what: &str) -> String {
+    format!("{entry} {what}; Import reads standard zip archives only (stored or deflate entries, no password): save the archive again as a standard zip")
+}
+
 impl<W: Write + Seek> ArchiveWriter<W> {
     pub fn new(out: W) -> Self {
-        Self { zip: zip::ZipWriter::new(std::io::BufWriter::with_capacity(64 * 1024, out)), counts: Counts::default(), accounts: false, shopping: false }
+        Self {
+            zip: zip::ZipWriter::new(std::io::BufWriter::with_capacity(64 * 1024, out)),
+            counts: Counts::default(),
+            accounts: false,
+            shopping: false,
+            meal_plan: false,
+            shopping_plan: false,
+        }
     }
 
     fn put(&mut self, name: &str, bytes: &[u8], compress: bool) -> AppResult<()> {
@@ -171,20 +241,33 @@ impl<W: Write + Seek> ArchiveWriter<W> {
     pub fn add_shopping(&mut self, doc: &Value) -> AppResult<()> {
         let text = serde_json::to_vec_pretty(doc).map_err(|e| AppError::Internal(format!("shopping lists: {e}")))?;
         self.shopping = true;
+        self.shopping_plan = doc["version"].as_u64().is_some_and(|v| v > crate::user_state::EXPORT_VERSION_WITHOUT_PLAN);
         self.put(SHOPPING_PATH, &text, true)
+    }
+
+    /// The meal plan part (the document `user_state::export_with` returns with the meal plan
+    /// only).
+    pub fn add_meal_plan(&mut self, doc: &Value) -> AppResult<()> {
+        let text = serde_json::to_vec_pretty(doc).map_err(|e| AppError::Internal(format!("meal plan: {e}")))?;
+        if text.len() > MEAL_PLAN_MAX_BYTES {
+            return Err(AppError::BadRequest("the meal plan exceeds the 16 MiB backup part limit. Use simmer export-user-state and import-user-state for this plan".into()));
+        }
+        self.meal_plan = true;
+        self.put(MEAL_PLAN_PATH, &text, true)
     }
 
     /// Write the manifest and close the archive.
     pub fn finish(mut self, recipes_subdir: &str) -> AppResult<(Manifest, W)> {
         let manifest = Manifest {
             format: FORMAT.into(),
-            version: VERSION,
+            version: if self.meal_plan || self.shopping_plan { VERSION } else { VERSION_WITHOUT_PLAN },
             created_at: Utc::now(),
             simmer_version: env!("CARGO_PKG_VERSION").into(),
             recipes_subdir: recipes_subdir.into(),
             counts: self.counts.clone(),
             accounts: self.accounts,
             shopping: self.shopping,
+            meal_plan: self.meal_plan,
         };
         let mut text = serde_json::to_vec_pretty(&manifest).map_err(|e| AppError::Internal(format!("manifest: {e}")))?;
         text.push(b'\n');
@@ -619,6 +702,9 @@ pub struct Staged {
     /// File name of the shopping part, when the upload has one.
     #[serde(default)]
     pub shopping: Option<String>,
+    /// File name of the meal plan part, when the upload has one.
+    #[serde(default)]
+    pub meal_plan: Option<String>,
     /// Entries that were left out.
     pub notes: Vec<StagedNote>,
     /// Entries left out beyond the ones listed in `notes`.
@@ -728,6 +814,11 @@ impl Staging {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The cap of the area (bytes).
+    pub fn max_total(&self) -> u64 {
+        self.max_total
     }
 
     /// Bytes waiting in the area.
@@ -948,6 +1039,7 @@ struct Stager<'a> {
     definitions: Option<String>,
     accounts: Option<String>,
     shopping: Option<String>,
+    meal_plan: Option<String>,
     notes: Vec<StagedNote>,
     more_notes: usize,
     unpacked: u64,
@@ -992,6 +1084,7 @@ enum Entry {
     Definitions,
     Accounts,
     Shopping,
+    MealPlan,
     Convert(ConvertKind),
     FormatPicture,
 }
@@ -1116,6 +1209,20 @@ impl Stager<'_> {
         Ok(())
     }
 
+    fn add_meal_plan(&mut self, name: &str, bytes: Vec<u8>) -> AppResult<()> {
+        if self.meal_plan.is_some() {
+            self.note(name, "skipped", "a second meal plan part; the first one is used");
+            return Ok(());
+        }
+        if !serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v.is_object()) {
+            self.note(name, "failed", "the meal plan part is not a JSON document");
+            return Ok(());
+        }
+        self.keep("meal_plan", MEAL_PLAN_PATH, "meal-plan.json", &bytes)?;
+        self.meal_plan = Some("meal-plan.json".into());
+        Ok(())
+    }
+
     /// What an archive entry is, by its name. `Err`: left out, with the reason.
     fn classify(&self, name: &str, backup: bool) -> Result<Option<Entry>, (&'static str, String)> {
         let inner = if backup {
@@ -1127,6 +1234,9 @@ impl Stager<'_> {
             }
             if name == SHOPPING_PATH {
                 return Ok(Some(Entry::Shopping));
+            }
+            if name == MEAL_PLAN_PATH {
+                return Ok(Some(Entry::MealPlan));
             }
             match name.strip_prefix("recipes/") {
                 Some(rest) => rest,
@@ -1216,6 +1326,7 @@ impl Stager<'_> {
             Entry::Definitions => taxonomy::MAX_BYTES as usize,
             Entry::Accounts => ACCOUNTS_MAX_BYTES,
             Entry::Shopping => SHOPPING_MAX_BYTES,
+            Entry::MealPlan => MEAL_PLAN_MAX_BYTES,
         };
         let too_large = format!("larger than {cap} bytes; not imported");
         // the size in the header is only a hint: the read below is capped whatever it says
@@ -1243,6 +1354,7 @@ impl Stager<'_> {
             Entry::Definitions => self.add_definitions(name, bytes),
             Entry::Accounts => self.add_accounts(name, bytes),
             Entry::Shopping => self.add_shopping(name, bytes),
+            Entry::MealPlan => self.add_meal_plan(name, bytes),
             Entry::Convert(kind) => {
                 let file = self.put_raw(&bytes)?;
                 self.convert.push(ToConvert { name: name.to_string(), kind, file });
@@ -1361,6 +1473,11 @@ impl Stager<'_> {
         let pic_cap = self.limits.picture_max_bytes;
         let mut read = |st: &mut Self, entry: &str, cap: usize| -> AppResult<Option<Result<Vec<u8>, String>>> {
             let Some(i) = zip.index_for_name(entry) else { return Ok(None) };
+            if let Ok(m) = zip.by_index_data(i)
+                && let Some(why) = nonstandard_entry(&format!("{name}: {entry}"), m.compression(), m.encrypted())
+            {
+                return Ok(Some(Err(why)));
+            }
             let mut e = match zip.by_index(i) {
                 Ok(e) if !e.encrypted() && !e.is_symlink() && e.is_file() => e,
                 Ok(_) => return Ok(Some(Err(format!("{entry} is encrypted, a link or a folder")))),
@@ -1511,6 +1628,11 @@ impl Stager<'_> {
         self.nest_entries = zip.len();
         let mut backup = false;
         if let Some(i) = zip.index_for_name(MANIFEST_PATH) {
+            // a manifest Import cannot read refuses the whole archive, as an unreadable one does
+            let m = zip.by_index_data(i).map_err(bad)?;
+            if let Some(why) = nonstandard_entry(MANIFEST_PATH, m.compression(), m.encrypted()) {
+                return Err(AppError::BadRequest(format!("{source}: {why}")));
+            }
             let mut e = zip.by_index(i).map_err(bad)?;
             let bytes = read_capped(&mut e, MANIFEST_MAX_BYTES).ok().flatten();
             drop(e);
@@ -1518,6 +1640,17 @@ impl Stager<'_> {
             backup = true;
         }
         for i in 0..zip.len() {
+            // another compression method or a password: that entry is reported and left out,
+            // like any entry that cannot be read, before anything of it is decoded
+            if let Ok(m) = zip.by_index_data(i)
+                && !m.is_dir()
+            {
+                let shown = m.name().map_or_else(|_| format!("{source}: entry {}", i + 1), |n| n.to_string());
+                if let Some(why) = nonstandard_entry(&shown, m.compression(), m.encrypted()) {
+                    self.note(&shown, "failed", why);
+                    continue;
+                }
+            }
             let mut e = match zip.by_index(i) {
                 Ok(e) => e,
                 Err(err) => {
@@ -1759,6 +1892,7 @@ impl Pending {
             definitions: None,
             accounts: None,
             shopping: None,
+            meal_plan: None,
             notes: vec![],
             more_notes: 0,
             unpacked: 0,
@@ -1789,6 +1923,7 @@ impl Pending {
                 definitions: st.definitions.take(),
                 accounts: st.accounts.take(),
                 shopping: st.shopping.take(),
+                meal_plan: st.meal_plan.take(),
                 notes: std::mem::take(&mut st.notes),
                 more_notes: st.more_notes,
                 thumbnails_made: false,

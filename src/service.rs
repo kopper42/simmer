@@ -36,6 +36,8 @@ pub mod deleted;
 mod weights;
 // shopping lists (docs/SHOPPING_LISTS.md, docs/SHOPPING_API.md)
 pub mod shopping;
+// the meal plan (docs/MEAL_PLAN.md)
+pub mod meal_plan;
 pub mod imagegen;
 pub mod picture_jobs;
 pub mod images;
@@ -59,11 +61,15 @@ fn facet_key(name: &str) -> String {
 }
 pub mod duplicates;
 pub mod ref_check;
-pub use backup_source::{GitSource, ImportSource, SourceRules};
+pub use backup_source::{CloneHooks, GitSource, ImportSource, SourceRules};
 pub use import_urls::{UrlItem, UrlProgress};
 pub use backup::{AccountsReport, ImportReport as BackupImportReport, ImportRequest as BackupImportRequest, ImportRights};
 pub use bulk::rename_ingredient_tokens;
 pub use write::{commit_text, normalize_revision, request_hash, validate_idempotency_key, OpRecord, OP_REPLAY_WINDOW_DAYS};
+
+/// What callers see while the recipe repository's remote cannot be reached; git's own text is in
+/// the server log ([`AppService::note_fetch`]).
+pub(crate) const REMOTE_UNREACHABLE: &str = "cannot reach the recipe repository";
 
 #[derive(Default)]
 struct SyncMeta {
@@ -72,9 +78,13 @@ struct SyncMeta {
     last_error: Option<String>,
     last_trigger: Option<String>,
     last_report: Option<SyncReport>,
-    /// Set while the last fetch from the remote failed (the error and since when); cleared by
-    /// the next successful fetch. The instance then serves the last fetched state.
+    /// Set while the last fetch from the remote failed (the public text, [`REMOTE_UNREACHABLE`],
+    /// and since when); cleared by the next successful fetch. The instance then serves the last
+    /// fetched state.
     remote_error: Option<(String, DateTime<Utc>)>,
+    /// git's text of the last failed fetch, for the log only: it names the remote's host, ssh
+    /// user and paths, and `/ready` is open to everyone. Logged when it changes.
+    remote_detail: Option<String>,
     /// What startup is doing, for `/ready` (`starting`, `fetching`, `indexing`,
     /// `indexing_local_clone`, `retrying`, `done`).
     startup_state: Option<String>,
@@ -88,7 +98,7 @@ pub struct AppService {
     pub git: Arc<GitRepo>,
     pub cfg: Arc<Config>,
     meta: Arc<Mutex<SyncMeta>>,
-    login_hits: Arc<Mutex<HashMap<String, (u64, u32)>>>,
+    login_hits: Arc<Mutex<crate::fixed_window::FixedWindow>>,
     pub llm: Arc<LlmClient>,
     /// The picture-making AI model (`IMAGE_GEN_*`; off unless configured) and its slots.
     pub imagegen: Arc<crate::imagegen::ImageGenClient>,
@@ -128,6 +138,9 @@ pub struct AppService {
     /// What the AI model said at add time, remembered in memory, and its call in flight
     /// (service/shopping/suggest.rs). A change of the model's settings starts an empty one.
     pub shopping_suggestions: Arc<shopping::SuggestCache>,
+    /// The slots and byte reservations of the exports (src/export_lane.rs), kept across
+    /// settings changes. Tests replace it to set their own limits.
+    pub export_lane: Arc<crate::export_lane::ExportLane>,
 }
 
 /// File name stem for a new recipe: lowercase ASCII letters and digits, other runs become
@@ -948,31 +961,85 @@ pub async fn collect_import_dir(canon: &Path, sec: &crate::config::SecurityConfi
                 Ok(content) => files.push(ImportFile { name: rel, content }),
                 Err(_) => notes.push(pre_error(rel, "not valid UTF-8".into())),
             },
-            Err(e) => notes.push(pre_error(rel, e.to_string())),
+            Err(e) => {
+                // the io error can name server paths: it goes to the log, the caller gets a fixed text
+                tracing::info!(file = %rel.escape_debug(), error = %e, "an import file cannot be read");
+                notes.push(pre_error(rel, "cannot be read".into()))
+            }
         }
     }
     Ok((files, notes))
 }
 
-/// Resolve `dir` and check it is inside one of `roots` after canonicalisation (so `..` and
-/// symlinked directories cannot escape). Returns the canonical directory.
-pub async fn resolve_import_dir(dir: &str, roots: &[PathBuf]) -> AppResult<PathBuf> {
-    let canon = tokio::fs::canonicalize(dir).await.map_err(|e| AppError::BadRequest(format!("cannot read {dir}: {e}")))?;
-    for root in roots {
-        if let Ok(r) = tokio::fs::canonicalize(root).await
-            && canon.starts_with(&r)
-        {
-            if !tokio::fs::metadata(&canon).await.map(|m| m.is_dir()).unwrap_or(false) {
-                return Err(AppError::BadRequest(format!("{} is not a directory", canon.display())));
+/// The one answer to every refused import folder ([`resolve_import_dir`]). It names no path,
+/// no file system error and no root, so a caller cannot use it to learn which paths exist on
+/// the server, where symbolic links lead, or how the import folders are set up.
+pub const IMPORT_DIR_REFUSED: &str =
+    "the path must name an existing folder inside one of the server's import folders (IMPORT_ROOTS)";
+
+/// `p` with `.` and `..` removed as text (a `..` at `/` stays at `/`), or `None` when it is
+/// not absolute. Nothing on disk is read.
+fn lexical_absolute(p: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    if !p.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
             }
-            return Ok(canon);
         }
     }
-    Err(AppError::BadRequest(format!(
-        "{} is outside the allowed import roots ({}); set IMPORT_ROOTS to allow more",
-        canon.display(),
-        roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-    )))
+    Some(out)
+}
+
+/// Resolve `dir` and check it is an existing folder inside one of `roots`. Returns the
+/// canonical folder.
+///
+/// The path is first judged as text: it must be absolute and, with `.` and `..` removed, lie
+/// under a root as written or under the root's canonical form (a root may itself be a
+/// symbolic link). Only then is it canonicalised, and the result must again lie inside a
+/// canonical root (a symbolic link inside a root may point anywhere) and be a folder. So a
+/// path outside the roots is never touched on disk. Every refusal is the same 400
+/// ([`IMPORT_DIR_REFUSED`]); which check refused goes to the log.
+pub async fn resolve_import_dir(dir: &str, roots: &[PathBuf]) -> AppResult<PathBuf> {
+    let refuse = |why: &str| {
+        tracing::info!(dir = %dir.escape_debug(), why, "import folder refused");
+        AppError::BadRequest(IMPORT_DIR_REFUSED.into())
+    };
+    let Some(given) = lexical_absolute(Path::new(dir)) else {
+        return Err(refuse("not an absolute path"));
+    };
+    // the roots are the operator's: reading them on disk tells a caller nothing
+    let mut canon_roots = Vec::with_capacity(roots.len());
+    for root in roots {
+        if let Ok(r) = tokio::fs::canonicalize(root).await {
+            canon_roots.push(r);
+        }
+    }
+    let written_roots = roots.iter().filter_map(|r| lexical_absolute(r));
+    let under_a_root = written_roots.chain(canon_roots.iter().cloned()).any(|r| given.starts_with(&r));
+    if !under_a_root {
+        return Err(refuse("outside the import roots as written"));
+    }
+    let canon = match tokio::fs::canonicalize(&given).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!(error = %e, "import folder cannot be resolved");
+            return Err(refuse("cannot be resolved (missing or unreadable)"));
+        }
+    };
+    if !canon_roots.iter().any(|r| canon.starts_with(r)) {
+        return Err(refuse("resolves outside the import roots"));
+    }
+    if !tokio::fs::metadata(&canon).await.map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(refuse("not a folder"));
+    }
+    Ok(canon)
 }
 
 // ----- preview helpers ----------------------------------------------------------------------
@@ -1163,7 +1230,7 @@ impl AppService {
             git: Arc::new(GitRepo::new(cfg.clone())),
             cfg: Arc::new(cfg),
             meta: Arc::new(Mutex::new(SyncMeta::default())),
-            login_hits: Arc::new(Mutex::new(HashMap::new())),
+            login_hits: Arc::new(Mutex::new(crate::auth::login_limiter())),
             llm,
             imagegen,
             auth,
@@ -1179,6 +1246,7 @@ impl AppService {
             shopping_defaults_made: Arc::default(),
             shopping_dest: Arc::default(),
             shopping_suggestions: Arc::default(),
+            export_lane: Arc::default(),
         }
     }
 
@@ -1290,13 +1358,22 @@ impl AppService {
         let mut m = self.meta.lock().unwrap();
         match res {
             Ok(()) => {
+                m.remote_detail = None;
                 if m.remote_error.take().is_some() {
                     tracing::info!("the recipe repository is reachable again");
                 }
             }
             Err(e) => {
+                // `/ready` and `/api/sync/status` are open to everyone: they get a fixed text, and
+                // git's own (the remote's host, ssh user, paths) goes to the log, once when the
+                // remote becomes unreachable and again only when the text changes
+                let detail = e.to_string();
+                if m.remote_detail.as_deref() != Some(detail.as_str()) {
+                    tracing::warn!(error = %detail, "cannot reach the recipe repository");
+                }
                 let since = m.remote_error.as_ref().map(|(_, t)| *t).unwrap_or_else(Utc::now);
-                m.remote_error = Some((e.to_string(), since));
+                m.remote_error = Some((REMOTE_UNREACHABLE.to_string(), since));
+                m.remote_detail = Some(detail);
             }
         }
     }
@@ -1524,12 +1601,52 @@ impl AppService {
             .collect())
     }
 
+    /// Write the JSON download incrementally. The count comes last so the rows and
+    /// count come from one snapshot, even when an unsafe path has to be skipped.
+    pub async fn export_json_into<W: Write + Send + 'static>(&self, out: W) -> AppResult<W> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<db::StoredRecipe>(2);
+        let writer = crate::blocking::start(&crate::blocking::ARCHIVE, move || {
+            let mut out = std::io::BufWriter::new(out);
+            out.write_all(br#"{"files":["#)?;
+            let mut count = 0usize;
+            while let Some(row) = rx.blocking_recv() {
+                if safe_rel_path(&row.path).is_err() {
+                    tracing::warn!(path = %row.path, "export: skipping an indexed path that is not a safe relative path");
+                    continue;
+                }
+                if count != 0 {
+                    out.write_all(b",")?;
+                }
+                let file = ExportFile { path: row.path, content: row.source_text };
+                serde_json::to_writer(&mut out, &file).map_err(std::io::Error::from)?;
+                count += 1;
+            }
+            write!(out, r#"],"count":{count}}}"#)?;
+            out.into_inner().map_err(|e| AppError::from(e.into_error()))
+        }).await?;
+        let fed = db::stream_stored(&self.pool, tx).await;
+        let written = writer.join().await?;
+        fed?;
+        written
+    }
+
+    /// The most references one selection export (`POST /api/backup/export`, the MCP tool
+    /// `recipes_export`) may name.
+    pub const SELECTION_MAX: usize = 500;
+
     /// The repository paths of the recipes `refs` names (ids, slugs or paths), resolved in
     /// the index, in path order without repeats. An unknown or ambiguous reference fails the
-    /// whole request, naming it.
+    /// whole request, naming it. More than [`Self::SELECTION_MAX`] references are refused
+    /// before any is looked up; a reference given twice is looked up once.
     pub async fn resolve_selection(&self, refs: &[String]) -> AppResult<Vec<String>> {
+        if refs.len() > Self::SELECTION_MAX {
+            return Err(AppError::BadRequest(format!("at most {} recipes in one export; this request names {}", Self::SELECTION_MAX, refs.len())));
+        }
+        // one database query per reference (a reference may be an id, a slug or a path), so
+        // the list is capped above and repeats are dropped first
+        let wanted: std::collections::BTreeSet<&str> = refs.iter().map(|r| r.trim()).filter(|r| !r.is_empty()).collect();
         let mut paths = std::collections::BTreeSet::new();
-        for r in refs.iter().map(|r| r.trim()).filter(|r| !r.is_empty()) {
+        for r in wanted {
             paths.insert(db::resolve(&self.pool, r).await?);
         }
         if paths.is_empty() {
@@ -2123,8 +2240,13 @@ impl AppService {
             }
             Err(e) => {
                 m.last_ok = Some(false);
-                // `/api/sync/status` is open: git stderr and database text stay in the log
-                m.last_error = Some(e.public_message().0);
+                // `/api/sync/status` is open: git stderr and database text stay in the log. A
+                // fetch failure's public text is taken as it is: its detail is logged by
+                // `note_fetch` and the caller, not again with an error id on every poll.
+                m.last_error = Some(match e {
+                    AppError::UnavailableDetail { message, .. } => message.clone(),
+                    e => e.public_message().0,
+                });
             }
         }
         res
@@ -2135,7 +2257,7 @@ impl AppService {
         repo.verify_ownership().await?;
         let res = repo.fetch().await;
         self.note_fetch(&res);
-        res.map_err(|e| AppError::Unavailable(format!("cannot reach the recipe repository: {e}")))
+        res.map_err(|e| AppError::UnavailableDetail { message: REMOTE_UNREACHABLE.into(), detail: e.to_string() })
     }
 
     /// Sync status. Reads refs and the database only; never waits for the repository lock.
@@ -2200,7 +2322,8 @@ impl AppService {
     ///
     /// Cost bounds (the preview is open to anonymous callers): the text is limited before anything is parsed
     /// (`PREVIEW_MAX_BYTES` for an `anonymous` caller, `MAX_RECIPE_BYTES` otherwise), the
-    /// parsing and linting run on the blocking pool (never on an async worker), anonymous
+    /// parsing and linting run on the bounded lane [`crate::blocking::COMPUTE`] (never on an
+    /// async worker), anonymous
     /// previews run at most `PREVIEW_MAX_CONCURRENT` at a time (more get 429 `busy` with
     /// `Retry-After`), and a text the index would refuse (size, NUL) is reported without
     /// being parsed or linted.
@@ -2237,9 +2360,11 @@ impl AppService {
         req.recipe.partial = existing.is_some();
         let cfg = self.cfg.clone();
         let input = req.recipe.clone();
-        let (mut preview, parsed) = tokio::task::spawn_blocking(move || preview_work(&cfg, &input, existing.as_deref()))
-            .await
-            .map_err(|e| AppError::Internal(format!("preview task failed: {e}")))?;
+        // the bounded lane for CPU work: at most two parses and lints of a whole text at a time
+        let (mut preview, parsed) = crate::blocking::run_or(&crate::blocking::COMPUTE, move || preview_work(&cfg, &input, existing.as_deref()), |e| {
+            AppError::Internal(format!("preview task failed: {e}"))
+        })
+        .await?;
         if preview.path.is_empty() {
             return Ok(preview); // refused before parsing (size, NUL)
         }
@@ -2339,32 +2464,72 @@ impl AppService {
         Ok(json!({ "revoked": "all", "epoch": epoch }))
     }
 
-    /// Login limiter for POST /api/login, keyed on the derived client address
-    /// ([`crate::auth::ClientAddr::key`]). Policy (docs/HTTPS_ROLLOUT.md, "Login rate limit"):
+    /// Login limiter for `POST /api/login` and `PUT /api/me/password`, keyed on the derived
+    /// client address ([`crate::auth::ClientAddr::key`]) as an address key
+    /// ([`crate::auth::login_addr_key`]): an IPv4 address, or the /64 network of an IPv6
+    /// address (one home line has a whole /64). Policy (docs/LOGIN.md, "Too many attempts";
+    /// docs/HTTPS_ROLLOUT.md, section 1a); the numbers are constants in `src/auth.rs`:
     ///
-    /// * 8 attempts / 5 minutes per address + username: only that username is refused from
-    ///   that address;
-    /// * 30 attempts / 5 minutes per address, so one address cannot spray usernames. This
+    /// * 30 attempts / 5 minutes per address key, so one address cannot spray user names. This
     ///   bucket is **not** applied to a shared address, i.e. loopback or unknown (no socket
     ///   peer): behind a same-host proxy whose address is not in `TRUSTED_PROXIES`, every
     ///   client appears as 127.0.0.1, and a per-address bucket there would let 30 bad
-    ///   attempts lock out every user. On a shared address only the per-username limit
-    ///   applies (so 8 bad attempts for one username lock out that username for everyone
-    ///   behind the proxy, and nobody else). Startup warns about this configuration
-    ///   ([`crate::auth::proxy_warnings`]).
+    ///   attempts lock out every user. Startup warns about this configuration
+    ///   ([`crate::auth::proxy_warnings`]). An attempt this bucket refuses is not counted in
+    ///   the next ones.
+    /// * 8 attempts / 5 minutes per address key + user name: only that name is refused from
+    ///   that address (two people behind one address both log in).
+    /// * 20 attempts / 15 minutes per user name across all addresses, so many addresses do not
+    ///   give 8 guesses each without a ceiling. It does **not** apply to an attempt from an
+    ///   address key the name has logged in from successfully before (the last 32 such keys,
+    ///   each for 180 days after its last login; [`crate::db::known_logins`], written by
+    ///   [`Self::note_login_ok`]), and such an attempt is not counted in it. So a stranger who
+    ///   keeps sending can keep a name refused for new places, never for more than 15 minutes
+    ///   after they stop, and can guess at most 20 × 96 = 1920 times a day against it; the
+    ///   owner still logs in from home. From a new place during such an attack the name stays
+    ///   refused there: `simmer set-admin-password` gives `admin` a new password but does not
+    ///   lift this (the counts live in this process). A shared address key is remembered like
+    ///   any other: an attempt from it is still under the 8 per address key + name.
     ///
-    /// The username part of the key must pass [`crate::auth::valid_uid`]; anything else
-    /// (too long, odd characters) shares one `<invalid>` bucket per address and is refused
-    /// by the login itself. The map holds at most [`crate::auth::LOGIN_RATE_MAX_ENTRIES`]
-    /// keys: expired entries are dropped first, then the oldest, so refused attempts with
-    /// ever-new usernames or addresses cannot grow memory without bound.
-    pub fn check_login_rate(&self, ip: &str, uid: &str) -> AppResult<()> {
+    /// The user name part must pass [`crate::auth::valid_uid`]; anything else (too long, odd
+    /// characters) shares one `<invalid>` bucket per address, has no bucket per name, and is
+    /// refused by the login itself. The map holds at most [`crate::auth::LOGIN_RATE_MAX_ENTRIES`]
+    /// keys: expired entries are dropped first, then the oldest below its limit, so refused
+    /// attempts with ever-new user names or addresses cannot grow memory without bound. When
+    /// every key is at its limit, a new key is refused until the first one expires
+    /// ([`crate::fixed_window::WhenFull::Refuse`]).
+    ///
+    /// Whether the address key is known for the name is one read by primary key, made only for
+    /// an attempt the limits of its address let through. When it cannot be read the address
+    /// counts as unknown. A refusal is answered at once with `Retry-After`, the time until the
+    /// refusing bucket's window ends; nothing sleeps.
+    pub async fn check_login_rate(&self, ip: &str, uid: &str) -> Result<(), crate::auth::LoginRefused> {
+        let refused = |retry_after| crate::auth::LoginRefused { retry_after };
         let now = crate::auth::now();
-        let mut m = self.login_hits.lock().unwrap_or_else(|e| e.into_inner());
-        if crate::auth::login_rate_hit(&mut m, now, ip, uid) {
-            Ok(())
-        } else {
-            Err(AppError::Busy("too many login attempts; try again in a few minutes".into()))
+        crate::auth::login_rate_hit_here(&mut self.login_hits.lock().unwrap_or_else(|e| e.into_inner()), now, ip, uid).map_err(refused)?;
+        let Some(name) = crate::auth::login_name_key(uid) else { return Ok(()) };
+        let addr = crate::auth::login_addr_key(ip);
+        let since = now.saturating_sub(crate::auth::KNOWN_ADDR_MAX_AGE_SECS) as i64;
+        let known = crate::db::known_logins::is_known(&self.pool, &name, &addr, since).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "cannot read where this name logged in from; counting the attempt against the name's limit");
+            false
+        });
+        if known {
+            return Ok(());
+        }
+        crate::auth::login_rate_hit_name(&mut self.login_hits.lock().unwrap_or_else(|e| e.into_inner()), now, &name).map_err(refused)
+    }
+
+    /// A login of `uid` from client `ip` succeeded: remember the address key for the name, so
+    /// the limit per name spares it ([`Self::check_login_rate`]). A failure is logged and
+    /// changes nothing else: the login stands.
+    pub async fn note_login_ok(&self, ip: &str, uid: &str) {
+        let Some(name) = crate::auth::login_name_key(uid) else { return };
+        let addr = crate::auth::login_addr_key(ip);
+        let now = crate::auth::now();
+        let since = now.saturating_sub(crate::auth::KNOWN_ADDR_MAX_AGE_SECS) as i64;
+        if let Err(e) = crate::db::known_logins::remember(&self.pool, &name, &addr, now as i64, crate::auth::KNOWN_ADDR_KEEP, since).await {
+            tracing::warn!(error = %e, "cannot remember where this name logged in from");
         }
     }
 
@@ -2419,11 +2584,14 @@ impl AppService {
                 return Err(AppError::unauthorized());
             }
         }
-        let (mut result, source) = self.scale_amounts(reference, &req, allow_ai).await?;
-        self.convert_weights(&mut result, req.weights, req.small_amounts, req.lookup).await?;
+        let (result, source) = self.scale_amounts(reference, &req, allow_ai).await?;
+        let mut result = self.convert_weights(result, req.weights, req.small_amounts, req.lookup).await?;
         if scale::converts_as_is(&req) {
-            // the stored file with only the converted tokens changed, or nothing (never a wrong text)
-            result.cook_as_written = match crate::density::cook_as_written(&source, &result) {
+            // the stored file with only the converted tokens changed, or nothing (never a wrong text);
+            // two parses of the file: on the bounded lane
+            let (written, back) = crate::blocking::run(&crate::blocking::COMPUTE, move || (crate::density::cook_as_written(&source, &result), result)).await?;
+            result = back;
+            result.cook_as_written = match written {
                 Ok(text) => Some(text),
                 Err(why) => {
                     tracing::warn!(recipe = %reference, reason = %why, "the weights could not be written into the file as it is; cook_as_written is null");
@@ -2439,24 +2607,37 @@ impl AppService {
         let req = req.clone();
         let path = db::resolve(&self.pool, reference).await?;
         let stored = db::get_stored(&self.pool, &path).await?;
+        // parsing and scaling the whole file runs on the bounded lane, not on an async worker
+        let compute = &crate::blocking::COMPUTE;
+        let source = stored.source_text;
         let result = match req.mode {
-            ScaleMode::Linear => scale::scale_linear(&stored.source_text, &req, false),
+            ScaleMode::Linear => {
+                let (r, source) = crate::blocking::run(compute, move || (scale::scale_linear(&source, &req, false), source)).await?;
+                (r?, source)
+            }
             ScaleMode::Ai => {
                 self.require_feature(crate::features::Feature::SmartScale)?;
                 if !allow_ai {
                     return Err(AppError::unauthorized());
                 }
-                let base = scale::scale_linear(&stored.source_text, &req, true)?;
-                let user = scale::llm_user_prompt(&stored.source_text, &base, req.constraints.as_deref());
+                let constraints = req.constraints.clone();
+                let (base, user, source) = crate::blocking::run(compute, move || {
+                    let base = scale::scale_linear(&source, &req, true);
+                    let user = base.as_ref().ok().map(|b| scale::llm_user_prompt(&source, b, constraints.as_deref()));
+                    (base, user, source)
+                })
+                .await?;
+                let (base, user) = (base?, user.unwrap_or_default());
                 // Transport failures (busy/unreachable/timeout/oversized) are errors; content that is
                 // not usable JSON falls back to the heuristic rule defaults per occurrence.
                 let timing = self.ai_start(Task::Scale, &self.llm.model);
                 let ai = self.llm.chat_json(scale::LLM_SYSTEM, &user).await?;
                 self.ai_timing.finish(timing);
-                scale::apply_ai_factors(&base, &stored.source_text, ai)
+                let (r, source) = crate::blocking::run(compute, move || (scale::apply_ai_factors(&base, &source, ai), source)).await?;
+                (r?, source)
             }
-        }?;
-        Ok((result, stored.source_text))
+        };
+        Ok(result)
     }
 
     pub async fn ask_recipe(&self, reference: &str, req: AskRequest) -> AppResult<AskResponse> {

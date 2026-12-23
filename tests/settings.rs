@@ -260,7 +260,7 @@ fn an_old_variable_name_still_works_and_is_reported_once() {
     assert!(e.contains("SIMMER_BIND and the old variable name BIND are both set") && e.contains("rename it to SIMMER_BIND"), "{e}");
     let e = load(dir.path(), &[("DATABASE_URL", DB), ("SESSION_SECRET", "a"), ("SIMMER_SESSION_SECRET_FILE", "/x")]).unwrap_err().to_string();
     assert!(e.contains("SIMMER_SESSION_SECRET_FILE and the old variable name SESSION_SECRET are both set"), "{e}");
-    assert!(load(dir.path(), &[("DATABASE_URL", DB), ("MCP_TOKEN", "same"), ("SIMMER_MCP_TOKEN", "same")]).unwrap().resolved.warnings.is_empty());
+    assert!(load(dir.path(), &[("DATABASE_URL", DB), ("MCP_TOKEN", "same-token-same-token-same-token-1"), ("SIMMER_MCP_TOKEN", "same-token-same-token-same-token-1")]).unwrap().resolved.warnings.is_empty());
     // every setting that existed before the prefix has its old name; the new ones do not
     for s in SETTINGS {
         // (the MCP mode and the AI switches too)
@@ -271,7 +271,11 @@ fn an_old_variable_name_still_works_and_is_reported_once() {
         let shopping = s.name.starts_with("SHOPPING_");
         // (sign-in to /mcp with an OIDC provider)
         let oidc = s.name.starts_with("MCP_OIDC_");
-        assert_eq!(s.legacy == Legacy::None, matches!(s.name, "DATA_DIR" | "CONFIG") || new_in_m4b || new_in_m5 || shopping || oidc || s.name.starts_with("ACCESS_"), "{}", s.name);
+        // (the meal plan)
+        let meal_plan = s.name.starts_with("MEAL_PLAN_");
+        // (the sites that may frame the page)
+        let frames = s.name == "FRAME_ORIGINS";
+        assert_eq!(s.legacy == Legacy::None, matches!(s.name, "DATA_DIR" | "CONFIG") || new_in_m4b || new_in_m5 || shopping || oidc || meal_plan || frames || s.name.starts_with("ACCESS_"), "{}", s.name);
     }
     // a variable with the prefix that is no setting is pointed out, not silently ignored
     let l = load(dir.path(), &[("DATABASE_URL", DB), ("SIMMER_BNID", "x"), ("SIMMER_ENV_FILE", "/etc/simmer/env")]).unwrap();
@@ -398,9 +402,9 @@ fn secrets_are_read_from_the_files_that_are_named() {
     };
     let (db, session, token, hook, ldap, ai, pic) = (
         put("db", &format!("{DB}\n")),
-        put("session", "session-secret-1\n"),
-        put("token", "token-1\r\n"),
-        put("hook", "hook-1"),
+        put("session", "session-secret-1-0123456789abcdef\n"),
+        put("token", "token-1-0123456789abcdef0123456789\r\n"),
+        put("hook", "hook-1-0123456789abcdef0123456789"),
         put("ldap", " ldap pass with spaces \n"),
         put("ai", "ai-key-1\n"),
         put("pic", "pic-key-1\n"),
@@ -418,9 +422,9 @@ fn secrets_are_read_from_the_files_that_are_named() {
     let l = load(d, &[]).unwrap();
     let c = &l.config;
     assert_eq!(c.database_url, DB);
-    assert_eq!(c.session_secret.as_deref(), Some("session-secret-1"));
-    assert_eq!(c.mcp_token.as_deref(), Some("token-1"), "the line end is not part of the secret");
-    assert_eq!(c.webhook_secret.as_deref(), Some("hook-1"));
+    assert_eq!(c.session_secret.as_deref(), Some("session-secret-1-0123456789abcdef"));
+    assert_eq!(c.mcp_token.as_deref(), Some("token-1-0123456789abcdef0123456789"), "the line end is not part of the secret");
+    assert_eq!(c.webhook_secret.as_deref(), Some("hook-1-0123456789abcdef0123456789"));
     assert_eq!(c.ldap_bind_password.as_deref(), Some(" ldap pass with spaces "), "only the line end is removed");
     assert_eq!(c.llm_api_key.as_deref(), Some("ai-key-1"));
     assert_eq!(c.image_gen.api_key.as_deref(), Some("pic-key-1"));
@@ -428,18 +432,18 @@ fn secrets_are_read_from_the_files_that_are_named() {
     assert_eq!((e.source.clone(), e.secret_file.clone()), (Source::File(d.join("config.toml")), Some(PathBuf::from(&token))));
 
     // by variable: SIMMER_<NAME>_FILE, the old <NAME>_FILE, and the direct value, which wins
-    let other = put("other", "session-secret-2\n");
-    let l = load(d, &[("SIMMER_SESSION_SECRET_FILE", &other), ("LDAP_BIND_PASSWORD_FILE", &other), ("SIMMER_MCP_TOKEN", "direct-token"), ("SIMMER_MCP_TOKEN_FILE", &other)]).unwrap();
-    assert_eq!(l.config.session_secret.as_deref(), Some("session-secret-2"));
-    assert_eq!(l.config.ldap_bind_password.as_deref(), Some("session-secret-2"));
-    assert_eq!(l.config.mcp_token.as_deref(), Some("direct-token"));
+    let other = put("other", "session-secret-2-0123456789abcdef\n");
+    let l = load(d, &[("SIMMER_SESSION_SECRET_FILE", &other), ("LDAP_BIND_PASSWORD_FILE", &other), ("SIMMER_MCP_TOKEN", "direct-token-0123456789abcdef01234"), ("SIMMER_MCP_TOKEN_FILE", &other)]).unwrap();
+    assert_eq!(l.config.session_secret.as_deref(), Some("session-secret-2-0123456789abcdef"));
+    assert_eq!(l.config.ldap_bind_password.as_deref(), Some("session-secret-2-0123456789abcdef"));
+    assert_eq!(l.config.mcp_token.as_deref(), Some("direct-token-0123456789abcdef01234"));
     assert_eq!(source(&l, "SESSION_SECRET"), Source::Env("SIMMER_SESSION_SECRET_FILE".into()));
     assert_eq!(source(&l, "LDAP_BIND_PASSWORD"), Source::OldEnv("LDAP_BIND_PASSWORD_FILE".into()));
     assert_eq!(l.resolved.warnings, vec!["LDAP_BIND_PASSWORD_FILE is an old variable name. It still works in this release only: rename it to SIMMER_LDAP_BIND_PASSWORD_FILE".to_string()]);
     // the old variables of the secrets keep working too
-    let l = load(d, &[("SESSION_SECRET", "old-direct"), ("IMAGE_GEN_API_KEY_FILE", &other), ("MCP_TOKEN", "old-token"), ("WEBHOOK_SECRET", "old-hook"), ("LLM_API_KEY", "old-key")]).unwrap();
-    assert_eq!((l.config.session_secret.as_deref(), l.config.image_gen.api_key.as_deref()), (Some("old-direct"), Some("session-secret-2")));
-    assert_eq!((l.config.mcp_token.as_deref(), l.config.webhook_secret.as_deref(), l.config.llm_api_key.as_deref()), (Some("old-token"), Some("old-hook"), Some("old-key")));
+    let l = load(d, &[("SESSION_SECRET", "old-direct-0123456789abcdef0123456"), ("IMAGE_GEN_API_KEY_FILE", &other), ("MCP_TOKEN", "old-token-0123456789abcdef01234567"), ("WEBHOOK_SECRET", "old-hook-0123456789abcdef012345678"), ("LLM_API_KEY", "old-key")]).unwrap();
+    assert_eq!((l.config.session_secret.as_deref(), l.config.image_gen.api_key.as_deref()), (Some("old-direct-0123456789abcdef0123456"), Some("session-secret-2-0123456789abcdef")));
+    assert_eq!((l.config.mcp_token.as_deref(), l.config.webhook_secret.as_deref(), l.config.llm_api_key.as_deref()), (Some("old-token-0123456789abcdef01234567"), Some("old-hook-0123456789abcdef012345678"), Some("old-key")));
     assert_eq!(l.resolved.warnings.len(), 5);
 
     // a named file that is missing or empty stops the start, and the message names it
@@ -469,12 +473,12 @@ fn check_config_shows_every_setting_and_its_source_and_hides_secrets() {
     let dir = data_dir(FILE);
     let d = dir.path();
     let token = d.join("mcp-token");
-    std::fs::write(&token, "tok-9f8e7d6c5b4a\n").unwrap();
+    std::fs::write(&token, "tok-9f8e7d6c5b4a-0123456789abcdef0\n").unwrap();
     let (code, out, err) = run(
         &["--data-dir", d.to_str().unwrap(), "check-config"],
         &[
             ("DATABASE_URL", DB),
-            ("SIMMER_SESSION_SECRET", "sess-1a2b3c4d5e6f7a8b"),
+            ("SIMMER_SESSION_SECRET", "sess-1a2b3c4d5e6f7a8b-0123456789abc"),
             ("SIMMER_MCP_TOKEN_FILE", token.to_str().unwrap()),
             ("LLM_API_KEY", "key-0011223344"),
             ("SIMMER_BIND", "127.0.0.1:8088"),
@@ -483,7 +487,7 @@ fn check_config_shows_every_setting_and_its_source_and_hides_secrets() {
     );
     assert_eq!(code, 0, "{out}\n{err}");
     // no secret, in whole or in part, and nothing that gives away its length
-    for secret in ["db-pass-7731", "sess-1a2b3c4d5e6f7a8b", "tok-9f8e7d6c5b4a", "key-0011223344", "db.example.org", "1a2b3c", "9f8e7d"] {
+    for secret in ["db-pass-7731", "sess-1a2b3c4d5e6f7a8b-0123456789abc", "tok-9f8e7d6c5b4a-0123456789abcdef0", "key-0011223344", "db.example.org", "1a2b3c", "9f8e7d"] {
         assert!(!out.contains(secret) && !err.contains(secret), "{secret} is in the output:\n{out}\n{err}");
     }
     let hidden = |key: &str| {
@@ -572,7 +576,7 @@ fn check_config_fails_with_a_clear_message_and_contacts_nothing() {
             ("SIMMER_REPO_URL", "ssh://git@127.0.0.1:9/none.git"),
             ("SIMMER_LDAP_URL", "ldap://127.0.0.1:1"),
             ("SIMMER_LDAP_BIND_PASSWORD", "x"),
-            ("SIMMER_SESSION_SECRET", "y"),
+            ("SIMMER_SESSION_SECRET", "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"),
             ("SIMMER_LLM_BASE_URL", "http://127.0.0.1:1/v1"),
             ("SIMMER_LLM_MODEL", "m"),
         ],
@@ -642,8 +646,9 @@ fn the_example_file_is_a_valid_config_file() {
     assert!(l.resolved.entries.iter().all(|e| e.source != Source::File(dir.path().join("config.toml"))));
     // with every line switched on, every key is known and has the right type
     let secret = dir.path().join("secret");
-    // long enough to be a password too (auth.local.admin_password_file)
-    std::fs::write(&secret, "a-secret-of-the-example\n").unwrap();
+    // long enough to be a password too (auth.local.admin_password_file), and to pass the
+    // 32 characters of the session secret, the MCP token and the webhook secret
+    std::fs::write(&secret, "a-secret-of-the-example-0123456789\n").unwrap();
     let mut on = String::new();
     let mut keys = 0;
     for line in example.lines() {
@@ -909,4 +914,29 @@ async fn a_start_with_nothing_configured_serves_and_stops_cleanly_on_sigterm() {
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     assert!(rest.contains("SIGTERM") && rest.contains("stopped"), "{rest}");
     db.remove().await;
+}
+
+// ----- the SSH files of the store (security review S1) ------------------------------------------
+
+#[test]
+fn ssh_file_names_that_ssh_reads_differently_are_refused_at_load() {
+    for (config, pairs, want) in [
+        ("version = 1\n[storage]\nssh_key = \"~/.ssh/id_ed25519\"\n", vec![], "GIT_SSH_KEY=~/.ssh/id_ed25519 cannot be used: the path must not start with ~"),
+        ("version = 1\n[storage]\nknown_hosts = \"/data/known hosts\"\n", vec![], "GIT_KNOWN_HOSTS=/data/known hosts cannot be used: the path must not contain white space"),
+        ("version = 1\n", vec![("SIMMER_GIT_KNOWN_HOSTS", "/data/${HOME}/hosts")], "GIT_KNOWN_HOSTS=/data/${HOME}/hosts cannot be used: the path must not contain ${"),
+        ("version = 1\n", vec![("SIMMER_GIT_SSH_KEY", "/data/%u.key")], "GIT_SSH_KEY=/data/%u.key cannot be used: the path must not contain %"),
+        ("version = 1\n", vec![("SIMMER_GIT_KNOWN_HOSTS", "-oProxyCommand=x")], "GIT_KNOWN_HOSTS=-oProxyCommand=x cannot be used: the path must not start with -"),
+    ] {
+        let mut pairs = pairs;
+        pairs.push(("DATABASE_URL", DB));
+        let e = load_err(config, &pairs);
+        assert!(e.contains(want), "{e}");
+    }
+    // a plain path is fine, and check-config says what is wrong
+    let dir = data_dir("version = 1\n[storage]\nssh_key = \"/data/.ssh/id_ed25519\"\nknown_hosts = \"/data/.ssh/known_hosts\"\n");
+    let l = load(dir.path(), &[("DATABASE_URL", DB)]).unwrap();
+    assert_eq!(l.config.git_ssh_key.as_deref(), Some(Path::new("/data/.ssh/id_ed25519")));
+    let dir = data_dir("version = 1\n[storage]\nssh_key = \"~/.ssh/id_ed25519\"\n");
+    let (text, ok) = doc::check(&at(dir.path()), &env(&[("DATABASE_URL", DB)]));
+    assert!(!ok && text.contains("GIT_SSH_KEY=~/.ssh/id_ed25519 cannot be used"), "{text}");
 }

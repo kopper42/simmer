@@ -36,6 +36,15 @@
 	email {$ACME_EMAIL:admin@example.invalid}
 	# Optional: listen only on some addresses of this host (your home network, a VPN).
 	# default_bind <address> <address>
+	# A client has 10 seconds to send a request head, as Simmer allows itself
+	# (docs/OPERATIONS.md, section 22). No read_body or write timeout: uploads, drafts with
+	# pictures and exports may take minutes on a slow line.
+	servers {
+		timeouts {
+			read_header 10s
+			idle 5m
+		}
+	}
 }
 
 {$RECIPES_HOST:recipes.example.invalid} {
@@ -50,9 +59,15 @@
 	# Content-Encoding) and compresses only the rest (docs/HTTPS_ROLLOUT.md, section 1b).
 	encode zstd gzip
 
-	# Turn this on only after HTTPS has been verified end to end (docs/HTTPS_ROLLOUT.md):
-	# browsers remember it for max-age seconds and will refuse plain HTTP to this name.
-	# header Strict-Transport-Security "max-age=31536000"
+	# Headers. Strict-Transport-Security (HSTS) tells a browser to use only HTTPS for this
+	# name for max-age seconds (a year): it then refuses plain HTTP to it, even when the
+	# certificate later fails. Leave the line out for a test install, a name that is ever
+	# served over plain HTTP, or until HTTPS has been verified end to end
+	# (docs/HTTPS_ROLLOUT.md); a browser cannot be made to forget it before max-age ends.
+	# Simmer sends Content-Security-Policy, X-Content-Type-Options, Referrer-Policy and
+	# X-Frame-Options itself, so they are not set here: a second copy from the proxy would
+	# only be able to disagree with the server's.
+	header Strict-Transport-Security "max-age=31536000"
 
 	# compression off: forward the browser's Accept-Encoding as it is. Otherwise Caddy asks
 	# Simmer for gzip when a client asks for nothing, unpacks it, and passes the plain body on
@@ -60,6 +75,9 @@
 	reverse_proxy 127.0.0.1:8080 {
 		transport http {
 			compression off
+			# Simmer closes a connection that has been idle for 10 seconds. Caddy must give it up
+			# first, or a request sent at that moment fails with 502 (default: 2 minutes).
+			keepalive 5s
 		}
 	}
 }

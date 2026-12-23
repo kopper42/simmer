@@ -72,7 +72,9 @@ enum Cmd {
     },
     /// Give every picture file without a thumbnail one, made from it, in one commit; the
     /// one-time pass for pictures stored before the server made thumbnails itself, or pushed
-    /// to the git server by hand (docs/IMAGES.md). Prints a JSON report.
+    /// to the git server by hand (docs/IMAGES.md). Prints a JSON report; pictures passed over
+    /// are listed with a reason: small (its own thumbnail), too_large (over the decode limit
+    /// of 40 megapixels; the picture stays), unreadable or changed.
     MakeThumbnails {
         /// List the pictures that would get a thumbnail, and those passed over and why,
         /// without changing anything.
@@ -347,7 +349,7 @@ async fn main() -> anyhow::Result<()> {
                 (None, None) => unreachable!("clap requires FILE, --git or --urls"),
             };
             println!("{}", serde_json::to_string_pretty(&r)?);
-            if r.summary.failed > 0 || r.accounts.status == "failed" || r.shopping.status == "failed" {
+            if r.summary.failed > 0 || r.accounts.status == "failed" || r.shopping.status == "failed" || r.meal_plan.status == "failed" {
                 std::process::exit(2);
             }
         }

@@ -145,19 +145,20 @@ picture. Every way a picture comes in makes the thumbnail when none came with it
 
 **How it is made.** From the full picture, which is only read: its bytes, and so its name and
 hash, stay as they are. The bytes must be JPEG, PNG or WebP by magic number and are decoded
-with the limits of "Pictures made by AI", step 3 (at most 8192 px per side, allocation limits;
-the decoder is the `image` crate with its `jpeg`, `png` and `webp` features, so WebP is
-decoded too). The pixels are turned upright as the EXIF orientation says and transparency is
-flattened onto white; the thumbnail is a JPEG with the longest side 480 px (never enlarged),
+with the limits of "Decode limits" below (at most 40 megapixels; the decoder is the `image`
+crate with its `jpeg`, `png` and `webp` features, so WebP is decoded too). Transparency is
+flattened onto white and the pixels are turned upright as the EXIF orientation says; the
+thumbnail is a JPEG with the longest side 480 px (never enlarged),
 quality 80, lowered step by step to fit `SIMMER_IMAGE_THUMB_MAX_BYTES`. It is named after the
 full picture: `images/<hh>/<sha256 of the full picture>.thumb.jpg`. The work runs on the
-blocking pool under the picture permit, one picture at a time per request.
+blocking pool on the picture lane (a large picture alone, see "Decode limits"), one picture at
+a time per request.
 
 **When none is made.** A picture whose longest side is at most 480 px **and** whose size is at
 most `SIMMER_IMAGE_THUMB_MAX_BYTES` is its own thumbnail: a thumbnail would be neither smaller
 on screen nor lighter to load. A small but heavy picture (a 480x270 PNG of 400 KB, over the default limit of 307200 bytes)
 does get one. A picture that cannot be decoded
-(damaged, larger than the decode limits, not what its name says), or whose thumbnail does not
+(damaged, larger than the decode limits below, not what its name says), or whose thumbnail does not
 fit the limit even at the lowest quality, gets none; that is not an
 error: the picture is stored, imported or kept as before and an `info` log line says why. A
 thumbnail the picture already has, of any type, is never replaced or joined by a second one.
@@ -193,11 +194,15 @@ thumbnail with it). The report:
 ```
 
 `bytes`, `width` and `height` are the full picture's (from its header). `reason` is `small`
-(its own thumbnail), `unreadable` (cannot be decoded or read; `width`/`height` are `null` when
-the header cannot be read either) or `changed` (the repository changed while the command ran,
-below). `commit` is `null` on a dry run and when nothing was made. A picture that cannot be
-decoded does not fail the run. A second run makes nothing and commits nothing (the small and
-unreadable pictures are listed again).
+(its own thumbnail), `too_large` (larger than the server decodes, "Decode limits" below; `why`
+names the limit, for example "the picture is 67.1 megapixels (8192x8192); the server reads
+pictures up to 40 megapixels. Make it smaller and try again"; the picture itself stays and is
+served), `unreadable` (cannot be decoded or read; `width`/`height` are `null` when the header
+cannot be read either) or `changed` (the repository changed while the command ran, below).
+`commit` is `null` on a dry run and when nothing was made. A dry run decodes like the real run,
+so it reports the same `small`, `too_large` and `unreadable` pictures. A picture that cannot be
+decoded or is too large does not fail the run. A second run makes nothing and commits nothing
+(the small, too large and unreadable pictures are listed again).
 
 The repository lock is held to fetch and list the pictures, then released while the pictures
 are read and the thumbnails made (one picture at a time, kept in a private temporary directory
@@ -261,6 +266,49 @@ same `Cache-Control`.
 | `SIMMER_IMAGE_CACHE_BYTES` | 16777216 | memory for picture files kept between requests; 0 turns it off, at most 1 GiB. The default (16 MiB) is about five pictures of the default `SIMMER_IMAGE_MAX_BYTES`, but only files up to 1 MiB (and a quarter of the cache) are kept, so in practice thumbnails and small pictures |
 | `SIMMER_IMAGE_READERS` | 2 | `git cat-file` processes kept running to read pictures (1 to 16) |
 
+### Decode limits
+
+Storing and serving a picture never decodes it: an upload is checked by its header and kept as
+sent. The server decodes a picture only for its own work on it: a thumbnail it makes (an upload
+or a URL draft's picture without one, an import, `simmer make-thumbnails`), a picture made by
+AI, the original pictures a picture draft keeps, and the settings Test of a picture model. That
+work is bounded so that no picture can take the memory of the smallest supported deployment, a
+512 MB container (the numbers are fixed, not settings; the arithmetic is in `src/imagegen.rs`,
+"memory of a decoded picture"):
+
+- **At most 40 megapixels** (width x height), and at most 16384 px on a side, read from the
+  header before anything is decoded. A 12 MP phone photo and a 24 MP camera photo pass; a 48 or
+  50 MP photo sent at full resolution does not.
+- **Memory.** From the header the server also estimates what decoding will hold at its peak
+  (the decoded pixels, the copies made while converting and scaling, a progressive JPEG's
+  coefficients, the file itself). All pictures being decoded at once share 320 MiB. A picture
+  that needs more than that alone is refused even within 40 megapixels; that happens only with
+  kinds that need much memory per pixel: a progressive JPEG with full colour detail (4:4:4) or
+  CMYK over about 30 MP, a 16-bit PNG over about 25 to 37 MP, a lossless or extended WebP over
+  about 25 MP, an animated WebP over about 15 MP. The message names the megapixels the server
+  reads of that kind.
+- **One large picture at a time.** Up to four ordinary pictures (each estimated at 80 MiB or
+  less, which includes a 12 MP phone photo) are decoded at once. A larger one waits until
+  nothing else is being decoded and is then decoded alone; pictures that arrive meanwhile wait
+  behind it. A request that goes away while it waits holds nothing.
+
+A picture over the limits is refused with a message that names the limit: "the picture is 67.1
+megapixels (8192x8192); the server reads pictures up to 40 megapixels. Make it smaller and try
+again". What that means on each path:
+
+| Path | A picture over the limits |
+|---|---|
+| `POST /api/images`, `images_upload`, the picture of a URL or video draft | stored and served as sent; no thumbnail is made (an `info` log line), lists show the full picture |
+| an import | imported as it is, without a thumbnail (an `info` log line) |
+| `simmer make-thumbnails` (also `--dry-run`) | listed in `skipped` with `reason: "too_large"`; the run goes on |
+| the original pictures of a picture draft | not kept, a warning on the draft: `Picture 1 was not kept with the recipe: the picture is 48.0 megapixels (8000x6000); the server reads pictures up to 40 megapixels. Make it smaller and try again.` The picture is still read by the model |
+| a picture made by AI | the service's answer is unusable: `502` as for any unusable answer |
+
+A picture already stored that is over the limits (from an earlier version, an import, an upload
+through the API) stays stored and is served as before; only a thumbnail of it is not made. The
+web app's own uploads are made smaller in the browser first (the editor to at most 1600 px, the
+Add page's pictures to at most 2000 px), so they never reach the limits.
+
 The upload route has its own body limit (picture plus thumbnail in base64, plus 16 KiB).
 
 **Readers and memory.** One read holds a reader for at most 60 seconds, waiting included; up to
@@ -309,7 +357,11 @@ machine with many pictures.
   at their repository paths. The archive is written to an unnamed temporary file in the import
   staging directory (inside the data directory) and streamed from it with a `Content-Length`;
   the pictures are read one at a time, so the collection is never held in memory. At most two
-  such archives (zip exports and backup exports together) are written at once; more wait. **Import** reads `.cook` text only: picture files in an export are
+  such archives (zip exports and backup exports together) are written at once; more wait. All
+  exports, `?format=json` included, share the limits of [BACKUP.md](BACKUP.md#limits-of-the-export):
+  4 at once (2 without a login, more get `503` with `Retry-After`), the temporary file's bytes
+  counted against the staging area, and a download ended after 30 seconds without progress or 15
+  minutes in all. **Import** reads `.cook` text only: picture files in an export are
   not imported (picture import is not built), so imported recipes keep their references and the
   pictures appear once the files are pushed to the repository (or the references are removed).
   Export backup and Import (`/api/backup/...`, [BACKUP.md](BACKUP.md)) do carry the pictures,
@@ -461,11 +513,12 @@ the same errors.
    those are never sent. A `b64_json` answer is decoded (at most 32 MiB); a `url` answer (absolute or
    relative) is fetched only when it has the base URL's scheme, host and port, with the same size
    cap; anything else fails. Redirects are never followed. The time limit covers all of it.
-3. **Prepare.** The bytes must be PNG, JPEG or WebP by magic number; pictures whose header claims
-   more than 8192 px per side are refused before decoding, and the decoder runs with allocation
-   limits. The pixels are turned as the picture's EXIF orientation says (a phone photo stored
-   sideways comes out upright), transparency is flattened onto white, the longest side scaled to at most 1600 px (never
-   enlarged), and the result encoded as JPEG quality 85 (lowered step by step if needed to fit
+3. **Prepare.** The bytes must be PNG, JPEG or WebP by magic number; a picture over the decode
+   limits ("Decode limits" above: 40 megapixels, the memory it would need) is refused from its
+   header before decoding, and the decoder runs with allocation limits. Transparency is
+   flattened onto white, the longest side scaled to at most 1600 px (never enlarged), the pixels
+   turned as the picture's EXIF orientation says (a phone photo stored sideways comes out
+   upright), and the result encoded as JPEG quality 85 (lowered step by step if needed to fit
    `SIMMER_IMAGE_MAX_BYTES`) plus a JPEG thumbnail with the longest side 480 px (fitting
    `SIMMER_IMAGE_THUMB_MAX_BYTES`). Re-encoding from pixels drops all metadata (EXIF, XMP, ICC, text
    chunks). The decoder is the `image` crate with only its `jpeg`, `png` and `webp` features.

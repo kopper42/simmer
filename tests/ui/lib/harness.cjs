@@ -23,7 +23,8 @@ async function closeBrowser() { if (browser) await browser.close(); browser = nu
  * DOM, drive them with roles), clock (install fake timers before load), viewport ({width, height}),
  * colorScheme ('light' | 'dark'), allowConsole (RegExps of console errors a test provokes on purpose,
  * e.g. /ERR_FAILED/ for a request it aborts with page.route), context (extra Playwright context
- * options, e.g. { hasTouch: true } or { forcedColors: 'active' }).
+ * options, e.g. { hasTouch: true } or { forcedColors: 'active' }), fixedTime (a date the page's
+ * Date.now() and new Date() answer, from before load; timers keep running: the meal plan's weeks).
  */
 // How long a wait may take before it fails, in ms: 5 s, or UI_TEST_TIMEOUT_MS (CI sets 15 s, as
 // a 2-core runner sometimes needs more than 5 s for a step). A wait that succeeds returns at once.
@@ -59,6 +60,7 @@ async function withPage(options, fn) {
     });
   });
   if (options.clock) await page.clock.install();
+  if (options.fixedTime) await page.clock.setFixedTime(new Date(options.fixedTime));
   try {
     if (options.login) {
       // a local account (`opts.accounts`, which the server tries first) or a directory user (`opts.users`)

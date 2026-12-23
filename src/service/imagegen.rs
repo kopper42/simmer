@@ -104,9 +104,12 @@ impl AppService {
         tracing::debug!(prompt = %prompt, "picture prompt");
         let raw = self.imagegen.generate(&prompt).await?;
         let c = self.cfg.images.clone();
-        // CPU (decode, scale, two JPEG encodes): on the picture lane; the generation slot taken
-        // above is held around it, so at most IMAGE_GEN_MAX_CONCURRENT run
-        let prepared = crate::blocking::run_or(&crate::blocking::PICTURE, move || imagegen::prepare_owned(raw, c.max_bytes, c.max_thumb_bytes), |e| AppError::Internal(e.to_string())).await?.map_err(|why| {
+        // CPU (decode, scale, two JPEG encodes): on the picture lane, alone when the picture is
+        // large; the generation slot taken above is held around it, so at most
+        // IMAGE_GEN_MAX_CONCURRENT run. A picture over the decode limits is refused before
+        // decoding, and counts as an unusable answer of the service (502)
+        let gate = imagegen::gate_for(&raw);
+        let prepared = crate::blocking::run_picture_or(gate, move || imagegen::prepare_owned(raw, c.max_bytes, c.max_thumb_bytes), |e| AppError::Internal(e.to_string())).await?.map_err(|why| {
             tracing::warn!(why = %why, "the picture service's answer is not a usable picture");
             AppError::BadGateway(imagegen::SERVICE_FAILED.into())
         })?;

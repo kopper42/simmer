@@ -15,8 +15,8 @@ const ACCOUNTS = [{ name: 'admin', password: 'adminpass', role: 'admin' }, { nam
 const AS_ADMIN = { login: 'admin', hash: '#/settings', stub: { accounts: ACCOUNTS } };
 const asAdmin = (stub = {}, more = {}) => ({ ...AS_ADMIN, ...more, stub: { accounts: ACCOUNTS, ...stub } });
 // the server's sections: the id in the address and the heading
-const TITLES = { access: 'Who may do what', login: 'Logging in', ai: 'AI features', mcp: 'AI assistants (MCP)', shopping: 'Shopping lists', reach: 'How this server is reached', storage: 'Database and recipe store', other: 'Other settings' };
-const MENU = ['People', 'Who may do what', 'Logging in', 'AI features', 'AI assistants', 'Shopping lists', 'Reaching it', 'Database & store', 'Backup', 'Recently deleted', 'Video import tools', 'Logs', 'Other settings'];
+const TITLES = { access: 'Who may do what', login: 'Logging in', ai: 'AI features', mcp: 'AI assistants (MCP)', shopping: 'Shopping lists', 'meal-plan': 'Meal plan', reach: 'How this server is reached', storage: 'Database and recipe store', other: 'Other settings' };
+const MENU = ['People', 'Who may do what', 'Logging in', 'AI features', 'AI assistants', 'Shopping lists', 'Meal plan', 'Reaching it', 'Database & store', 'Backup', 'Recently deleted', 'Video import tools', 'Logs', 'Other settings'];
 
 const region = (page, name) => page.getByRole('region', { name, exact: true });
 const save = (r) => r.getByRole('button', { name: 'Save', exact: true });

@@ -19,9 +19,9 @@ export const levelLabel = (v) => (LEVELS.find((l) => l.value === v) || { label: 
 
 /** What each preset fills in (docs/ACCESS.md section 3). The API does not carry this table. */
 export const PRESETS = Object.freeze({
-  kiosk: Object.freeze({ read: 'anyone', add: 'off', modify: 'off', remove: 'off', note: 'off', ai: 'user', admin: 'admin', shopping_read: 'off', shopping_write: 'off' }),
-  shared: Object.freeze({ read: 'anyone', add: 'user', modify: 'user', remove: 'user', note: 'user', ai: 'user', admin: 'admin', shopping_read: 'user', shopping_write: 'user' }),
-  private: Object.freeze({ read: 'user', add: 'user', modify: 'user', remove: 'user', note: 'user', ai: 'user', admin: 'admin', shopping_read: 'user', shopping_write: 'user' }),
+  kiosk: Object.freeze({ read: 'anyone', add: 'off', modify: 'off', remove: 'off', note: 'off', ai: 'user', admin: 'admin', shopping_read: 'off', shopping_write: 'off', meal_plan_read: 'off', meal_plan_write: 'off' }),
+  shared: Object.freeze({ read: 'anyone', add: 'user', modify: 'user', remove: 'user', note: 'user', ai: 'user', admin: 'admin', shopping_read: 'user', shopping_write: 'user', meal_plan_read: 'user', meal_plan_write: 'user' }),
+  private: Object.freeze({ read: 'user', add: 'user', modify: 'user', remove: 'user', note: 'user', ai: 'user', admin: 'admin', shopping_read: 'user', shopping_write: 'user', meal_plan_read: 'user', meal_plan_write: 'user' }),
 });
 
 const asPreset = { value: '', label: 'As the preset says' };
@@ -38,6 +38,7 @@ export const SPECS = Object.freeze({
   'server.trusted_proxies': { label: 'Addresses of the proxy' },
   'server.require_https_login': { label: 'Allow logging in over HTTPS only' },
   'server.allowed_hosts': { label: 'Other host names this server answers to' },
+  'server.frame_origins': { label: 'Sites that may show Simmer inside a frame', placeholder: 'https://dashboard.example.org' },
   'access.preset': { label: 'Preset' },
   'access.read': { label: 'Who may read recipes', options: level('anyone', 'user') },
   'access.add': { label: 'Who may add recipes' },
@@ -48,6 +49,8 @@ export const SPECS = Object.freeze({
   'access.admin': { label: 'Who may use the administration features', options: level('user', 'admin', 'off') },
   'access.shopping_read': { label: 'Who may see the shopping lists' },
   'access.shopping_write': { label: 'Who may change the shopping lists' },
+  'access.meal_plan_read': { label: 'Who may see the meal plan' },
+  'access.meal_plan_write': { label: 'Who may change the meal plan' },
   'database.url': { label: 'PostgreSQL address', placeholder: 'postgres://user:password@host/database' },
   'storage.repo_url': { label: 'Git address', placeholder: 'ssh://git@git.example.org/me/recipes.git' },
   'storage.repo_branch': { label: 'Branch', placeholder: 'main' },
@@ -106,6 +109,12 @@ export const SPECS = Object.freeze({
     { value: 'off', label: 'As the recipes say' },
     { value: 'metric', label: 'Metric (g, kg, ml, l)' },
     { value: 'us', label: 'US (oz, lb, cups)' },
+  ] },
+  'meal_plan.enabled': { label: 'Meal plan' },
+  'meal_plan.week_start': { label: 'First day of the week', options: [
+    { value: 'monday', label: 'Monday' },
+    { value: 'sunday', label: 'Sunday' },
+    { value: 'saturday', label: 'Saturday' },
   ] },
   'drafts.video_ytdlp_check': { label: 'Check for new releases by itself', options: [
     { value: 'off', label: 'Off: only when you press “Check for updates”' },

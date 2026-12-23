@@ -29,8 +29,12 @@
 # NOTE: this starts a SECOND simmer process that opens the same clone
 # (/var/lib/simmer/repo) and database as the running service. Both processes take the
 # cross-process repository lock /var/lib/simmer/repo.lock (an flock beside the clone) for
-# every clone operation, so their writes are serialised; that is why this must run as `recipes`,
-# the owner of the clone and of the lock file (simmer refuses to run as another user).
+# every clone operation, so their writes are serialised; that is why this must run as the
+# service's user, the owner of the clone and of the lock file (simmer refuses to run as another
+# user). The user is the unit's User= as systemd reports it (`systemctl show -p User`, so a
+# drop-in that keeps an older user such as `recipes` counts); if systemd cannot answer, the
+# User= line of the unit file beside this wrapper. SIMMER_USER overrides both. With none of the
+# three it stops instead of guessing.
 # The same holds for the yt-dlp copies the service installs (docs/VIDEO_TOOLS.md): a video read
 # here holds /var/lib/simmer/tools/yt-dlp/.lock shared, so the service never removes the copy
 # in use, and this process follows the service's state.json without a restart.
@@ -54,7 +58,7 @@ bin="${SIMMER_BIN:-/usr/local/bin/simmer}"
 service="${SIMMER_SERVICE:-simmer}"
 systemctl_cmd="${SYSTEMCTL:-systemctl}"
 runuser_cmd="${RUNUSER:-runuser}"
-run_user="${SIMMER_USER:-recipes}"
+run_user="${SIMMER_USER:-}"
 actor="stdio:${SUDO_USER:-$(id -un 2>/dev/null || id -u)}"
 path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -68,6 +72,17 @@ elif [ -r "$unit_file" ]; then
   unit_env="$(sed -n 's/^[[:space:]]*Environment=//p' "$unit_file" | xargs -n 1 printf '%s\n')"
 else
   echo "simmer-mcp-stdio: cannot read the unit's environment (systemctl show $service, $unit_file)" >&2
+  exit 1
+fi
+# The service's user: SIMMER_USER, else what systemd says, else the unit file's User= line.
+if [ -z "$run_user" ]; then
+  run_user="$("$systemctl_cmd" show -p User --value "$service" 2>/dev/null)" || run_user=""
+fi
+if [ -z "$run_user" ] && [ -r "$unit_file" ]; then
+  run_user="$(sed -n 's/^[[:space:]]*User=[[:space:]]*\([^[:space:]]*\).*$/\1/p' "$unit_file" | tail -n 1)"
+fi
+if [ -z "$run_user" ]; then
+  echo "simmer-mcp-stdio: cannot tell which user the service runs as (no User= from systemctl show -p User $service or in $unit_file); set SIMMER_USER=<the service's user>" >&2
   exit 1
 fi
 # The env file, read before the environment is cleared (bash builtins only: no subprocess sees it).

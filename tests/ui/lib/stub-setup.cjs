@@ -78,6 +78,35 @@ for (const body of [SR.state.body, SR.settings.body]) {
   }
   g.fields = fields;
 }
+// The meal plan (docs/MEAL_PLAN.md section 6): the access groups `meal_plan_read` and
+// `meal_plan_write` (after the shopping groups in "access") and the group "meal_plan" (`enabled`,
+// `week_start`, after "shopping"). The recorded fixture is older than them, and the server's words
+// are not written yet, so the descriptions here are written from the plan. The group's name
+// "meal_plan" is this stub's assumption.
+const PLAN_ACCESS = {
+  'access.meal_plan_read': 'Who may see the meal plan. anyone, user, admin or off. Default: from the preset (kiosk: off; shared and private: user).',
+  'access.meal_plan_write': 'Who may change the meal plan: add, change, move and remove its entries. anyone, user, admin or off. Default: from the preset (kiosk: off; shared and private: user). anyone gets the same checks as other changes without a login.',
+};
+const PLAN_FIELDS = {
+  'meal_plan.enabled': ['boolean', false, 'The meal plan (docs/MEAL_PLAN.md). false: the page, the API and the MCP tools of the plan are not offered; what is planned is kept. Who may see and change it is access.meal_plan_read and access.meal_plan_write. Changed in Settings without a restart.'],
+  'meal_plan.week_start': ['text', 'monday', 'The first day of a week of the plan: monday, sunday or saturday. Changed in Settings without a restart.'],
+};
+for (const body of [SR.state.body, SR.settings.body]) {
+  const acc = body.groups.access;
+  if (acc && !acc.fields['access.meal_plan_read']) {
+    for (const [key, help] of Object.entries(PLAN_ACCESS)) acc.fields[key] = { key, kind: 'text', secret: false, set: false, value: null, source: 'default', fixed: false, variable: null, editable: true, applies: 'live', help };
+  }
+  if (body.groups.meal_plan) continue;
+  const fields = {};
+  for (const [key, [kind, value, help]] of Object.entries(PLAN_FIELDS)) fields[key] = { key, kind, secret: false, set: true, value, source: 'default', fixed: false, variable: null, editable: true, applies: 'live', help };
+  const groups = {};
+  for (const [k, g] of Object.entries(body.groups)) {
+    groups[k] = g;
+    if (k === 'shopping') groups.meal_plan = { title: 'Meal plan', applies: 'live', fields };
+  }
+  if (!groups.meal_plan) groups.meal_plan = { title: 'Meal plan', applies: 'live', fields };
+  body.groups = groups;
+}
 // `[mcp.oidc]`, the settings of sign-in with an OIDC provider that apply without a restart
 // (docs/SETTINGS.md; the group "mcp_oidc" of src/setup/change.rs): the recorded fixture is older
 // than them, so their descriptions are written here, in the server's order, and the group is put
@@ -141,7 +170,8 @@ const SETUP_CODE = 'K7QM-2XWD-9RTA-HB4N';
 const clone = (x) => JSON.parse(JSON.stringify(x));
 const normalCode = (s) => String(s || '').replace(/[\s-]/g, '').toUpperCase();
 const err = (status, code, message, extra = {}) => ({ status, body: { error: { code, message, ...extra } } });
-const LEVEL_KEYS = ['read', 'add', 'modify', 'remove', 'note', 'ai', 'admin', 'shopping_read', 'shopping_write'];
+const LEVEL_KEYS = ['read', 'add', 'modify', 'remove', 'note', 'ai', 'admin', 'shopping_read', 'shopping_write', 'meal_plan_read', 'meal_plan_write'];
+const WEEK_STARTS = ['monday', 'sunday', 'saturday'];
 const UNIT_HINTS = ['off', 'metric', 'us'];
 const LEVELS = ['anyone', 'user', 'admin', 'off'];
 const AI_MODELS = SR.test.ai_ok.body.models;
@@ -214,6 +244,9 @@ function init(stub) {
     if (shop.enabled) conf.file.set('shopping.enabled', true);
     if (shop.unit_hint !== 'off') conf.file.set('shopping.unit_hint', shop.unit_hint);
     if (shop.offline) conf.file.set('shopping.offline', true);
+    const plan = stub.mealPlan();
+    if (plan.enabled) conf.file.set('meal_plan.enabled', true);
+    if (plan.week_start !== 'monday') conf.file.set('meal_plan.week_start', plan.week_start);
   }
   // the destination of stub-shopping-dest.cjs: `opts.shoppingDest.settings` ({ type, url, ... }
   // without the prefix) goes into the config file, `secret: true` saves a secret, `secretFixed`
@@ -364,6 +397,7 @@ function apply(stub) {
     shopping: on && get('ai.features.shopping') !== false,
   };
   o.shopping = { enabled: get('shopping.enabled') === true, unit_hint: get('shopping.unit_hint') || 'off', offline: get('shopping.offline') === true };
+  o.mealPlan = { enabled: get('meal_plan.enabled') === true, week_start: get('meal_plan.week_start') || 'monday' };
 }
 
 // ---- a change: `{ set, unset, secrets }` (src/setup/change.rs parse and plan) ------------------
@@ -485,6 +519,8 @@ function plan(stub, body, phase, allowed) {
   // the destination (src/shopping_sync/mod.rs DestinationSettings::from_lookup and check; not
   // recorded: the server's words, as 422 invalid_settings naming the setting)
   const bad422 = (key, message) => ({ error: err(422, 'invalid_settings', message, { setting: key }) });
+  // the meal plan's first day of the week (not recorded: the words are this stub's)
+  if (get('meal_plan.week_start') && !WEEK_STARTS.includes(get('meal_plan.week_start'))) return bad422('meal_plan.week_start', `SIMMER_MEAL_PLAN_WEEK_START=${JSON.stringify(get('meal_plan.week_start'))} is not one of monday, sunday, saturday`);
   const kind = get('shopping.destination.type') || 'none';
   const offered = destTypes(stub);
   if (kind !== 'none' && !offered.includes(kind)) return bad422('shopping.destination.type', `SHOPPING_DESTINATION_TYPE=${JSON.stringify(kind)} is not a destination this server has; it has: ${['none', ...offered].join(', ')}`);
@@ -598,6 +634,7 @@ function finish(stub, body) {
     access: { preset: stub.opts.access.preset, levels: stub.levels() },
     mcp: { mode: stub.mcpMode(), token_generated: generated },
     shopping: { enabled: stub.shopping().enabled },
+    meal_plan: { enabled: stub.mealPlan().enabled },
     restart_pending: restart, warnings: warningsOf(stub, p.names),
     // the sample recipes (src/setup/mod.rs sample_summary); `samplesFail` is the error text
     ...(body && body.samples === true ? { samples: s.samplesFail ? { error: s.samplesFail } : { added: 12, skipped: 0 } } : {}),

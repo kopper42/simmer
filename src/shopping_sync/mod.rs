@@ -443,6 +443,9 @@ pub struct DestinationSettings {
     /// How long one webhook request may take: always [`webhook::TIMEOUT`], it is not a
     /// setting. Tests lower it so they need not wait for a webhook that does not answer.
     pub webhook_timeout: Duration,
+    /// The largest answer read from the destination: always [`MAX_ANSWER`], it is not a
+    /// setting. Tests lower it so they need not send megabytes to prove the limit.
+    pub answer_limit: usize,
 }
 
 impl Default for DestinationSettings {
@@ -460,6 +463,7 @@ impl Default for DestinationSettings {
             new_lists: NewLists::Ask,
             tls_ca: None,
             webhook_timeout: webhook::TIMEOUT,
+            answer_limit: MAX_ANSWER,
         }
     }
 }
@@ -479,6 +483,7 @@ impl std::fmt::Debug for DestinationSettings {
             .field("new_lists", &self.new_lists)
             .field("tls_ca", &self.tls_ca)
             .field("webhook_timeout", &self.webhook_timeout)
+            .field("answer_limit", &self.answer_limit)
             .finish()
     }
 }
@@ -524,6 +529,7 @@ impl DestinationSettings {
             new_lists: text("SHOPPING_DESTINATION_NEW_LISTS").map(|v| NewLists::parse(&v)).transpose().map_err(|e| anyhow::anyhow!(e))?.unwrap_or(d.new_lists),
             tls_ca: text("SHOPPING_DESTINATION_TLS_CA").map(PathBuf::from),
             webhook_timeout: d.webhook_timeout,
+            answer_limit: d.answer_limit,
         };
         out.check().map_err(|e| anyhow::anyhow!(e))?;
         Ok(out)
@@ -681,10 +687,64 @@ pub fn http_client(s: &DestinationSettings, timeout: Duration) -> Result<reqwest
     b.build().map_err(|e| format!("cannot make the HTTP client of the destination: {e}"))
 }
 
+/// The largest answer Simmer reads from a destination: a whole list (a CalDAV multistatus,
+/// Home Assistant's items or states). The server is the administrator's, but a broken or
+/// hostile one must not make Simmer hold an endless answer in memory. A list larger than this
+/// cannot be synced; no shopping list comes near it.
+pub const MAX_ANSWER: usize = 8 << 20;
+/// The part of an error answer that is read: enough for a message, the rest is not read.
+pub const MAX_ERROR_ANSWER: usize = 64 << 10;
+
+/// A size for a message: "8 MiB", "64 KiB", or bytes.
+pub fn size_text(n: usize) -> String {
+    if n >= 1 << 20 && n % (1 << 20) == 0 {
+        format!("{} MiB", n >> 20)
+    } else if n >= 1 << 10 && n % (1 << 10) == 0 {
+        format!("{} KiB", n >> 10)
+    } else {
+        format!("{n} bytes")
+    }
+}
+
+/// The body of an answer, at most `cap` bytes. A larger `Content-Length` is refused before
+/// anything is read, and reading stops as soon as the cap is passed. Over the cap is a
+/// `remote` error that names the limit, never the body.
+pub async fn read_answer(what: &str, resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, SyncError> {
+    match crate::llm::read_capped(resp, cap).await {
+        Ok(b) => Ok(b),
+        Err(crate::llm::BodyError::TooLarge) => Err(SyncError::remote(format!("the answer of {what} is larger than {}", size_text(cap)))),
+        Err(crate::llm::BodyError::Read(e)) => Err(transport_error(what, &e)),
+    }
+}
+
+/// The body of an error answer, for its message: at most [`MAX_ERROR_ANSWER`] (or `cap`, if
+/// smaller). A longer body, or one that breaks off, gives an empty one: the status still says
+/// what happened.
+pub async fn read_error_answer(resp: reqwest::Response, cap: usize) -> Vec<u8> {
+    crate::llm::read_capped(resp, cap.min(MAX_ERROR_ANSWER)).await.unwrap_or_default()
+}
+
+/// A text from the destination, fit for a status line that people who can read the list see:
+/// one line, no control or direction-changing characters (which could disguise the rest),
+/// spaces collapsed, at most `max` characters.
+pub fn one_line(text: &str, max: usize) -> String {
+    let kept: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
+        .collect();
+    let mut t = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() > max {
+        t = t.chars().take(max).collect::<String>() + "…";
+    }
+    t
+}
+
 /// A sentence for an HTTP status a destination answered with, for an [`SyncError`].
 pub fn status_error(what: &str, status: reqwest::StatusCode, location: Option<&str>) -> SyncError {
     if status.is_redirection() {
-        let to = location.map(|l| format!(" to {l}")).unwrap_or_default();
+        // the address comes from the answer: shortened and cleaned like any other text of it
+        let to = location.map(|l| format!(" to {}", one_line(l, 200))).unwrap_or_default();
         return SyncError::refused(format!("{what} answered with a redirect{to} ({status}); Simmer does not follow redirects, set the address it points to"));
     }
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
@@ -734,5 +794,14 @@ mod tests {
         assert_eq!(w.identity(), "webhook http://192.0.2.7:5678/hook ");
         assert!(!format!("{w:?}").contains("s3cret"), "Debug never shows the secret");
         assert_eq!(w.direction_for(&Capabilities::default()), Direction::SendOnly);
+    }
+
+    #[test]
+    fn texts_from_a_destination_are_one_clean_line() {
+        assert_eq!(one_line("a\n\tb\x1b[31m c\u{202E}d\u{7}", 100), "a b[31m cd");
+        assert_eq!(one_line(&"x".repeat(20), 5), "xxxxx…");
+        assert_eq!(size_text(MAX_ANSWER), "8 MiB");
+        assert_eq!(size_text(MAX_ERROR_ANSWER), "64 KiB");
+        assert_eq!(size_text(1000), "1000 bytes");
     }
 }

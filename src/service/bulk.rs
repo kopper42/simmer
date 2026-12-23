@@ -1475,6 +1475,7 @@ fn compute_labels(
 
     // rename / merge / delete: every recipe that carries a source, from Git
     let edit_sources: Vec<&String> = sources.iter().filter(|s| target != Some(s.as_str())).collect();
+    let source_norms: HashSet<String> = sources.iter().map(|s| norm(s)).collect();
     for (p, f) in &snap.files {
         let Some(text) = f.text.as_deref() else { continue };
         let carried = match me::list(text, &key) {
@@ -1483,14 +1484,14 @@ fn compute_labels(
                 // the editor cannot read this file's metadata: only an error if the index
                 // sees one of the sources there (it would otherwise be silently left behind)
                 let seen = indexed_labels(p, text, kind);
-                if seen.iter().any(|x| sources.iter().any(|s| norm(s) == norm(x))) {
+                if seen.iter().any(|x| source_norms.contains(&norm(x))) {
                     c.found = true;
                     c.errors.push(format!("{p}: its {plural} cannot be edited safely: {e}"));
                 }
                 continue;
             }
         };
-        if !carried.iter().any(|x| sources.iter().any(|s| norm(s) == norm(x))) {
+        if !carried.iter().any(|x| source_norms.contains(&norm(x))) {
             continue;
         }
         c.found = true;
@@ -1575,9 +1576,10 @@ fn edit_labels(path: &str, text: &str, kind: &str, key: &ListKey, sources: &[&St
     }
     let after = me::list(&out, key).map_err(|e| e.to_string())?;
     let seen = indexed_labels(path, &out, kind);
+    let present: HashSet<String> = after.iter().chain(seen.iter()).map(|x| norm(x)).collect();
     for s in sources {
         let case_only = target.is_some_and(|t| norm(t) == norm(s));
-        if !case_only && (after.iter().chain(seen.iter()).any(|x| norm(x) == norm(s))) {
+        if !case_only && present.contains(&norm(s)) {
             return Err(format!("{s:?} is still present after the edit; refusing to report a partial change"));
         }
     }

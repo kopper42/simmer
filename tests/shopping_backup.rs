@@ -49,9 +49,11 @@ macro_rules! fixture {
     };
 }
 
-/// Every shopping table emptied, children first (SQLite enforces the foreign keys).
+/// Every shopping table emptied, children first (SQLite enforces the foreign keys), and the
+/// meal plan's entries (a plan makes every export a version 5 document).
 async fn wipe(pool: &Pool) {
     let names = [
+        "list_plan_declined",
         "outbox",
         "outbox_cursor",
         "list_write",
@@ -70,7 +72,8 @@ async fn wipe(pool: &Pool) {
         "density_confirmed",
         "setting",
     ];
-    let tables: Vec<String> = names.iter().map(|n| t(pool, n)).collect();
+    let mut tables: Vec<String> = names.iter().map(|n| t(pool, n)).collect();
+    tables.push(pool.pick("user_state.meal_plan_entry", "user_state_meal_plan_entry").to_string());
     let refs: Vec<&str> = tables.iter().map(String::as_str).collect();
     testing::truncate(pool, &refs, "CASCADE").await;
 }
@@ -115,10 +118,15 @@ const GONE_RECIPE: &str = "99999999-9999-4999-8999-999999999999";
 const T1: &str = "2026-03-04T05:06:07.123456+00:00";
 const T2: &str = "2026-03-05T08:09:10.000001+00:00";
 
-/// A row of `t` with every column: the ones not given are null (false for a boolean).
+/// A row of `t` with every column: the ones not given are null (false for a boolean). The
+/// columns of user-state version 5 (`plan_day`, `plan_factor`) only when given: a document
+/// without plan data is written as version 4, without them.
 fn row(t: &sx::Table, given: Value) -> Value {
     let mut m = given.as_object().cloned().unwrap_or_default();
     for (c, k) in t.cols {
+        if sx::PLAN_COLUMNS.contains(c) {
+            continue;
+        }
         m.entry(c.to_string()).or_insert(if *k == sx::Kind::Bool { Value::Bool(false) } else { Value::Null });
     }
     for k in m.keys() {
@@ -219,7 +227,7 @@ async fn a_round_trip_carries_every_table() {
     let s = r.shopping.as_ref().unwrap();
     assert_eq!((s.skipped, s.references_cleared, s.aisles_merged, s.default_list_kept.as_deref(), s.lists_touched), (0, 0, 0, None, 2), "{s:?}");
     for t in sx::TABLES {
-        let n = file[t.key].as_array().unwrap().len();
+        let n = file[t.key].as_array().map_or(0, Vec::len);
         assert_eq!((table(&r, t.key).in_file, table(&r, t.key).inserted, table(&r, t.key).replaced), (n, n, 0), "{}", t.key);
     }
     // every column of every table, removed and ticked lines and the per-line settings included;
@@ -424,10 +432,11 @@ async fn tables_of_one_installation_are_never_exported() {
     let doc = user_state::export(pool).await.unwrap();
     let mut keys: Vec<&str> = doc["shopping"].as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort();
-    let mut want: Vec<&str> = sx::TABLES.iter().map(|t| t.key).collect();
+    // without plan data a version 4 document: no `plan_declined`
+    let mut want: Vec<&str> = sx::TABLES.iter().map(|t| t.key).filter(|k| *k != sx::PLAN_DECLINED.key).collect();
     want.sort();
     assert_eq!(keys, want);
-    assert_eq!(keys.len(), 12);
+    assert_eq!((keys.len(), doc["version"].as_u64()), (12, Some(user_state::EXPORT_VERSION_WITHOUT_PLAN)));
     let text = doc.to_string();
     assert!(!text.contains("remote-secret") && !text.contains("outbox") && !text.contains("sync_link") && !text.contains("destination"), "{text}");
     let top: Vec<&str> = doc.as_object().unwrap().keys().map(String::as_str).collect();
@@ -540,7 +549,7 @@ async fn the_archive_carries_the_lists_for_those_who_may_see_and_change_them() {
     let m: Value = serde_json::from_slice(&zip_entry(&all, "simmer-backup.json")).unwrap();
     assert_eq!(m["shopping"], true);
     let part: Value = serde_json::from_slice(&zip_entry(&all, "shopping/user-state.json")).unwrap();
-    assert_eq!((part["format"].as_str(), part["version"].as_u64(), part.get("accounts")), (Some(user_state::EXPORT_FORMAT), Some(user_state::EXPORT_VERSION), None));
+    assert_eq!((part["format"].as_str(), part["version"].as_u64(), part.get("accounts")), (Some(user_state::EXPORT_FORMAT), Some(user_state::EXPORT_VERSION_WITHOUT_PLAN), None));
     assert_same(&part["shopping"], &stored);
     // with accounts: the accounts part holds no lists, the shopping part no accounts
     let (_, full) = admin.send("GET", "/api/backup/export/full", "application/json", vec![]).await;
@@ -605,8 +614,8 @@ async fn old_archives_still_import_and_newer_ones_are_refused() {
     assert_eq!((r.summary.added, r.shopping.status), (1, "absent"));
     assert_eq!(exported(pool).await, before, "the lists are left alone");
     // newer than this server knows
-    let v3 = zip_of(&[("simmer-backup.json", manifest(3).as_bytes()), ("recipes/cake.cook", cake)]);
-    let e = stage(&fx.svc, "new.zip", &v3).await.unwrap_err();
+    let newer = zip_of(&[("simmer-backup.json", manifest(simmer::backup::VERSION + 1).as_bytes()), ("recipes/cake.cook", cake)]);
+    let e = stage(&fx.svc, "new.zip", &newer).await.unwrap_err();
     assert!(e.to_string().contains("Update this server first"), "{e}");
 
     // a version 2 archive through `simmer import` (an operator): the part is taken
@@ -655,7 +664,7 @@ async fn the_commands_carry_the_shopping_lists() {
     let out = cli(&fx, &["export-user-state"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(doc["version"], user_state::EXPORT_VERSION);
+    assert_eq!(doc["version"], user_state::EXPORT_VERSION_WITHOUT_PLAN);
     assert_same(&doc["shopping"], &before);
     let file = fx.tmp.path().join("user-state.json");
     std::fs::write(&file, &out.stdout).unwrap();

@@ -28,9 +28,16 @@ case "${1:-}" in
     ;;
   image)
     image="${2:?usage: scripts/ci/audit.sh image IMAGE}"
-    "$docker" run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/.trivyignore:/.trivyignore:ro" \
+    # Trivy reads a copy of the image, saved to a file and mounted read-only. It gets no
+    # access to the container engine (no docker socket), so it cannot change or re-tag an
+    # image, the one about to be published included.
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/simmer-audit.XXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
+    "$docker" save -o "$tmp/image.tar" "$image"
+    chmod 644 "$tmp/image.tar"
+    "$docker" run --rm -v "$tmp/image.tar:/image.tar:ro" -v "$PWD/.trivyignore:/.trivyignore:ro" \
       "$TRIVY_IMAGE" image --quiet --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
-      --ignorefile /.trivyignore --exit-code 1 "$image"
+      --ignorefile /.trivyignore --exit-code 1 --input /image.tar
     ;;
   *) echo "usage: scripts/ci/audit.sh deps | image IMAGE" >&2; exit 2 ;;
 esac

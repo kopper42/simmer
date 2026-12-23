@@ -715,6 +715,8 @@ async fn the_list_read_shows_its_recipes_and_their_skipped_staples() {
         scale_factor: 2.0,
         parent_id: None,
         plan_entry_id: None,
+        plan_day: None,
+        plan_factor: None,
         added_by: "tester".into(),
         added_at: chrono::Utc::now(),
     };

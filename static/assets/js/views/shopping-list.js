@@ -5,7 +5,7 @@
 //   list…"), and a menu of list actions: rename, make default, archive or bring back, delete (asked
 //   first), and the link to "Staples and aisles".
 // - Lines grouped by aisle in the store's order, or by recipe (a segmented switch kept in this
-//   browser). Each line: a large tick, the text, the recipes it comes from, notes, why it was kept
+//   browser; by recipe, the recipes from the meal plan come first by day, each with its day). Each line: a large tick, the text, the recipes it comes from, notes, why it was kept
 //   apart, the question it still asks (use the suggestion, keep apart, or type a text), a text
 //   changed by hand ("calculated amount: …", with the way back), what was bought, a mark when the
 //   linked app changed it, the shop's unit hint. Its menu button opens views/shopping-item.js.
@@ -20,7 +20,8 @@
 //   restores the line and takes the staple back. A failed delete leaves the staple and says so.
 // - A free-text field adds items; a pasted text of several lines adds every line.
 // - A side panel (below the list on a phone): "Recipes on this list" (sub-recipes nested under
-//   the recipe they came with) and "Staples skipped". Hovering or focusing a recipe, or opening its
+//   the recipe they came with; a recipe from the meal plan carries its day above its title, "Sat
+//   19 Dec", and these come first, by day) and "Staples skipped". Hovering or focusing a recipe, or opening its
 //   menu, marks its lines (`highlightLines`). The menu: change servings (a small sheet; a recipe
 //   with sub-recipes asks first, they change with it), refresh from the recipe (when it changed
 //   since it was added), open the recipe, remove it from the list (asked first: its own lines go,
@@ -71,8 +72,9 @@ import { pageHead, button, menu, segmented, toast, dialog, confirmDialog, field,
 import { fmtDateTime, plural } from '../core/format.js';
 import {
   listPath, itemPath, write, canWrite as mayChange, isConflict, apartWords, destinationName, syncWords, listLabel,
-  sourceWords, groupLines, readGrouping, writeGrouping, lineParts,
+  sourceWords, groupLines, readGrouping, writeGrouping, lineParts, byPlanDay,
 } from './shopping-common.js';
+import { dayShortMonth } from './meal-plan-common.js';
 import { destinationHeader, syncList, syncResultText } from './shopping-sync.js';
 import { printLink, qrWhenIdle, printWithQr } from '../core/print-links.js';
 import * as install from '../core/install.js';
@@ -792,7 +794,7 @@ async function copyText(v) {
 function groupSection(v, g) {
   const id = uid('shop-g');
   return el('section', { class: 'shop-group', 'aria-labelledby': id, dataset: { group: g.key } },
-    el('h2', { class: 'shop-group-title', id }, el('span', {}, g.title), el('span', { class: 'shop-count' }, ` · ${g.items.length}`, vh(g.items.length === 1 ? ' line' : ' lines'))),
+    el('h2', { class: 'shop-group-title', id }, g.day ? planDay(g.day, 'shop-group-day') : null, el('span', {}, g.title), el('span', { class: 'shop-count' }, ` · ${g.items.length}`, vh(g.items.length === 1 ? ' line' : ' lines'))),
     el('ul', { class: 'shop-lines' }, g.items.map((it) => line(v, it))));
 }
 
@@ -1219,7 +1221,7 @@ function sidePanel(v) {
   return el('aside', { class: 'shop-side', 'aria-label': 'About this list' },
     el('section', { class: 'card shop-recipes', 'aria-labelledby': rid },
       el('h2', { class: 'shop-side-title', id: rid }, 'Recipes on this list'),
-      recipes.length ? el('ul', { class: 'shop-recipe-list' }, topRecipes(recipes).map((r) => recipeRow(v, r)))
+      recipes.length ? el('ul', { class: 'shop-recipe-list' }, byPlanDay(topRecipes(recipes)).map((r) => recipeRow(v, r)))
         : el('p', { class: 'muted' }, 'No recipes yet. Use “Add to list” on a recipe’s page.')),
     el('section', { class: 'card shop-staples', 'aria-labelledby': sid },
       el('h2', { class: 'shop-side-title', id: sid }, 'Staples skipped'),
@@ -1231,6 +1233,9 @@ function sidePanel(v) {
       ] : el('p', { class: 'muted small' }, 'No staples were left out.'),
       el('p', { class: 'small' }, el('a', { href: link.staples() }, 'Staples and aisles'))));
 }
+
+/** The day of a recipe from the meal plan, above its title: "Sat 19 Dec" (with a vh ", " after it). */
+const planDay = (day, cls) => el('span', { class: ['shop-plan-day-tag', cls] }, icon('calendar', { class: 'icon-sm' }), el('span', {}, dayShortMonth(day)), vh(', '));
 
 /** The recipes that were not added as part of another one (a sub-recipe whose parent is gone counts too). */
 const topRecipes = (recipes) => recipes.filter((r) => !r.parent_id || !recipes.some((p) => p.id === r.parent_id));
@@ -1253,7 +1258,7 @@ function recipeRow(v, r, sub = false) {
   let menuOpen = false;
   const li = el('li', { class: ['shop-recipe', sub && 'is-sub'], dataset: { listRecipeId: r.id } },
     el('div', { class: 'shop-recipe-head' },
-      el('div', { class: 'shop-recipe-body' }, title,
+      el('div', { class: 'shop-recipe-body' }, !sub && r.plan_day ? planDay(r.plan_day) : null, title,
         el('span', { class: 'muted small' }, [amountWords(r), plural(mine.length, 'line')].join(' · ')),
         !r.recipe_exists ? el('span', { class: 'muted small' }, 'The recipe is no longer in the collection.') : null,
         r.recipe_exists && r.recipe_changed ? el('span', { class: 'shop-recipe-changed' }, icon('refresh', { class: 'icon-sm' }), 'changed since it was added') : null),

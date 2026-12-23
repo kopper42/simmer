@@ -1,8 +1,9 @@
 //! MCP modes (`[mcp] mode` = off, read-only, read-write), over HTTP and over stdio, and the
 //! Origin check of `/mcp` (src/mcp.rs, src/features.rs), and how the shopping tools follow the
-//! switch `[shopping] enabled` in each mode. Most tests need no database (the pool is lazy); the
-//! one that proves nothing is written uses `TEST_DATABASE_URL`. tests/shopping_mcp.rs runs the
-//! shopping tools themselves.
+//! switch `[shopping] enabled` and the meal plan's tools `[meal_plan] enabled` in each mode.
+//! Most tests need no database (the pool is lazy); the one that proves nothing is written uses
+//! `TEST_DATABASE_URL`. tests/shopping_mcp.rs and tests/meal_plan_mcp.rs run the tools
+//! themselves.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -36,6 +37,7 @@ const READ_ONLY: &[&str] = &[
     "aisles_list",
     "ingredients_list",
     "labels_list",
+    "meal_plan_get",
     "operations_get",
     "recipes_deleted",
     "recipes_export",
@@ -81,8 +83,13 @@ const SHOPPING: &[&str] = &[
     "staples_update",
 ];
 
-fn shopping_on(c: &mut Config) {
+/// The meal plan's tools: listed only while the plan is switched on.
+const MEAL_PLAN: &[&str] = &["meal_plan_get", "meal_plan_set"];
+
+/// Shopping lists and the meal plan both on: every tool is listed.
+fn switched_on(c: &mut Config) {
     c.shopping.enabled = true;
+    c.meal_plan.enabled = true;
 }
 
 fn service(mode: McpMode, tweak: impl FnOnce(&mut Config)) -> AppService {
@@ -182,7 +189,7 @@ fn the_mode_is_a_setting_and_read_write_when_it_is_not_set() {
 
 #[tokio::test]
 async fn http_read_write_lists_and_accepts_every_tool() {
-    let app = routes::app(service(McpMode::ReadWrite, shopping_on));
+    let app = routes::app(service(McpMode::ReadWrite, switched_on));
     let (st, list) = rpc(&app, &[], "tools/list", json!({})).await;
     assert_eq!(st, StatusCode::OK, "{list}");
     assert_eq!(names(&list), RecipeMcp::tool_names().into_iter().collect::<BTreeSet<_>>());
@@ -195,7 +202,7 @@ async fn http_read_write_lists_and_accepts_every_tool() {
 
 #[tokio::test]
 async fn http_read_only_lists_and_accepts_only_the_read_only_tools() {
-    let app = routes::app(service(McpMode::ReadOnly, shopping_on));
+    let app = routes::app(service(McpMode::ReadOnly, switched_on));
     let (st, list) = rpc(&app, &[], "tools/list", json!({})).await;
     assert_eq!(st, StatusCode::OK, "{list}");
     assert_eq!(names(&list), set(READ_ONLY));
@@ -316,6 +323,15 @@ fn without_shopping(all: Vec<String>) -> BTreeSet<String> {
     all.into_iter().filter(|n| !SHOPPING.contains(&n.as_str())).collect()
 }
 
+fn without_meal_plan(all: Vec<String>) -> BTreeSet<String> {
+    all.into_iter().filter(|n| !MEAL_PLAN.contains(&n.as_str())).collect()
+}
+
+/// Without the tools of both switches (both are off by default).
+fn without_switched(all: Vec<String>) -> BTreeSet<String> {
+    without_meal_plan(without_shopping(all).into_iter().collect())
+}
+
 #[test]
 fn the_shopping_tools_are_the_reviewed_list() {
     assert_eq!(RecipeMcp::shopping_tool_names().iter().cloned().collect::<BTreeSet<_>>(), set(SHOPPING));
@@ -332,8 +348,8 @@ async fn http_shopping_off_lists_no_shopping_tool_and_refuses_the_calls() {
         let (st, list) = rpc(&app, &[], "tools/list", json!({})).await;
         assert_eq!(st, StatusCode::OK, "{list}");
         let expected = match mode {
-            McpMode::ReadOnly => without_shopping(READ_ONLY.iter().map(|s| s.to_string()).collect()),
-            _ => without_shopping(RecipeMcp::tool_names()),
+            McpMode::ReadOnly => without_switched(READ_ONLY.iter().map(|s| s.to_string()).collect()),
+            _ => without_switched(RecipeMcp::tool_names()),
         };
         assert_eq!(names(&list), expected, "{mode:?}");
         for tool in SHOPPING {
@@ -353,10 +369,11 @@ async fn the_shopping_tools_follow_the_switch_without_a_restart() {
     let live = simmer::service::live::Live::new(service(McpMode::ReadWrite, |_| {}));
     let app = routes::app_live(live.clone());
     let session = RecipeMcp::new(live.current().as_caller(simmer::models::Caller::bearer())).following(live.clone());
-    let all: BTreeSet<String> = RecipeMcp::tool_names().into_iter().collect();
+    // the meal plan stays off here: its tools are never listed
+    let all = without_meal_plan(RecipeMcp::tool_names());
     let (_, list) = rpc(&app, &[], "tools/list", json!({})).await;
-    assert_eq!(names(&list), without_shopping(RecipeMcp::tool_names()));
-    assert_eq!(session.offered().into_iter().collect::<BTreeSet<_>>(), without_shopping(RecipeMcp::tool_names()));
+    assert_eq!(names(&list), without_switched(RecipeMcp::tool_names()));
+    assert_eq!(session.offered().into_iter().collect::<BTreeSet<_>>(), without_switched(RecipeMcp::tool_names()));
 
     let mut cfg = (*live.cfg()).clone();
     cfg.shopping.enabled = true;
@@ -368,7 +385,7 @@ async fn the_shopping_tools_follow_the_switch_without_a_restart() {
     cfg.shopping.enabled = false;
     live.apply(cfg);
     let (_, list) = rpc(&app, &[], "tools/list", json!({})).await;
-    assert_eq!(names(&list), without_shopping(RecipeMcp::tool_names()), "switched off again");
+    assert_eq!(names(&list), without_switched(RecipeMcp::tool_names()), "switched off again");
     assert!(!session.offered().iter().any(|n| n == "shopping_lists_list"));
     let (_, v) = rpc(&app, &[], "tools/call", json!({"name": "shopping_lists_list", "arguments": {}})).await;
     assert_eq!(code(&v["result"]["structuredContent"]), "feature_off", "{v}");
@@ -376,6 +393,70 @@ async fn the_shopping_tools_follow_the_switch_without_a_restart() {
     // a session that does not follow the settings (stdio) keeps those it was made with
     let fixed = RecipeMcp::new(live.current());
     assert!(!fixed.offered().iter().any(|n| n == "shopping_lists_list"));
+}
+
+// ----- the meal plan's switch -------------------------------------------------------------------
+
+#[test]
+fn the_meal_plan_tools_are_the_reviewed_list() {
+    assert_eq!(RecipeMcp::meal_plan_tool_names().iter().cloned().collect::<BTreeSet<_>>(), set(MEAL_PLAN));
+    let all: BTreeSet<String> = RecipeMcp::tool_names().into_iter().collect();
+    assert!(set(MEAL_PLAN).is_subset(&all), "tool_names() has every tool, whatever the switch");
+}
+
+/// Off: in every mode the meal plan's tools are not listed, and a call of either answers
+/// feature_off with feature "meal_plan"; the shopping tools do not depend on it.
+#[tokio::test]
+async fn http_meal_plan_off_lists_no_meal_plan_tool_and_refuses_the_calls() {
+    for mode in [McpMode::ReadWrite, McpMode::ReadOnly] {
+        let app = routes::app(service(mode, |c| c.shopping.enabled = true));
+        let (st, list) = rpc(&app, &[], "tools/list", json!({})).await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let expected = match mode {
+            McpMode::ReadOnly => without_meal_plan(READ_ONLY.iter().map(|s| s.to_string()).collect()),
+            _ => without_meal_plan(RecipeMcp::tool_names()),
+        };
+        assert_eq!(names(&list), expected, "{mode:?}");
+        for tool in MEAL_PLAN {
+            let (_, v) = rpc(&app, &[], "tools/call", json!({"name": tool, "arguments": {}})).await;
+            let r = &v["result"];
+            assert_eq!((r["isError"].as_bool(), code(&r["structuredContent"])), (Some(true), "feature_off"), "{mode:?} {tool}: {v}");
+            assert_eq!(r["structuredContent"]["error"]["feature"], "meal_plan", "{tool}: {v}");
+        }
+    }
+    // on, without shopping lists: the plan's tools are there, the shopping tools are not
+    let app = routes::app(service(McpMode::ReadWrite, |c| c.meal_plan.enabled = true));
+    let (_, list) = rpc(&app, &[], "tools/list", json!({})).await;
+    assert_eq!(names(&list), without_shopping(RecipeMcp::tool_names()));
+    // read-only: only meal_plan_get, and meal_plan_set is refused as a write
+    let app = routes::app(service(McpMode::ReadOnly, |c| c.meal_plan.enabled = true));
+    let (_, list) = rpc(&app, &[], "tools/list", json!({})).await;
+    assert!(names(&list).contains("meal_plan_get") && !names(&list).contains("meal_plan_set"), "{list}");
+    let (_, v) = rpc(&app, &[], "tools/call", json!({"name": "meal_plan_set", "arguments": {"remove": []}})).await;
+    assert_eq!(code(&v["result"]["structuredContent"]), "mcp_read_only", "{v}");
+}
+
+/// The plan's switch is live, like the shopping switch.
+#[tokio::test]
+async fn the_meal_plan_tools_follow_the_switch_without_a_restart() {
+    let live = simmer::service::live::Live::new(service(McpMode::ReadWrite, |_| {}));
+    let app = routes::app_live(live.clone());
+    let session = RecipeMcp::new(live.current().as_caller(simmer::models::Caller::bearer())).following(live.clone());
+    assert!(!session.offered().iter().any(|n| n == "meal_plan_get"));
+
+    let mut cfg = (*live.cfg()).clone();
+    cfg.meal_plan.enabled = true;
+    live.apply(cfg.clone());
+    let (_, list) = rpc(&app, &[], "tools/list", json!({})).await;
+    assert_eq!(names(&list), without_shopping(RecipeMcp::tool_names()), "switched on: listed");
+    assert!(session.offered().iter().any(|n| n == "meal_plan_set"), "the open session follows");
+
+    cfg.meal_plan.enabled = false;
+    live.apply(cfg);
+    let (_, list) = rpc(&app, &[], "tools/list", json!({})).await;
+    assert_eq!(names(&list), without_switched(RecipeMcp::tool_names()), "switched off again");
+    let (_, v) = rpc(&app, &[], "tools/call", json!({"name": "meal_plan_get", "arguments": {}})).await;
+    assert_eq!(code(&v["result"]["structuredContent"]), "feature_off", "{v}");
 }
 
 // ----- Origin and Host --------------------------------------------------------------------------
@@ -491,19 +572,21 @@ impl Stdio {
 #[tokio::test]
 async fn stdio_follows_the_same_mode() {
     // read-write: every tool
-    let mut c = Stdio::start(service(McpMode::ReadWrite, shopping_on)).await;
+    let mut c = Stdio::start(service(McpMode::ReadWrite, switched_on)).await;
     let list = c.call("tools/list", json!({})).await;
     assert_eq!(names(&list), RecipeMcp::tool_names().into_iter().collect::<BTreeSet<_>>());
 
-    // shopping lists off: the same without the shopping tools, which answer feature_off
+    // shopping lists and the meal plan off: the same without their tools, which answer feature_off
     let mut c = Stdio::start(service(McpMode::ReadWrite, |_| {})).await;
     let list = c.call("tools/list", json!({})).await;
-    assert_eq!(names(&list), without_shopping(RecipeMcp::tool_names()));
+    assert_eq!(names(&list), without_switched(RecipeMcp::tool_names()));
     let v = c.call("tools/call", json!({"name": "shopping_lists_add_items", "arguments": {"lines": ["milk"]}})).await;
     assert_eq!(code(&v["result"]["structuredContent"]), "feature_off", "{v}");
+    let v = c.call("tools/call", json!({"name": "meal_plan_get", "arguments": {}})).await;
+    assert_eq!((code(&v["result"]["structuredContent"]), &v["result"]["structuredContent"]["error"]["feature"]), ("feature_off", &json!("meal_plan")), "{v}");
 
     // read-only: the read-only tools, and a clear refusal for the others
-    let mut c = Stdio::start(service(McpMode::ReadOnly, shopping_on)).await;
+    let mut c = Stdio::start(service(McpMode::ReadOnly, switched_on)).await;
     let list = c.call("tools/list", json!({})).await;
     assert_eq!(names(&list), set(READ_ONLY));
     let v = c.call("tools/call", json!({"name": "server_version", "arguments": {}})).await;

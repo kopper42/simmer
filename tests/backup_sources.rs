@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +16,7 @@ use common::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use simmer::models::BulkOptions;
-use simmer::service::{AppService, BackupImportReport, BackupImportRequest, GitSource, ImportRights, ImportSource, SourceRules};
+use simmer::service::{AppService, BackupImportReport, BackupImportRequest, CloneHooks, GitSource, ImportRights, ImportSource, SourceRules};
 
 macro_rules! fixture_with {
     ($files:expr, $tweak:expr) => {{
@@ -178,8 +179,8 @@ async fn a_folder_inside_the_import_roots_is_read_in_place() {
     let message = git(&fx.bare, &["log", "-1", "--format=%B", "main"]);
     assert!(message.contains(&format!("Imported from {} at {}", origin.path.unwrap(), &sha[..12])), "{message}");
 
-    // a folder inside it, over HTTP
-    let app = app(&fx.svc);
+    // a folder inside it, over HTTP (a folder on the server: the administrator role)
+    let app = admin_app(&fx.svc);
     let (s, v) = http(&app, "POST", "/api/backup/import/source", &[], json!({ "path": work.display().to_string(), "subdir": "baking" })).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     assert_eq!(v["upload"]["kind"], "directory");
@@ -202,7 +203,8 @@ async fn paths_outside_the_import_roots_and_bad_bodies_are_bad_requests() {
     let elsewhere = tempfile::tempdir().unwrap();
     let (work, bare, _) = source_repo(elsewhere.path(), &other_collection());
     let (fx, _guard) = fixture_with!(&[("soup.cook", soup())], roots_tweak(roots.path()));
-    let app = app(&fx.svc);
+    // an administrator: folders and repositories on the server are theirs (tests/import_admin_role.rs)
+    let app = admin_app(&fx.svc);
     let cases = [
         json!({ "path": work.display().to_string() }),
         json!({ "path": format!("{}/..", roots.path().display()) }),
@@ -229,7 +231,8 @@ async fn paths_outside_the_import_roots_and_bad_bodies_are_bad_requests() {
 #[tokio::test]
 async fn private_addresses_need_the_setting_and_user_info_is_refused() {
     let (fx, _guard) = fixture_with!(&[("soup.cook", soup())], |_| {});
-    let app = app(&fx.svc);
+    // an administrator, for the ssh forms (tests/import_admin_role.rs)
+    let app = admin_app(&fx.svc);
     for url in ["https://127.0.0.1:1/r.git", "http://[::1]:1/r.git", "ssh://git@127.0.0.1:1/r.git", "git@127.0.0.1:r.git", "https://10.1.2.3/r.git"] {
         let (s, v) = http(&app, "POST", "/api/backup/import/source", &[], json!({ "git": { "url": url } })).await;
         assert_eq!((s, v["error"]["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("url_not_allowed")), "{url}: {v}");
@@ -247,6 +250,8 @@ async fn private_addresses_need_the_setting_and_user_info_is_refused() {
     let open = app_for(&fx.service_with(cfg));
     let (s, v) = http(&open, "POST", "/api/backup/import/source", &[], json!({ "git": { "url": "https://127.0.0.1:1/r.git" } })).await;
     assert_eq!((s, v["error"]["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("fetch_failed")), "{v}");
+    // a fixed sentence: git's words ("Failed to connect to 127.0.0.1 port 1 ...") stay in the log
+    assert_eq!(v["error"]["message"], "the repository https://127.0.0.1:1/r.git could not be reached or could not be cloned; nothing was imported", "{v}");
     assert_eq!(staging_entries(&fx.svc), 0);
 }
 
@@ -442,4 +447,117 @@ async fn the_command_reads_any_repository_and_its_dry_run_changes_nothing() {
     // a branch that is not there
     let e = fx.svc.import_source(ImportSource::Git(GitSource { url: bare.display().to_string(), git_ref: Some("nope".into()), ..Default::default() }), BackupImportRequest::default(), true).await.unwrap_err();
     assert_eq!(error_json(&e)["code"], "fetch_failed", "{e}");
+    assert!(e.to_string().contains("has no branch or tag nope"), "{e}");
+}
+
+// ----- the checked address is the one git connects to (S7) --------------------------------------
+
+/// A listener that records the first line and the Host header of every request and answers
+/// 404. `None` when it cannot listen there.
+async fn recorder(at: SocketAddr) -> Option<(SocketAddr, Arc<Mutex<Vec<String>>>)> {
+    let l = tokio::net::TcpListener::bind(at).await.ok()?;
+    let at = l.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(vec![]));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            let log = log.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 1024]);
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 64 << 10 {
+                    match c.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let host = text.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                log.lock().unwrap().push(format!("{} host={host}", text.lines().next().unwrap_or("")));
+                let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            });
+        }
+    });
+    Some((at, seen))
+}
+
+fn seen(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+    log.lock().unwrap().clone()
+}
+
+/// Clone `url` with git told `pin` as the checked address (the server takes it from check_host).
+async fn clone_pinned(svc: &AppService, url: &str, pin: SocketAddr) -> simmer::error::AppError {
+    let into = tempfile::tempdir().unwrap();
+    let g = GitSource { url: url.into(), ..Default::default() };
+    svc.clone_source_with(&g, WEB, &into.path().join("clone"), CloneHooks { pin: Some(pin), git_version: None }).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn an_http_clone_connects_to_the_checked_address_not_where_the_name_resolves() {
+    let (fx, _guard) = fixture_with!(&[("soup.cook", soup())], |_| {});
+    // the checked address: 127.0.0.2; the name `localhost` resolves to 127.0.0.1 (and ::1),
+    // where decoys listen on the same port
+    let Some((pinned, at_pin)) = recorder("127.0.0.2:0".parse().unwrap()).await else {
+        eprintln!("skipped: cannot listen on 127.0.0.2");
+        return;
+    };
+    let port = pinned.port();
+    let decoys: Vec<_> = [SocketAddr::from(([127, 0, 0, 1], port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))].into_iter().collect();
+    let mut decoy_logs = vec![];
+    for d in decoys {
+        match recorder(d).await {
+            Some((_, log)) => decoy_logs.push(log),
+            None => eprintln!("no decoy on {d} (taken or no such address)"),
+        }
+    }
+    assert!(!decoy_logs.is_empty(), "no decoy could listen where localhost resolves");
+    let url = format!("http://localhost:{port}/r.git");
+    let e = clone_pinned(&fx.svc, &url, pinned).await;
+    assert_eq!(error_json(&e)["code"], "fetch_failed", "{e}");
+    let got = seen(&at_pin);
+    assert!(got.iter().any(|l| l.ends_with(&format!("host=localhost:{port}"))), "git connected to the checked address, with the name of the address: {got:?}");
+    for log in &decoy_logs {
+        assert!(seen(log).is_empty(), "nothing reached where the name resolves: {:?}", seen(log));
+    }
+    // the 404 is a fixed sentence, not git's words
+    assert_eq!(e.to_string(), format!("the repository {url} was not found, or the server refused access to it (check the address, the user name and the password); nothing was imported"));
+}
+
+#[tokio::test]
+async fn a_name_that_does_not_resolve_reaches_the_checked_address_v4_and_v6() {
+    let (fx, _guard) = fixture_with!(&[("soup.cook", soup())], |_| {});
+    for at in [SocketAddr::from(([127, 0, 0, 1], 0)), SocketAddr::from((Ipv6Addr::LOCALHOST, 0))] {
+        let Some((pinned, log)) = recorder(at).await else {
+            eprintln!("skipped: this machine cannot listen on {at} (no IPv6 loopback?)");
+            continue;
+        };
+        let url = format!("http://pinned.invalid:{}/r.git", pinned.port());
+        let e = clone_pinned(&fx.svc, &url, pinned).await;
+        assert_eq!(error_json(&e)["code"], "fetch_failed", "{e}");
+        let got = seen(&log);
+        assert!(got.iter().any(|l| l.ends_with(&format!("host=pinned.invalid:{}", pinned.port()))), "{at}: {got:?} ({e})");
+    }
+}
+
+#[tokio::test]
+async fn a_git_that_cannot_pin_refuses_https_but_not_ssh() {
+    let (fx, _guard) = fixture_with!(&[("soup.cook", soup())], |_| {});
+    let Some((pinned, log)) = recorder("127.0.0.1:0".parse().unwrap()).await else { panic!("cannot listen on 127.0.0.1") };
+    let into = tempfile::tempdir().unwrap();
+    for version in [Some((2, 36, 1)), None] {
+        let g = GitSource { url: format!("http://pinned.invalid:{}/r.git", pinned.port()), ..Default::default() };
+        let e = fx.svc.clone_source_with(&g, WEB, &into.path().join("c"), CloneHooks { pin: Some(pinned), git_version: Some(version) }).await.unwrap_err();
+        assert_eq!(error_json(&e)["code"], "unavailable", "{e}");
+        assert!(e.to_string().contains("git 2.37 or newer"), "{e}");
+        // the ssh form is not pinned and not refused for it: it goes on to its own checks
+        let g = GitSource { url: "ssh://git@127.0.0.1:1/r.git".into(), ..Default::default() };
+        let e = fx.svc.clone_source_with(&g, WEB, &into.path().join("c"), CloneHooks { pin: None, git_version: Some(version) }).await.unwrap_err();
+        assert_eq!(error_json(&e)["code"], "url_not_allowed", "{e}");
+    }
+    assert!(seen(&log).is_empty(), "nothing was tried: {:?}", seen(&log));
+    // a git that can pin goes ahead
+    let g = GitSource { url: format!("http://pinned.invalid:{}/r.git", pinned.port()), ..Default::default() };
+    let e = fx.svc.clone_source_with(&g, WEB, &into.path().join("c"), CloneHooks { pin: Some(pinned), git_version: Some(Some((2, 37, 0))) }).await.unwrap_err();
+    assert_eq!(error_json(&e)["code"], "fetch_failed", "{e}");
+    assert!(!seen(&log).is_empty());
 }

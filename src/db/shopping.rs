@@ -18,6 +18,8 @@
 //! * `{AGO:n}`: the time `$n` days ago (an integer parameter);
 //! * `{TS:col}`: an optional time column read as RFC 3339 text on both backends (the row reader
 //!   has no optional time), read back with [`opt_time`];
+//! * `{DAY:col}`: a date column read as text `YYYY-MM-DD` on both backends; `$n::date` binds a
+//!   day as that text (Postgres casts it, SQLite stores the text);
 //! * `{FOR_UPDATE}`: `FOR UPDATE` on Postgres, nothing on SQLite (a transaction there holds the
 //!   write lock of the file already, see [`super::begin`]).
 //!
@@ -36,7 +38,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -63,6 +65,7 @@ const TABLES: &[&str] = &[
     "list_write",
     "outbox",
     "outbox_cursor",
+    "list_plan_declined",
 ];
 
 /// The key of the Postgres advisory lock that makes the defaults once ([`lock_defaults`]).
@@ -102,6 +105,12 @@ pub(crate) fn sql(backend: Backend, text: &str) -> sqlx::AssertSqlSafe<String> {
             &if pg { format!("(now() - make_interval(days => ${n}::int))") } else { format!("strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-' || ${n} || ' days')") },
         );
     }
+    while let Some(start) = s.find("{DAY:") {
+        let end = start + s[start..].find('}').expect("a {DAY:col} placeholder is closed");
+        let col = s[start + 5..end].to_string();
+        let rep = if pg { format!("to_char({col}, 'YYYY-MM-DD')") } else { col.clone() };
+        s.replace_range(start..=end, &rep);
+    }
     while let Some(start) = s.find("{TS:") {
         let end = start + s[start..].find('}').expect("a {TS:col} placeholder is closed");
         let col = s[start + 4..end].to_string();
@@ -109,7 +118,7 @@ pub(crate) fn sql(backend: Backend, text: &str) -> sqlx::AssertSqlSafe<String> {
         s.replace_range(start..=end, &rep);
     }
     if !pg {
-        s = s.replace("::uuid", "").replace("::jsonb", "").replace("::int", "");
+        s = s.replace("::uuid", "").replace("::jsonb", "").replace("::int", "").replace("::date", "");
     }
     sqlx::AssertSqlSafe(s)
 }
@@ -459,13 +468,20 @@ pub struct ListRecipeRow {
     pub base_servings: Option<f64>,
     pub scale_factor: f64,
     pub parent_id: Option<Uuid>,
+    /// The meal plan entry this recipe was built from (a top-level recipe only; its uuid as
+    /// text). On one list, one recipe belongs to one entry.
     pub plan_entry_id: Option<String>,
+    /// The entry's day when the list was last built from the plan.
+    pub plan_day: Option<NaiveDate>,
+    /// The factor the plan asked for when the list was last built from it.
+    pub plan_factor: Option<f64>,
     pub added_by: String,
     /// Ignored by [`insert_list_recipe`] (the database sets it).
     pub added_at: DateTime<Utc>,
 }
 
-const LIST_RECIPE_COLS: &str = "id, list_id, recipe_id, recipe_title, recipe_revision, servings, base_servings, scale_factor, parent_id, plan_entry_id, added_by, added_at";
+const LIST_RECIPE_COLS: &str =
+    "id, list_id, recipe_id, recipe_title, recipe_revision, servings, base_servings, scale_factor, parent_id, plan_entry_id, {DAY:plan_day} AS plan_day, plan_factor, added_by, added_at";
 
 fn list_recipe_row<R: RowX>(r: &R) -> ListRecipeRow {
     ListRecipeRow {
@@ -479,6 +495,8 @@ fn list_recipe_row<R: RowX>(r: &R) -> ListRecipeRow {
         scale_factor: r.opt_f64("scale_factor").unwrap_or(1.0),
         parent_id: r.opt_uuid("parent_id"),
         plan_entry_id: r.opt_str("plan_entry_id"),
+        plan_day: r.opt_str("plan_day").and_then(|d| NaiveDate::parse_from_str(&d, "%Y-%m-%d").ok()),
+        plan_factor: r.opt_f64("plan_factor"),
         added_by: r.str("added_by"),
         added_at: r.time("added_at"),
     }
@@ -498,11 +516,22 @@ pub async fn list_recipe_get(conn: &mut Conn, id: Uuid) -> AppResult<Option<List
 }
 
 pub async fn insert_list_recipe(conn: &mut Conn, r: &ListRecipeRow) -> AppResult<()> {
-    let q = sql(
-        conn.backend(),
-        "INSERT INTO {list_recipe} (id, list_id, recipe_id, recipe_title, recipe_revision, servings, base_servings, scale_factor, parent_id, plan_entry_id, added_by, added_at) \
-         VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11, {NOW})",
+    insert_list_recipe_with(conn, r, None).await
+}
+
+/// [`insert_list_recipe`] with `added_at` taken from the row: the recipes one build from the meal
+/// plan adds get times a microsecond apart, so they keep the plan's order on the list.
+pub async fn insert_list_recipe_at(conn: &mut Conn, r: &ListRecipeRow) -> AppResult<()> {
+    insert_list_recipe_with(conn, r, Some(r.added_at)).await
+}
+
+async fn insert_list_recipe_with(conn: &mut Conn, r: &ListRecipeRow, at: Option<DateTime<Utc>>) -> AppResult<()> {
+    let at_sql = if conn.backend() == Backend::Postgres { "coalesce($14::timestamptz, now())" } else { "coalesce($14, {NOW})" };
+    let text = format!(
+        "INSERT INTO {{list_recipe}} (id, list_id, recipe_id, recipe_title, recipe_revision, servings, base_servings, scale_factor, parent_id, plan_entry_id, plan_day, plan_factor, added_by, added_at) \
+         VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $12::date, $13, $11, {at_sql})"
     );
+    let q = sql(conn.backend(), &text);
     on_conn!(conn, |c| sqlx::query(q)
         .bind(r.id.to_string())
         .bind(r.list_id.to_string())
@@ -515,9 +544,55 @@ pub async fn insert_list_recipe(conn: &mut Conn, r: &ListRecipeRow) -> AppResult
         .bind(opt_id(r.parent_id))
         .bind(&r.plan_entry_id)
         .bind(&r.added_by)
+        .bind(r.plan_day.map(|d| d.format("%Y-%m-%d").to_string()))
+        .bind(r.plan_factor)
+        .bind(at.map(super::backend::sqlite_ts))
         .execute(&mut *c)
         .await.map(|_| ())?);
     Ok(())
+}
+
+/// Store the day and factor a recipe on a list was last built from the plan with.
+pub async fn set_plan_mark(conn: &mut Conn, id: Uuid, plan_day: Option<NaiveDate>, plan_factor: Option<f64>) -> AppResult<()> {
+    let q = sql(conn.backend(), "UPDATE {list_recipe} SET plan_day = $2::date, plan_factor = $3 WHERE id = $1::uuid");
+    on_conn!(conn, |c| sqlx::query(q)
+        .bind(id.to_string())
+        .bind(plan_day.map(|d| d.format("%Y-%m-%d").to_string()))
+        .bind(plan_factor)
+        .execute(&mut *c)
+        .await
+        .map(|_| ())?);
+    Ok(())
+}
+
+// ----- plan entries a list declined --------------------------------------------------------
+
+/// The plan entries whose recipe left this list and stays off it
+/// (`shopping_list_plan_declined`): entry id → `removed` or `emptied`.
+pub async fn plan_declined(conn: &mut Conn, list_id: Uuid) -> AppResult<HashMap<String, String>> {
+    let q = sql(conn.backend(), "SELECT plan_entry_id, why FROM {list_plan_declined} WHERE list_id = $1::uuid");
+    Ok(on_conn!(conn, |c| sqlx::query(q).bind(list_id.to_string()).fetch_all(&mut *c).await?.iter().map(|r| (r.str("plan_entry_id"), r.str("why"))).collect()))
+}
+
+/// Remember that the recipe of plan entry `entry` left the list (`why`: `removed` or
+/// `emptied`); a row that is there already takes the new reason and time.
+pub async fn decline_plan_entry(conn: &mut Conn, list_id: Uuid, entry: &str, why: &str) -> AppResult<()> {
+    let q = sql(
+        conn.backend(),
+        "INSERT INTO {list_plan_declined} (list_id, plan_entry_id, why, at) VALUES ($1::uuid, $2, $3, {NOW}) \
+         ON CONFLICT (list_id, plan_entry_id) DO UPDATE SET why = excluded.why, at = excluded.at",
+    );
+    on_conn!(conn, |c| sqlx::query(q).bind(list_id.to_string()).bind(entry).bind(why).execute(&mut *c).await.map(|_| ())?);
+    Ok(())
+}
+
+/// Forget that these plan entries left the list (they are added again). The rows deleted.
+pub async fn undecline_plan_entries(conn: &mut Conn, list_id: Uuid, entries: &[String]) -> AppResult<u64> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let q = sql(conn.backend(), "DELETE FROM {list_plan_declined} WHERE list_id = $1::uuid AND plan_entry_id IN {TEXTS:2}");
+    Ok(on_conn!(conn, |c| sqlx::query(q).bind(list_id.to_string()).bind(texts_json(entries)).execute(&mut *c).await?.rows_affected()))
 }
 
 /// Store a recipe entry's servings, scale factor, title and revision (a rescale or a refresh).

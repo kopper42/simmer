@@ -22,7 +22,7 @@ TOML, at `<data directory>/config.toml` unless `--config` or `SIMMER_CONFIG` nam
 
 ## Secrets
 
-A secret is never written into the config file: the file names another file that holds it, with the key ending in `_file` (`token_file = "/data/secrets/mcp-token"`). A secret written directly into the config file is refused. As a variable a secret can be given directly (`SIMMER_MCP_TOKEN`) or by file (`SIMMER_MCP_TOKEN_FILE`); the direct value wins. A named file that cannot be read or is empty stops the start. The line end at the end of the file is not part of the secret. The first password of the administrator is the exception: it is given by file only (`SIMMER_ADMIN_PASSWORD_FILE`), and a variable `SIMMER_ADMIN_PASSWORD` stops the start.
+A secret is never written into the config file: the file names another file that holds it, with the key ending in `_file` (`token_file = "/data/secrets/mcp-token"`). A secret written directly into the config file is refused. As a variable a secret can be given directly (`SIMMER_MCP_TOKEN`) or by file (`SIMMER_MCP_TOKEN_FILE`); the direct value wins. A named file that cannot be read or is empty stops the start. The line end at the end of the file is not part of the secret. The session secret (`auth.session_secret`), the MCP token (`mcp.token`) and the webhook secret (`storage.webhook_secret`) must have at least 32 characters (blanks at either end do not count); a shorter one stops the start, and `simmer check-config` reports it. `openssl rand -hex 32` makes a good one. The session secret and the MCP token the server makes itself when none is set are long enough. The first password of the administrator is the exception: it is given by file only (`SIMMER_ADMIN_PASSWORD_FILE`), and a variable `SIMMER_ADMIN_PASSWORD` stops the start.
 
 ## Kinds of value
 
@@ -52,6 +52,7 @@ A secret is never written into the config file: the file names another file that
 | `require_https_login` | `SIMMER_REQUIRE_HTTPS_LOGIN` | true / false | `false` | no | Accept a login only when it came over HTTPS, as a trusted proxy reports it, so that no password is taken over plain HTTP. Needs server.trusted_proxies. |
 | `cors_allowed_origins` | `SIMMER_CORS_ALLOWED_ORIGINS` | list | unset | no | Origins (scheme://host[:port]) that may read the API from a browser on another site. Empty: none. `*` is refused. |
 | `allowed_hosts` | `SIMMER_ALLOWED_HOSTS` | list | unset | no | More host names the server answers to when server.public_origin is set, besides that address (a host name alone matches any port, host:port only that port). |
+| `frame_origins` | `SIMMER_FRAME_ORIGINS` | list | unset | no | Sites that may show Simmer inside a frame of their own pages, for example a dashboard: each one as scheme://host[:port], such as https://dashboard.example.org (no path, no `*`; at most 20). Empty: no site may, and browsers show Simmer only on its own. A listed site can put its own content over or around Simmer's page and so lead people into clicks they did not mean: list only sites you control, and be careful on a server where people who are not logged in may change things. A login carries into the frame only when both pages are on the same site (browsers keep the login cookie away from frames of other sites); otherwise the frame shows what a visitor without a login may see. Changed in Settings without a restart. |
 
 ## `[database]`: Database
 
@@ -70,8 +71,8 @@ A secret is never written into the config file: the file names another file that
 | `repo_dir` | `SIMMER_REPO_DIR` | path | `<data directory>/repo` | no | The server's working clone. Its lock file (<name>.lock) is created beside it. |
 | `repo_branch` | `SIMMER_REPO_BRANCH` | text | `main` | no | Branch the recipes are on. |
 | `repo_full_name` | `SIMMER_REPO_FULL_NAME` | text | unset | no | owner/name of the repository as the git server reports it in push webhooks. Unset: every webhook is ignored (the server still polls). |
-| `ssh_key` | `SIMMER_GIT_SSH_KEY` | path | unset | no | Private SSH key for the git server. Unset: ssh's own default keys. |
-| `known_hosts` | `SIMMER_GIT_KNOWN_HOSTS` | path | unset | no | known_hosts file with the git server's host key. Unset: ssh's own default file. Host keys are always checked. |
+| `ssh_key` | `SIMMER_GIT_SSH_KEY` | path | unset | no | Private SSH key for the git server. A plain path: no white space, %, ${, quotes or backslashes, and not starting with ~ or -. Unset: ssh's own default keys. No ssh configuration file (~/.ssh/config, /etc/ssh/ssh_config) is read. |
+| `known_hosts` | `SIMMER_GIT_KNOWN_HOSTS` | path | unset | no | known_hosts file with the git server's host key. A plain path, as for storage.ssh_key. Unset: ssh's own default file. Host keys are always checked. |
 | `recipes_subdir` | `SIMMER_RECIPES_SUBDIR` | text | unset | no | Directory inside the repository where new recipes are written. Unset: the repository root. |
 | `sync_interval_secs` | `SIMMER_SYNC_INTERVAL_SECS` | number | `300` | no | How often the server fetches the repository, in seconds (at least 10 is used). |
 | `author_name` | `SIMMER_GIT_AUTHOR_NAME` | text | `Simmer` | no | Name on the server's commits. |
@@ -123,6 +124,8 @@ A secret is never written into the config file: the file names another file that
 | `admin` | `SIMMER_ACCESS_ADMIN` | text | `admin` | no | Who may use the administration features (ending sessions, the MCP connection details, repository maintenance). admin, user or off; anyone is refused. |
 | `shopping_read` | `SIMMER_ACCESS_SHOPPING_READ` | text | see the meaning | no | Who may see the shopping lists, the staples and the aisles, when shopping lists are on (shopping.enabled). anyone, user, admin or off. Default: from the preset (kiosk: off; shared and private: user). No preset makes it anyone, also where reading recipes is open. |
 | `shopping_write` | `SIMMER_ACCESS_SHOPPING_WRITE` | text | see the meaning | no | Who may change the shopping lists: their lines, ticks, the recipes on them, the staples and the aisles. anyone, user, admin or off. Default: from the preset (kiosk: off; shared and private: user). anyone gets the same checks as other changes without a login. |
+| `meal_plan_read` | `SIMMER_ACCESS_MEAL_PLAN_READ` | text | see the meaning | no | Who may see the meal plan, when it is on (meal_plan.enabled). anyone, user, admin or off. Default: from the preset (kiosk: off; shared and private: user). No preset makes it anyone, also where reading recipes is open. |
+| `meal_plan_write` | `SIMMER_ACCESS_MEAL_PLAN_WRITE` | text | see the meaning | no | Who may change the meal plan: add, change, move and remove its entries. anyone, user, admin or off. Default: from the preset (kiosk: off; shared and private: user). anyone gets the same checks as other changes without a login. |
 | `open_write_limit` | `SIMMER_ACCESS_OPEN_WRITE_LIMIT` | number | `60` | no | Open editing (a group above set to anyone): the most changes one client address may make without a login in one window. |
 | `open_write_window_secs` | `SIMMER_ACCESS_OPEN_WRITE_WINDOW_SECS` | number | `60` | no | Length of that window in seconds (1 to 86400). |
 
@@ -281,6 +284,13 @@ A secret is never written into the config file: the file names another file that
 | `keep_ticked_for_a_day` | `SIMMER_SHOPPING_DESTINATION_KEEP_TICKED_FOR_A_DAY` | true / false | `false` | no | A ticked item stays in the destination for a day and is then deleted there (Simmer's list is not changed). false: it stays there, ticked, until the cart is cleared in Simmer. |
 | `new_lists` | `SIMMER_SHOPPING_DESTINATION_NEW_LISTS` | text | `ask` | no | A list created in Simmer: ask (an administrator chooses where it goes) or create (a list of the same name is made there, where the destination can; a webhook is switched on for it). |
 | `tls_ca` | `SIMMER_SHOPPING_DESTINATION_TLS_CA` | path | unset | no | CA certificate (PEM) that signed the destination's certificate, for one from a private CA. Unset: the system's trusted certificates. |
+
+## `[meal_plan]`: Meal plan
+
+| File key | Variable | Kind | Default | Secret | Meaning |
+|---|---|---|---|---|---|
+| `enabled` | `SIMMER_MEAL_PLAN_ENABLED` | true / false | `false` | no | The meal plan (docs/MEAL_PLAN.md): which recipes are cooked on which day. false: the page, the API and the MCP tools of the plan are not offered; the entries that exist are kept. Who may see and change it is access.meal_plan_read and access.meal_plan_write. Changed in Settings without a restart. |
+| `week_start` | `SIMMER_MEAL_PLAN_WEEK_START` | text | `monday` | no | The first day of a week on the meal plan's page: monday, sunday or saturday. |
 
 ## Not settings
 

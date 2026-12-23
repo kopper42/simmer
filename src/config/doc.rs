@@ -49,6 +49,9 @@ pub fn settings_markdown() -> String {
          (`token_file = \"/data/secrets/mcp-token\"`). A secret written directly into the config file is refused. \
          As a variable a secret can be given directly (`SIMMER_MCP_TOKEN`) or by file (`SIMMER_MCP_TOKEN_FILE`); the direct value wins. \
          A named file that cannot be read or is empty stops the start. The line end at the end of the file is not part of the secret. \
+         The session secret (`auth.session_secret`), the MCP token (`mcp.token`) and the webhook secret (`storage.webhook_secret`) must have \
+         at least 32 characters (blanks at either end do not count); a shorter one stops the start, and `simmer check-config` reports it. \
+         `openssl rand -hex 32` makes a good one. The session secret and the MCP token the server makes itself when none is set are long enough. \
          The first password of the administrator is the exception: it is given by file only (`SIMMER_ADMIN_PASSWORD_FILE`), \
          and a variable `SIMMER_ADMIN_PASSWORD` stops the start.\n\n\
          ## Kinds of value\n\n\
@@ -103,6 +106,7 @@ fn example_of(s: &Setting) -> &'static str {
         "TRUSTED_PROXIES" => "127.0.0.1, ::1",
         "CORS_ALLOWED_ORIGINS" => "https://other.example.org",
         "ALLOWED_HOSTS" => "recipes.lan",
+        "FRAME_ORIGINS" => "https://dashboard.example.org",
         "DATABASE_URL" => "/data/secrets/database-url",
         "REPO_FULL_NAME" => "me/recipes",
         "GIT_SSH_KEY" => "/data/ssh/id_ed25519",
@@ -122,7 +126,7 @@ fn example_of(s: &Setting) -> &'static str {
         "LDAP_ALLOWED_USERS" => "alice, bob",
         "LDAP_ADMIN_GROUP" => "cn=recipe-admins,ou=groups,dc=example,dc=org",
         "ACCESS_READ" => "anyone",
-        "ACCESS_ADD" | "ACCESS_MODIFY" | "ACCESS_REMOVE" | "ACCESS_NOTE" | "ACCESS_AI" | "ACCESS_SHOPPING_READ" | "ACCESS_SHOPPING_WRITE" => "user",
+        "ACCESS_ADD" | "ACCESS_MODIFY" | "ACCESS_REMOVE" | "ACCESS_NOTE" | "ACCESS_AI" | "ACCESS_SHOPPING_READ" | "ACCESS_SHOPPING_WRITE" | "ACCESS_MEAL_PLAN_READ" | "ACCESS_MEAL_PLAN_WRITE" => "user",
         "MCP_TOKEN" => "/data/secrets/mcp-token",
         "MCP_STDIO_ACTOR" => "stdio:alice",
         "MCP_ALLOWED_ORIGINS" => "http://localhost:6274",

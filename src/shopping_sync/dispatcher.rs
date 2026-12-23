@@ -691,7 +691,8 @@ impl Dispatcher {
         Ok(true)
     }
 
-    /// Remove old outbox rows and idempotency records once an hour.
+    /// Remove old outbox rows and idempotency records (of the lists and the meal plan), and the
+    /// meal plan's removed entries, once an hour, whether or not shopping lists are on.
     pub async fn prune_if_due(&self, svc: &AppService) {
         let now = self.clock.now();
         {
@@ -705,6 +706,13 @@ impl Dispatcher {
             Ok((rows, records)) if rows + records > 0 => tracing::debug!(target: "simmer::shopping", rows, records, "shopping: old outbox rows and write records removed"),
             Ok(_) => {}
             Err(e) => tracing::warn!(target: "simmer::shopping", error = %e, "shopping: old outbox rows could not be removed"),
+        }
+        // the meal plan's entries removed more than a day ago (its write records are pruned
+        // with the lists' above: they share the table); whether or not the plan is on
+        match svc.meal_plan_prune().await {
+            Ok(n) if n > 0 => tracing::debug!(target: "simmer::meal_plan", entries = n, "meal plan: removed entries deleted"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(target: "simmer::meal_plan", error = %e, "meal plan: removed entries could not be deleted"),
         }
         // links left behind by a write that raced a list's deletion (the step cleans them only
         // when the mappings change)

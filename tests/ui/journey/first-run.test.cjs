@@ -21,6 +21,8 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright');
 const { journeyServer } = require('../lib/journey-server.cjs');
+// the policy the UI suite runs under; the real server must send the same one (src/security_headers.rs)
+const { CSP } = require('../lib/stub-server.cjs');
 
 const ADMIN = 'admin';
 const PASSWORD = 'journey: a long enough password';
@@ -161,12 +163,23 @@ async function checkEverything(count) {
   await page.getByRole('region', { name: 'Recipes on this list' }).getByRole('link', { name: TITLE }).waitFor();
 }
 
+/** The page's security headers as the server sends them; a CSP violation is a console error, which
+ *  fails the step, so every step also proves that the page works under this policy. */
+function assertPageHeaders(res) {
+  const h = res.headers();
+  assert.equal(h['content-security-policy'], CSP);
+  assert.equal(h['x-content-type-options'], 'nosniff');
+  assert.equal(h['x-frame-options'], 'DENY');
+  assert.equal(h['referrer-policy'], 'same-origin');
+}
+
 // ---- the journey ----------------------------------------------------------------------------
 
 step('setup: a new server shows the setup screen; the code from its log finishes setup', { allow: [503] }, async () => {
   await server.start();
   const code = await server.setupCode();
-  await page.goto('/');
+  const res = await page.goto('/');
+  assertPageHeaders(res);
   await ready();
   await page.getByRole('heading', { name: 'Set up Simmer', level: 1 }).waitFor();
   assert.equal(await page.getByRole('banner').count(), 0, 'nothing of the app is shown before setup');
@@ -304,7 +317,7 @@ step('restart: the server starts again on the same data with no setup; everythin
   assert.equal(status, 0, 'the server stops cleanly on SIGTERM');
   await server.start();
   assert.doesNotMatch(server.log(), /setup code:|NOT SET UP/, 'no setup screen and no new setup code after setup');
-  await page.goto('/');
+  assertPageHeaders(await page.goto('/'));
   await ready();
   assert.equal(await page.getByRole('heading', { name: 'Set up Simmer' }).count(), 0);
   await page.getByRole('heading', { name: 'Recipes', level: 1 }).waitFor();

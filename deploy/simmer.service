@@ -46,8 +46,13 @@ Environment=HOME=/var/lib/simmer
 # copies made before an upgrade all live here unless a setting names another place.
 Environment=SIMMER_DATA_DIR=/var/lib/simmer
 Environment=RUST_LOG=info
-# The listen address is a setting like any other (default 0.0.0.0:8080). Behind an HTTPS
-# proxy on the same host set SIMMER_BIND=127.0.0.1:8080 in /etc/simmer/env.
+# The listen address is a setting like any other. Its default, 0.0.0.0:8080, serves PLAIN
+# HTTP on every interface of this host, on purpose: it suits a proxy on another host, and the
+# start log carries a CONFIGURATION WARNING about it. When the HTTPS proxy runs on this same
+# host, the one line to change is SIMMER_BIND=127.0.0.1:8080 in /etc/simmer/env.
+# Either way set SIMMER_PUBLIC_ORIGIN (https://<the name people type>): with it the server
+# answers only to that address (and SIMMER_ALLOWED_HOSTS) and refuses changes from pages of
+# other sites; unset, it answers to any Host. docs/HTTPS_ROLLOUT.md has the other proxy settings.
 #
 # With the release scripts (scripts/install-release.sh, scripts/rollback.sh, docs/OPERATIONS.md)
 # /usr/local/bin/simmer is a symlink to /opt/simmer/current/bin/simmer, and this file is
@@ -80,9 +85,17 @@ LockPersonality=true
 RestrictRealtime=true
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-# Candidates to try on a test start (may not be permitted in every LXC configuration):
+# Candidates, not yet switched on because they have not been tried with a running service
+# (may not be permitted in every LXC configuration). Try them in a drop-in on a test start,
+# then check that a recipe saves and pushes (git over ssh), that Settings > Video import
+# tools shows yt-dlp and deno with their versions, that a video link reads, and that an
+# update of yt-dlp from there runs the new copy:
 #   PrivateDevices=true  ProtectKernelTunables=true  ProtectKernelModules=true
 #   ProtectControlGroups=true  ProtectClock=true  RestrictNamespaces=true
+#   SystemCallFilter=@system-service   (deno's JavaScript engine is the likely victim)
+#   UMask=0077                         (files the service makes, the clone included,
+#                                       become unreadable for other users, also for backups
+#                                       that do not run as the service user or root)
 
 [Install]
 WantedBy=multi-user.target

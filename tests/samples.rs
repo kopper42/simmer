@@ -128,7 +128,7 @@ async fn a_recipe_of_the_same_title_is_kept_and_not_doubled() {
 async fn without_the_modify_right_the_definitions_are_left_alone() {
     let data = tempfile::tempdir().unwrap();
     let (_g, f) = fixture_in!(data.path());
-    let r = f.svc.import_samples(ImportRights { modify: false, admin: false }, false).await.expect("import");
+    let r = f.svc.import_samples(ImportRights { modify: false, accounts: false, admin: false }, false).await.expect("import");
     assert_eq!(r.summary.added, 12, "{:?}", r.items);
     assert!(!r.definitions.changed && r.definitions.skipped.is_some(), "{:?}", r.definitions);
     assert!(f.remote_file("recipe-taxonomy.json").is_none());

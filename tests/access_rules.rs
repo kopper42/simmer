@@ -66,8 +66,10 @@ fn expected() -> Vec<(&'static str, &'static str, Rule)> {
         ("GET", "/api/export", g(Read)),
         ("GET", "/api/backup/export", g(Read)),
         ("POST", "/api/backup/export", g(Read)),
-        ("GET", "/api/backup/export/full", Rule::AllOf(&[Read, Admin])),
+        // the accounts' password hashes: the administrator role, also where `admin = "user"`
+        ("GET", "/api/backup/export/full", Rule::Administrator(&[Read, Admin])),
         ("POST", "/api/backup/import", g(Add)),
+        // its handler asks for the administrator role for a folder, an ssh or a local address
         ("POST", "/api/backup/import/source", g(Add)),
         ("POST", "/api/backup/import/urls", g(Add)),
         ("GET", "/api/backup/import/{id}/progress", g(Add)),
@@ -86,7 +88,8 @@ fn expected() -> Vec<(&'static str, &'static str, Rule)> {
         ("POST", "/api/recipes", g(Add)),
         ("POST", "/api/import", g(Add)),
         ("POST", "/api/import/upload", g(Add)),
-        ("POST", "/api/import/dir", g(Add)),
+        // a folder on the server's disk: the administrator role, also where `admin = "user"`
+        ("POST", "/api/import/dir", Rule::Administrator(&[Add])),
         // modify; pictures, ids, bulk edits and the reindex follow it
         ("PUT", "/api/recipes/{id}", g(Modify)),
         ("POST", "/api/recipes/{id}/restore", g(Modify)),
@@ -189,6 +192,14 @@ fn expected() -> Vec<(&'static str, &'static str, Rule)> {
         ("PUT", "/api/shopping/lists/{list}/destination", g(Admin)),
         ("DELETE", "/api/shopping/lists/{list}/destination", g(Admin)),
         ("POST", "/api/shopping/lists/{list}/sync", g(ShoppingWrite)),
+        // the meal plan (docs/MEAL_PLAN.md): reads and changes
+        ("GET", "/api/meal-plan", g(MealPlanRead)),
+        ("GET", "/api/meal-plan/changes", g(MealPlanRead)),
+        ("GET", "/api/meal-plan/recent", g(MealPlanRead)),
+        ("POST", "/api/meal-plan/entries", g(MealPlanWrite)),
+        ("PATCH", "/api/meal-plan/entries/{id}", g(MealPlanWrite)),
+        ("DELETE", "/api/meal-plan/entries/{id}", g(MealPlanWrite)),
+        ("POST", "/api/meal-plan/entries/{id}/restore", g(MealPlanWrite)),
         ("GET", "/api/settings/logs", Rule::Account),
     ];
     // tags and categories follow modify
@@ -345,7 +356,8 @@ fn outcome(level: &str, visitor: Visitor) -> &'static str {
 }
 
 fn expected_outcome(rule: &Rule, levels: &[(Group, &'static str)], visitor: Visitor) -> &'static str {
-    let of = |g: &Group| outcome(levels.iter().find(|(x, _)| x == g).unwrap().1, visitor);
+    let level = |g: &Group| levels.iter().find(|(x, _)| x == g).unwrap().1;
+    let of = |g: &Group| outcome(level(g), visitor);
     match rule {
         Rule::Always | Rule::Signed => "allow",
         Rule::Account => {
@@ -364,34 +376,56 @@ fn expected_outcome(rule: &Rule, levels: &[(Group, &'static str)], visitor: Visi
             let all: Vec<_> = gs.iter().map(of).collect();
             ["allow", "login", "forbidden", "off"].into_iter().find(|o| all.contains(o)).unwrap()
         }
+        // the role from the session, never the level of `admin`; a group switched off is off
+        // for the administrator too
+        Rule::Administrator(gs) if gs.iter().any(|g| level(g) == "off") => "off",
+        Rule::Administrator(_) => match visitor {
+            Visitor::Anonymous => "login",
+            Visitor::User => "forbidden",
+            Visitor::Admin => "allow",
+        },
     }
 }
 
 /// The settings to walk: the three presets as documented, and two with every answer in them.
 fn settings() -> Vec<(&'static str, AccessConfig, Vec<(Group, &'static str)>)> {
     use Group::*;
-    let table = |l: [&'static str; 9]| Group::ALL.into_iter().zip(l).collect::<Vec<_>>();
+    let table = |l: [&'static str; 11]| Group::ALL.into_iter().zip(l).collect::<Vec<_>>();
     vec![
-        // read add modify remove note ai admin shopping_read shopping_write
-        ("shared (the default)", AccessConfig::default(), table(["anyone", "user", "user", "user", "user", "user", "admin", "user", "user"])),
-        ("shared", AccessConfig::preset(Preset::Shared), table(["anyone", "user", "user", "user", "user", "user", "admin", "user", "user"])),
-        ("kiosk", AccessConfig::preset(Preset::Kiosk), table(["anyone", "off", "off", "off", "off", "user", "admin", "off", "off"])),
-        ("private", AccessConfig::preset(Preset::Private), table(["user", "user", "user", "user", "user", "user", "admin", "user", "user"])),
+        // read add modify remove note ai admin shopping_read shopping_write meal_plan_read meal_plan_write
+        ("shared (the default)", AccessConfig::default(), table(["anyone", "user", "user", "user", "user", "user", "admin", "user", "user", "user", "user"])),
+        ("shared", AccessConfig::preset(Preset::Shared), table(["anyone", "user", "user", "user", "user", "user", "admin", "user", "user", "user", "user"])),
+        ("kiosk", AccessConfig::preset(Preset::Kiosk), table(["anyone", "off", "off", "off", "off", "user", "admin", "off", "off", "off", "off"])),
+        ("private", AccessConfig::preset(Preset::Private), table(["user", "user", "user", "user", "user", "user", "admin", "user", "user", "user", "user"])),
         (
-            "kiosk with open adding and notes, and a kitchen tablet's lists",
-            AccessConfig::preset(Preset::Kiosk).with(Add, Level::Anyone).with(Note, Level::Anyone).with(Ai, Level::Anyone).with(ShoppingRead, Level::Anyone).with(ShoppingWrite, Level::Anyone),
-            table(["anyone", "anyone", "off", "off", "anyone", "anyone", "admin", "anyone", "anyone"]),
+            "kiosk with open adding and notes, and a kitchen tablet's lists and plan",
+            AccessConfig::preset(Preset::Kiosk)
+                .with(Add, Level::Anyone)
+                .with(Note, Level::Anyone)
+                .with(Ai, Level::Anyone)
+                .with(ShoppingRead, Level::Anyone)
+                .with(ShoppingWrite, Level::Anyone)
+                .with(MealPlanRead, Level::Anyone)
+                .with(MealPlanWrite, Level::Anyone),
+            table(["anyone", "anyone", "off", "off", "anyone", "anyone", "admin", "anyone", "anyone", "anyone", "anyone"]),
         ),
         (
-            "private, removing for admins, notes off, admin features for users, lists for admins",
+            "private, removing for admins, notes off, admin features for users, lists for admins, the plan's reading off",
             AccessConfig::preset(Preset::Private)
                 .with(Remove, Level::Admin)
                 .with(Note, Level::Off)
                 .with(Ai, Level::Admin)
                 .with(Admin, Level::User)
                 .with(ShoppingRead, Level::Admin)
-                .with(ShoppingWrite, Level::Off),
-            table(["user", "user", "user", "admin", "off", "admin", "user", "admin", "off"]),
+                .with(ShoppingWrite, Level::Off)
+                .with(MealPlanRead, Level::Off)
+                .with(MealPlanWrite, Level::Admin),
+            table(["user", "user", "user", "admin", "off", "admin", "user", "admin", "off", "off", "admin"]),
+        ),
+        (
+            "shared, the administration features switched off",
+            AccessConfig::preset(Preset::Shared).with(Admin, Level::Off),
+            table(["anyone", "user", "user", "user", "user", "user", "off", "user", "user", "user", "user"]),
         ),
     ]
 }
@@ -520,7 +554,7 @@ async fn the_token_works_on_mcp_and_nowhere_on_the_web_api() {
 
 #[tokio::test]
 async fn me_reports_what_the_visitor_may_do_and_keeps_its_fields() {
-    let all = |v: bool| json!({"read": v, "add": v, "modify": v, "remove": v, "note": v, "ai": v, "admin": v, "shopping_read": v, "shopping_write": v});
+    let all = |v: bool| json!({"read": v, "add": v, "modify": v, "remove": v, "note": v, "ai": v, "admin": v, "shopping_read": v, "shopping_write": v, "meal_plan_read": v, "meal_plan_write": v});
     let e = env(|_| {});
     let anon = send(&e.app, "GET", "/api/me", &[], None, PEER).await.body;
     // every field the web UI reads today is still there
@@ -529,16 +563,17 @@ async fn me_reports_what_the_visitor_may_do_and_keeps_its_fields() {
     assert!(anon.get("preferences").is_none(), "the colour theme is kept by the browser, not by the server: {anon}");
     }
     assert_eq!((anon["uid"].clone(), anon["csrf"].clone(), anon["admin"].clone()), (Value::Null, Value::Null, json!(false)));
-    assert_eq!(anon["can"], json!({"read": true, "add": false, "modify": false, "remove": false, "note": false, "ai": false, "admin": false, "shopping_read": false, "shopping_write": false}));
+    assert_eq!(anon["can"], json!({"read": true, "add": false, "modify": false, "remove": false, "note": false, "ai": false, "admin": false, "shopping_read": false, "shopping_write": false, "meal_plan_read": false, "meal_plan_write": false}));
     assert_eq!(
         anon["access"],
-        json!({"preset": "shared", "login": true, "levels": {"read": "anyone", "add": "user", "modify": "user", "remove": "user", "note": "user", "ai": "user", "admin": "admin", "shopping_read": "user", "shopping_write": "user"}})
+        json!({"preset": "shared", "login": true, "levels": {"read": "anyone", "add": "user", "modify": "user", "remove": "user", "note": "user", "ai": "user", "admin": "admin", "shopping_read": "user", "shopping_write": "user", "meal_plan_read": "user", "meal_plan_write": "user"}})
     );
     // shopping lists are off unless switched on, and the answer says so to anyone
     assert_eq!(anon["shopping"], json!({"enabled": false, "unit_hint": "off", "offline": false}));
+    assert_eq!(anon["meal_plan"], json!({"enabled": false, "week_start": "monday"}));
     let user = send(&e.app, "GET", "/api/me", &e.user.headers()[..1], None, PEER).await.body;
     assert_eq!((user["uid"].clone(), user["admin"].clone(), user["csrf"].clone()), (json!("bob"), json!(false), json!(e.user.csrf)));
-    assert_eq!(user["can"], json!({"read": true, "add": true, "modify": true, "remove": true, "note": true, "ai": true, "admin": false, "shopping_read": true, "shopping_write": true}));
+    assert_eq!(user["can"], json!({"read": true, "add": true, "modify": true, "remove": true, "note": true, "ai": true, "admin": false, "shopping_read": true, "shopping_write": true, "meal_plan_read": true, "meal_plan_write": true}));
     let admin = send(&e.app, "GET", "/api/me", &e.admin.headers()[..1], None, PEER).await.body;
     assert_eq!((admin["uid"].clone(), admin["admin"].clone()), (json!("alice"), json!(true)));
     assert_eq!(admin["can"], all(true));
@@ -546,12 +581,12 @@ async fn me_reports_what_the_visitor_may_do_and_keeps_its_fields() {
     // a kiosk where anyone may add: the visitor may, without a login
     let e = with_access(AccessConfig::preset(Preset::Kiosk).with(Group::Add, Level::Anyone));
     let anon = send(&e.app, "GET", "/api/me", &[], None, PEER).await.body;
-    assert_eq!(anon["can"], json!({"read": true, "add": true, "modify": false, "remove": false, "note": false, "ai": false, "admin": false, "shopping_read": false, "shopping_write": false}));
+    assert_eq!(anon["can"], json!({"read": true, "add": true, "modify": false, "remove": false, "note": false, "ai": false, "admin": false, "shopping_read": false, "shopping_write": false, "meal_plan_read": false, "meal_plan_write": false}));
     assert_eq!((anon["access"]["preset"].clone(), anon["access"]["levels"]["modify"].clone()), (json!("kiosk"), json!("off")));
     let admin = send(&e.app, "GET", "/api/me", &e.admin.headers()[..1], None, PEER).await.body;
     assert_eq!(
         admin["can"],
-        json!({"read": true, "add": true, "modify": false, "remove": false, "note": false, "ai": true, "admin": true, "shopping_read": false, "shopping_write": false}),
+        json!({"read": true, "add": true, "modify": false, "remove": false, "note": false, "ai": true, "admin": true, "shopping_read": false, "shopping_write": false, "meal_plan_read": false, "meal_plan_write": false}),
         "off is off for an administrator too"
     );
 
@@ -969,29 +1004,38 @@ fn the_access_table_of_the_config_file() {
     let l = loaded("version = 1\n", &[]).unwrap();
     assert_eq!(l.config.access, AccessConfig::default());
     assert_eq!(l.config.access, AccessConfig::preset(Preset::Shared));
-    assert_eq!((l.config.access.preset, levels(&l.config.access).as_str()), (Preset::Shared, "anyone user user user user user admin user user"));
+    assert_eq!((l.config.access.preset, levels(&l.config.access).as_str()), (Preset::Shared, "anyone user user user user user admin user user user user"));
     assert_eq!((l.config.access.open_write_limit, l.config.access.open_write_window_secs), (60, 60));
     assert!(!l.warnings.iter().any(|w| w.contains("access") || w.contains("open editing")), "{:?}", l.warnings);
     assert_eq!(Config::for_tests("postgres://x").access, AccessConfig::default());
 
     // a preset sets the defaults, a group's key overrides it
     let l = loaded("version = 1\n[access]\npreset = \"kiosk\"\nadd = \"anyone\"\nnote = \"user\"\nopen_write_limit = 10\nopen_write_window_secs = 120\n", &[]).unwrap();
-    assert_eq!((l.config.access.preset, levels(&l.config.access).as_str()), (Preset::Kiosk, "anyone anyone off off user user admin off off"));
+    assert_eq!((l.config.access.preset, levels(&l.config.access).as_str()), (Preset::Kiosk, "anyone anyone off off user user admin off off off off"));
     assert_eq!((l.config.access.open_write_limit, l.config.access.open_write_window_secs), (10, 120));
     let w = l.warnings.join("\n");
     assert!(w.contains("open editing: people who are not logged in may change recipes (access: add = anyone)") && w.contains("limited to 10 per 120 seconds"), "{w}");
     assert!(w.contains("open editing without PUBLIC_ORIGIN"), "{w}");
     let l = loaded("version = 1\n[access]\npreset = \"private\"\n", &[]).unwrap();
-    assert_eq!(levels(&l.config.access), "user user user user user user admin user user");
+    assert_eq!(levels(&l.config.access), "user user user user user user admin user user user user");
     // the shopping lists: never anyone through a preset, also in a kiosk where reading is open;
     // an administrator may open them, which is warned about like other open changes
     let l = loaded("version = 1\n[access]\npreset = \"kiosk\"\n", &[]).unwrap();
     assert_eq!((l.config.access.level(Group::ShoppingRead), l.config.access.level(Group::ShoppingWrite)), (Level::Off, Level::Off));
     let l = loaded("version = 1\n[access]\npreset = \"private\"\nshopping_read = \"anyone\"\nshopping_write = \"anyone\"\n", &[("SIMMER_PUBLIC_ORIGIN", "https://recipes.example.org")]).unwrap();
-    assert_eq!(levels(&l.config.access), "user user user user user user admin anyone anyone");
+    assert_eq!(levels(&l.config.access), "user user user user user user admin anyone anyone user user");
     let w = l.warnings.join("\n");
     assert!(w.contains("open editing: people who are not logged in may change the shopping lists (access: shopping_write = anyone)"), "{w}");
     assert!(w.contains("shopping_read = anyone: people who are not logged in may see the shopping lists"), "{w}");
+    assert!(!w.contains("more people than read"), "{w}");
+    // the meal plan: the same, in its own words
+    let l = loaded("version = 1\n[access]\npreset = \"kiosk\"\n", &[]).unwrap();
+    assert_eq!((l.config.access.level(Group::MealPlanRead), l.config.access.level(Group::MealPlanWrite)), (Level::Off, Level::Off));
+    let l = loaded("version = 1\n[access]\npreset = \"private\"\nmeal_plan_read = \"anyone\"\nmeal_plan_write = \"anyone\"\n", &[("SIMMER_PUBLIC_ORIGIN", "https://recipes.example.org")]).unwrap();
+    assert_eq!(levels(&l.config.access), "user user user user user user admin user user anyone anyone");
+    let w = l.warnings.join("\n");
+    assert!(w.contains("open editing: people who are not logged in may change the meal plan (access: meal_plan_write = anyone)"), "{w}");
+    assert!(w.contains("meal_plan_read = anyone: people who are not logged in may see the meal plan"), "{w}");
     assert!(!w.contains("more people than read"), "{w}");
     let l = loaded("version = 1\n", &[("SIMMER_ACCESS_SHOPPING_WRITE", "admin")]).unwrap();
     assert_eq!(l.config.access.level(Group::ShoppingWrite), Level::Admin);
@@ -999,7 +1043,7 @@ fn the_access_table_of_the_config_file() {
 
     // a variable wins over the file
     let l = loaded("version = 1\n[access]\npreset = \"kiosk\"\nadd = \"anyone\"\n", &[("SIMMER_ACCESS_ADD", "admin"), ("SIMMER_ACCESS_PRESET", "private")]).unwrap();
-    assert_eq!((l.config.access.preset, levels(&l.config.access).as_str()), (Preset::Private, "user admin user user user user admin user user"));
+    assert_eq!((l.config.access.preset, levels(&l.config.access).as_str()), (Preset::Private, "user admin user user user user admin user user user user"));
 
     // refused at start
     for (config, needle) in [

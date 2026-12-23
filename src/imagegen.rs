@@ -8,8 +8,8 @@
 //! * [`ImageGenClient`]: one request to an OpenAI-compatible `/images/generations`
 //!   (`b64_json`; a `url` answer only on the base URL's own host), a concurrency limit, one
 //!   time budget per generation.
-//! * [`prepare`]: magic number check, decode with limits, scale to at most 1600 px, JPEG and a
-//!   480 px JPEG thumbnail, no metadata.
+//! * [`prepare`]: magic number check, decode with limits ([`plan_decode`]: pixels and memory,
+//!   from the header), scale to at most 1600 px, JPEG and a 480 px JPEG thumbnail, no metadata.
 //! * [`thumbnail`]: the same thumbnail for a picture that came without one, the picture itself
 //!   left as it is.
 //!
@@ -39,10 +39,88 @@ pub const THUMB_MAX_SIDE: u32 = 480;
 pub const SOURCE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Largest JSON answer accepted from the image service (the picture in base64 plus room).
 pub const ENVELOPE_MAX_BYTES: usize = SOURCE_MAX_BYTES / 3 * 4 + 64 * 1024;
-/// Largest width or height decoded (a larger picture is refused before decoding).
-pub const DECODE_MAX_SIDE: u32 = 8192;
-/// Largest allocation the decoder may make.
-pub const DECODE_MAX_ALLOC: u64 = 512 * 1024 * 1024;
+// ----- memory of a decoded picture ---------------------------------------------------------------
+//
+// Every picture the server decodes (a thumbnail, a picture made by AI, the original pictures of a
+// picture draft, the settings Test's picture) goes through [`decode_checked`], which first reads
+// the header and estimates what the decode will cost ([`plan_decode`]); the caller runs the work
+// on the picture lane as [`gate_for`] says ([`crate::blocking::run_picture`]).
+//
+// The memory target: the smallest supported deployment is a 512 MB container without swap
+// (docs/OPERATIONS.md, "Memory of a SQLite server"). Measured there, the rest of the server under
+// a heavy load (eight clients reading without pause, full reindexes one after another, the picture
+// cache and readers at their defaults) peaks at 171 MiB of anonymous memory, which leaves about
+// 341 MiB. Pictures get [`PICTURE_MEMORY_BUDGET`] = 320 MiB of it, 21 MiB stay as margin.
+//
+// What one decode holds at its peak, per decoded pixel (P = width x height), as the code does it:
+//
+// * the input file, once in the caller (at most 32 MiB: `MAX_PICTURE_BLOB_BYTES`,
+//   [`SOURCE_MAX_BYTES`]), and a second copy for a JPEG (the `image` crate's JPEG decoder reads
+//   its input into a buffer of its own);
+// * the decoded picture: 3 bytes (RGB8), 4 (RGBA8), 1 or 2 (grey), 6 or 8 (16-bit PNG);
+// * a JPEG whose first scan does not hold every component (every progressive JPEG, and baseline
+//   ones written scan by scan) also keeps every DCT coefficient while it is decoded: 2 bytes per
+//   sample, so +3 bytes per pixel with the usual 4:2:0 colour detail, +6 with 4:4:4, +8 for CMYK;
+// * a WebP: lossy keeps its YUV planes (+1.5); lossless keeps an RGBA copy and the buffer of a
+//   colour-index transform (+8); an extended (VP8X) one is counted as lossless, an animated one
+//   with its canvas and frame too (+16);
+// * flattening to RGB8 ([`flatten`]): a picture that is not RGB8 already gets an RGB8 copy (+3),
+//   one with transparency that is not RGBA8 an RGBA8 copy first (+4);
+// * scaling ([`resize_rgb`], a Catmull-Rom or triangle filter in two passes with an 8-bit
+//   intermediate): the RGB8 picture (3) and the intermediate (3 x the smaller of new width x
+//   height and width x new height), then the intermediate and the scaled picture; the EXIF turn
+//   is applied to the scaled picture, never to the full one (a picture that is not scaled is
+//   turned in a copy: 6 bytes per pixel, for pictures of at most 2400 px a side);
+// * the JPEG encoder's output (at most `IMAGE_MAX_BYTES`), next to nothing.
+//
+// These are not alive all at once: the decode stage (input, decoded picture, coefficients,
+// flattening copies) ends before scaling starts, so a decode costs the larger of the two stages
+// plus the input ([`DecodePlan::cost`]). Examples, with a 2400 px target (the largest one):
+//
+// | picture                                   | per pixel | 12 MP  | 24 MP  | 40 MP  |
+// |-------------------------------------------|-----------|--------|--------|--------|
+// | JPEG from a phone or camera (baseline)    | ~4.8      | 58 MB  | 101 MB | 156 MB |
+// | progressive JPEG, 4:2:0                   | 6         | 72 MB  | 144 MB | 240 MB |
+// | PNG with transparency (RGBA8)             | 7         | 84 MB  | 168 MB | 280 MB |
+// | progressive JPEG, 4:4:4                   | 9         | 108 MB | 216 MB | 360 MB |
+//
+// plus the input. So:
+//
+// * [`MAX_DECODE_PIXELS`] = 40 megapixels: the largest picture whose every ordinary 8-bit kind fits
+//   the budget alone: an RGBA8 PNG of 40 MP with a 32 MiB file is 280 MB + 34 MB = 299 MiB. A
+//   12 MP phone photo (4000 x 3000) and a 24 MP camera photo (6000 x 4000) pass; a 48 or 50 MP
+//   photo sent at full resolution is refused with a message naming the limit.
+// * A picture within 40 MP whose kind costs more than the budget is refused too, with the
+//   megapixels the server reads of that kind (computed from the file's own size, which counts):
+//   a progressive 4:4:4 JPEG over about 30 to 37 MP, a CMYK one over about 28 to 30, a 16-bit
+//   PNG with transparency over about 25 to 28 (without, 33 to 37), a lossless or extended WebP
+//   over about 25 to 28, an animated one over about 15 to 16.
+// * [`ORDINARY_PICTURE_COST`] = the budget / 4 = 80 MiB: a picture that costs at most this is
+//   ordinary and takes one of the 4 permits of the picture lane, so four at once fit the budget
+//   (a 12 MP baseline JPEG with a file of up to about 10 MB is ordinary). A larger one takes all
+//   four permits ([`crate::blocking::PictureGate::Large`]): it is open alone, which the budget
+//   allows up to 320 MiB. The arithmetic does not allow one large picture next to ordinary ones
+//   (a 40 MP PNG at 299 MiB leaves 21 MiB, not one ordinary picture), so a large picture waits
+//   for the lane to empty and nothing else decodes meanwhile.
+//
+// These numbers are not settings; they follow from the 512 MB target and are provisional.
+
+const MIB: u64 = 1024 * 1024;
+
+/// The memory all pictures open at once may hold (see "memory of a decoded picture" above).
+pub const PICTURE_MEMORY_BUDGET: u64 = 320 * MIB;
+/// The most one ordinary picture may cost: a quarter of the budget, one permit of
+/// [`crate::blocking::PICTURE`]. Above it a picture is large and is opened alone.
+pub const ORDINARY_PICTURE_COST: u64 = PICTURE_MEMORY_BUDGET / crate::blocking::PICTURE_PERMITS as u64;
+/// Most pixels (width x height) the server decodes; a larger picture is refused from its header.
+pub const MAX_DECODE_PIXELS: u64 = 40_000_000;
+/// Largest width or height decoded (a larger picture is refused before decoding). The pixel
+/// limit is what bounds memory; this keeps the decoders' own dimension checks and the header
+/// sane (a panorama of 16384 x 2400 passes).
+pub const DECODE_MAX_SIDE: u32 = 16_384;
+/// Largest allocation the decoder may make (the decoded picture; the PNG decoder's own buffers
+/// too): the whole budget, a backstop behind [`plan_decode`].
+pub const DECODE_MAX_ALLOC: u64 = PICTURE_MEMORY_BUDGET;
 
 /// Longest picture hint a client may send (characters, after trimming); longer is 400.
 pub const HINT_MAX_CHARS: usize = 300;
@@ -720,6 +798,225 @@ fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
 
 // ----- preparing the picture --------------------------------------------------------------------
 
+/// What decoding a picture will cost, read from its header alone ([`plan_decode`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodePlan {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes held at the peak, the input included (see "memory of a decoded picture").
+    pub cost: u64,
+    /// How the decode is admitted to the picture lane.
+    pub gate: crate::blocking::PictureGate,
+}
+
+/// The start of every message refusing a picture for its size ([`is_too_large`]).
+const TOO_LARGE_START: &str = "the picture is ";
+
+/// Is `why` (a message of [`prepare`], [`thumbnail`] or [`plan_decode`]) the refusal of a
+/// picture too large to decode, rather than a damaged one?
+pub fn is_too_large(why: &str) -> bool {
+    why.starts_with(TOO_LARGE_START) && why.contains("the server reads")
+}
+
+fn megapixels(px: u64) -> String {
+    format!("{:.1}", px as f64 / 1e6)
+}
+
+/// Read the header and say what decoding the picture costs, or refuse it: more than
+/// [`MAX_DECODE_PIXELS`] or [`DECODE_MAX_SIDE`], or a kind that costs more than
+/// [`PICTURE_MEMORY_BUDGET`] at this size. Nothing is decoded. `Err` is a message for a person
+/// ([`is_too_large`] tells a size refusal from an unreadable header).
+pub fn plan_decode(bytes: &[u8]) -> Result<DecodePlan, String> {
+    let Some(kind) = images::sniff(bytes) else { return Err("it is not a PNG, JPEG or WebP picture".into()) };
+    let Some((w, h)) = images::dimensions(bytes) else { return Err("the picture's header cannot be read (width and height)".into()) };
+    let px = w as u64 * h as u64;
+    if px > MAX_DECODE_PIXELS {
+        return Err(format!(
+            "{TOO_LARGE_START}{} megapixels ({w}x{h}); the server reads pictures up to {} megapixels. Make it smaller and try again",
+            megapixels(px),
+            MAX_DECODE_PIXELS / 1_000_000
+        ));
+    }
+    if w > DECODE_MAX_SIDE || h > DECODE_MAX_SIDE {
+        return Err(format!("{TOO_LARGE_START}{w}x{h} pixels; the server reads pictures up to {DECODE_MAX_SIDE} pixels on a side. Make it smaller and try again"));
+    }
+    let (decode, input_copies, what) = match kind {
+        MediaType::Jpeg => jpeg_decode_bytes(bytes, w, h).ok_or("the picture's header cannot be read (JPEG frame)")?,
+        MediaType::Png => png_decode_bytes(bytes, px).ok_or("the picture's header cannot be read (PNG header)")?,
+        MediaType::Webp => webp_decode_bytes(bytes, w, h).ok_or("the picture's header cannot be read (WebP header)")?,
+    };
+    let input = bytes.len() as u64 * input_copies;
+    let work = decode.max(scale_bytes(w, h));
+    let cost = work + input;
+    if cost > PICTURE_MEMORY_BUDGET {
+        // the megapixels of this kind that fit, at the same bytes per pixel and input
+        let fits = PICTURE_MEMORY_BUDGET.saturating_sub(input) as f64 / (work as f64 / px as f64);
+        return Err(format!(
+            "{TOO_LARGE_START}{} megapixels ({w}x{h}) {what}, which takes more memory to read; the server reads such a picture up to {} megapixels. Make it smaller, or save it as an ordinary JPEG, and try again",
+            megapixels(px),
+            (fits / 1e6).floor()
+        ));
+    }
+    let gate = if cost > ORDINARY_PICTURE_COST { crate::blocking::PictureGate::Large } else { crate::blocking::PictureGate::Ordinary };
+    Ok(DecodePlan { width: w, height: h, cost, gate })
+}
+
+/// How work that decodes `bytes` is admitted to the picture lane: [`DecodePlan::gate`], or
+/// ordinary for a picture [`plan_decode`] refuses (the work refuses it too, before decoding).
+/// Callers pass it to [`crate::blocking::run_picture`].
+pub fn gate_for(bytes: &[u8]) -> crate::blocking::PictureGate {
+    plan_decode(bytes).map(|p| p.gate).unwrap_or(crate::blocking::PictureGate::Ordinary)
+}
+
+/// Bytes of the scaling stage: the RGB8 picture and the intermediate of [`resize_rgb`], then the
+/// intermediate and the scaled picture, then its turned copy; for the largest target
+/// ([`ORIGINAL_MAX_SIDE`]). Not scaled: the picture and its turned copy.
+fn scale_bytes(w: u32, h: u32) -> u64 {
+    let (w, h) = (w as u64, h as u64);
+    let (nw, nh) = fit(w as u32, h as u32, ORIGINAL_MAX_SIDE);
+    let (nw, nh) = (nw as u64, nh as u64);
+    if (nw, nh) == (w, h) {
+        return 6 * w * h;
+    }
+    let inter = (nw * h).min(w * nh);
+    (3 * w * h + 3 * inter).max(3 * inter + 3 * nw * nh).max(6 * nw * nh)
+}
+
+/// The decode stage of a JPEG: the decoded picture (RGB8, or grey and then an RGB8 copy), the
+/// DCT coefficients when the first scan does not hold every component, and two copies of the
+/// input. `None` when no frame header is found before the first scan.
+fn jpeg_decode_bytes(b: &[u8], w: u32, h: u32) -> Option<(u64, u64, &'static str)> {
+    let be16 = |i: usize| -> Option<usize> { Some((*b.get(i)? as usize) << 8 | *b.get(i + 1)? as usize) };
+    let mut i = 2;
+    // (progressive, components as (h, v) sampling factors)
+    let mut frame: Option<(bool, Vec<(u64, u64)>)> = None;
+    let first_scan_components = loop {
+        if *b.get(i)? != 0xFF {
+            return None;
+        }
+        while *b.get(i)? == 0xFF {
+            i += 1;
+        }
+        let m = *b.get(i)?;
+        i += 1;
+        match m {
+            0xD0..=0xD7 | 0x01 => continue,
+            0xD9 => return None,
+            _ => {}
+        }
+        let len = be16(i)?;
+        if len < 2 {
+            return None;
+        }
+        let seg = b.get(i + 2..i + len)?;
+        match m {
+            // start of frame (not DHT 0xC4, JPG 0xC8, DAC 0xCC)
+            0xC0..=0xCF if !matches!(m, 0xC4 | 0xC8 | 0xCC) => {
+                let n = *seg.get(5)? as usize;
+                let mut comps = Vec::with_capacity(n);
+                for c in 0..n {
+                    let hv = *seg.get(6 + 3 * c + 1)?;
+                    let (hs, vs) = ((hv >> 4) as u64, (hv & 15) as u64);
+                    if hs == 0 || vs == 0 {
+                        return None;
+                    }
+                    comps.push((hs, vs));
+                }
+                if comps.is_empty() {
+                    return None;
+                }
+                // only baseline and extended sequential are read scan by scan
+                frame = Some((!matches!(m, 0xC0 | 0xC1), comps));
+            }
+            0xDA => break *seg.first()? as usize,
+            _ => {}
+        }
+        i += len;
+    };
+    let (progressive, comps) = frame?;
+    let (w, h) = (w as u64, h as u64);
+    let px = w * h;
+    let n = comps.len();
+    let out = if n == 1 { px } else { 3 * px };
+    let coefficients = if progressive || first_scan_components < n {
+        if n == 1 {
+            2 * 64 * w.div_ceil(8) * h.div_ceil(8)
+        } else {
+            let hmax = comps.iter().map(|c| c.0).max()?;
+            let vmax = comps.iter().map(|c| c.1).max()?;
+            let (mx, my) = (w.div_ceil(8 * hmax), h.div_ceil(8 * vmax));
+            2 * 64 * mx * my * comps.iter().map(|(hs, vs)| hs * vs).sum::<u64>()
+        }
+    } else {
+        0
+    };
+    let decode = (out + coefficients).max(if n == 1 { px + 3 * px } else { 0 });
+    let what = if coefficients > 4 * px { "stored as a progressive JPEG with full colour detail" } else { "as a JPEG" };
+    Some((decode, 2, what))
+}
+
+/// The decode stage of a PNG: the decoded picture and the copies [`flatten`] makes. A palette,
+/// grey or RGB picture with a `tRNS` chunk is decoded with transparency.
+fn png_decode_bytes(b: &[u8], px: u64) -> Option<(u64, u64, &'static str)> {
+    let depth = *b.get(24)?;
+    let colour = *b.get(25)?;
+    // chunks before the first IDAT: is there a tRNS?
+    let mut i = 8usize;
+    let mut trns = false;
+    while let Some(len) = b.get(i..i + 4) {
+        let len = u32::from_be_bytes(len.try_into().ok()?) as usize;
+        let ty = b.get(i + 4..i + 8)?;
+        if ty == b"IDAT" || ty == b"IEND" {
+            break;
+        }
+        if ty == b"tRNS" {
+            trns = true;
+        }
+        i = i.checked_add(12)?.checked_add(len)?;
+    }
+    let channels: u64 = match (colour, trns) {
+        (0, false) => 1,
+        (0, true) | (4, _) => 2,
+        (2, false) | (3, false) => 3,
+        (2, true) | (3, true) | (6, _) => 4,
+        _ => return None,
+    };
+    let per_channel: u64 = if depth == 16 { 2 } else { 1 };
+    let decoded = channels * per_channel;
+    let alpha = channels == 2 || channels == 4;
+    let per_px = if alpha {
+        if decoded == 4 { 7 } else { (decoded + 4).max(7) }
+    } else if decoded == 3 {
+        3
+    } else {
+        decoded + 3
+    };
+    let what = if per_channel == 2 { "as a 16-bit PNG" } else { "as a PNG" };
+    Some((per_px * px, 1, what))
+}
+
+/// The decode stage of a WebP: the decoded picture, the decoder's own buffers (YUV planes for
+/// lossy, an RGBA copy and a colour-index buffer for lossless, also canvas and frame for an
+/// animated one) and the copies [`flatten`] makes.
+fn webp_decode_bytes(b: &[u8], w: u32, h: u32) -> Option<(u64, u64, &'static str)> {
+    let px = w as u64 * h as u64;
+    let (per_px_x2, what): (u64, &'static str) = match b.get(12..16)? {
+        // 3 (RGB8) + 1.5 (YUV, in macroblocks of 16: counted on the padded size below)
+        b"VP8 " => {
+            let padded = (w as u64).div_ceil(16) * 16 * (h as u64).div_ceil(16) * 16;
+            return Some((3 * px + padded * 3 / 2, 1, "as a WebP"));
+        }
+        // RGB8 or RGBA8 (4) + RGBA copy (4) + colour-index buffer (4)
+        b"VP8L" => (2 * 12, "as a lossless WebP"),
+        b"VP8X" => {
+            let animated = b.get(20)? & 0x02 != 0;
+            if animated { (2 * 20, "as an animated WebP") } else { (2 * 12, "as a WebP") }
+        }
+        _ => return None,
+    };
+    Some((per_px_x2 * px / 2, 1, what))
+}
+
 /// A generated picture ready to store: JPEG bytes of the picture and its thumbnail.
 #[derive(Debug, Clone)]
 pub struct Prepared {
@@ -757,10 +1054,11 @@ fn encode_jpeg(img: &image::RgbImage, qualities: &[u8], max_bytes: usize) -> Res
 }
 
 /// Check (magic number), decode (with size limits), turn the pixels as the EXIF orientation
-/// says, scale to at most [`FULL_MAX_SIDE`], flatten transparency onto white, and encode a JPEG (quality 85, lowered if needed to fit
+/// says (after scaling), scale to at most [`FULL_MAX_SIDE`], flatten transparency onto white, and encode a JPEG (quality 85, lowered if needed to fit
 /// `max_bytes`) and a [`THUMB_MAX_SIDE`] thumbnail (fitting `max_thumb_bytes`). Re-encoding
 /// from pixels drops every metadata block (EXIF, XMP, ICC, text chunks). CPU-bound: call it
-/// from `spawn_blocking`. `Err` is a log message. Used for pictures made by AI and for the
+/// with [`crate::blocking::run_picture`] as [`gate_for`] says. `Err` is a log message (a
+/// refusal for size names the limit: [`is_too_large`]). Used for pictures made by AI and for the
 /// original pictures a picture draft keeps (`service/draft.rs`).
 pub fn prepare(bytes: &[u8], max_bytes: usize, max_thumb_bytes: usize) -> Result<Prepared, String> {
     prepare_from(bytes, FULL_MAX_SIDE, max_bytes, max_thumb_bytes)
@@ -779,31 +1077,32 @@ pub fn prepare_original(bytes: Vec<u8>, max_bytes: usize, max_thumb_bytes: usize
 }
 
 fn prepare_from<B: AsRef<[u8]>>(bytes: B, max_side: u32, max_bytes: usize, max_thumb_bytes: usize) -> Result<Prepared, String> {
-    let img = decode_checked(bytes)?;
+    let (img, orientation) = decode_checked(bytes)?;
     let rgb = flatten(img);
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return Err("the picture is empty".into());
     }
+    // scaled first, turned after: the turn copies only the scaled picture
     let (fw, fh) = fit(w, h, max_side);
-    let full_img = if (fw, fh) == (w, h) { rgb } else { image::imageops::resize(&rgb, fw, fh, image::imageops::FilterType::CatmullRom) };
-    let (thumb, tw, th) = thumb_of_pixels(&full_img, max_thumb_bytes)?;
+    let full_img = orient(resize_rgb(rgb, fw, fh, Filter::CatmullRom), orientation);
+    let (fw, fh) = full_img.dimensions();
+    let thumb_img = {
+        let (tw, th) = fit(fw, fh, THUMB_MAX_SIDE);
+        if (tw, th) == (fw, fh) { None } else { Some(resize_rgb_ref(&full_img, tw, th, Filter::Triangle)) }
+    };
+    let (thumb, tw, th) = thumb_jpeg(thumb_img.as_ref().unwrap_or(&full_img), max_thumb_bytes)?;
+    drop(thumb_img);
     let full = encode_jpeg(&full_img, &[85, 78, 70, 60, 50], max_bytes)?;
     Ok(Prepared { full, width: fw, height: fh, thumb, thumb_width: tw, thumb_height: th })
 }
 
-/// The thumbnail of a picture's pixels: the longest side scaled to [`THUMB_MAX_SIDE`] (never
-/// enlarged), JPEG quality 80, lowered step by step to fit `max_thumb_bytes`. Shared by
-/// [`prepare`] and [`thumbnail`], so a thumbnail looks the same however it was made.
-fn thumb_of_pixels(img: &image::RgbImage, max_thumb_bytes: usize) -> Result<(Vec<u8>, u32, u32), String> {
+/// The thumbnail JPEG of pixels already scaled to at most [`THUMB_MAX_SIDE`]: quality 80,
+/// lowered step by step to fit `max_thumb_bytes`. Shared by [`prepare`] and [`thumbnail`], so a
+/// thumbnail looks the same however it was made (both scale with the triangle filter).
+fn thumb_jpeg(img: &image::RgbImage, max_thumb_bytes: usize) -> Result<(Vec<u8>, u32, u32), String> {
     let (w, h) = img.dimensions();
-    let (tw, th) = fit(w, h, THUMB_MAX_SIDE);
-    let thumb = if (tw, th) == (w, h) {
-        encode_jpeg(img, &[80, 70, 60, 45], max_thumb_bytes)?
-    } else {
-        encode_jpeg(&image::imageops::resize(img, tw, th, image::imageops::FilterType::Triangle), &[80, 70, 60, 45], max_thumb_bytes)?
-    };
-    Ok((thumb, tw, th))
+    Ok((encode_jpeg(img, &[80, 70, 60, 45], max_thumb_bytes)?, w, h))
 }
 
 /// A thumbnail made by [`thumbnail`]: JPEG bytes and their size in pixels.
@@ -830,15 +1129,16 @@ pub fn is_own_thumbnail(bytes: &[u8], max_thumb_bytes: usize) -> Option<bool> {
 /// stay as they are.
 ///
 /// The bytes must be JPEG, PNG or WebP by magic number and are decoded with the limits of
-/// [`prepare`] (at most [`DECODE_MAX_SIDE`] per side, [`DECODE_MAX_ALLOC`]); the pixels are
-/// turned as the EXIF orientation says and transparency is flattened onto white, then the
-/// thumbnail is made exactly as [`prepare`] makes its own (longest side [`THUMB_MAX_SIDE`],
-/// JPEG fitting `max_thumb_bytes`).
+/// [`prepare`] ([`plan_decode`]: at most [`MAX_DECODE_PIXELS`], [`DECODE_MAX_SIDE`] per side,
+/// within [`PICTURE_MEMORY_BUDGET`]); transparency is flattened onto white, the pixels are
+/// scaled and then turned as the EXIF orientation says, and the thumbnail is made exactly as
+/// [`prepare`] makes its own (longest side [`THUMB_MAX_SIDE`], JPEG fitting `max_thumb_bytes`).
 ///
 /// `Ok(None)`: none is needed, the picture is its own thumbnail ([`is_own_thumbnail`]).
-/// `Err`: none can be made (the picture cannot be decoded, is too large to decode, or no
-/// quality fits the limit); the message is for the log, and the caller carries on without a
-/// thumbnail. CPU-bound: run it on the blocking pool under a [`crate::blocking::PICTURE`] permit.
+/// `Err`: none can be made (the picture cannot be decoded, is too large to decode
+/// ([`is_too_large`]), or no quality fits the limit); the message is for the log, and the
+/// caller carries on without a thumbnail. CPU-bound: run it with
+/// [`crate::blocking::run_picture`] as [`gate_for`] says (a large picture is refused otherwise).
 pub fn thumbnail(bytes: &[u8], max_thumb_bytes: usize) -> Result<Option<Thumbnail>, String> {
     if images::sniff(bytes).is_none() {
         return Err("it is not a PNG, JPEG or WebP picture".into());
@@ -848,17 +1148,52 @@ pub fn thumbnail(bytes: &[u8], max_thumb_bytes: usize) -> Result<Option<Thumbnai
         Some(false) => {}
         None => return Err("the picture's header cannot be read (width and height)".into()),
     }
-    let rgb = flatten(decode_checked(bytes)?);
+    let (img, orientation) = decode_checked(bytes)?;
+    let rgb = flatten(img);
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
         return Err("the picture is empty".into());
     }
-    let (bytes, width, height) = thumb_of_pixels(&rgb, max_thumb_bytes)?;
+    let (tw, th) = fit(w, h, THUMB_MAX_SIDE);
+    let small = orient(resize_rgb(rgb, tw, th, Filter::Triangle), orientation);
+    let (bytes, width, height) = thumb_jpeg(&small, max_thumb_bytes)?;
     Ok(Some(Thumbnail { bytes, width, height }))
 }
 
-/// Check the magic number and the size, and decode with limits. `bytes` is dropped on return.
-fn decode_checked<B: AsRef<[u8]>>(bytes: B) -> Result<image::DynamicImage, String> {
+/// A small JPEG preview of a picture (the settings Test's picture of the picture-making model):
+/// at most `max_side` px, quality 80, no size limit. Decoded like every picture
+/// ([`decode_checked`]); run it as [`gate_for`] says.
+pub fn preview_jpeg(bytes: &[u8], max_side: u32) -> Result<Vec<u8>, String> {
+    let (img, orientation) = decode_checked(bytes)?;
+    let rgb = flatten(img);
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return Err("the picture is empty".into());
+    }
+    let (pw, ph) = fit(w, h, max_side);
+    let small = orient(resize_rgb(rgb, pw, ph, Filter::Triangle), orientation);
+    encode_jpeg(&small, &[80], usize::MAX)
+}
+
+thread_local! {
+    /// Decodes started on this thread ([`decodes_started`]).
+    static DECODES_STARTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many pictures [`decode_checked`] has started to decode on this thread (past every
+/// check, just before the decoder allocates). For tests: a refused picture leaves it unchanged.
+#[doc(hidden)]
+pub fn decodes_started() -> u64 {
+    DECODES_STARTED.with(|c| c.get())
+}
+
+/// Check the magic number and the header ([`plan_decode`]: pixels, sides, the memory the decode
+/// will cost), check that a large picture holds the whole picture lane
+/// ([`crate::blocking::holds_large_picture`]), and decode with limits. `bytes` is dropped on
+/// return. The EXIF orientation is returned, not applied: the caller turns the picture after
+/// scaling it ([`orient`]), so the full-size picture is never copied for the turn.
+/// The one function that decodes a picture.
+fn decode_checked<B: AsRef<[u8]>>(bytes: B) -> Result<(image::DynamicImage, image::metadata::Orientation), String> {
     let bytes = bytes.as_ref();
     let fmt = match images::sniff(bytes) {
         Some(MediaType::Jpeg) => image::ImageFormat::Jpeg,
@@ -866,10 +1201,10 @@ fn decode_checked<B: AsRef<[u8]>>(bytes: B) -> Result<image::DynamicImage, Strin
         Some(MediaType::Webp) => image::ImageFormat::WebP,
         None => return Err("it is not a PNG, JPEG or WebP picture".into()),
     };
-    if let Some((w, h)) = images::dimensions(bytes)
-        && (w > DECODE_MAX_SIDE || h > DECODE_MAX_SIDE)
-    {
-        return Err(format!("the picture is {w}x{h}; at most {DECODE_MAX_SIDE} px per side is decoded"));
+    let plan = plan_decode(bytes)?;
+    if plan.gate == crate::blocking::PictureGate::Large && !crate::blocking::holds_large_picture() {
+        tracing::error!(width = plan.width, height = plan.height, cost = plan.cost, "a large picture was to be decoded outside the large-picture gate; refused");
+        return Err("the picture was not decoded: a large picture must be opened alone (internal error)".into());
     }
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), fmt);
     let mut limits = image::Limits::default();
@@ -877,19 +1212,171 @@ fn decode_checked<B: AsRef<[u8]>>(bytes: B) -> Result<image::DynamicImage, Strin
     limits.max_image_height = Some(DECODE_MAX_SIDE);
     limits.max_alloc = Some(DECODE_MAX_ALLOC);
     reader.limits(limits.clone());
-    let decode = || -> image::ImageResult<image::DynamicImage> {
+    let decode = || -> image::ImageResult<(image::DynamicImage, image::metadata::Orientation)> {
         use image::ImageDecoder;
         let mut decoder = reader.into_decoder()?;
+        // the decoder's own header must agree with the one the plan read
+        let (dw, dh) = decoder.dimensions();
+        if (dw, dh) != (plan.width, plan.height) {
+            return Err(image::ImageError::Limits(image::error::LimitError::from_kind(image::error::LimitErrorKind::DimensionError)));
+        }
         // the buffer the picture needs must fit the limit (what `ImageReader::decode` checks)
         limits.reserve(decoder.total_bytes())?;
         // a photo from a phone is often stored sideways with an EXIF orientation; the JPEG
-        // written later has no EXIF, so the turn is applied to the pixels here
+        // written later has no EXIF, so the turn is applied to the pixels (after scaling)
         let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-        let mut img = image::DynamicImage::from_decoder(decoder)?;
-        img.apply_orientation(orientation);
-        Ok(img)
+        DECODES_STARTED.with(|c| c.set(c.get() + 1));
+        let img = image::DynamicImage::from_decoder(decoder)?;
+        Ok((img, orientation))
     };
     decode().map_err(|e| format!("the picture cannot be decoded: {e}"))
+}
+
+/// The picture turned as its EXIF orientation says.
+fn orient(img: image::RgbImage, orientation: image::metadata::Orientation) -> image::RgbImage {
+    if orientation == image::metadata::Orientation::NoTransforms {
+        return img;
+    }
+    let mut d = image::DynamicImage::ImageRgb8(img);
+    d.apply_orientation(orientation);
+    d.into_rgb8()
+}
+
+/// The filters pictures are scaled with.
+#[derive(Debug, Clone, Copy)]
+enum Filter {
+    /// Catmull-Rom (support 2): the stored picture.
+    CatmullRom,
+    /// Triangle (support 1): thumbnails.
+    Triangle,
+}
+
+impl Filter {
+    fn support(self) -> f32 {
+        match self {
+            Filter::CatmullRom => 2.0,
+            Filter::Triangle => 1.0,
+        }
+    }
+
+    fn weight(self, x: f32) -> f32 {
+        let x = x.abs();
+        match self {
+            Filter::CatmullRom if x < 1.0 => (1.5 * x - 2.5) * x * x + 1.0,
+            Filter::CatmullRom if x < 2.0 => ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0,
+            Filter::Triangle if x < 1.0 => 1.0 - x,
+            _ => 0.0,
+        }
+    }
+}
+
+/// For each output index along one axis: the first input index and the weights (summing to 1)
+/// of the input pixels it is made from. The filter is widened by the scale factor when
+/// shrinking, so every input pixel counts (no aliasing).
+fn axis_weights(input: u32, output: u32, f: Filter) -> Vec<(usize, Vec<f32>)> {
+    let ratio = input as f32 / output as f32;
+    let scale = ratio.max(1.0);
+    let support = f.support() * scale;
+    (0..output)
+        .map(|o| {
+            let center = (o as f32 + 0.5) * ratio;
+            let lo = (center - support).floor().max(0.0) as usize;
+            let hi = ((center + support).ceil() as usize).min(input as usize).max(lo + 1);
+            let mut ws: Vec<f32> = (lo..hi).map(|i| f.weight((i as f32 + 0.5 - center) / scale)).collect();
+            let sum: f32 = ws.iter().sum();
+            if sum.abs() < f32::EPSILON {
+                // cannot happen for these filters; the nearest pixel then
+                let near = (center as usize).min(input as usize - 1);
+                return (near, vec![1.0]);
+            }
+            ws.iter_mut().for_each(|w| *w /= sum);
+            (lo, ws)
+        })
+        .collect()
+}
+
+fn to_u8(v: f32) -> u8 {
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+/// Scale RGB8 rows of `w` pixels along x.
+fn pass_x(src: &[u8], w: usize, h: usize, ws: &[(usize, Vec<f32>)]) -> Vec<u8> {
+    let nw = ws.len();
+    let mut out = vec![0u8; nw * h * 3];
+    for y in 0..h {
+        let row = &src[y * w * 3..(y + 1) * w * 3];
+        let orow = &mut out[y * nw * 3..(y + 1) * nw * 3];
+        for (x, (lo, wt)) in ws.iter().enumerate() {
+            let mut acc = [0f32; 3];
+            for (k, &c) in wt.iter().enumerate() {
+                let p = (lo + k) * 3;
+                acc[0] += row[p] as f32 * c;
+                acc[1] += row[p + 1] as f32 * c;
+                acc[2] += row[p + 2] as f32 * c;
+            }
+            orow[x * 3] = to_u8(acc[0]);
+            orow[x * 3 + 1] = to_u8(acc[1]);
+            orow[x * 3 + 2] = to_u8(acc[2]);
+        }
+    }
+    out
+}
+
+/// Scale RGB8 columns of `h` pixels along y (rows of `w` pixels).
+fn pass_y(src: &[u8], w: usize, ws: &[(usize, Vec<f32>)]) -> Vec<u8> {
+    let nh = ws.len();
+    let stride = w * 3;
+    let mut out = vec![0u8; stride * nh];
+    let mut acc = vec![0f32; stride];
+    for (y, (lo, wt)) in ws.iter().enumerate() {
+        acc.iter_mut().for_each(|a| *a = 0.0);
+        for (k, &c) in wt.iter().enumerate() {
+            let row = &src[(lo + k) * stride..(lo + k + 1) * stride];
+            for (a, &v) in acc.iter_mut().zip(row) {
+                *a += v as f32 * c;
+            }
+        }
+        for (o, &a) in out[y * stride..(y + 1) * stride].iter_mut().zip(&acc) {
+            *o = to_u8(a);
+        }
+    }
+    out
+}
+
+/// Scale an RGB8 picture to `nw` x `nh` (never called to enlarge) in two passes with an 8-bit
+/// intermediate, the smaller of the two orders: the source is freed after the first pass, so the
+/// peak is the source plus the intermediate, then the intermediate plus the result (the `image`
+/// crate's `resize` keeps a 16-byte-per-pixel intermediate of width x new height instead).
+fn resize_rgb(img: image::RgbImage, nw: u32, nh: u32, f: Filter) -> image::RgbImage {
+    let (w, h) = img.dimensions();
+    if (nw, nh) == (w, h) {
+        return img;
+    }
+    let raw = img.into_raw();
+    resize_raw(raw, w, h, nw, nh, f)
+}
+
+/// [`resize_rgb`] of a picture that is kept.
+fn resize_rgb_ref(img: &image::RgbImage, nw: u32, nh: u32, f: Filter) -> image::RgbImage {
+    let (w, h) = img.dimensions();
+    if (nw, nh) == (w, h) {
+        return img.clone();
+    }
+    resize_raw(img.as_raw().as_slice(), w, h, nw, nh, f)
+}
+
+fn resize_raw<S: AsRef<[u8]>>(src: S, w: u32, h: u32, nw: u32, nh: u32, f: Filter) -> image::RgbImage {
+    let (wx, wy) = (axis_weights(w, nw, f), axis_weights(h, nh, f));
+    let out = if nw as u64 * h as u64 <= w as u64 * nh as u64 {
+        let tmp = pass_x(src.as_ref(), w as usize, h as usize, &wx);
+        drop(src);
+        pass_y(&tmp, nw as usize, &wy)
+    } else {
+        let tmp = pass_y(src.as_ref(), w as usize, &wy);
+        drop(src);
+        pass_x(&tmp, w as usize, nh as usize, &wx)
+    };
+    image::RgbImage::from_raw(nw, nh, out).expect("the scaled picture has nw x nh pixels")
 }
 
 /// RGB pixels; transparent areas become white.
@@ -1004,7 +1491,160 @@ mod tests {
         let mut bomb = encoded(&noisy(16, 16), image::ImageFormat::Png);
         bomb[16..20].copy_from_slice(&20_000u32.to_be_bytes());
         bomb[20..24].copy_from_slice(&20_000u32.to_be_bytes());
-        assert!(thumbnail(&bomb, LIMIT).unwrap_err().contains("px per side"));
+        let why = thumbnail(&bomb, LIMIT).unwrap_err();
+        assert!(is_too_large(&why) && why.contains("400.0 megapixels (20000x20000)"), "{why}");
+    }
+
+    /// A PNG of `w` x `h` with one colour, built without the pixels in memory: a palette
+    /// picture of 1 bit per pixel, its rows compressed one by one. 8192 x 8192 is about 25 KB
+    /// on the wire and 201 MB once decoded to RGB8 (the finding S15).
+    fn one_colour_png(w: u32, h: u32) -> Vec<u8> {
+        use std::io::Write;
+        fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend(ty);
+            out.extend(data);
+            let mut crc = flate2::Crc::new();
+            crc.update(ty);
+            crc.update(data);
+            out.extend(crc.sum().to_be_bytes());
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = vec![];
+        ihdr.extend(w.to_be_bytes());
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([1, 3, 0, 0, 0]); // 1 bit, palette
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"PLTE", &[200, 120, 40]);
+        let mut z = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
+        let row = vec![0u8; 1 + (w as usize).div_ceil(8)];
+        for _ in 0..h {
+            z.write_all(&row).unwrap();
+        }
+        chunk(&mut out, b"IDAT", &z.finish().unwrap());
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// Only the header of a PNG (signature and IHDR): enough for [`plan_decode`].
+    fn png_header(w: u32, h: u32, depth: u8, colour: u8) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend(13u32.to_be_bytes());
+        out.extend(b"IHDR");
+        out.extend(w.to_be_bytes());
+        out.extend(h.to_be_bytes());
+        out.extend([depth, colour, 0, 0, 0]);
+        out.extend([0, 0, 0, 0]);
+        out
+    }
+
+    /// Only the headers of a JPEG (frame and first scan): `sampling` is each component's (h, v);
+    /// `scan` how many components the first scan holds.
+    fn jpeg_header(w: u32, h: u32, progressive: bool, sampling: &[(u8, u8)], scan: usize) -> Vec<u8> {
+        let n = sampling.len();
+        let mut out = vec![0xFF, 0xD8, 0xFF, if progressive { 0xC2 } else { 0xC0 }];
+        out.extend(((8 + 3 * n) as u16).to_be_bytes());
+        out.push(8);
+        out.extend((h as u16).to_be_bytes());
+        out.extend((w as u16).to_be_bytes());
+        out.push(n as u8);
+        for (i, (hs, vs)) in sampling.iter().enumerate() {
+            out.extend([i as u8 + 1, hs << 4 | vs, 0]);
+        }
+        out.extend([0xFF, 0xDA]);
+        out.extend(((6 + 2 * scan) as u16).to_be_bytes());
+        out.push(scan as u8);
+        for i in 0..scan {
+            out.extend([i as u8 + 1, 0]);
+        }
+        out.extend([0, 63, 0]);
+        out
+    }
+
+    #[test]
+    fn a_picture_over_the_pixel_limit_is_refused_from_its_header_before_decoding() {
+        let png = one_colour_png(8192, 8192);
+        assert!(png.len() < 300_000, "{} bytes on the wire", png.len());
+        let before = decodes_started();
+        let why = thumbnail(&png, 307_200).unwrap_err();
+        assert_eq!(why, "the picture is 67.1 megapixels (8192x8192); the server reads pictures up to 40 megapixels. Make it smaller and try again");
+        assert!(is_too_large(&why));
+        let why = prepare(&png, 3_145_728, 307_200).unwrap_err();
+        assert!(is_too_large(&why), "{why}");
+        assert!(is_too_large(&prepare_original(png.clone(), 3_145_728, 307_200).unwrap_err()));
+        assert!(preview_jpeg(&png, 320).is_err());
+        assert_eq!(decodes_started(), before, "nothing was decoded");
+        // just over the limit by one row of pixels, and exactly at it (headers only)
+        let why = plan_decode(&png_header(8000, 5001, 8, 2)).unwrap_err();
+        assert!(why.starts_with("the picture is 40.0 megapixels (8000x5001); the server reads pictures up to 40 megapixels"), "{why}");
+        let at = plan_decode(&png_header(8000, 5000, 8, 2)).unwrap();
+        assert_eq!(at.gate, crate::blocking::PictureGate::Large);
+        // a side over the limit, within the pixels
+        let why = plan_decode(&png_header(16_385, 100, 8, 2)).unwrap_err();
+        assert!(is_too_large(&why) && why.contains("16384 pixels on a side"), "{why}");
+        // a real strip at the side limit is decoded
+        let strip = one_colour_png(16_384, 2);
+        let t = thumbnail(&strip, 307_200).unwrap().unwrap();
+        assert_eq!((t.width, t.height), (480, 1));
+        assert_eq!(decodes_started(), before + 1);
+    }
+
+    #[test]
+    fn the_cost_of_a_decode_sets_its_gate_and_refuses_what_does_not_fit() {
+        use crate::blocking::PictureGate::{Large, Ordinary};
+        let plan = |b: &[u8]| plan_decode(b);
+        // a 12 MP phone photo (baseline, 4:2:0): ordinary, four at once fit
+        let phone = jpeg_header(4000, 3000, false, &[(2, 2), (1, 1), (1, 1)], 3);
+        let p = plan(&phone).unwrap();
+        assert_eq!(p.gate, Ordinary, "{p:?}");
+        assert!(4 * p.cost <= PICTURE_MEMORY_BUDGET);
+        // the same with a 10 MB file is still ordinary (two copies of the file are counted)
+        let mut heavy = phone.clone();
+        heavy.resize(10_000_000, 0);
+        assert_eq!(plan(&heavy).unwrap().gate, Ordinary);
+        // a 24 MP camera photo: large (alone)
+        assert_eq!(plan(&jpeg_header(6000, 4000, false, &[(2, 1), (1, 1), (1, 1)], 3)).unwrap().gate, Large);
+        // 40 MP: baseline and progressive 4:2:0 fit alone, progressive 4:4:4 does not
+        assert_eq!(plan(&jpeg_header(8000, 5000, false, &[(2, 2), (1, 1), (1, 1)], 3)).unwrap().gate, Large);
+        assert_eq!(plan(&jpeg_header(8000, 5000, true, &[(2, 2), (1, 1), (1, 1)], 1)).unwrap().gate, Large);
+        let why = plan(&jpeg_header(8000, 5000, true, &[(1, 1), (1, 1), (1, 1)], 1)).unwrap_err();
+        assert!(is_too_large(&why) && why.contains("progressive JPEG") && why.contains("up to 37 megapixels"), "{why}");
+        // a baseline JPEG written scan by scan keeps its coefficients like a progressive one
+        let by_scan = plan(&jpeg_header(4000, 3000, false, &[(2, 2), (1, 1), (1, 1)], 1)).unwrap();
+        assert!(by_scan.cost > p.cost, "{by_scan:?} {p:?}");
+        // PNG: an RGBA8 picture of 40 MP fits alone; a 16-bit one of 30 MP does not
+        assert_eq!(plan(&png_header(8000, 5000, 8, 6)).unwrap().gate, Large);
+        let why = plan(&png_header(6000, 5000, 16, 6)).unwrap_err();
+        assert!(is_too_large(&why) && why.contains("16-bit PNG"), "{why}");
+        // a small picture is ordinary
+        assert_eq!(plan(&png_header(1600, 1200, 8, 6)).unwrap().gate, Ordinary);
+        // the header is all that is read: no frame, no plan
+        assert!(!is_too_large(&plan(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]).unwrap_err()));
+    }
+
+    #[test]
+    fn a_large_picture_is_not_decoded_outside_the_large_picture_gate() {
+        // the header of a 24 MP photo (its data is missing: it is never reached)
+        let big = jpeg_header(6000, 4000, false, &[(2, 1), (1, 1), (1, 1)], 3);
+        assert_eq!(gate_for(&big), crate::blocking::PictureGate::Large);
+        let before = decodes_started();
+        let why = thumbnail(&big, 307_200).unwrap_err();
+        assert!(why.contains("opened alone"), "{why}");
+        assert!(!is_too_large(&why));
+        assert_eq!(decodes_started(), before);
+    }
+
+    #[test]
+    fn scaling_matches_the_image_crates_filter_closely() {
+        let src = smooth(2000, 1200);
+        let ours = resize_rgb_ref(&src, 1600, 960, Filter::CatmullRom);
+        let theirs = image::imageops::resize(&src, 1600, 960, image::imageops::FilterType::CatmullRom);
+        let diff: u64 = ours.as_raw().iter().zip(theirs.as_raw()).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+        assert!(diff as f64 / ours.as_raw().len() as f64 <= 1.0, "mean difference {}", diff as f64 / ours.as_raw().len() as f64);
+        // one colour stays that colour, also strongly shrunk
+        let flat = image::RgbImage::from_pixel(3001, 7, image::Rgb([200, 120, 40]));
+        let small = resize_rgb(flat, 480, 1, Filter::Triangle);
+        assert!(small.pixels().all(|p| p.0 == [200, 120, 40]));
     }
 
     #[test]

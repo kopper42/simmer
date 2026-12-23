@@ -504,7 +504,12 @@ impl AppService {
         let limits = &self.cfg.drafts;
         let page = fetch::fetch_page(url, fetch).await?;
         let page_url = page.url.to_string();
-        let ld = jsonld::find_recipe(&page.html);
+        // reading the page is CPU work on untrusted text: on the bounded lane, off the async workers
+        let page_html: Arc<str> = Arc::from(page.html);
+        let ld = {
+            let h = page_html.clone();
+            crate::blocking::run(&crate::blocking::COMPUTE, move || jsonld::find_recipe(&h)).await?
+        };
         let picture = ld.as_ref().and_then(|r| r.image.clone());
         // may the page's text go to the model when its recipe data is missing or unusable?
         let ai = self.cfg.feature(Feature::Drafts).is_available();
@@ -531,8 +536,11 @@ impl AppService {
                 "the page has no structured recipe data (schema.org Recipe), and no AI model is configured to read its text".into(),
             ));
         }
-        let mut text = html::html_to_text(&page.html, limits.max_text_chars);
-        if let Some(t) = html::page_title(&page.html)
+        let (mut text, title) = {
+            let max = limits.max_text_chars;
+            crate::blocking::run(&crate::blocking::COMPUTE, move || (html::html_to_text(&page_html, max), html::page_title(&page_html))).await?
+        };
+        if let Some(t) = title
             && !text.starts_with(&t)
         {
             text = format!("{t}\n{text}");
@@ -559,7 +567,13 @@ impl AppService {
     /// when it does not pass the checks. `note` is put first in the warnings.
     async fn structured_answer(&self, page: Linked, fetch: &FetchSettings, note: Option<String>) -> AppResult<Option<DraftAnswer>> {
         let Linked { url, ld, conv } = page;
-        match self.check_draft(conv.draft) {
+        // the recipe card's notes never cost the import: should they make the draft fail a
+        // check, the draft without them is checked instead
+        let checked = match (self.check_draft(conv.draft.clone()), conv.body_without_notes) {
+            (Err(_), Some(body)) => self.check_draft(Draft { body, ..conv.draft }),
+            (r, _) => r,
+        };
+        match checked {
             Ok((mut draft, mut more)) => {
                 // no AI: suggestions from the page's own labels and the title, existing labels only
                 let labels = self.existing_labels().await.unwrap_or_default();
@@ -733,7 +747,8 @@ impl AppService {
                         return None;
                     }
                 };
-                let ld = jsonld::find_recipe(&page.html)?;
+                let page_html = page.html;
+                let ld = crate::blocking::run(&crate::blocking::COMPUTE, move || jsonld::find_recipe(&page_html)).await.ok().flatten()?;
                 let conv = convert::structured_draft(&ld, page.url.as_str())?;
                 Some((i, Linked { url: page.url, ld, conv }))
             });
@@ -1029,7 +1044,8 @@ impl AppService {
         let (max, max_thumb) = (self.cfg.images.max_bytes, self.cfg.images.max_thumb_bytes);
         for (k, img) in images.into_iter().enumerate() {
             let n = k + 1;
-            let prepared = crate::blocking::run(&crate::blocking::PICTURE, move || crate::imagegen::prepare_original(img.bytes, max, max_thumb)).await;
+            let gate = crate::imagegen::gate_for(&img.bytes);
+            let prepared = crate::blocking::run_picture(gate, move || crate::imagegen::prepare_original(img.bytes, max, max_thumb)).await;
             let why = match prepared {
                 Ok(Ok(p)) => match self.upload_image_raw(p.full, "image/jpeg", Some((p.thumb, "image/jpeg"))).await {
                     Ok((_, up)) => {
@@ -1051,8 +1067,10 @@ impl AppService {
                     tracing::info!(picture = n, why = %why, "draft: a picture was not kept with the draft");
                     if why.contains("lowest quality") {
                         format!("it does not fit in {max} bytes (IMAGE_MAX_BYTES), even at the lowest quality")
-                    } else if why.contains("px per side") {
-                        format!("it is larger than {} pixels on a side", crate::imagegen::DECODE_MAX_SIDE)
+                    } else if crate::imagegen::is_too_large(&why) {
+                        // names the limit: "the picture is 48.0 megapixels (8000x6000); the
+                        // server reads pictures up to 40 megapixels. Make it smaller and try again"
+                        why
                     } else {
                         "it could not be read as a picture".to_string()
                     }

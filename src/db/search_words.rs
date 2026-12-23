@@ -123,19 +123,29 @@ fn upper_bound(f: &str) -> Option<String> {
     Some(chars.into_iter().collect())
 }
 
-/// [`expansions`] of the search text of a list or facet query (none without one).
-pub(super) async fn expansions_of(pool: &Pool, q: &crate::models::ListQuery) -> AppResult<Expansions> {
-    match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) => expansions(pool, t).await,
-        None => Ok(Expansions::new()),
-    }
+/// The search text of a list or facet query, read once per request: parsed and checked against
+/// the limits ([`fts::read`]), and what the vocabulary says about its words ([`expansions`]).
+pub(super) struct Prepared {
+    pub parsed: fts::Parsed,
+    pub ex: Expansions,
+}
+
+/// The search text of a list or facet query, prepared ([`Prepared`]); `None` without one
+/// (no `q`, or only white space). Every search of the recipe list and the facets, on both
+/// backends and from every entry (HTTP, MCP), passes here, so this is where the limits of
+/// [`fts::read`] hold: a text over one is a 400 before any statement is run.
+pub(super) async fn prepare(pool: &Pool, q: &crate::models::ListQuery) -> AppResult<Option<Prepared>> {
+    let Some(t) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
+    let parsed = fts::read(t)?;
+    let ex = expansions(pool, &parsed).await?;
+    Ok(Some(Prepared { parsed, ex }))
 }
 
 /// The completions of every fragment of `query` ([`fts::fragments`]): up to
 /// [`fts::MAX_EXPANSIONS`] words per fragment, the shortest first, then in byte order; and
 /// which of its [`fts::known_candidates`] the vocabulary holds. One statement; none when the
 /// search has no fragment.
-pub(super) async fn expansions(pool: &Pool, query: &str) -> AppResult<Expansions> {
+pub(super) async fn expansions(pool: &Pool, query: &fts::Parsed) -> AppResult<Expansions> {
     let mut out = Expansions::new();
     let ranges: Vec<(String, String)> = fts::fragments(query).into_iter().filter_map(|f| upper_bound(&f).map(|hi| (f, hi))).collect();
     let candidates = fts::known_candidates(query);

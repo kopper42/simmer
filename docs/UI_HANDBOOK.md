@@ -995,6 +995,69 @@ line of every kind. "Recipes on a list" too: preview, commit, rescale, remove, r
 the ones after bring the AI's answers; `OFFERS` and
 `ADD_SAMPLE` give Garlic Pasta a line of every kind.
 
+### Meal plan (views/meal-plan*.js, css/meal-plan.css)
+
+The plan of docs/MEAL_PLAN.md (sections 2.1 to 2.4) against its section 4. Everything follows
+`state.mealPlan()` (GET /api/me `meal_plan`: `enabled`, `week_start`) and the groups
+`meal_plan_read` / `meal_plan_write`: `state.mealPlanOn()` is "the switch is on and the visitor may
+read", `canWrite()` (meal-plan-common.js) "and may change". The route carries
+`needs: 'meal_plan_read'` and `feature: 'meal_plan'`: while the switch is off the router shows "Not
+available" ("The meal plan is switched off on this server…") to everyone. The shell has "Meal plan"
+(`.plan-link`, icon `calendar`, icon only, named by its tooltip) left of the cart from 600px, and an
+item of the menu above "Shopping list"; both only while `state.mealPlanOn()`.
+
+- `views/meal-plan-common.js`: the paths (`rangePath`, `entryPath`), `write()` (JSON with an
+  `Idempotency-Key`), the days (`today()`, the browser's day; `weekStart()` by `week_start`;
+  `addDays`, `dayShort`, `dayLong`, …), `entryTitle`, `amountText`, and `rememberScale(entry)`,
+  which sets the scale the recipe page remembers for the tab (`simmer-scale:<id>`) to the entry's
+  servings or factor before a card opens the recipe or Cook. So the server and the recipe page need
+  nothing of their own for "open at the planned servings".
+- `views/meal-plan.js` (`#/plan`, the week of today; `#/plan/<yyyy-mm-dd>`, the week that holds that
+  day): `.page.plan-page`, wider than the other pages (1320px). `.plan-head` with the week's title
+  and dates, `.plan-nav` (Previous, Today, Next: links, the router calls `update()`) and
+  `.plan-tools`. From 900px with a fine pointer the seven days are columns (`.plan-week`); below that
+  a list of days that starts at today in the current week, with `.plan-earlier` "Earlier this week
+  (N days)" for the days before. A day is a section with `data-day="<yyyy-mm-dd>"`: `.plan-day-head`
+  (`.plan-dow`, `.plan-dom`, `.plan-today` on today; a past day is quieter), `ul.plan-cards`, and
+  with `meal_plan_write` `.plan-add` "Add" at its foot. A card is a recipe (`.plan-card-pic`,
+  `.plan-card-title`, the servings in `.plan-card-meta`), leftovers ("Leftovers", the title, "from
+  Mon"), a note (`.plan-card-note`) or a recipe that was deleted (its stored title and
+  `.plan-card-gone` "This recipe was deleted"). A recipe card is a link (`.plan-card-link`). With
+  `meal_plan_write` each card has `button.plan-card-more`, a `menu()` by the card's kind: Open
+  recipe, Cook, Change servings…, Move…, Leftovers on another day…, Remove (a recipe); Open recipe,
+  Move…, Remove (leftovers); Edit note…, Move…, Remove (a note); Move…, Remove (a deleted recipe).
+  Without `meal_plan_write` nothing that changes the plan is shown.
+- **The Move dialog** (`dialog.plan-dialog.plan-move`): the day (the card's own included; the week on
+  screen and the next one, `.plan-days-choice`) and the place among that day's cards
+  (`.plan-place`: first, after a card, last). It works with a keyboard, a mouse and a finger, and is
+  the only way on a phone and the way to change the order within a day without a mouse. Days that
+  would break the leftovers rule are not offered: leftovers never go before their meal, a meal
+  never after its earliest leftovers, and `.plan-rule` says why ("The leftovers are on Wed; move
+  them first"). Days the page does not hold are checked by the server, and its refusal is shown in
+  `.plan-dialog-msg`.
+- **Dragging** (a mouse, where the days are columns; HTML drag and drop): a card can be dropped on
+  another day or between the cards of a day, which also reorders a day. While it is dragged the
+  card stays faint where it came from (`.is-dragging`), the day under the pointer has a dashed
+  outline, and `.plan-drop-line` shows where it will land; a day the rule forbids is not marked.
+  Escape, or a drop outside the days, puts it back. Touch does not drag. A drag is never the only
+  way: the Move dialog does the same.
+- Both ways send `PATCH /api/meal-plan/entries/{id}` with `day` and `before` or `after`; the server
+  chooses the stored position. A message ("Garlic pasta moved to Thursday 17.") offers "Undo",
+  which sends the old day and neighbour. Remove answers with a message and "Undo" too (`POST
+  .../restore`, the same entry with its id).
+- The other dialogs: `.plan-servings` (Change servings…, the stepper of "Add to list"),
+  `.plan-leftovers` (Leftovers on another day…: the meal's day and the days after), `.plan-note`.
+- Every `POLL_MS` (5 s) while the tab is visible the page asks `/api/meal-plan/changes?since=` and
+  reads the days again when the plan changed; not while a write is on its way, a dialog of the page
+  is open or a card is dragged (it reads afterwards). A 409 reads the days and says so.
+- `views/meal-plan-add.js`, loaded on first use: `openPicker({ day })`, "Add" of a day (a search over
+  the collection; before anything is typed the recipes planned lately, `GET /api/meal-plan/recent`,
+  then the newest; choosing one adds it with its own servings; "A note instead"), and
+  `openAddToPlan(recipe)`, "Add to meal plan" of the recipe page's More menu (the next 14 days
+  with what is planned on each, the servings, one button, then a message with "Open the plan").
+- The setup screen has a third tick box, "Meal plan" (unticked), and Settings a "Meal plan" section
+  (`views/settings/meal-plan.js`: the switch, the first day of the week).
+
 ### Scale sheet (views/recipe-scale.js)
 
 `openScale(recipe, opts)` opens it; `opts.anchor` (an ingredient `index`) opens it on "Ingredient"
@@ -1306,6 +1369,8 @@ Print: `css/print.css` hides the chrome, buttons and anything with `.no-print` a
 | `#/shopping` | shopping | shopping-list.js | Shopping list → the list's name | the default list; `needs: 'shopping_read'`, `feature: 'shopping'` (off: "Not available" for everyone) |
 | `#/shopping/:list` | shopping | shopping-list.js | Shopping list → the list's name | one list by id; as above |
 | `#/shopping/staples`, `/aisles`, `/foods` | shopping-staples | shopping-staples.js | <section> · Staples and aisles | as above; `params.section` (`inPlace`); read-only without `shopping_write` |
+| `#/plan` | plan | meal-plan.js | Meal plan | the week of today; `needs: 'meal_plan_read'`, `feature: 'meal_plan'` (off: "Not available" for everyone) |
+| `#/plan/:day` | plan | meal-plan.js | Meal plan | the week that holds `:day` (`yyyy-mm-dd`); as above; `params.day` (`inPlace`) |
 | `#/styleguide` | styleguide | styleguide.js | Style guide | not linked from the app |
 | anything else | not-found | (router) | Not found | |
 
@@ -1343,7 +1408,8 @@ DEV_DB=<db> dev/cargo.sh test                 # Rust, includes tests/assets.rs
   route and key state in both themes, plus the keyboard journeys, live regions, reflow at 320px,
   text spacing, forced colours and reduced motion. Add a new screen or state to its `STATES` list.
 - A console error, page error, unhandled rejection or CSP violation fails the test. The stub sends
-  the real CSP.
+  the server's CSP (`PAGE_CSP` in src/security_headers.rs; tests/security_headers.rs keeps the two
+  equal), and the journey (`run-journey.sh`) checks that the real server sends it.
 - Select by role, label and visible name, so the tests also check accessibility.
 - Pictures: `pictures.test.cjs`, with real JPEG fixtures and their thumbnails in
   `tests/ui/fixtures/images/` (`tests/ui/lib/pictures.cjs` reads them). Stub options:
@@ -1418,8 +1484,10 @@ the top of `tests/ui/tools/screenshot.cjs`. Look at every width and both themes 
   (landmarks, names, live regions). Prints cleanly: a recipe prints its title, meta, ingredients
   and method, with no chrome.
 - No console errors.
-- No inline event handlers, scripts or styles. The page stays ready for a strict CSP
-  (`script-src 'self'; style-src 'self'; img-src 'self' blob: data:`).
+- No inline event handlers, scripts or styles. The page runs under a strict CSP
+  (`script-src 'self'; style-src 'self'; img-src 'self' blob: data:`, src/security_headers.rs).
+  It cannot be framed unless `server.frame_origins` names the sites that may; do not write code
+  that needs to run inside a frame or to talk to the page around it.
 - No external requests.
 - Text from recipes and from the server always goes in as text nodes, never as HTML. The safe
   Markdown renderer for AI answers is the only exception.

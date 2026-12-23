@@ -435,12 +435,14 @@ test('a draft from a web address brings the page\'s picture (fetched by the real
     const src = await main.getAttribute('src');
     const path = src.slice(1);
     assert.match(path, PATH_RE);
-    assert.deepEqual(await G.pending(), [path.split('/')[2]], 'pending on the server, no thumbnail');
+    // the page's picture came without a thumbnail: the server made one
+    const file = path.split('/')[2];
+    assert.deepEqual((await G.pending()).sort(), [file, thumbOf(file)].sort(), 'pending on the server, with the thumbnail the server made');
     await page.waitForFunction(() => { const i = document.querySelector('.pics-main img'); return i && i.complete && i.naturalWidth === 1000; });
     await page.locator('form button[type=submit]').click();
     await page.getByRole('heading', { name: 'Page Pancakes', level: 1 }).waitFor();
     const log = await G.log();
-    assert.deepEqual(added(log[0]), ['page-pancakes.cook', path].sort());
+    assert.deepEqual(added(log[0]), ['page-pancakes.cook', path, thumbOf(path)].sort());
     assert.equal(await page.locator('.recipe-hero-btn img').getAttribute('src'), '/' + path);
   }));
 
@@ -452,6 +454,8 @@ test('original pictures: an uploaded one is saved as source_images with the reci
     await page.fill('input[name=title]', 'Card Scones');
     await page.fill('textarea[name=body]', 'Rub @butter{50%g} into @flour{200%g}.');
     await choose(page, pics(page).getByRole('button', { name: 'Add original picture' }), await pictureFile(page, 900, 1200, { seed: 53 }));
+    // the upload's answer first: "no upload running" is also true before the upload has begun
+    for (let i = 0; i < 300 && !ups.length; i += 1) await page.waitForTimeout(50);
     await noUploadsRunning(page);
     const O = ups[0].body.path;
     await page.locator('form button[type=submit]').click();

@@ -20,7 +20,7 @@ when it is opened through the proxy.
 | Area | Behaviour |
 |---|---|
 | Client address | Socket peer address. `X-Forwarded-For` is used only when the peer is in `SIMMER_TRUSTED_PROXIES`, taking the right-most address that is not itself a trusted proxy. |
-| Login rate limit | 8 attempts / 5 min per client address + username, and 30 / 5 min per client address. Over the limit: `429`. Policy details (shared addresses, invalid usernames, memory bound, startup warning) in [section 1a](#1a-login-rate-limit-policy). |
+| Login rate limit | 8 attempts / 5 min per client address + username, 30 / 5 min per client address (an IPv6 address counts as its /64), and 20 / 15 min per username from places it has not logged in from before. Over the limit: `429` with `Retry-After`. Policy details (shared addresses, known places, invalid usernames, memory bound, startup warning) in [section 1a](#1a-login-rate-limit-policy) and [LOGIN.md](LOGIN.md#too-many-attempts). |
 | HTTPS-only login | `SIMMER_REQUIRE_HTTPS_LOGIN=true`: `POST /api/login` is refused with `403` unless it came from a trusted proxy with `X-Forwarded-Proto: https`. The refusal happens before the body is read, so the password is never checked. |
 | Session cookie | `simmer_session`, HttpOnly, SameSite=Strict, Path=/, 7 days, `Secure` when `SIMMER_COOKIE_SECURE=true`. |
 | CSRF | Cookie-authenticated writes need `X-CSRF-Token`. With `SIMMER_PUBLIC_ORIGIN` set they also need `Origin` equal to it (or, without `Origin`, a `Referer` on it). A request with neither header is refused. The bearer token is for `/mcp` only; it does not authenticate the web API (docs/ACCESS.md). |
@@ -29,14 +29,23 @@ when it is opened through the proxy.
 | Revocation | Per-user and global session epochs in the `session_epochs` table. `POST /api/sessions/revoke {"uid": "…"}` and `POST /api/sessions/revoke-all` (an administrator's session). Logout ends the user's sessions **on every device**, because a per-user epoch cannot single out one cookie. |
 | Membership re-check | Every `SIMMER_AUTHZ_RECHECK_SECS` (default 900 s) per user, cached in memory. Removal from the group or allow-list ends access at the next check. If LDAP is unreachable, a recent positive result is kept for one more interval, then writes get `503`. |
 | Bearer token | Compared in constant time (both sides hashed with SHA-256, then compared byte-wise without early exit). |
+| Browser security headers | Every answer: `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin` (a link out of the page carries no address of this server; requests to the server itself keep `Referer`, which the CSRF check reads when there is no `Origin`), `X-Frame-Options: DENY`. The page (`/`, in setup mode too) and the service worker `/sw.js`: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`, also on their `304`. Pictures: `default-src 'none'`. Every other answer: `default-src 'none'; frame-ancestors 'none'`. With `server.frame_origins` set (sites that may show Simmer in a frame, [HOME_ASSISTANT.md](HOME_ASSISTANT.md#simmer-in-a-dashboard-panel)), the page alone (`/`, its `304`, every coding; never in setup mode) ends in `frame-ancestors 'self' <the listed origins>` instead and carries no `X-Frame-Options`; every other answer, the service worker included, stays as described. `GET /api/settings`, `GET /api/mcp/connection` and the two answers that make an MCP token: `Cache-Control: no-store`. A header a route sets itself is never replaced. Do not set these headers in the proxy as well: a second `Content-Security-Policy` is applied on top of the first, and two copies of the others can disagree. HSTS is the proxy's (section 2, step 5). |
 | Compression | Simmer compresses its own answers ([section 1b](#1b-compression)), with or without a proxy. A proxy's `encode` leaves them alone and compresses only what Simmer sent as it is. |
 
 ### 1a. Login rate limit policy
 
 Implemented in `auth::login_rate_hit`, called by `AppService::check_login_rate` before the password is checked.
 
-- **Counted:** every login attempt, refused ones included, in fixed 5-minute windows. Two buckets: client address + username
-  (8 per window) and client address alone (30 per window). Either one over its limit answers `429 busy`.
+- **Counted:** every login attempt, right or wrong, in fixed windows. Three buckets, checked in this order: client address
+  alone (30 per 5 minutes), client address + username (8 per 5 minutes), and username across all addresses (20 per 15
+  minutes). The first one over its limit answers `429 busy` with `Retry-After` (the seconds until that window ends), and the
+  attempt is not counted in the buckets after it.
+- **Address:** an IPv4 address as it is (an IPv4-mapped IPv6 address counts as its IPv4 address); an IPv6 address as its /64
+  network, so fresh addresses from one home line are one client.
+- **Known places:** the username bucket does not apply to, and does not count, an attempt from an address (IPv4 or IPv6 /64)
+  the name has logged in from successfully before: the 32 most recent, each for 180 days, kept in the database
+  (`user_state.login_known_address`). A stranger can keep a name refused for new places while they keep sending, and for at
+  most 15 minutes after they stop; the owner still gets in from home. See [LOGIN.md](LOGIN.md#too-many-attempts).
 - **Shared addresses:** when the client address is loopback (`127.0.0.1`, `::1`, or an IPv4-mapped loopback) or `unknown`, the
   per-address bucket is **not** applied. Such an address is a same-host reverse proxy that is not in `SIMMER_TRUSTED_PROXIES`, or a user
   on the host itself, and many people share it; counting them together would let one person (or a typo loop) lock everyone out.
@@ -44,7 +53,7 @@ Implemented in `auth::login_rate_hit`, called by `AppService::check_login_rate` 
   that address, but it is then shared by everyone behind the proxy.
 - **Invalid usernames:** a username that is not a valid uid (empty, too long, characters outside the uid alphabet) is counted
   under one shared key, `<invalid>`, per address. Arbitrary strings therefore cannot create new entries.
-- **Memory bound:** at most 10,000 keys, each an address (capped at 64 characters) plus a valid uid. At the cap, expired
+- **Memory bound:** at most 10,000 keys, each an address key (capped at 64 characters), a valid uid, or both. At the cap, expired
   windows are dropped first, then the oldest window that is still below its limit; a window at its limit is never
   dropped, and when every window is at its limit a new key is refused with `429`. The map stays well below a few MiB whatever the clients send.
 - **Startup warning:** `simmer serve` logs `CONFIGURATION WARNING` at error level when `SIMMER_TRUSTED_PROXIES` is empty

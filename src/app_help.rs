@@ -19,6 +19,8 @@ pub struct Switches {
     pub ai: Vec<&'static str>,
     /// `shopping_lists`: the shopping lists are switched on.
     pub shopping_lists: bool,
+    /// `meal_plan`: the meal plan is switched on.
+    pub meal_plan: bool,
     /// `mcp`: AI assistants may connect (`mcp.mode` is not off).
     pub mcp: bool,
     /// `picture_drafts`: drafts from pictures (a vision model is set up).
@@ -34,6 +36,7 @@ impl Switches {
         Switches {
             ai: Feature::ALL.iter().filter(|f| s.cfg.feature(**f).is_available()).map(|f| f.key()).collect(),
             shopping_lists: s.shopping_enabled(),
+            meal_plan: s.meal_plan_enabled(),
             mcp: s.cfg.mcp.mode != McpMode::Off,
             picture_drafts: drafts["image"].as_bool().unwrap_or(false),
             video: drafts["video"].as_bool().unwrap_or(false),
@@ -45,6 +48,7 @@ impl Switches {
     pub fn holds(&self, key: &str) -> bool {
         match key {
             "shopping_lists" => self.shopping_lists,
+            "meal_plan" => self.meal_plan,
             "mcp" => self.mcp,
             "picture_drafts" => self.picture_drafts,
             "video" => self.video,
@@ -54,7 +58,7 @@ impl Switches {
 }
 
 /// Every key a `needs:` line may name.
-pub const KEYS: &[&str] = &["ask", "smart_scale", "drafts", "picture_gen", "shopping", "shopping_lists", "mcp", "picture_drafts", "video"];
+pub const KEYS: &[&str] = &["ask", "smart_scale", "drafts", "picture_gen", "shopping", "shopping_lists", "meal_plan", "mcp", "picture_drafts", "video"];
 
 /// One section of the guide: its text (heading included) and its `needs:` keys.
 struct Section {
@@ -135,6 +139,7 @@ mod tests {
         Switches {
             ai: vec!["ask", "smart_scale", "drafts", "picture_gen", "shopping"],
             shopping_lists: true,
+            meal_plan: true,
             mcp: true,
             picture_drafts: true,
             video: true,
@@ -160,11 +165,11 @@ mod tests {
     #[test]
     fn sections_follow_the_switches() {
         let on = guide(&all_on());
-        for h in ["## Shopping lists", "## Pictures made by AI", "## Adding from a video", "## AI assistants (MCP)", "## Variations", "## Smart scaling with AI"] {
+        for h in ["## Shopping lists", "## Meal plan", "## Pictures made by AI", "## Adding from a video", "## AI assistants (MCP)", "## Variations", "## Smart scaling with AI"] {
             assert!(on.contains(h), "{h} missing with everything on");
         }
         let off = guide(&Switches::default());
-        for h in ["## Shopping lists", "## Pictures made by AI", "## Adding from a video", "## AI assistants (MCP)", "## Variations", "## Smart scaling with AI", "## Home: Ask"] {
+        for h in ["## Shopping lists", "## Meal plan", "## Pictures made by AI", "## Adding from a video", "## AI assistants (MCP)", "## Variations", "## Smart scaling with AI", "## Home: Ask"] {
             assert!(!off.contains(h), "{h} present with everything off");
         }
         for h in ["## About Simmer", "## A recipe's page", "## Cook mode", "## Importing and the sample recipes"] {
@@ -174,6 +179,11 @@ mod tests {
         let lists_only = Switches { shopping_lists: true, ..Switches::default() };
         let g = guide(&lists_only);
         assert!(g.contains("## Shopping lists") && !g.contains("## Shopping list suggestions by AI"), "{g}");
+        // the plan's own switch: its section, and its list section only with the lists on too
+        let plan_only = Switches { meal_plan: true, ..Switches::default() };
+        let g = guide(&plan_only);
+        assert!(g.contains("## Meal plan") && !g.contains("## Shopping list from the meal plan") && !g.contains("## Shopping lists"), "{g}");
+        assert!(guide(&all_on()).contains("## Shopping list from the meal plan"));
     }
 
     #[test]

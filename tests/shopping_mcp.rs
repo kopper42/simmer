@@ -4,7 +4,8 @@
 //! preview-then-commit flow with a question answered, `preview_expired` with its fresh preview,
 //! ticking by name (applied, ambiguous, not found), conflicts, idempotent replay, the caller in
 //! `added_by` / `checked_by` and in the outbox row (also for the stdio actor), and read-only
-//! mode, where every shopping write answers `mcp_read_only` and changes nothing.
+//! mode, where every shopping write answers `mcp_read_only` and changes nothing; the preview and
+//! the commit with `plan` (a list built from the meal plan), and refused while the plan is off.
 //! tests/mcp_modes.rs checks the listing in each mode and with the switch on and off.
 //!
 //! Needs TEST_DATABASE_URL (skips without it). The tests share the database, so each holds
@@ -459,6 +460,56 @@ async fn an_expired_preview_answers_with_a_fresh_one() {
     let e = fail(&app, "shopping_lists_add_recipes", commit).await;
     assert_eq!((s(&e["code"]), s(&e["reason"])), ("preview_expired".into(), "expired".into()), "{e}");
     assert!(e["preview"]["preview_token"].is_string());
+}
+
+// ----- from the meal plan ------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_preview_and_the_commit_build_a_list_from_the_meal_plan() {
+    let (fx, _g) = fixture!(|c: &mut Config| {
+        c.shopping.enabled = true;
+        c.meal_plan.enabled = true;
+    });
+    let pool = &fx.svc.pool;
+    let plan_tables = [pool.pick("user_state.meal_plan_entry", "user_state_meal_plan_entry").to_string()];
+    let refs: Vec<&str> = plan_tables.iter().map(String::as_str).collect();
+    testing::truncate(pool, &refs, "CASCADE").await;
+    let app = simmer::routes::app(fx.svc.clone());
+    for (day, recipe) in [("2026-12-21", "leek-soup"), ("2026-12-23", "onion-stew")] {
+        let req = serde_json::from_value(json!({"day": day, "recipe": recipe})).unwrap();
+        fx.svc.meal_plan_create(&req, None).await.expect("plan");
+    }
+    // the preview takes `plan` and no `recipes`, and writes nothing
+    let body = json!({"plan": {"from": "2026-12-21", "to": "2026-12-27"}});
+    call(&app, "shopping_lists_list", json!({})).await; // the defaults are made on first use
+    let before = snapshot(pool).await;
+    let p = call(&app, "shopping_lists_preview_add", body.clone()).await;
+    assert_eq!(snapshot(pool).await, before, "the preview wrote nothing");
+    let actions: Vec<(String, String)> = p["plan"]["entries"].as_array().unwrap().iter().map(|e| (s(&e["title"]), s(&e["action"]))).collect();
+    assert_eq!(actions, vec![("Leek soup".into(), "add".into()), ("Onion stew".into(), "add".into())], "{p}");
+    // the commit takes the same `plan`
+    let mut commit = body.clone();
+    commit["preview_token"] = p["preview_token"].clone();
+    commit["learned"] = p["learned"].clone();
+    commit["answers"] = json!({"q1": {"use": "apart"}});
+    let v = call(&app, "shopping_lists_add_recipes", commit).await;
+    let days: Vec<String> = v["detail"]["recipes"].as_array().unwrap().iter().map(|r| s(&r["plan_day"])).collect();
+    assert_eq!(days, ["2026-12-21", "2026-12-23"], "{v}");
+    assert_eq!(outbox(pool).await.iter().map(|r| s(&r["kind"])).collect::<Vec<_>>(), ["plan_applied"]);
+    // `plan` and `recipes` together are refused
+    let e = fail(&app, "shopping_lists_preview_add", json!({"plan": {"from": "2026-12-21", "to": "2026-12-27"}, "recipes": [{"recipe": "leek-soup"}]})).await;
+    assert_eq!(s(&e["code"]), "bad_request", "{e}");
+}
+
+#[tokio::test]
+async fn with_the_plan_switched_off_a_build_from_it_is_refused() {
+    let (fx, _g) = fixture!();
+    let app = simmer::routes::app(fx.svc.clone());
+    let e = fail(&app, "shopping_lists_preview_add", json!({"plan": {"from": "2026-12-21", "to": "2026-12-27"}})).await;
+    assert_eq!((s(&e["code"]), s(&e["feature"])), ("feature_off".into(), "meal_plan".into()), "{e}");
+    let e = fail(&app, "shopping_lists_add_recipes", json!({"plan": {"from": "2026-12-21", "to": "2026-12-27"}, "preview_token": "sp1.1.00"})).await;
+    assert_eq!((s(&e["code"]), s(&e["feature"])), ("feature_off".into(), "meal_plan".into()), "{e}");
+    call(&app, "shopping_lists_preview_add", json!({"recipes": [{"recipe": "leek-soup"}]})).await;
 }
 
 // ----- ticking by name ---------------------------------------------------------------------------

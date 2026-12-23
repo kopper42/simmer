@@ -13,6 +13,8 @@ for cooking and an endpoint that lets AI assistants work on the collection.**
   is a commit, and the collection is yours without an export.
 - **Made for the kitchen.** Search, tags, scaling, timers, and a cooking view that shows one
   step at a time on a phone or tablet.
+- **Plan the week.** A shared meal plan of recipes, leftovers and notes by day, and a shopping
+  list built from it. Off by default.
 - **Open or private.** A kitchen tablet with no login, a family server with accounts, or
   anything between.
 - **AI if you want it.** Draft a recipe from a web page, a photo or a video link, and ask
@@ -33,11 +35,11 @@ for cooking and an endpoint that lets AI assistants work on the collection.**
 
 ## Quick start
 
-You need Docker with compose (or Podman) on an amd64 machine. This is release **0.1.0-rc.9**:
+You need Docker with compose (or Podman) on an amd64 machine. This is release **0.1.0-rc.10**:
 
 ```bash
 mkdir simmer && cd simmer
-curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.9/deploy/compose/single/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.10/deploy/compose/single/compose.yaml
 docker compose up -d
 docker compose logs simmer | grep 'setup code'
 ```

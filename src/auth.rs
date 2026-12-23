@@ -36,6 +36,7 @@ use uuid::Uuid;
 use crate::config::{Config, IpNet};
 use crate::db::{self, Pool};
 use crate::error::{AppError, AppResult};
+use crate::fixed_window::{Bucket, FixedWindow, WhenFull};
 use crate::ldap::{authorize, AuthzPolicy, BoxFut, Decision, Directory, LdapDirectory, LdapMethod};
 
 pub const SESSION_COOKIE: &str = "simmer_session";
@@ -333,17 +334,29 @@ impl ClientAddr {
 }
 
 // ----- login rate limit ----------------------------------------------------------------------
+//
+// The policy is described at `AppService::check_login_rate`; the numbers are provisional.
 
-/// Window of the login rate limit, in seconds.
+/// Window of the two limits per address, in seconds.
 pub const LOGIN_RATE_WINDOW_SECS: u64 = 300;
-/// Attempts per client address + username per window.
+/// Attempts per address key ([`login_addr_key`]) + user name per window.
 pub const LOGIN_RATE_MAX_PER_USER: u32 = 8;
-/// Attempts per client address per window (not applied to shared addresses, see
-/// [`is_shared_client_key`]).
+/// Attempts per address key per window (not applied to shared addresses, see
+/// [`is_shared_client_key`]). Room for a household behind one IPv4 address or one IPv6 /64.
 pub const LOGIN_RATE_MAX_PER_ADDR: u32 = 30;
-/// Most keys the limiter keeps. Each key is short (an address plus a valid uid of at most
+/// Window of the limit per user name across all addresses, in seconds. Also the longest time
+/// an attacker who stops can keep a name refused.
+pub const LOGIN_RATE_NAME_WINDOW_SECS: u64 = 900;
+/// Attempts per user name per [`LOGIN_RATE_NAME_WINDOW_SECS`] from addresses the name has not
+/// logged in from before. So at most 20 × 96 = 1920 guesses a day against one name.
+pub const LOGIN_RATE_MAX_PER_NAME: u32 = 20;
+/// Most keys the limiter keeps. Each key is short (an address key plus a valid uid of at most
 /// 64 bytes), so the map stays well under a few MiB.
 pub const LOGIN_RATE_MAX_ENTRIES: usize = 10_000;
+/// Address keys remembered per user name ([`crate::db::known_logins`]): the most recent ones.
+pub const KNOWN_ADDR_KEEP: i64 = 32;
+/// A remembered address key whose last successful login is older than this no longer counts.
+pub const KNOWN_ADDR_MAX_AGE_SECS: u64 = 180 * 24 * 3600;
 
 /// A client key ([`ClientAddr::key`]) that many different people may share: loopback (a
 /// same-host reverse proxy that is not in `TRUSTED_PROXIES`, or someone on the host) or
@@ -352,50 +365,96 @@ pub fn is_shared_client_key(key: &str) -> bool {
     key == "unknown" || key.parse::<IpAddr>().map(|ip| ip.to_canonical().is_loopback()).unwrap_or(false)
 }
 
-/// Count one login attempt from client `addr` for `uid` at time `now` in the limiter map
-/// (key -> (window start, count)) and say whether it is allowed. See
-/// `AppService::check_login_rate` for the policy. Bounded: at most
-/// [`LOGIN_RATE_MAX_ENTRIES`] keys, of bounded length.
-pub fn login_rate_hit(m: &mut HashMap<String, (u64, u32)>, now: u64, addr: &str, uid: &str) -> bool {
-    // bound the key parts before they are used: an address key is an IP or "unknown"
-    // (cap it anyway), a uid must be valid or it shares one bucket
-    let addr: String = addr.chars().take(64).collect();
-    let uid = if valid_uid(uid) { uid.trim().to_ascii_lowercase() } else { "<invalid>".to_string() };
-    let mut keys = vec![(format!("user:{addr}|{uid}"), LOGIN_RATE_MAX_PER_USER)];
+/// The address part of every login limit key, from a client key ([`ClientAddr::key`]): an IPv4
+/// address as it is (an IPv4-mapped IPv6 address counts as its IPv4 address), an IPv6 address
+/// as its /64 network (`2001:db8:1:2::/64`), because one home line gets a whole /64 and could
+/// otherwise send each attempt from a fresh address. IPv6 loopback stays `::1`, so it is still
+/// a shared key. Anything else (`unknown`) is kept, cut to 64 characters.
+pub fn login_addr_key(addr: &str) -> String {
+    let addr = addr.trim();
+    match addr.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Ok(IpAddr::V6(v6)) if v6.is_loopback() => v6.to_string(),
+        Ok(IpAddr::V6(v6)) => {
+            let net = std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1));
+            format!("{net}/64")
+        }
+        Err(_) => addr.chars().take(64).collect(),
+    }
+}
+
+/// The user name part of the limit keys: the name without blanks, in lowercase (the key of a
+/// local account, [`crate::accounts::key`]). `None` for a name that is not a valid uid: such a
+/// login is refused anyway, and has no bucket of its own.
+pub fn login_name_key(uid: &str) -> Option<String> {
+    valid_uid(uid).then(|| uid.trim().to_ascii_lowercase())
+}
+
+/// A login attempt the limiter refused: answered 429 `busy` with `Retry-After`, the seconds
+/// until the window of the refusing limit ends (never more than that window). The message does
+/// not say which limit refused or whether the name exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginRefused {
+    pub retry_after: u64,
+}
+
+impl LoginRefused {
+    pub fn message(&self) -> String {
+        let minutes = self.retry_after.div_ceil(60).max(1);
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
+        format!("too many login attempts; try again in {minutes} {unit}")
+    }
+}
+
+impl axum::response::IntoResponse for LoginRefused {
+    fn into_response(self) -> axum::response::Response {
+        let mut r = AppError::Busy(self.message()).into_response();
+        r.headers_mut().insert(header::RETRY_AFTER, axum::http::HeaderValue::from(self.retry_after));
+        r
+    }
+}
+
+/// The limiter for logins, empty. A full table of live entries refuses a new key rather than
+/// forget a live lock-out ([`WhenFull::Refuse`]).
+pub fn login_limiter() -> FixedWindow {
+    FixedWindow::new(LOGIN_RATE_MAX_ENTRIES, WhenFull::Refuse)
+}
+
+const ADDR_BUCKET: Bucket = Bucket { limit: LOGIN_RATE_MAX_PER_ADDR, window: LOGIN_RATE_WINDOW_SECS };
+const USER_BUCKET: Bucket = Bucket { limit: LOGIN_RATE_MAX_PER_USER, window: LOGIN_RATE_WINDOW_SECS };
+const NAME_BUCKET: Bucket = Bucket { limit: LOGIN_RATE_MAX_PER_NAME, window: LOGIN_RATE_NAME_WINDOW_SECS };
+
+/// The limits of one address: count an attempt from client `addr` for `uid` at `now` in the
+/// limiter ([`login_limiter`]), first per address key (not for a shared one), then per address
+/// key + name. An attempt the first refuses is not counted in the second. `Err(seconds)` when
+/// refused. The limit per name is [`login_rate_hit_name`].
+pub fn login_rate_hit_here(m: &mut FixedWindow, now: u64, addr: &str, uid: &str) -> Result<(), u64> {
+    // bound the key parts before they are used: an address key is an IP, a /64 or "unknown"
+    // (cut anyway), a uid must be valid or it shares one bucket
+    let addr = login_addr_key(addr);
+    let uid = login_name_key(uid).unwrap_or_else(|| "<invalid>".to_string());
     if !is_shared_client_key(&addr) {
-        keys.push((format!("addr:{addr}"), LOGIN_RATE_MAX_PER_ADDR));
+        m.hit(now, &format!("addr:{addr}"), ADDR_BUCKET)?;
     }
-    let mut allowed = true;
-    let limit_of = |k: &str| if k.starts_with("user:") { LOGIN_RATE_MAX_PER_USER } else { LOGIN_RATE_MAX_PER_ADDR };
-    for (key, max) in keys {
-        if !m.contains_key(&key) && m.len() >= LOGIN_RATE_MAX_ENTRIES {
-            m.retain(|_, (start, _)| now.saturating_sub(*start) <= LOGIN_RATE_WINDOW_SECS);
-            if m.len() >= LOGIN_RATE_MAX_ENTRIES {
-                // Still full of live entries: forget the oldest one that is below its limit.
-                // An entry at or over its limit is never dropped, since that would lift a live
-                // lock-out (an attacker filling the map with fresh names could otherwise reset
-                // their own address limit). If every entry is at its limit, there is no room to
-                // count this key: refuse (fail closed) until entries expire.
-                let victim = m.iter().filter(|(k, (_, n))| *n < limit_of(k)).min_by_key(|(_, (start, _))| *start).map(|(k, _)| k.clone());
-                match victim {
-                    Some(k) => {
-                        m.remove(&k);
-                    }
-                    None => {
-                        allowed = false;
-                        continue;
-                    }
-                }
-            }
-        }
-        let e = m.entry(key).or_insert((now, 0));
-        if now.saturating_sub(e.0) > LOGIN_RATE_WINDOW_SECS {
-            *e = (now, 0);
-        }
-        e.1 = e.1.saturating_add(1);
-        allowed &= e.1 <= max;
+    m.hit(now, &format!("user:{addr}|{uid}"), USER_BUCKET)
+}
+
+/// The limit per user name across all addresses: count an attempt for `name` (a
+/// [`login_name_key`]) at `now`. Only for an attempt from an address key the name has not
+/// logged in from before (`AppService::check_login_rate`). `Err(seconds)` when refused.
+pub fn login_rate_hit_name(m: &mut FixedWindow, now: u64, name: &str) -> Result<(), u64> {
+    m.hit(now, &format!("name:{name}"), NAME_BUCKET)
+}
+
+/// One whole attempt, as `AppService::check_login_rate` makes it: the limits of the address,
+/// then, unless the name has logged in from this address key before (`known`), the limit of
+/// the name. `Err(seconds)` when refused.
+pub fn login_rate_hit(m: &mut FixedWindow, now: u64, addr: &str, uid: &str, known: bool) -> Result<(), u64> {
+    login_rate_hit_here(m, now, addr, uid)?;
+    match login_name_key(uid) {
+        Some(name) if !known => login_rate_hit_name(m, now, &name),
+        _ => Ok(()),
     }
-    allowed
 }
 
 /// Startup warnings for a deployment where the login rate limit cannot tell clients apart:
@@ -1255,37 +1314,146 @@ mod tests {
 mod login_rate_tests {
     use super::*;
 
+    /// One attempt from `addr` for `uid` at `now`, from an address the name has not logged in from.
+    fn hit(m: &mut FixedWindow, now: u64, addr: &str, uid: &str) -> bool {
+        login_rate_hit(m, now, addr, uid, false).is_ok()
+    }
+
     #[test]
     fn per_user_and_per_address_limits() {
-        let mut m = HashMap::new();
+        let mut m = login_limiter();
         for _ in 0..8 {
-            assert!(login_rate_hit(&mut m, 1000, "192.0.2.1", "alice"));
+            assert!(hit(&mut m, 1000, "192.0.2.1", "alice"));
         }
-        assert!(!login_rate_hit(&mut m, 1000, "192.0.2.1", "alice"), "9th attempt for alice");
-        assert!(login_rate_hit(&mut m, 1000, "192.0.2.1", "bob"), "bob from the same address is not locked out by alice's bucket");
-        assert!(login_rate_hit(&mut m, 1000, "192.0.2.2", "alice"), "alice from another address");
+        assert!(!hit(&mut m, 1000, "192.0.2.1", "alice"), "9th attempt for alice");
+        assert!(hit(&mut m, 1000, "192.0.2.1", "bob"), "bob from the same address is not locked out by alice's bucket");
+        assert!(hit(&mut m, 1000, "192.0.2.2", "alice"), "alice from another address");
         // spraying usernames from one routable address hits the per-address limit
-        let mut m = HashMap::new();
-        let ok = (0..40).filter(|i| login_rate_hit(&mut m, 1000, "192.0.2.9", &format!("u{i}"))).count();
+        let mut m = login_limiter();
+        let ok = (0..40).filter(|i| hit(&mut m, 1000, "192.0.2.9", &format!("u{i}"))).count();
         assert_eq!(ok, LOGIN_RATE_MAX_PER_ADDR as usize);
-        // the window expires
-        assert!(login_rate_hit(&mut m, 1000 + LOGIN_RATE_WINDOW_SECS + 1, "192.0.2.9", "u99"));
+        // the window is over once its length has passed, not a second later
+        assert!(!hit(&mut m, 1000 + LOGIN_RATE_WINDOW_SECS - 1, "192.0.2.9", "u98"));
+        assert!(hit(&mut m, 1000 + LOGIN_RATE_WINDOW_SECS, "192.0.2.9", "u99"));
     }
 
     #[test]
     fn a_shared_loopback_address_never_locks_out_other_usernames() {
-        let mut m = HashMap::new();
+        let mut m = login_limiter();
         for i in 0..100 {
-            login_rate_hit(&mut m, 1000, "127.0.0.1", &format!("guess{i}"));
+            hit(&mut m, 1000, "127.0.0.1", &format!("guess{i}"));
         }
-        assert!(login_rate_hit(&mut m, 1000, "127.0.0.1", "alex"), "behind an unconfigured same-host proxy");
-        assert!(login_rate_hit(&mut m, 1000, "::1", "alex"));
-        assert!(login_rate_hit(&mut m, 1000, "unknown", "alex"));
+        assert!(hit(&mut m, 1000, "127.0.0.1", "alex"), "behind an unconfigured same-host proxy");
+        assert!(hit(&mut m, 1000, "::1", "alex"));
+        assert!(hit(&mut m, 1000, "unknown", "alex"));
         for _ in 0..8 {
-            login_rate_hit(&mut m, 1000, "127.0.0.1", "victim");
+            hit(&mut m, 1000, "127.0.0.1", "victim");
         }
-        assert!(!login_rate_hit(&mut m, 1000, "127.0.0.1", "victim"), "the per-username limit still applies");
+        assert!(!hit(&mut m, 1000, "127.0.0.1", "victim"), "the per-username limit still applies");
         assert!(is_shared_client_key("::ffff:127.0.0.1") && !is_shared_client_key("192.0.2.1"));
+        assert!(is_shared_client_key(&login_addr_key("::1")) && is_shared_client_key(&login_addr_key("::ffff:127.0.0.1")));
+    }
+
+    #[test]
+    fn address_keys_are_ipv4_exact_and_ipv6_by_64() {
+        assert_eq!(login_addr_key("192.0.2.7"), "192.0.2.7");
+        assert_eq!(login_addr_key("::ffff:192.0.2.7"), "192.0.2.7", "an IPv4-mapped address is its IPv4 address");
+        assert_eq!(login_addr_key("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:db8:1:2::/64");
+        assert_eq!(login_addr_key("2001:db8:1:2::1"), login_addr_key("2001:db8:1:2:ffff::9"));
+        assert_ne!(login_addr_key("2001:db8:1:2::1"), login_addr_key("2001:db8:1:3::1"));
+        assert_eq!(login_addr_key("::1"), "::1");
+        assert_eq!(login_addr_key("unknown"), "unknown");
+        assert_eq!(login_addr_key(&"x".repeat(200)).len(), 64);
+    }
+
+    #[test]
+    fn fresh_ipv6_addresses_in_one_64_share_the_limits() {
+        let mut m = login_limiter();
+        // a new address of the same /64 for every attempt
+        let ok = (0..20).filter(|i| hit(&mut m, 1000, &format!("2001:db8:1:2::{:x}", i + 1), "alice")).count();
+        assert_eq!(ok, LOGIN_RATE_MAX_PER_USER as usize);
+        assert!(hit(&mut m, 1000, "2001:db8:1:3::1", "alice"), "another /64 is another address");
+        // spraying names from fresh addresses of one /64 meets the per-address limit
+        let mut m = login_limiter();
+        let ok = (0..40).filter(|i| hit(&mut m, 1000, &format!("2001:db8:9:9::{:x}", i + 1), &format!("u{i}"))).count();
+        assert_eq!(ok, LOGIN_RATE_MAX_PER_ADDR as usize);
+    }
+
+    #[test]
+    fn a_name_is_limited_across_addresses() {
+        let mut m = login_limiter();
+        let ok = (0..30).filter(|i| hit(&mut m, 1000, &format!("198.51.100.{i}"), "admin")).count();
+        assert_eq!(ok, LOGIN_RATE_MAX_PER_NAME as usize, "20 from many addresses, then the name is refused");
+        let retry = login_rate_hit(&mut m, 1000 + 60, "203.0.113.1", "admin", false).unwrap_err();
+        assert_eq!(retry, LOGIN_RATE_NAME_WINDOW_SECS - 60, "Retry-After is the time until the window ends");
+        assert!(retry <= LOGIN_RATE_NAME_WINDOW_SECS);
+        // another name is not touched, and the window ends
+        assert!(hit(&mut m, 1000, "203.0.113.1", "bob"));
+        assert!(hit(&mut m, 1000 + LOGIN_RATE_NAME_WINDOW_SECS + 1, "203.0.113.2", "admin"));
+    }
+
+    #[test]
+    fn a_known_address_is_spared_by_the_name_limit_and_not_counted_in_it() {
+        let mut m = login_limiter();
+        for i in 0..LOGIN_RATE_MAX_PER_NAME {
+            assert!(hit(&mut m, 1000, &format!("198.51.100.{i}"), "admin"));
+        }
+        assert!(!hit(&mut m, 1000, "198.51.100.200", "admin"), "the name is full for unknown addresses");
+        assert!(login_rate_hit(&mut m, 1000, "192.0.2.50", "admin", true).is_ok(), "the owner's known address still gets in");
+        // a known address counts only in its own buckets, never in the name's
+        let mut m = login_limiter();
+        for _ in 0..LOGIN_RATE_MAX_PER_USER {
+            assert!(login_rate_hit(&mut m, 1000, "192.0.2.50", "admin", true).is_ok());
+        }
+        assert!(login_rate_hit(&mut m, 1000, "192.0.2.50", "admin", true).is_err(), "the 8 per address + name still hold for a known address");
+        assert_eq!(m.count(1000, "name:admin"), 0, "nothing was counted against the name");
+    }
+
+    #[test]
+    fn a_refused_address_does_not_lock_the_name_elsewhere() {
+        let mut m = login_limiter();
+        for _ in 0..50 {
+            hit(&mut m, 1000, "198.51.100.1", "alice");
+        }
+        assert_eq!(m.count(1000, "name:alice"), LOGIN_RATE_MAX_PER_USER, "only the attempts the address let through count against the name");
+        assert!(hit(&mut m, 1000, "198.51.100.2", "alice"), "alice from another address");
+        // an attempt the address bucket refused is not counted per address + name
+        let mut m = login_limiter();
+        for i in 0..LOGIN_RATE_MAX_PER_ADDR {
+            hit(&mut m, 1000, "198.51.100.3", &format!("u{i}"));
+        }
+        assert!(!hit(&mut m, 1000, "198.51.100.3", "carol"));
+        assert_eq!(m.count(1000, "user:198.51.100.3|carol"), 0);
+    }
+
+    #[test]
+    fn the_map_stays_bounded() {
+        let mut m = login_limiter();
+        // fresh /64s and fresh names: every attempt makes three keys (enough to fill the map)
+        for i in 0..(LOGIN_RATE_MAX_ENTRIES as u32 / 3 + 200) {
+            let _ = hit(&mut m, 1000, &format!("2001:db8:{:x}:{:x}::1", i >> 16, i & 0xffff), &format!("n{i}"));
+            assert!(m.len() <= LOGIN_RATE_MAX_ENTRIES);
+        }
+        assert_eq!(m.len(), LOGIN_RATE_MAX_ENTRIES);
+        // the entries below their limit made room: a name at its limit is kept
+        let mut m = login_limiter();
+        for i in 0..LOGIN_RATE_MAX_PER_NAME {
+            hit(&mut m, 1000, &format!("198.51.100.{i}"), "admin");
+        }
+        for i in 0..(LOGIN_RATE_MAX_ENTRIES as u32 / 3 + 200) {
+            let _ = hit(&mut m, 1001, &format!("10.{}.{}.{}", i >> 16, (i >> 8) & 0xff, i & 0xff), &format!("x{i}"));
+        }
+        assert!(m.len() <= LOGIN_RATE_MAX_ENTRIES);
+        assert!(!hit(&mut m, 1002, "203.0.113.9", "admin"), "a name at its limit is never dropped to make room");
+    }
+
+    #[test]
+    fn the_refusal_names_the_wait_and_not_the_limit() {
+        assert_eq!(LoginRefused { retry_after: 1 }.message(), "too many login attempts; try again in 1 minute");
+        assert_eq!(LoginRefused { retry_after: 61 }.message(), "too many login attempts; try again in 2 minutes");
+        let r = axum::response::IntoResponse::into_response(LoginRefused { retry_after: 120 });
+        assert_eq!(r.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "120");
     }
 
     #[test]

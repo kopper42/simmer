@@ -26,8 +26,9 @@ import { closeAllModals, errorBanner, loading, skeleton } from './ui.js';
  * @property {object} [extra]     fixed params merged into ctx.params
  * @property {string[]} [inPlace] params whose change the view's update() handles, like a change
  *                               of the query: the page is not built again for it
- * @property {'shopping'} [feature] a switch of the server the page needs (GET /api/me `shopping.enabled`):
- *                               while it is off the page says so, whoever the visitor is
+ * @property {'shopping'|'meal_plan'} [feature] a switch of the server the page needs (GET /api/me
+ *                               `shopping.enabled`, `meal_plan.enabled`; FEATURES below): while it is
+ *                               off the page says so, whoever the visitor is
  */
 
 /** The route table, in match order. */
@@ -55,6 +56,9 @@ export const ROUTES = Object.freeze([
   // (views/shopping-staples.js); the view switches between them itself
   { name: 'shopping-staples', re: /^\/shopping\/(staples|aisles|foods)$/, keys: ['section'], view: 'shopping-staples', title: 'Staples and aisles', needs: 'shopping_read', feature: 'shopping', inPlace: ['section'] },
   { name: 'shopping', re: /^\/shopping(?:\/([^/]+))?$/, keys: ['list'], view: 'shopping-list', title: 'Shopping list', needs: 'shopping_read', feature: 'shopping' },
+  // the meal plan (views/meal-plan.js): #/plan is the week of today, #/plan/<yyyy-mm-dd> the week
+  // that holds that day; the view moves between weeks itself
+  { name: 'plan', re: /^\/plan(?:\/(\d{4}-\d{2}-\d{2}))?$/, keys: ['day'], view: 'meal-plan', title: 'Meal plan', needs: 'meal_plan_read', feature: 'meal_plan', inPlace: ['day'] },
   { name: 'styleguide', re: /^\/styleguide$/, keys: [], view: 'styleguide', title: 'Style guide' },
 ]);
 
@@ -75,6 +79,16 @@ export const link = Object.freeze({
   import: () => '#/import',
   shopping: (list) => '#/shopping' + (list ? '/' + encodeURIComponent(list) : ''),
   staples: (section) => '#/shopping/' + (section || 'staples'),
+  plan: (day) => '#/plan' + (day ? '/' + encodeURIComponent(day) : ''),
+});
+
+/**
+ * The switches of the server a route can need (`feature`): whether it is on, and what the page
+ * says while it is off.
+ */
+const FEATURES = Object.freeze({
+  shopping: { on: () => state.shopping().enabled, off: 'The shopping lists are switched off on this server. An administrator can switch them on in Settings.' },
+  meal_plan: { on: () => state.mealPlan().enabled, off: 'The meal plan is switched off on this server. An administrator can switch it on in Settings.' },
 });
 
 const loaders = {
@@ -90,6 +104,7 @@ const loaders = {
   import: () => import('../views/import.js'),
   'shopping-list': () => import('../views/shopping-list.js'),
   'shopping-staples': () => import('../views/shopping-staples.js'),
+  'meal-plan': () => import('../views/meal-plan.js'),
   styleguide: () => import('../views/styleguide.js'),
 };
 
@@ -286,7 +301,8 @@ async function render({ force = false, first = false } = {}) {
   // goes to the login and comes back here afterwards (shared links and QR codes too).
   const walled = state.walled();
   // a page whose switch is off on the server says so (behind the login wall the login comes first)
-  const switchedOff = !walled && route.feature === 'shopping' && !state.shopping().enabled;
+  const feature = route.feature ? FEATURES[route.feature] : null;
+  const switchedOff = !walled && !!feature && !feature.on();
   const lacks = route.name === 'login' || switchedOff ? null : walled ? 'read' : route.needs && !state.can(route.needs) ? route.needs : null;
   document.documentElement.toggleAttribute('data-wall', walled);
   if (lacks && state.loginWouldHelp(lacks)) {
@@ -311,7 +327,7 @@ async function render({ force = false, first = false } = {}) {
     setTitle('Not available');
     currentView = { route, params, query, module: null, hash };
     for (const fn of [...routeListeners]) { try { fn(current()); } catch (e) { console.error(e); } }
-    setKids(main, notAllowed(null, 'The shopping lists are switched off on this server. An administrator can switch them on in Settings.'));
+    setKids(main, notAllowed(null, feature.off));
     afterShow({ first, y });
     return;
   }
@@ -387,7 +403,7 @@ function afterShow({ first, y }) {
 
 const LACKS = Object.freeze({
   read: 'read the recipes', add: 'add recipes', modify: 'change recipes', remove: 'delete recipes', note: 'add notes', ai: 'use the AI features', admin: 'open this page',
-  shopping_read: 'see the shopping lists',
+  shopping_read: 'see the shopping lists', meal_plan_read: 'see the meal plan',
 });
 /** The page for a route this visitor may not use, where logging in would not help (`message`: a reason of its own). */
 function notAllowed(group, message) {

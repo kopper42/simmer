@@ -68,7 +68,8 @@ impl Shell {
 
     /// The router to hand to the listener: every request goes to the current mode's router.
     pub fn router(&self) -> Router {
-        Router::new().fallback(dispatch).with_state(self.clone())
+        // the security headers on whatever the mode's router answers, the starting 503 included
+        Router::new().fallback(dispatch).with_state(self.clone()).layer(axum::middleware::from_fn(crate::security_headers::layer))
     }
 
     /// Setup mode on this shell: the state (for its code) with the shell serving the setup
@@ -284,6 +285,9 @@ pub async fn run(opts: Options, env: HashMap<String, String>, loaded: Loaded) ->
     let cfg = loaded.config.clone();
     // The data directory of a first start does not exist yet.
     std::fs::create_dir_all(&cfg.data_dir).map_err(|e| anyhow::anyhow!("cannot create the data directory {}: {e}", cfg.data_dir.display()))?;
+    // the git version, found and logged once: below 2.37 the import from an https:// git
+    // address is refused (src/git/version.rs)
+    crate::git::version::installed().await;
     let shell = Shell::new();
     let setup = match mode_of(&loaded, &env).await? {
         // mode_of has answered the question
@@ -320,8 +324,10 @@ pub async fn run(opts: Options, env: HashMap<String, String>, loaded: Loaded) ->
     // A request cut off there is the same as a crash in the middle of it, which every
     // write is built to survive (the next start reconciles the clone with the remote).
     let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
-    // connect info gives the gate the socket peer (client address / trusted-proxy check)
-    let serve = axum::serve(listener, shell.router().into_make_service_with_connect_info::<std::net::SocketAddr>()).with_graceful_shutdown(async move {
+    // The accept loop of src/listen.rs: axum::serve's, plus the time to send a request head
+    // and the cap on open connections (src/overload.rs). It puts the socket peer into every
+    // request (ConnectInfo) for the gate (client address / trusted-proxy check).
+    let serve = crate::listen::serve(listener, shell.router(), crate::listen::ServeLimits::default(), async move {
         let signal = stop_signal().await;
         tracing::info!(signal, "stopping: no new connections, waiting for requests in flight");
         let _ = stopping.send(());

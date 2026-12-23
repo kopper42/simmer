@@ -860,7 +860,7 @@ async fn accounts_are_exported_and_imported_as_hashes() {
     accounts::create(&a.pool, "Uma", "password-u", "user").await.unwrap();
 
     let doc = simmer::user_state::export(&a.pool).await.unwrap();
-    assert_eq!((&doc["format"], &doc["version"]), (&json!("recipe-server-user-state"), &json!(simmer::user_state::EXPORT_VERSION)));
+    assert_eq!((&doc["format"], &doc["version"]), (&json!("recipe-server-user-state"), &json!(simmer::user_state::EXPORT_VERSION_WITHOUT_PLAN)));
     assert!(doc.get("user_preferences").is_none(), "no colour themes: they are kept by each browser");
     let rows = doc["accounts"].as_array().unwrap();
     assert_eq!(rows.iter().map(|r| (r["name"].as_str().unwrap(), r["role"].as_str().unwrap())).collect::<Vec<_>>(), [("admin", "admin"), ("Uma", "user")]);

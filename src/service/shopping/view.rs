@@ -369,6 +369,8 @@ pub async fn detail(conn: &mut Conn, list: &ListRow, hint: UnitHint) -> AppResul
                 base_servings: lr.base_servings,
                 scale_factor: lr.scale_factor,
                 parent_id: lr.parent_id.map(|u| u.to_string()),
+                plan_entry_id: lr.plan_entry_id.clone(),
+                plan_day: lr.plan_day.map(|d| d.format("%Y-%m-%d").to_string()),
                 item_ids: feeds.remove(&lr.id).unwrap_or_default(),
                 added_by: lr.added_by.clone(),
                 added_at: lr.added_at,

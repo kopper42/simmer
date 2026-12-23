@@ -10,13 +10,14 @@
 //! [`open_write_check`] (it did not come from another web site) and [`OpenWriteLimiter`]
 //! (a limit per client address).
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+
+use crate::fixed_window::{Bucket, FixedWindow, WhenFull};
 
 /// A group of endpoints with one access level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,11 +44,27 @@ pub enum Group {
     /// Changing the shopping lists: their lines, ticks, the recipes on them, the staples, the
     /// aisles and their order.
     ShoppingWrite,
+    /// Seeing the meal plan (docs/MEAL_PLAN.md). Whether the plan is switched on at all is
+    /// `[meal_plan] enabled`, answered by the handler.
+    MealPlanRead,
+    /// Changing the meal plan: adding, changing, moving and removing its entries.
+    MealPlanWrite,
 }
 
 impl Group {
-    pub const ALL: [Group; 9] =
-        [Group::Read, Group::Add, Group::Modify, Group::Remove, Group::Note, Group::Ai, Group::Admin, Group::ShoppingRead, Group::ShoppingWrite];
+    pub const ALL: [Group; 11] = [
+        Group::Read,
+        Group::Add,
+        Group::Modify,
+        Group::Remove,
+        Group::Note,
+        Group::Ai,
+        Group::Admin,
+        Group::ShoppingRead,
+        Group::ShoppingWrite,
+        Group::MealPlanRead,
+        Group::MealPlanWrite,
+    ];
 
     /// The key in the `[access]` table and in the `can` object of `GET /api/me`.
     pub fn name(self) -> &'static str {
@@ -61,6 +78,8 @@ impl Group {
             Group::Admin => "admin",
             Group::ShoppingRead => "shopping_read",
             Group::ShoppingWrite => "shopping_write",
+            Group::MealPlanRead => "meal_plan_read",
+            Group::MealPlanWrite => "meal_plan_write",
         }
     }
 
@@ -76,6 +95,8 @@ impl Group {
             Group::Admin => "ACCESS_ADMIN",
             Group::ShoppingRead => "ACCESS_SHOPPING_READ",
             Group::ShoppingWrite => "ACCESS_SHOPPING_WRITE",
+            Group::MealPlanRead => "ACCESS_MEAL_PLAN_READ",
+            Group::MealPlanWrite => "ACCESS_MEAL_PLAN_WRITE",
         }
     }
 
@@ -91,18 +112,21 @@ impl Group {
             Group::Admin => "use the administration features",
             Group::ShoppingRead => "see the shopping lists",
             Group::ShoppingWrite => "change the shopping lists",
+            Group::MealPlanRead => "see the meal plan",
+            Group::MealPlanWrite => "change the meal plan",
         }
     }
 
-    /// The groups whose requests change something: the recipes, or the shopping lists. Open
-    /// to `anyone`, they need the protection of open editing.
+    /// The groups whose requests change something: the recipes, the shopping lists or the meal
+    /// plan. Open to `anyone`, they need the protection of open editing.
     pub fn changes(self) -> bool {
-        matches!(self, Group::Add | Group::Modify | Group::Remove | Group::Note | Group::ShoppingWrite)
+        matches!(self, Group::Add | Group::Modify | Group::Remove | Group::Note | Group::ShoppingWrite | Group::MealPlanWrite)
     }
 
-    /// The shopping list groups. They never follow `read`: a list shows what a household buys.
+    /// The groups of household data: the shopping lists and the meal plan. They never follow
+    /// `read`: a list shows what a household buys, a plan what it eats.
     pub fn shopping(self) -> bool {
-        matches!(self, Group::ShoppingRead | Group::ShoppingWrite)
+        matches!(self, Group::ShoppingRead | Group::ShoppingWrite | Group::MealPlanRead | Group::MealPlanWrite)
     }
 
     fn index(self) -> usize {
@@ -182,12 +206,12 @@ impl Preset {
     }
 
     /// The level a group has under this preset when its own key is not set. No preset opens
-    /// the shopping lists to `anyone`, also where it opens reading.
+    /// the shopping lists or the meal plan to `anyone`, also where it opens reading.
     pub fn level(self, g: Group) -> Level {
         match (self, g) {
             (_, Group::Admin) => Level::Admin,
-            (Preset::Kiosk, Group::ShoppingRead | Group::ShoppingWrite) => Level::Off,
-            (_, Group::ShoppingRead | Group::ShoppingWrite) => Level::User,
+            (Preset::Kiosk, g) if g.shopping() => Level::Off,
+            (_, g) if g.shopping() => Level::User,
             (Preset::Kiosk, Group::Read) => Level::Anyone,
             (Preset::Kiosk, Group::Ai) => Level::User,
             (Preset::Kiosk, _) => Level::Off,
@@ -319,6 +343,9 @@ impl AccessConfig {
         if self.level(Group::ShoppingRead) == Level::Anyone {
             w.push("access: shopping_read = anyone: people who are not logged in may see the shopping lists".to_string());
         }
+        if self.level(Group::MealPlanRead) == Level::Anyone {
+            w.push("access: meal_plan_read = anyone: people who are not logged in may see the meal plan".to_string());
+        }
         // the shopping lists are not recipes: being open to more people than reading is no contradiction
         let read = self.level(Group::Read);
         let wider: Vec<Group> = Group::ALL.into_iter().filter(|g| *g != Group::Read && !g.shopping() && wider_than(self.level(*g), read)).collect();
@@ -352,14 +379,23 @@ impl AccessConfig {
     }
 }
 
-/// What the groups of open editing change, in words: "recipes", "the shopping lists", or both.
-pub fn what_changes(open: &[Group]) -> &'static str {
-    let recipes = open.iter().any(|g| g.changes() && !g.shopping());
-    let lists = open.contains(&Group::ShoppingWrite);
-    match (recipes, lists) {
-        (true, true) => "recipes and the shopping lists",
-        (false, true) => "the shopping lists",
-        _ => "recipes",
+/// What the groups of open editing change, in words: "recipes", "the shopping lists", "the
+/// meal plan", or several of them ("recipes and the shopping lists").
+pub fn what_changes(open: &[Group]) -> String {
+    let mut parts = vec![];
+    if open.iter().any(|g| g.changes() && !g.shopping()) {
+        parts.push("recipes");
+    }
+    if open.contains(&Group::ShoppingWrite) {
+        parts.push("the shopping lists");
+    }
+    if open.contains(&Group::MealPlanWrite) {
+        parts.push("the meal plan");
+    }
+    match parts.as_slice() {
+        [] => "recipes".to_string(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
@@ -407,6 +443,10 @@ pub enum Rule {
     AnyOf(&'static [Group]),
     /// Allowed when every one of the groups allows it.
     AllOf(&'static [Group]),
+    /// The administrator role, whatever the level of the `admin` group is (also with
+    /// `admin = "user"`), and none of the groups switched off. For what hands out accounts,
+    /// password hashes or the whole server: an ordinary user must never reach it.
+    Administrator(&'static [Group]),
 }
 
 /// The four groups that change recipes: whoever may make a change may ask what became of it.
@@ -419,7 +459,7 @@ impl Rule {
         match self {
             Rule::Always | Rule::Signed | Rule::Account => vec![],
             Rule::Group(g) => vec![*g],
-            Rule::AnyOf(gs) | Rule::AllOf(gs) => gs.to_vec(),
+            Rule::AnyOf(gs) | Rule::AllOf(gs) | Rule::Administrator(gs) => gs.to_vec(),
         }
     }
 
@@ -452,6 +492,19 @@ impl Rule {
                     .copied()
                     .unwrap_or(Decision::Allow)
             }
+            Rule::Administrator(gs) => {
+                // "switched off" first, for the administrator too, as for `AllOf`; then the
+                // role alone, not the level of the `admin` group
+                if let Some(g) = gs.iter().find(|g| cfg.level(**g) == Level::Off) {
+                    Decision::Off(*g)
+                } else {
+                    match v {
+                        Visitor::Admin => Decision::Allow,
+                        Visitor::User => Decision::Forbidden(Group::Admin),
+                        Visitor::Anonymous => Decision::Login(Some(Group::Admin)),
+                    }
+                }
+            }
         }
     }
 
@@ -460,6 +513,10 @@ impl Rule {
     /// editing. The AI group counts too, so another web site cannot spend the model's time
     /// through a visitor's browser.
     pub fn open_to_everyone(&self, cfg: &AccessConfig) -> bool {
+        // an administrator's rule never lets someone without a session through
+        if matches!(self, Rule::Administrator(_)) {
+            return false;
+        }
         self.groups().iter().any(|g| (g.changes() || *g == Group::Ai) && cfg.level(*g) == Level::Anyone)
     }
 
@@ -473,6 +530,8 @@ impl Rule {
             Rule::Group(g) => format!("`{}`", g.name()),
             Rule::AnyOf(gs) => join(gs, " or "),
             Rule::AllOf(gs) => join(gs, " and "),
+            Rule::Administrator(gs) if gs.is_empty() => "an administrator".into(),
+            Rule::Administrator(gs) => format!("an administrator; {} not off", join(gs, ", ")),
         }
     }
 }
@@ -607,43 +666,32 @@ pub fn open_write_check(headers: &HeaderMap, own_host: Option<&str>, public_orig
 pub const OPEN_WRITE_MAX_ENTRIES: usize = 10_000;
 
 /// Counts the changes each client address makes without a session, in fixed windows. The
-/// key is [`crate::auth::ClientAddr::key`], so addresses behind a proxy are told apart only
-/// when the proxy is in `TRUSTED_PROXIES` (as for the login limit); otherwise every visitor
-/// shares the proxy's count.
+/// key is [`crate::auth::ClientAddr::key`] as a login address key
+/// ([`crate::auth::login_addr_key`]): an IPv6 address counts as its /64, so one home line
+/// cannot get a fresh count per address. Addresses behind a proxy are told apart only when the
+/// proxy is in `TRUSTED_PROXIES` (as for the login limit); otherwise every visitor shares the
+/// proxy's count. A full table forgets its oldest entry
+/// ([`crate::fixed_window::WhenFull::EvictOldest`]): refusing new addresses would let one
+/// sender with many addresses shut everyone else out of open editing.
 #[derive(Debug)]
 pub struct OpenWriteLimiter {
-    max: u32,
-    window: u64,
-    /// address -> (window start, count)
-    hits: Mutex<HashMap<String, (u64, u32)>>,
+    bucket: Bucket,
+    hits: Mutex<FixedWindow>,
 }
 
 impl OpenWriteLimiter {
     pub fn new(cfg: &AccessConfig) -> Self {
-        Self { max: cfg.open_write_limit, window: cfg.open_write_window_secs, hits: Mutex::new(HashMap::new()) }
+        Self {
+            bucket: Bucket { limit: cfg.open_write_limit, window: cfg.open_write_window_secs },
+            hits: Mutex::new(FixedWindow::new(OPEN_WRITE_MAX_ENTRIES, WhenFull::EvictOldest)),
+        }
     }
 
-    /// Count one request from `addr` at time `now` (seconds). `Err` carries the seconds
+    /// Count one request from client `addr` at time `now` (seconds). `Err` carries the seconds
     /// until the address may try again.
     pub fn hit(&self, now: u64, addr: &str) -> Result<(), u64> {
-        let key: String = addr.chars().take(64).collect();
-        let mut m = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        if !m.contains_key(&key) && m.len() >= OPEN_WRITE_MAX_ENTRIES {
-            m.retain(|_, (start, _)| now.saturating_sub(*start) < self.window);
-            if m.len() >= OPEN_WRITE_MAX_ENTRIES {
-                // full of live entries: refuse rather than forget someone's count
-                return Err(self.window);
-            }
-        }
-        let e = m.entry(key).or_insert((now, 0));
-        if now.saturating_sub(e.0) >= self.window {
-            *e = (now, 0);
-        }
-        if e.1 >= self.max {
-            return Err((e.0 + self.window).saturating_sub(now).max(1));
-        }
-        e.1 += 1;
-        Ok(())
+        let key = crate::auth::login_addr_key(addr);
+        self.hits.lock().unwrap_or_else(|e| e.into_inner()).hit(now, &key, self.bucket)
     }
 }
 
@@ -676,24 +724,24 @@ mod tests {
 
     #[test]
     fn presets_and_overrides() {
-        // read add modify remove note ai admin shopping_read shopping_write
-        assert_eq!(levels(&AccessConfig::from_lookup(lookup(&[])).unwrap()), "anyone user user user user user admin user user");
+        // read add modify remove note ai admin shopping_read shopping_write meal_plan_read meal_plan_write
+        assert_eq!(levels(&AccessConfig::from_lookup(lookup(&[])).unwrap()), "anyone user user user user user admin user user user user");
         assert_eq!(AccessConfig::from_lookup(lookup(&[])).unwrap(), AccessConfig::default());
-        assert_eq!(levels(&AccessConfig::preset(Preset::Shared)), "anyone user user user user user admin user user");
-        assert_eq!(levels(&AccessConfig::preset(Preset::Kiosk)), "anyone off off off off user admin off off");
-        assert_eq!(levels(&AccessConfig::preset(Preset::Private)), "user user user user user user admin user user");
+        assert_eq!(levels(&AccessConfig::preset(Preset::Shared)), "anyone user user user user user admin user user user user");
+        assert_eq!(levels(&AccessConfig::preset(Preset::Kiosk)), "anyone off off off off user admin off off off off");
+        assert_eq!(levels(&AccessConfig::preset(Preset::Private)), "user user user user user user admin user user user user");
         let c = AccessConfig::from_lookup(lookup(&[("ACCESS_PRESET", "Kiosk"), ("ACCESS_ADD", "anyone"), ("ACCESS_NOTE", " ANYONE "), ("ACCESS_REMOVE", "admin")])).unwrap();
-        assert_eq!((c.preset, levels(&c).as_str()), (Preset::Kiosk, "anyone anyone off admin anyone user admin off off"));
+        assert_eq!((c.preset, levels(&c).as_str()), (Preset::Kiosk, "anyone anyone off admin anyone user admin off off off off"));
         assert_eq!(c.open_editing(), vec![Group::Add, Group::Note]);
         // the shopping lists are never open to anyone through a preset, even where reading is
         for p in Preset::ALL {
-            for g in [Group::ShoppingRead, Group::ShoppingWrite] {
+            for g in [Group::ShoppingRead, Group::ShoppingWrite, Group::MealPlanRead, Group::MealPlanWrite] {
                 assert_ne!(p.level(g), Level::Anyone, "{p:?} {g:?}");
             }
         }
         // an administrator may open them explicitly
         let c = AccessConfig::from_lookup(lookup(&[("ACCESS_SHOPPING_READ", "anyone"), ("ACCESS_SHOPPING_WRITE", "anyone")])).unwrap();
-        assert_eq!(levels(&c), "anyone user user user user user admin anyone anyone");
+        assert_eq!(levels(&c), "anyone user user user user user admin anyone anyone user user");
         assert_eq!(c.open_editing(), vec![Group::ShoppingWrite]);
     }
 
@@ -735,6 +783,26 @@ mod tests {
         assert_eq!(d(Rule::AnyOf(&[Group::Note, Group::Remove]), Visitor::Anonymous), Login(Some(Group::Remove)));
         assert_eq!(d(Rule::AnyOf(&[Group::Note, Group::Add]), Visitor::User), Allow);
         assert_eq!(d(Rule::AnyOf(&[Group::Note]), Visitor::Admin), Off(Group::Note));
+        // the administrator role, whatever `admin` says; off is off for everyone
+        let full = Rule::Administrator(&[Group::Read, Group::Admin]);
+        for admin_level in [Level::Admin, Level::User] {
+            let c = AccessConfig::preset(Preset::Shared).with(Group::Admin, admin_level);
+            assert_eq!(full.decide(&c, Visitor::Anonymous), Login(Some(Group::Admin)), "{admin_level:?}");
+            assert_eq!(full.decide(&c, Visitor::User), Forbidden(Group::Admin), "{admin_level:?}: a user is no administrator");
+            assert_eq!(full.decide(&c, Visitor::Admin), Allow, "{admin_level:?}");
+            assert_eq!(Rule::AllOf(&[Group::Read, Group::Admin]).decide(&c, Visitor::User).allowed(), admin_level == Level::User, "the group's level is not the role");
+        }
+        for off in [Group::Read, Group::Admin] {
+            let c = AccessConfig::preset(Preset::Shared).with(Group::Admin, Level::User).with(off, Level::Off);
+            for v in Visitor::ALL {
+                assert_eq!(full.decide(&c, v), Off(off), "{off:?} off, {v:?}");
+            }
+        }
+        let c = AccessConfig::preset(Preset::Private).with(Group::Read, Level::Off).with(Group::Admin, Level::Off);
+        assert_eq!(full.decide(&c, Visitor::Admin), Off(Group::Read), "the first group switched off is named");
+        assert_eq!(full.groups(), vec![Group::Read, Group::Admin]);
+        assert_eq!(full.doc(), "an administrator; `read`, `admin` not off");
+        assert!(!Rule::Administrator(&[Group::Add]).open_to_everyone(&AccessConfig::preset(Preset::Shared).with(Group::Add, Level::Anyone)));
         assert_eq!((Login(None).status(), Forbidden(Group::Add).status(), Off(Group::Add).status()), (StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN));
         assert_eq!((Login(None).code(), Forbidden(Group::Add).code(), Off(Group::Add).code()), ("unauthorized", "forbidden", "switched_off"));
     }
@@ -744,11 +812,11 @@ mod tests {
         let c = AccessConfig::preset(Preset::Kiosk).with(Group::Add, Level::Anyone);
         assert_eq!(
             c.can(Visitor::Anonymous),
-            json!({"read": true, "add": true, "modify": false, "remove": false, "note": false, "ai": false, "admin": false, "shopping_read": false, "shopping_write": false})
+            json!({"read": true, "add": true, "modify": false, "remove": false, "note": false, "ai": false, "admin": false, "shopping_read": false, "shopping_write": false, "meal_plan_read": false, "meal_plan_write": false})
         );
         assert_eq!(
             c.can(Visitor::Admin),
-            json!({"read": true, "add": true, "modify": false, "remove": false, "note": false, "ai": true, "admin": true, "shopping_read": false, "shopping_write": false})
+            json!({"read": true, "add": true, "modify": false, "remove": false, "note": false, "ai": true, "admin": true, "shopping_read": false, "shopping_write": false, "meal_plan_read": false, "meal_plan_write": false})
         );
         assert_eq!(AccessConfig::default().can(Visitor::User)["shopping_write"], true);
         assert_eq!(AccessConfig::default().can(Visitor::Anonymous)["shopping_read"], false);
@@ -769,6 +837,14 @@ mod tests {
         assert!(Rule::Group(Group::ShoppingWrite).open_to_everyone(&c));
         assert!(!Rule::Group(Group::ShoppingRead).open_to_everyone(&c));
         assert!(!CHANGES.contains(&Group::ShoppingWrite));
+        // the meal plan is household data like the lists, worded for itself
+        let c = AccessConfig::preset(Preset::Private).with(Group::MealPlanRead, Level::Anyone).with(Group::MealPlanWrite, Level::Anyone);
+        let w = c.warnings(Some("https://recipes.example")).join("\n");
+        assert!(w.contains("may change the meal plan (access: meal_plan_write = anyone)") && w.contains("may see the meal plan"), "{w}");
+        assert!(!w.contains("more people than read"), "the plan is not recipes: {w}");
+        assert!(Rule::Group(Group::MealPlanWrite).open_to_everyone(&c));
+        let c = c.with(Group::Add, Level::Anyone).with(Group::ShoppingWrite, Level::Anyone);
+        assert_eq!(what_changes(&c.open_editing()), "recipes, the shopping lists and the meal plan");
     }
 
     fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -833,13 +909,28 @@ mod tests {
         assert_eq!(l.hit(1010, "192.0.2.1"), Err(50), "the fourth change waits for the rest of the window");
         assert!(l.hit(1010, "192.0.2.2").is_ok(), "another address has its own count");
         assert!(l.hit(1060, "192.0.2.1").is_ok(), "a new window");
-        // the map is bounded: full of live entries, a new address is refused, an old one still counted
+        // an IPv6 address counts as its /64, an IPv4-mapped address as IPv4
+        for i in 1..=3 {
+            assert!(l.hit(1010, &format!("2001:db8:1:2::{i}")).is_ok());
+        }
+        assert!(l.hit(1010, "2001:db8:1:2::99").is_err(), "a fresh address of the same /64 shares its count");
+        assert!(l.hit(1010, "2001:db8:1:3::1").is_ok(), "another /64 is another address");
+        assert!(l.hit(1010, "::ffff:192.0.2.2").is_ok());
+        assert!(l.hit(1010, "::ffff:192.0.2.2").is_ok());
+        assert!(l.hit(1010, "192.0.2.2").is_err(), "the mapped and the plain address share one count");
+        // the map is bounded: full of live entries, a new address is still counted and the
+        // oldest entry is forgotten
         let l = OpenWriteLimiter::new(&c);
         for i in 0..OPEN_WRITE_MAX_ENTRIES {
-            assert!(l.hit(1000, &format!("a{i}")).is_ok());
+            let addr = format!("10.{}.{}.{}", i >> 16, (i >> 8) & 0xff, i & 0xff);
+            // 10.0.0.0 is the oldest; the rest come later
+            let at = if i == 0 { 990 } else { 1000 + (i / 1000) as u64 };
+            for _ in 0..3 {
+                assert!(l.hit(at, &addr).is_ok());
+            }
         }
-        assert!(l.hit(1001, "new").is_err());
-        assert!(l.hit(1001, "a0").is_ok());
-        assert!(l.hit(1061, "new").is_ok(), "expired entries make room");
+        assert!(l.hit(1011, "192.0.2.200").is_ok(), "a new address is counted in a full table");
+        assert!(l.hit(1011, "10.0.0.0").is_ok(), "the oldest entry was forgotten, so its count starts over");
+        assert!(l.hit(1011, "10.0.39.15").is_err(), "the newest entry keeps its count");
     }
 }

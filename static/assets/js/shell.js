@@ -11,7 +11,8 @@
 // `can.add`, so it shows in a kiosk where anyone may add. "Shopping list" (an icon link in the bar
 // from 600px, and an item of the menu) follows `shopping.enabled` and `can.shopping_read`; both
 // carry the number of lines still to buy on the default list, when there are any
-// (core/shop-count.js). Behind the
+// (core/shop-count.js). "Meal plan" (a calendar icon left of the cart from 600px, and an item of
+// the menu above "Shopping list") follows `meal_plan.enabled` and `can.meal_plan_read`. Behind the
 // login wall of a private server (`can.read` false) the bar is the wordmark and the menu with
 // Theme and Log in.
 //
@@ -136,6 +137,9 @@ export function initShell() {
   // the number of lines to buy, in the icon's corner; the link's name says it (paintShopCount)
   const shopBadge = el('span', { class: 'shop-link-count', 'aria-hidden': 'true', hidden: true });
   shopLink.append(shopBadge);
+  // the meal plan: a calendar icon left of the cart from 600px, named by its tooltip (on a phone it
+  // is in the menu, as the cart is; css/meal-plan.css)
+  const planLink = button({ label: 'Meal plan', icon: 'calendar', iconOnly: true, variant: 'quiet', href: router.link.plan(), class: 'plan-link' });
   // a timer of any length, not from a recipe step
   const timerBtn = button({ label: 'Start a timer', icon: 'timer', iconOnly: true, variant: 'quiet', class: 'timer-new', onClick: openTimerDialog });
   // the way back of the page on screen (its `.back-link`, see watchBack), first in the bar
@@ -144,9 +148,9 @@ export function initShell() {
     backBtn,
     el('a', { class: 'wordmark', href: '#/', 'aria-label': 'Simmer, all recipes' }, icon('steam', { class: 'mark' }), el('span', {}, 'Simmer')),
     form, searchClose,
-    el('div', { class: 'topbar-end' }, searchToggle, shopLink, timerBtn, addBtn, account)));
+    el('div', { class: 'topbar-end' }, searchToggle, planLink, shopLink, timerBtn, addBtn, account)));
 
-  parts = { topbar, footer, banners, account, addBtn, shopLink, shopBadge, timerBtn, q, mainEl, form, searchToggle };
+  parts = { topbar, footer, banners, account, addBtn, planLink, shopLink, shopBadge, timerBtn, q, mainEl, form, searchToggle };
   watchBack(mainEl, topbar, backBtn);
   initTheme();
   renderMenu();
@@ -268,6 +272,7 @@ function menuItems() {
   const groups = [
     s.user ? [{ header: [el('strong', { class: 'menu-user' }, s.user), el('span', { class: 'muted small menu-role' }, s.admin ? 'Administrator' : 'Logged in')] }] : [],
     [NARROW.matches && state.can('read') && { label: 'Start a timer', icon: 'timer', onSelect: openTimerDialog },
+      state.mealPlanOn() && { label: 'Meal plan', icon: 'calendar', href: router.link.plan() },
       state.shoppingOn() && { label: 'Shopping list', icon: 'cart', href: router.link.shopping(), ...(toBuy() ? { count: toBuy() } : {}) },
       state.can('read') && { label: 'Library', icon: 'book', href: '#/library' }],
     [{ label: 'Theme', icon: 'palette', onSelect: () => openThemeDialog() },
@@ -289,15 +294,16 @@ function menuItems() {
  * move) and drawn when it closes.
  */
 function renderMenu() {
-  const { account, addBtn, shopLink, timerBtn, topbar } = parts;
+  const { account, addBtn, planLink, shopLink, timerBtn, topbar } = parts;
   const s = state.getSession();
   addBtn.hidden = !state.can('add');
+  planLink.hidden = !state.mealPlanOn();
   shopLink.hidden = !state.shoppingOn();
   paintShopCount();
   timerBtn.hidden = !state.can('read');
   topbar.classList.toggle('is-walled', state.walled());
   // nothing about the menu changed: keep the button (a dialog opened from it returns focus there)
-  const key = JSON.stringify([s.user, s.admin, s.local, s.can, s.mcp, s.shopping.enabled, state.loginPossible(), s.user ? null : loginHref(), ytdlpMark(s), NARROW.matches, toBuy(), install.available()]);
+  const key = JSON.stringify([s.user, s.admin, s.local, s.can, s.mcp, s.shopping.enabled, s.mealPlan.enabled, state.loginPossible(), s.user ? null : loginHref(), ytdlpMark(s), NARROW.matches, toBuy(), install.available()]);
   if (menuCtl && key === menuKey) return;
   if (menuCtl && menuCtl.isOpen()) { menuStale = true; return; }
   menuStale = false;

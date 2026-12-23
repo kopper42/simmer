@@ -97,8 +97,62 @@ administrator. An administrator from LDAP may manage the local accounts too. Wit
 `[auth.local] enabled = false` they answer 403 `local_accounts_off`.
 
 Wrong passwords at `POST /api/login` and at `PUT /api/me/password` are counted by the same
-limit: 8 attempts per client address and name in 5 minutes, 30 per address (429 `busy` after
-that).
+limit, described in the next section.
+
+### Too many attempts
+
+Every login attempt counts, right or wrong, before the password is checked. The same rules
+hold for local accounts and directory users; the name is counted in lowercase. The address
+is the client's address as the server sees it (behind a proxy listed in
+`SIMMER_TRUSTED_PROXIES`, the forwarded one). An IPv4 address counts on its own. An IPv6
+address counts as its /64 network, because one home line has a whole /64 and could send every
+attempt from a new address.
+
+| Limit | Attempts | Window |
+|---|---|---|
+| One address | 30 | 5 minutes. Not for loopback or an unknown address, which many people may share |
+| One address and one name | 8 | 5 minutes. Two people behind one address each have their own |
+| One name, from every address together | 20 | 15 minutes. Not for a place the name has logged in from before (below) |
+
+Over a limit the answer is `429 busy` at once, with `Retry-After`: the seconds until the window
+of that limit ends, never more than the window. The message is the same for every limit and
+does not say whether the name exists. An attempt one limit refuses is not counted in the
+limits after it, so an address that is refused does not use up the name for other places.
+A window starts with its first attempt and ends exactly its length later.
+
+The server remembers at most 10,000 of these counts. When the table is full, ended windows are
+dropped first, then the oldest count still below its limit. A count at its limit is never
+dropped, since that would lift a refusal. If every count in the table is at its limit, an
+attempt that needs a new count is refused until the first one ends: at most 15 minutes after
+the sender stops.
+
+**Places a name has logged in from.** After a successful login the server remembers the
+address (the IPv4 address, or the IPv6 /64) for that name: the 32 most recent ones, each for
+180 days after its last login. An attempt from such a place is not under the limit per name
+and is not counted in it. So a stranger who keeps sending wrong passwords can keep a name
+refused for new places, but the owner still logs in from home. When the stranger stops, the
+name is free again at the latest 15 minutes later. The limit per name allows at most 1,920
+guesses a day against one name (20 in each of 96 windows).
+
+From a new place during such an attack, the name stays refused there. What helps:
+
+- Log in from a place the name has used before: at home, or through a VPN into the home
+  network.
+- Wait until 15 minutes after the attempts stop.
+- `simmer set-admin-password` on the server gives `admin` a new password and ends its
+  sessions, but it does not lift the limit on new places: use it when the password may be
+  known to the stranger, together with one of the two above.
+
+A loopback or unknown address is remembered like any other. Every client of a same-host proxy
+that is not in `SIMMER_TRUSTED_PROXIES` has that address; an attempt from it is still under
+the limit of 8 per address and name. Set `SIMMER_TRUSTED_PROXIES` (the server warns at start
+when it is missing).
+
+The remembered places are addresses of people. They are kept in the database
+(`user_state.login_known_address`; on SQLite `user_state_login_known_address`), survive a
+restart and a rebuild of the index, and go with an account when it is removed. No API shows
+them, and no backup or export of the accounts (`simmer export-user-state`, the backup archive)
+holds them. The counts themselves are in memory and start again at a restart.
 
 ## 2. LDAP
 

@@ -289,6 +289,59 @@ body.aisle-drag-on { cursor: grabbing; user-select: none; -webkit-user-select: n
 }
 @media (prefers-reduced-motion: reduce) { .shop-add-lines { transition: none; } }
 
+/* the build from the meal plan (views/shopping-add.js openBuildList) */
+.shop-plan-dialog.dialog-wide { width: min(720px, calc(100vw - 2 * var(--s4))); }
+.shop-plan-range { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; flex: 1 1 300px; }
+.shop-plan-range-text { font-size: var(--fs-lg); font-weight: 600; overflow-wrap: anywhere; }
+.shop-plan-choices { align-self: flex-start; max-width: 100%; flex-wrap: wrap; }
+.shop-plan-dates { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); }
+.shop-plan-dates[hidden] { display: none; }
+.shop-plan-dates .field { margin: 0; flex: 1 1 150px; min-width: 0; }
+.shop-plan-date { width: 100%; }
+.shop-plan .shop-add-controls:not(:has(.shop-add-busy:not([hidden]))) { display: none; }
+.shop-plan-rows { list-style: none; margin: 0; padding: 0; }
+.shop-plan-row { display: grid; grid-template-columns: 4.5em minmax(0, 1fr) auto; align-items: start; gap: var(--s1) var(--s3); padding: var(--s2) 0; border-top: 1px solid var(--line); }
+.shop-plan-rows > .shop-plan-row:first-child { border-top: 0; }
+.shop-plan-day { font-size: var(--fs-sm); font-weight: 600; color: var(--ink-2); padding-top: 2px; white-space: nowrap; }
+.shop-plan-main { min-width: 0; overflow-wrap: anywhere; }
+.shop-plan-title { font-size: var(--fs-md); }
+.shop-plan-amount { font-size: var(--fs-sm); color: var(--ink-2); }
+.shop-plan-note { display: block; font-size: var(--fs-sm); color: var(--ink-2); }
+.shop-plan-row.is-quiet .shop-plan-title { color: var(--ink-2); }
+.shop-plan-row.is-struck .shop-plan-title { text-decoration: line-through; color: var(--ink-2); }
+.shop-plan-badge { justify-self: end; margin-top: 2px; padding: 1px 8px; border-radius: var(--r-pill); font-size: var(--fs-xs); font-weight: 600; white-space: nowrap; background: var(--surface-2); color: var(--ink-2); }
+.shop-plan-badge.is-new { background: var(--ok-soft); color: var(--ok); }
+.shop-plan-badge.is-change { background: var(--info-soft); color: var(--info); }
+.shop-plan-badge.is-off { background: var(--warn-soft); color: var(--warn); }
+.shop-plan-again { justify-self: end; display: flex; align-items: center; gap: var(--s2); min-height: 36px; font-size: var(--fs-sm); font-weight: 600; white-space: nowrap; cursor: pointer; }
+.shop-plan-again input { flex: none; width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
+.shop-plan-hint { margin: var(--s1) 0 0; }
+.shop-plan-summary { padding: var(--s3); border-radius: var(--r-sm); background: var(--surface-2); display: flex; flex-direction: column; gap: var(--s2); }
+.shop-plan-summary .shop-add-group-title { margin: 0; }
+.shop-plan-facts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); font-size: var(--fs-sm); }
+.shop-plan-removes { list-style: none; margin: var(--s1) 0 0; padding: 0 0 0 var(--s3); border-left: 2px solid var(--line); display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.shop-plan-gone { text-decoration: line-through; color: var(--ink-2); }
+.shop-plan-every { align-self: flex-start; font-size: var(--fs-sm); min-height: 32px; }
+.shop-plan-questions { display: flex; flex-direction: column; gap: var(--s2); }
+.shop-plan-questions .shop-add-question { padding: var(--s2) var(--s3); border-radius: var(--r-sm); background: var(--info-soft); }
+.shop-plan-every-lines { display: flex; flex-direction: column; gap: var(--s2); }
+.shop-plan-every-lines[hidden] { display: none; }
+.shop-plan-aisle .shop-add-sub-title { margin: var(--s2) 0 0; }
+.shop-add-from { display: block; font-size: var(--fs-sm); color: var(--ink-2); }
+@media (pointer: coarse), (max-width: 599px) {
+  .shop-plan-again, .shop-plan-every { min-height: var(--tap); }
+}
+@media (max-width: 599px) {
+  .shop-plan-row { grid-template-columns: 3.4em minmax(0, 1fr) auto; gap: var(--s1) var(--s2); }
+  .shop-plan-choices { align-self: stretch; }
+  .shop-plan-choices > button { flex: 1 1 auto; }
+}
+
+/* the day of a recipe from the meal plan on the list page */
+.shop-plan-day-tag { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); }
+.shop-recipe-body > .shop-plan-day-tag { align-self: flex-start; }
+.shop-group-day { margin-right: var(--s2); font-size: inherit; vertical-align: top; }
+
 /* ---------- phones ---------- */
 @media (max-width: 599px) {
   .shop-board { padding: var(--s1) var(--s3) var(--s2); }

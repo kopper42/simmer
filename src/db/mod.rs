@@ -13,8 +13,10 @@
 //! * [`epochs`]: session epochs
 //! * [`accounts`]: the local accounts (the `user_state` schema)
 //! * [`densities`]: the density cache of weight conversion (the `user_state` schema)
+//! * [`known_logins`]: where each user name logged in from, for the login limit (the `user_state` schema)
 //! * [`shopping`]: the shopping lists, their lines, staples, aisles and the record of their
 //!   writes (the `user_state` schema)
+//! * [`meal_plan`]: the meal plan's entries and its change counter (the `user_state` schema)
 //! * [`shopping_export`]: the shopping tables read and written whole, for the user-state
 //!   export and the backup archive
 //! * `backend`: the two backends behind the types above; `sqlite`: what SQLite does
@@ -194,6 +196,9 @@ macro_rules! on_conn {
 pub mod accounts;
 pub mod densities;
 pub mod epochs;
+pub mod known_logins;
+pub mod meal_plan;
+pub mod meal_plan_export;
 pub mod operations;
 pub mod probe;
 pub mod shopping;
@@ -1130,15 +1135,13 @@ enum SearchText {
     NoTerm,
 }
 
-/// The search text of `q`, its fragments completed through the vocabulary (one statement
-/// when it has a fragment, see [`search_words::expansions`]).
+/// The search text of `q`, read once and checked against the limits, its fragments completed
+/// through the vocabulary (one statement when it has a fragment, see
+/// [`search_words::prepare`]).
 async fn search_text(pool: &Pool, q: &ListQuery) -> AppResult<SearchText> {
-    Ok(match q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    Ok(match search_words::prepare(pool, q).await? {
         None => SearchText::None,
-        Some(t) => {
-            let ex = search_words::expansions(pool, t).await?;
-            fts::tsquery_with(t, &ex).map_or(SearchText::NoTerm, SearchText::Query)
-        }
+        Some(p) => fts::tsquery_with(&p.parsed, &p.ex).map_or(SearchText::NoTerm, SearchText::Query),
     })
 }
 
@@ -1190,7 +1193,7 @@ pub async fn list_recipes(pool: &Pool, q: &ListQuery) -> AppResult<RecipeList> {
     let whole = pool;
     let pool = match pool {
         Pool::Pg(p) => p,
-        Pool::Sqlite(db) => return sqlite::list_recipes(&db.pool, q, &search_words::expansions_of(whole, q).await?).await,
+        Pool::Sqlite(db) => return sqlite::list_recipes(&db.pool, q, search_words::prepare(whole, q).await?.as_ref()).await,
     };
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.offset.unwrap_or(0).max(0);
@@ -1283,7 +1286,7 @@ pub async fn facet_rows(pool: &Pool, q: &ListQuery) -> AppResult<Vec<(Vec<String
     let whole = pool;
     let pool = match pool {
         Pool::Pg(p) => p,
-        Pool::Sqlite(db) => return sqlite::facet_rows(&db.pool, q, &search_words::expansions_of(whole, q).await?).await,
+        Pool::Sqlite(db) => return sqlite::facet_rows(&db.pool, q, search_words::prepare(whole, q).await?.as_ref()).await,
     };
     let text = match search_text(whole, q).await? {
         SearchText::None => None,
@@ -1531,6 +1534,22 @@ pub async fn get_stored(pool: &Pool, path: &str) -> AppResult<StoredRecipe> {
 pub async fn all_stored(pool: &Pool) -> AppResult<Vec<StoredRecipe>> {
     let sql = format!("{STORED_SQL} ORDER BY r.path");
     Ok(on_pool!(pool, |p| sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(p).await?.iter().map(stored_from_row).collect()))
+}
+
+/// A single ordered query keeps the export consistent without collecting every recipe.
+/// Stop reading as soon as the writer closes its bounded channel.
+pub async fn stream_stored(pool: &Pool, tx: tokio::sync::mpsc::Sender<StoredRecipe>) -> AppResult<()> {
+    use futures_util::TryStreamExt;
+    let sql = format!("{STORED_SQL} ORDER BY r.path");
+    on_pool!(pool, |p| {
+        let mut rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch(p);
+        while let Some(row) = rows.try_next().await? {
+            if tx.send(stored_from_row(&row)).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(())
 }
 
 /// [`all_stored`] for the indexed recipes at `paths` only (unknown paths are left out), in

@@ -120,10 +120,12 @@ The code stops the first person who reaches the port from claiming the server.
   prints it; there is no other way to see it. It is never written to disk.
 - Send it in the header `X-Setup-Code`. Case, dashes and spaces do not matter.
 - It is compared in constant time.
-- Wrong codes are limited: 10 per client address and 50 from all addresses together in 60
-  seconds. Over the limit every attempt, also one with the right code, gets 429
-  `too_many_attempts` with `Retry-After`. In setup mode no proxy is trusted yet, so behind a
-  proxy every visitor counts as the proxy's address.
+- The right code is always accepted. Wrong codes are counted: 10 per client address in 60
+  seconds (an IPv6 address counts as its /64 network). After that a wrong code from that
+  address gets 429 `too_many_attempts` with `Retry-After` instead of 401. A missing code is
+  not counted. The server remembers 4,096 addresses; when they are all in use, new addresses
+  share one count. In setup mode no proxy is trusted yet, so behind a proxy every visitor
+  counts as the proxy's address.
 - It stops working when setup is finished.
 
 | Status | Code | When |
@@ -482,7 +484,11 @@ made by the test.
 Request: `{"kind": "local"}`, or
 `{"kind": "git", "url": "ssh://git@git.example.org/me/recipes.git", "branch": "main", "ssh_key": "/data/ssh/id_ed25519", "known_hosts": "/data/ssh/known_hosts"}`,
 or `{}` for the store the server is set to use. `branch` defaults to `main`. `ssh_key` and
-`known_hosts` are paths of files on the server; the key itself is never sent.
+`known_hosts` are paths of files on the server; the key itself is never sent. A path with
+white space, `%`, `${`, a quote or a backslash in it, or one that starts with `~` or `-`, is 400
+(ssh would read it as something else); the message starts with the field's name. The test
+runs git and ssh as the server does, but without the service account's git configuration
+and without any ssh configuration file.
 
 Accepted addresses: `ssh://`, `user@host:path`, `file://` and `http(s)://` without a
 password. Anything else is 400. A `file://` address is a repository on the server's own
@@ -542,7 +548,8 @@ of the provider preset), the server sends:
 
 - check `model`: the text model a small task with a known answer (half of 2 eggs and 200 g
   flour, as `{"eggs", "flour_g"}`). It fails with the endpoint's own words when the request
-  fails, with a hint when the endpoint does not serve the name (404, "no router", "model not
+  fails (the start of its answer on one line, the key replaced by `***`; elsewhere users see
+  the status only), with a hint when the endpoint does not serve the name (404, "no router", "model not
   found"), when the answer is not JSON, when it is wrong, and when the model thought and gave
   no answer. A model `model_info` says is not for text is not asked.
 - When the endpoint does not serve a name it lists and the name has a prefix (`org/name`),

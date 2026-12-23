@@ -13,6 +13,11 @@
 //!   [`HomeAssistant::scrub`] as well.
 //! * `user` is not used. `tls_ca` is honoured by the HTTP client ([`super::http_client`]) and
 //!   by the WebSocket. Redirects are not followed, by either.
+//! * Every address Simmer asks is the configured one plus a fixed path; an entity id from an
+//!   answer goes into a path only after [`check_entity`]. Nothing of an answer is followed.
+//! * An answer is read up to [`super::MAX_ANSWER`] (8 MiB; a list that large cannot sync), an
+//!   error answer up to [`super::MAX_ERROR_ANSWER`], and a WebSocket message is held to the
+//!   same 8 MiB.
 //!
 //! # What was checked, and where (2026-12-12)
 //!
@@ -111,7 +116,7 @@ use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
-    http_client, rules, status_error, transport_error, Batch, BoxFut, Capabilities, Destination, DestinationSettings, DestinationType, ItemResult, Pulled, PushOutcome,
+    http_client, one_line, read_answer, read_error_answer, rules, status_error, transport_error, Batch, BoxFut, Capabilities, Destination, DestinationSettings, DestinationType, ItemResult, Pulled, PushOutcome,
     RemoteItem, RemoteList, SyncError, TestReport, WatchEvent,
 };
 
@@ -145,7 +150,7 @@ fn build(s: &DestinationSettings) -> Result<Arc<dyn Destination>, String> {
         base = b.to_string();
     }
     let token = s.secret.clone().filter(|t| !t.trim().is_empty());
-    Ok(Arc::new(HomeAssistant { base, token, client, tls_ca: s.tls_ca.clone() }))
+    Ok(Arc::new(HomeAssistant { base, token, client, tls_ca: s.tls_ca.clone(), answer_limit: s.answer_limit }))
 }
 
 /// The Home Assistant of the settings.
@@ -155,6 +160,8 @@ pub struct HomeAssistant {
     token: Option<String>,
     client: reqwest::Client,
     tls_ca: Option<PathBuf>,
+    /// The largest answer read ([`super::MAX_ANSWER`]).
+    answer_limit: usize,
 }
 
 /// An item as `todo.get_items` answers it.
@@ -181,29 +188,27 @@ impl HomeAssistant {
     }
 
     /// A text from Home Assistant, safe for a status line: the token taken out (should it ever
-    /// come back), one line, and not too long.
+    /// come back), one line without control characters, and not too long.
     fn scrub(&self, text: &str) -> String {
-        let mut t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut t = one_line(text, usize::MAX);
         if let Some(tok) = self.token.as_deref().filter(|t| t.len() >= 4) {
             t = t.replace(tok, "(the token)");
         }
-        if t.chars().count() > MAX_MESSAGE {
-            t = t.chars().take(MAX_MESSAGE).collect::<String>() + "…";
-        }
-        t
+        one_line(&t, MAX_MESSAGE)
     }
 
     /// Turn an answer into its JSON, or into the error it is.
     async fn answer(&self, what: &str, resp: reqwest::Response) -> Result<Value, SyncError> {
         let status = resp.status();
         if status.is_success() {
-            return resp.json::<Value>().await.map_err(|e| SyncError::remote(format!("{what}: the answer is not JSON: {}", self.scrub(&e.to_string()))));
+            let body = read_answer(what, resp, self.answer_limit).await?;
+            return serde_json::from_slice::<Value>(&body).map_err(|e| SyncError::remote(format!("{what}: the answer is not JSON: {}", self.scrub(&e.to_string()))));
         }
         if status.is_redirection() || status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             let location = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).map(|l| self.scrub(l));
             return Err(status_error(what, status, location.as_deref()));
         }
-        let body = resp.text().await.unwrap_or_default();
+        let body = String::from_utf8_lossy(&read_error_answer(resp, self.answer_limit).await).into_owned();
         let message = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["message"].as_str().map(str::to_string)).unwrap_or(body);
         let message = self.scrub(&message);
         if message.is_empty() {
@@ -306,7 +311,9 @@ impl HomeAssistant {
                 Some(tokio_tungstenite::Connector::NativeTls(tls))
             }
         };
-        let connect = tokio_tungstenite::connect_async_tls_with_config(self.ws_url(), None, false, connector);
+        // a message or frame larger than an answer may be is refused (the library's default is 64 MiB)
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(self.answer_limit)).max_frame_size(Some(self.answer_limit));
+        let connect = tokio_tungstenite::connect_async_tls_with_config(self.ws_url(), Some(config), false, connector);
         let (mut ws, _) = tokio::time::timeout(TIMEOUT, connect)
             .await
             .map_err(|_| "Home Assistant's WebSocket did not answer in time".to_string())?
@@ -628,7 +635,7 @@ mod tests {
     fn ha(url: &str) -> HomeAssistant {
         let s = DestinationSettings { kind: "home_assistant".into(), url: url.into(), secret: Some("tok-secret-123".into()), ..Default::default() };
         let client = http_client(&s, TIMEOUT).unwrap();
-        HomeAssistant { base: url.trim_end_matches('/').trim_end_matches("/api").to_string(), token: s.secret.clone(), client, tls_ca: None }
+        HomeAssistant { base: url.trim_end_matches('/').trim_end_matches("/api").to_string(), token: s.secret.clone(), client, tls_ca: None, answer_limit: s.answer_limit }
     }
 
     #[test]
@@ -637,6 +644,7 @@ mod tests {
         assert_eq!(ha("https://192.0.2.4/").ws_url(), "wss://192.0.2.4/api/websocket");
         let h = ha("http://homeassistant.local:8123");
         assert_eq!(h.scrub("bad  token\ntok-secret-123 here"), "bad token (the token) here");
+        assert_eq!(h.scrub("tok-secret\x07-123 \u{202E}x"), "(the token) x", "a control character does not hide the token");
         assert!(h.scrub(&"x".repeat(1000)).chars().count() <= MAX_MESSAGE + 1);
         assert!(check_entity("todo.shopping_list").is_ok());
         assert!(check_entity("todo.../x").is_err() && check_entity("light.kitchen").is_err() && check_entity("todo.").is_err());

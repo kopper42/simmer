@@ -48,6 +48,9 @@
 //! [`LockedRepo::verify_ownership`], which refuses unless the clone's `origin`
 //! URL is exactly the configured `REPO_URL`.
 
+pub mod remote;
+pub mod version;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -948,18 +951,91 @@ fn parse_file_log(out: &str) -> Vec<FileVersion> {
     v
 }
 
-/// `GIT_SSH_COMMAND` for the server's git: no prompts, the configured key
-/// (`GIT_SSH_KEY`) and known hosts (`GIT_KNOWN_HOSTS`), host keys checked strictly. Also used
-/// by Import from a git repository over ssh.
-pub fn ssh_command(cfg: &Config) -> String {
-    let mut ssh = String::from("ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes");
-    if let Some(k) = &cfg.git_ssh_key {
-        ssh.push_str(&format!(" -i {}", k.display()));
+/// The environment variable that carries the SSH key's path to the `GIT_SSH_COMMAND` shell.
+pub const SSH_KEY_ENV: &str = "SIMMER_SSH_KEY";
+/// The environment variable that carries the known-hosts file's path to the `GIT_SSH_COMMAND` shell.
+pub const KNOWN_HOSTS_ENV: &str = "SIMMER_KNOWN_HOSTS";
+
+/// How one caller runs ssh and git, beyond what every caller shares (see [`apply_ssh`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SshOptions {
+    /// `-o ConnectTimeout=<seconds>` for ssh.
+    pub connect_timeout_secs: Option<u32>,
+    /// `GIT_CONFIG_GLOBAL=/dev/null`: the service account's own git configuration
+    /// (`~/.gitconfig`, `~/.config/git/config`) does not apply. Not for the server's own git,
+    /// whose https remote may be authenticated by a credential helper set there.
+    pub ignore_global_git_config: bool,
+}
+
+/// The `GIT_SSH_COMMAND` value. git runs it through `sh -c`, so it is a constant text: the
+/// key and known-hosts paths are never part of it, only the names of the variables that
+/// [`apply_ssh`] sets, each in double quotes so that the shell does not split or evaluate
+/// what they hold. `-F /dev/null`: no ssh configuration file applies (neither the service
+/// account's `~/.ssh/config` nor the system's); ssh's default key and known-hosts files
+/// still do when no path is given.
+pub fn ssh_command_line(key: bool, known_hosts: bool, opts: SshOptions) -> String {
+    let mut ssh = String::from("ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes");
+    if let Some(secs) = opts.connect_timeout_secs {
+        ssh.push_str(&format!(" -o ConnectTimeout={secs}"));
     }
-    if let Some(h) = &cfg.git_known_hosts {
-        ssh.push_str(&format!(" -o UserKnownHostsFile={}", h.display()));
+    if key {
+        ssh.push_str(&format!(" -i \"${SSH_KEY_ENV}\""));
+    }
+    if known_hosts {
+        ssh.push_str(&format!(" -o UserKnownHostsFile=\"${KNOWN_HOSTS_ENV}\""));
     }
     ssh
+}
+
+/// Set up `cmd` (a git command) to reach a git server over ssh: no prompts, this key and
+/// known-hosts file when given (else ssh's defaults), host keys checked strictly. The paths
+/// travel in the environment of git ([`SSH_KEY_ENV`], [`KNOWN_HOSTS_ENV`]), never in the
+/// command text, so a file name cannot run anything. The one builder of the ssh command for
+/// the server's git, Import from a git repository and the store test of the settings.
+pub fn apply_ssh(cmd: &mut Command, key: Option<&Path>, known_hosts: Option<&Path>, opts: SshOptions) {
+    cmd.env("GIT_SSH_COMMAND", ssh_command_line(key.is_some(), known_hosts.is_some(), opts));
+    for (name, path) in [(SSH_KEY_ENV, key), (KNOWN_HOSTS_ENV, known_hosts)] {
+        match path {
+            Some(p) => cmd.env(name, p),
+            None => cmd.env_remove(name),
+        };
+    }
+    if opts.ignore_global_git_config {
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
+}
+
+/// Can `path` be given to ssh as a key or known-hosts file? ssh reads its option values
+/// itself: it splits `UserKnownHostsFile` at white space, takes quotes and backslashes as
+/// quoting, and expands `%` tokens, `${VAR}` and a leading `~`. A leading `-` would read as an option.
+/// So such a path is refused, rather than passed on to mean something else. `Err` says why,
+/// for a message that names the setting.
+pub fn check_ssh_path(path: &Path) -> Result<(), String> {
+    let Some(text) = path.to_str() else {
+        return Err("the path is not valid UTF-8 text".into());
+    };
+    if text.is_empty() {
+        return Err("the path is empty".into());
+    }
+    if text.starts_with('-') {
+        return Err("the path must not start with -".into());
+    }
+    if text.starts_with('~') {
+        return Err("the path must not start with ~; write the full path (ssh would read ~ as a home directory)".into());
+    }
+    if text.contains("${") {
+        return Err("the path must not contain ${ (ssh expands environment variables in file names)".into());
+    }
+    if let Some(c) = text.chars().find(|c| c.is_whitespace() || c.is_control() || matches!(c, '%' | '"' | '\'' | '\\')) {
+        let what = match c {
+            '%' => "%".to_string(),
+            '"' | '\'' | '\\' => c.to_string(),
+            _ if c.is_whitespace() => "white space".to_string(),
+            _ => "a control character".to_string(),
+        };
+        return Err(format!("the path must not contain {what} (ssh reads white space, %, quotes and backslashes in a file name itself); move or link the file to a plain path"));
+    }
+    Ok(())
 }
 
 // ----- the locked repository -------------------------------------------------------
@@ -1010,8 +1086,10 @@ impl LockedRepo<'_> {
         // GIT_CONFIG_PARAMETERS.)
         c.args(["-c", "core.quotepath=off", "-c", "commit.gpgsign=false"]);
         c.args(args);
-        c.env("GIT_SSH_COMMAND", ssh_command(self.cfg))
-            .env("GIT_TERMINAL_PROMPT", "0")
+        // the service account's git configuration still applies here: an https remote may be
+        // authenticated by a credential helper set there (see `SshOptions`)
+        apply_ssh(&mut c, self.cfg.git_ssh_key.as_deref(), self.cfg.git_known_hosts.as_deref(), SshOptions::default());
+        c.env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_AUTHOR_NAME", &self.cfg.author_name)
             .env("GIT_AUTHOR_EMAIL", &self.cfg.author_email)
             .env("GIT_COMMITTER_NAME", &self.cfg.author_name)
@@ -2849,6 +2927,112 @@ impl HistoryReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ----- the ssh command (S1) -----
+
+    /// File names a recipe import can create, with what a shell would run.
+    const NASTY: &[&str] = &["k$(touch pwned).cook", "k`touch pwned`.cook", "k; touch pwned; .cook", "key with spaces", "k\"$(id)\"'x'"];
+
+    #[test]
+    fn the_ssh_command_text_holds_no_part_of_a_path() {
+        for key in [true, false] {
+            for kh in [true, false] {
+                for opts in [SshOptions::default(), SshOptions { connect_timeout_secs: Some(10), ignore_global_git_config: true }] {
+                    let line = ssh_command_line(key, kh, opts);
+                    // the text is fixed by what is set, whatever the paths are
+                    assert!(line.starts_with("ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"), "{line}");
+                    assert_eq!(line.contains("-i \"$SIMMER_SSH_KEY\""), key, "{line}");
+                    assert_eq!(line.contains("-o UserKnownHostsFile=\"$SIMMER_KNOWN_HOSTS\""), kh, "{line}");
+                    assert_eq!(line.contains("ConnectTimeout=10"), opts.connect_timeout_secs.is_some(), "{line}");
+                    for bad in ["pwned", "`", ";", "$(", "'"] {
+                        assert!(!line.contains(bad), "{bad} in {line}");
+                    }
+                }
+            }
+        }
+        // and through `apply_ssh`, the paths go to the environment only
+        for p in NASTY {
+            let path = Path::new(p);
+            let mut c = Command::new("git");
+            apply_ssh(&mut c, Some(path), Some(path), SshOptions::default());
+            let envs: HashMap<_, _> = c.as_std().get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+            let line = envs["GIT_SSH_COMMAND"].clone().unwrap();
+            assert!(!line.contains("pwned") && !line.contains(p), "{line}");
+            assert_eq!(envs[SSH_KEY_ENV].as_deref(), Some(*p));
+            assert_eq!(envs[KNOWN_HOSTS_ENV].as_deref(), Some(*p));
+            assert!(!envs.contains_key("GIT_CONFIG_GLOBAL"), "the server's own git keeps the account's git configuration");
+        }
+        // no path: the variables are removed, not inherited
+        let mut c = Command::new("git");
+        apply_ssh(&mut c, None, None, SshOptions { ignore_global_git_config: true, ..Default::default() });
+        let envs: HashMap<_, _> = c.as_std().get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        assert_eq!((envs[SSH_KEY_ENV].as_deref(), envs[KNOWN_HOSTS_ENV].as_deref()), (None, None));
+        assert_eq!(envs["GIT_CONFIG_GLOBAL"].as_deref(), Some("/dev/null"));
+    }
+
+    /// git runs `GIT_SSH_COMMAND` through `sh -c`. Run the real git with the real builder and an
+    /// `ssh` of our own first on `PATH` that writes down its arguments: a shell command in a
+    /// path is not run, and ssh gets each path whole, as one argument.
+    #[tokio::test]
+    async fn a_command_in_a_key_path_is_not_run_by_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let marker = root.join("pwned");
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let args_file = root.join("ssh-args");
+        let fake = bin.join("ssh");
+        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n", args_file.display())).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let m = marker.display();
+        let paths = [
+            format!("{}/k$(touch {m}).key", root.display()),
+            format!("{}/k`touch {m}`.key", root.display()),
+            format!("{}/k; touch {m}; .key", root.display()),
+        ];
+        let path_var = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        for p in &paths {
+            let _ = std::fs::remove_file(&args_file);
+            let mut c = Command::new("git");
+            c.args(["ls-remote", "--heads", "--", "ssh://git@127.0.0.1:1/me/recipes.git"]);
+            apply_ssh(&mut c, Some(Path::new(p)), Some(Path::new(p)), SshOptions { connect_timeout_secs: Some(10), ignore_global_git_config: true });
+            c.env("PATH", &path_var).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let out = c.output().await.expect("git runs");
+            assert!(!out.status.success());
+            assert!(!marker.exists(), "the shell ran a command from the path {p}");
+            let got = std::fs::read_to_string(&args_file).expect("git ran our ssh");
+            let args: Vec<&str> = got.lines().collect();
+            let i = args.iter().position(|a| *a == "-i").expect("-i");
+            assert_eq!(args[i + 1], p, "ssh gets the key path whole: {args:?}");
+            assert!(args.contains(&format!("UserKnownHostsFile={p}").as_str()), "{args:?}");
+            assert_eq!(&args[..3], ["-F", "/dev/null", "-o"], "{args:?}");
+        }
+    }
+
+    #[test]
+    fn ssh_paths_ssh_would_read_differently_are_refused() {
+        for ok in ["/data/.ssh/id_ed25519", "/var/lib/simmer/.ssh/known_hosts", "relative/key", "/key$backup", "/k$(id)", "/a;b"] {
+            assert_eq!(check_ssh_path(Path::new(ok)), Ok(()), "{ok}");
+        }
+        for (bad, why) in [
+            ("/data/my key", "white space"),
+            ("/data/key\twith-tab", "white space"),
+            ("/data/key%h", "%"),
+            ("/data/${HOME}/known_hosts", "${"),
+            ("/data/${UNFINISHED", "${"),
+            ("~/.ssh/id_ed25519", "~"),
+            ("-oProxyCommand=x", "-"),
+            ("/data/\"q\"", "\""),
+            ("/data/back\\slash", "\\"),
+            ("", "empty"),
+        ] {
+            let e = check_ssh_path(Path::new(bad)).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
 
     #[test]
     fn the_deletion_log_parser_keeps_deleted_cook_files_only_and_streams_the_same() {

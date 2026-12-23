@@ -15,6 +15,50 @@ pub const DEFAULT_AUTHOR_EMAIL: &str = "simmer@localhost";
 /// `LDAP_USER_FILTER` unless set.
 pub const DEFAULT_LDAP_USER_FILTER: &str = "(&(objectClass=posixAccount)(uid=%s))";
 
+/// The fewest characters a session secret, MCP token or webhook secret set by the operator may
+/// have. Counted in characters (not bytes) of the value as the server uses it: a secret read from
+/// a file has lost its line end already, and blanks at either end are not counted.
+pub const MIN_SECRET_CHARS: usize = 32;
+
+/// The secrets [`MIN_SECRET_CHARS`] applies to, by setting name, with what replacing one means.
+const LENGTH_CHECKED_SECRETS: [(&str, &str); 3] = [
+    ("SESSION_SECRET", "Replacing it signs everyone out once."),
+    ("MCP_TOKEN", "Give the new token to every assistant that connects to /mcp."),
+    ("WEBHOOK_SECRET", "Set the same value in the git server's webhook."),
+];
+
+/// Why a session secret, MCP token or webhook secret of `found` characters is refused: the
+/// setting by its config key and its variables, the length found and the minimum, and how to
+/// make a good one. Never the secret itself.
+pub fn secret_too_short(s: &settings::Setting, found: usize) -> String {
+    let after = LENGTH_CHECKED_SECRETS.iter().find(|(n, _)| *n == s.name).map(|(_, a)| format!(" {a}")).unwrap_or_default();
+    format!(
+        "{key} is too short: it has {found} characters, and it must have at least {MIN_SECRET_CHARS}. It is set as {key}_file in the config file, \
+         or as the variable {env} or {env_file}. Make a new one with `openssl rand -hex 32` and put it in place of the old one.{after}",
+        key = s.key,
+        env = s.env(),
+        env_file = s.env_file(),
+    )
+}
+
+/// Refuse a session secret, MCP token or webhook secret shorter than [`MIN_SECRET_CHARS`]. Only
+/// what the operator set is here: the secrets the server makes itself are not settings.
+fn check_secret_lengths(r: &load::Resolved) -> anyhow::Result<()> {
+    for (name, _) in LENGTH_CHECKED_SECRETS {
+        let Some(entry) = r.entry(name) else { continue };
+        let Some(value) = entry.value.as_deref() else { continue };
+        let found = value.trim().chars().count();
+        if found < MIN_SECRET_CHARS {
+            let mut from = entry.source.to_string();
+            if let Some(p) = &entry.secret_file {
+                from.push_str(&format!(", read from {}", p.display()));
+            }
+            anyhow::bail!("{} (here it comes from {from})", secret_too_short(entry.setting, found));
+        }
+    }
+    Ok(())
+}
+
 /// Runtime configuration (see `docs/SETTINGS.md`).
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -79,6 +123,9 @@ pub struct Config {
     /// `[shopping.destination]`: where the lists go besides Simmer
     /// ([`crate::shopping_sync::DestinationSettings`]).
     pub shopping_destination: crate::shopping_sync::DestinationSettings,
+    /// `[meal_plan]`: whether the meal plan is on, and the first day of its week
+    /// ([`crate::features::MealPlanSettings`]; ask [`crate::service::AppService::require_meal_plan`]).
+    pub meal_plan: crate::features::MealPlanSettings,
     /// HTTPS/proxy, authorization and import-limit settings (see [`SecurityConfig`]).
     pub security: SecurityConfig,
     /// Who may do what (`[access]`, see [`crate::access::AccessConfig`]).
@@ -142,11 +189,19 @@ impl Config {
         let get: Lookup = &get;
         let text = |name: &str| get(name).map(|v| v.trim().to_string()).unwrap_or_default();
         let path = |name: &str| get(name).map(|v| PathBuf::from(v.trim()));
+        check_secret_lengths(r)?;
         let security = SecurityConfig::from_lookup(get)?;
         let drafts = DraftConfig::from_lookup(get)?;
         let access = crate::access::AccessConfig::from_lookup(get)?;
         let mut warnings = security.warnings();
         warnings.extend(access.warnings(security.public_origin.as_deref()));
+        if !security.frame_origins.is_empty() && !access.open_editing().is_empty() {
+            warnings.push(format!(
+                "FRAME_ORIGINS lets {} show this server in a frame while people who are not logged in may change things: \
+                 such a page can lay its own content over this one and lead a visitor into changes they did not mean. List only sites you control",
+                security.frame_origins.join(", ")
+            ));
+        }
         let oidc = crate::oidc::OidcSettings::from_lookup(get, security.public_origin.as_deref())?;
         oidc.validate()?;
         warnings.extend(oidc.warnings());
@@ -235,6 +290,18 @@ impl Config {
                 },
             },
             shopping_destination: crate::shopping_sync::DestinationSettings::from_lookup(get)?,
+            // off unless set: an upgrade never turns the meal plan on
+            meal_plan: crate::features::MealPlanSettings {
+                enabled: match get("MEAL_PLAN_ENABLED") {
+                    None => false,
+                    v => parse_bool("MEAL_PLAN_ENABLED", v)?,
+                },
+                week_start: get("MEAL_PLAN_WEEK_START")
+                    .map(|v| crate::features::WeekStart::parse(&v))
+                    .transpose()
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .unwrap_or(crate::features::WeekStart::Monday),
+            },
             security,
             access,
             llm_limits,
@@ -247,6 +314,12 @@ impl Config {
             images: ImageConfig::from_lookup(get)?,
             image_gen: ImageGenConfig::from_lookup(get)?,
         };
+        // ssh reads these paths itself (see `git::check_ssh_path`)
+        for (name, p) in [("GIT_SSH_KEY", &cfg.git_ssh_key), ("GIT_KNOWN_HOSTS", &cfg.git_known_hosts)] {
+            if let Some(p) = p {
+                crate::git::check_ssh_path(p).map_err(|why| anyhow::anyhow!("{name}={} cannot be used: {why}", p.display()))?;
+            }
+        }
         if !cfg.repo_dir.is_absolute() {
             anyhow::bail!("REPO_DIR={} must be an absolute path", cfg.repo_dir.display());
         }
@@ -384,6 +457,7 @@ impl Config {
                 self.shopping.enabled && ai(Feature::Shopping),
                 if !self.shopping.enabled { "shopping lists are off" } else { "switched off, or AI text is off" },
             ),
+            ("meal plan", self.meal_plan.enabled, "meal_plan.enabled is false"),
         ]
     }
 
@@ -473,6 +547,7 @@ impl Config {
             ai: Default::default(),
             shopping: Default::default(),
             shopping_destination: Default::default(),
+            meal_plan: Default::default(),
             security: SecurityConfig::default(),
             access: Default::default(),
             llm_limits: Default::default(),
@@ -1025,6 +1100,11 @@ pub struct SecurityConfig {
     /// Extra `Host` header values accepted when `PUBLIC_ORIGIN` is set (`ALLOWED_HOSTS`,
     /// comma separated `host` or `host:port`; a bare host matches any port).
     pub allowed_hosts: Vec<String>,
+    /// Origins whose pages may show the web UI in a frame (`FRAME_ORIGINS`, `scheme://host[:port]`,
+    /// normalised by [`normalize_frame_origin`], at most [`MAX_FRAME_ORIGINS`]). Empty (the
+    /// default): no framing. Only the page's `frame-ancestors` follows it
+    /// ([`crate::security_headers::page_csp`]).
+    pub frame_origins: Vec<String>,
     /// Caller identity of the `mcp-stdio` process (`MCP_STDIO_ACTOR`, default
     /// `stdio:<unix user>`), for commit attribution. Read it with
     /// [`crate::service::AppService::stdio_actor`].
@@ -1095,6 +1175,7 @@ impl Default for SecurityConfig {
             preview_max_concurrent: 2,
             cors_allowed_origins: vec![],
             allowed_hosts: vec![],
+            frame_origins: vec![],
             stdio_actor: default_stdio_actor(),
         }
     }
@@ -1156,6 +1237,70 @@ pub fn normalize_origin(s: &str) -> Result<String, String> {
     Ok(lower)
 }
 
+/// Most entries of `FRAME_ORIGINS`.
+pub const MAX_FRAME_ORIGINS: usize = 20;
+
+/// One entry of `FRAME_ORIGINS`: `http://` or `https://`, a host name, an IPv4 address or a
+/// bracketed IPv6 address, and an optional port; lower-cased, a trailing `/` dropped. Nothing
+/// else: no path, query, fragment or user info, no `*`, no CSP keyword, and no character that
+/// could end the entry inside the `Content-Security-Policy` header (space, `;`, `,`, quotes),
+/// since the entry is written into that header as it is.
+pub fn normalize_frame_origin(entry: &str) -> Result<String, String> {
+    let bad = |why: &str| Err(format!("FRAME_ORIGINS entry {entry:?} {why}"));
+    let lower = entry.to_ascii_lowercase();
+    let Some((scheme, rest)) = lower.strip_prefix("https://").map(|r| ("https://", r)).or_else(|| lower.strip_prefix("http://").map(|r| ("http://", r))) else {
+        return bad("must start with https:// or http:// (scheme://host[:port], for example https://dashboard.example.org)");
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.contains('*') {
+        return bad("may not hold `*`: name each site");
+    }
+    if rest.contains(['/', '?', '#', '@']) {
+        return bad("must be scheme://host[:port] with no path, query or user info");
+    }
+    let (host, port) = match rest.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((h, tail)) if !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') => match tail {
+                "" => (rest, None),
+                t => match t.strip_prefix(':') {
+                    Some(p) => (&rest[..h.len() + 2], Some(p)),
+                    None => return bad("must be scheme://host[:port]"),
+                },
+            },
+            _ => return bad("has an IPv6 address that is not written as [address]"),
+        },
+        None => match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        },
+    };
+    let label_ok = |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !host.starts_with('[') && (host.is_empty() || host.len() > 253 || !host.split('.').all(label_ok)) {
+        return bad("has no valid host name (letters, digits, dots and hyphens only; no spaces, quotes, commas or semicolons)");
+    }
+    if let Some(p) = port
+        && (p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u32>().map_or(true, |n| n == 0 || n > 65535))
+    {
+        return bad("has a port that is not a number from 1 to 65535");
+    }
+    Ok(format!("{scheme}{rest}"))
+}
+
+/// `FRAME_ORIGINS`: each entry by [`normalize_frame_origin`], repeats dropped, at most [`MAX_FRAME_ORIGINS`].
+fn parse_frame_origins(v: Option<String>) -> anyhow::Result<Vec<String>> {
+    let mut out: Vec<String> = vec![];
+    for e in parse_list(v) {
+        let o = normalize_frame_origin(&e).map_err(|m| anyhow::anyhow!(m))?;
+        if !out.contains(&o) {
+            out.push(o);
+        }
+    }
+    if out.len() > MAX_FRAME_ORIGINS {
+        anyhow::bail!("FRAME_ORIGINS lists {} sites; at most {MAX_FRAME_ORIGINS} are allowed", out.len());
+    }
+    Ok(out)
+}
+
 impl SecurityConfig {
     /// Read and validate the settings; the caller reports [`Self::warnings`].
     pub fn from_lookup(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
@@ -1199,6 +1344,7 @@ impl SecurityConfig {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?,
             allowed_hosts: parse_list(env("ALLOWED_HOSTS")).into_iter().map(|h| h.to_ascii_lowercase()).collect(),
+            frame_origins: parse_frame_origins(env("FRAME_ORIGINS"))?,
             stdio_actor: env("MCP_STDIO_ACTOR").map(|a| clean_actor(&a)).filter(|a| !a.is_empty()).unwrap_or(d.stdio_actor),
         };
         c.validate()?;
@@ -1271,6 +1417,14 @@ impl SecurityConfig {
         for h in &self.allowed_hosts {
             if h.is_empty() || h.contains(['/', '@', ' ', '*']) {
                 anyhow::bail!("ALLOWED_HOSTS entry {h:?} must be a host name or host:port");
+            }
+        }
+        if self.frame_origins.len() > MAX_FRAME_ORIGINS {
+            anyhow::bail!("FRAME_ORIGINS lists {} sites; at most {MAX_FRAME_ORIGINS} are allowed", self.frame_origins.len());
+        }
+        for o in &self.frame_origins {
+            if normalize_frame_origin(o).as_deref() != Ok(o.as_str()) {
+                anyhow::bail!("FRAME_ORIGINS entry {o:?} must be scheme://host[:port], lower case, with no path");
             }
         }
         Ok(())

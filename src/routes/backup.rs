@@ -1,15 +1,19 @@
 //! The routes of Export backup and Import (docs/BACKUP.md). The rows are added to the route
 //! table in one block ([`rows`]).
 //!
-//! Access: the export follows `read`, and the export with accounts `read` and `admin`. Every
-//! import route follows `add`; a choice of "use imported" also needs `modify` and the
-//! accounts part `admin`, which the handlers ask of the gate's [`Granted`] because the
-//! route's rule cannot see the request body.
+//! Access: the export follows `read`. The export with accounts needs the administrator role,
+//! whatever the level of the `admin` group is, with `read` and `admin` not off
+//! ([`Rule::Administrator`]). Every import route follows `add`; a choice of "use imported"
+//! also needs `modify`, and the accounts part the administrator role with `admin` not off,
+//! which the handlers ask of the gate's [`Granted`] because the route's rule cannot see the
+//! request body. With `admin = "user"` an ordinary user reaches the administration features,
+//! but never the accounts: their password hashes, or an account of their own making.
 //!
 //! The shopping part is not chosen: a whole export carries it when the visitor may see the
-//! shopping lists (`shopping_read`, or an administrator), and an import takes it when the
-//! visitor may change them (`shopping_write`, or an administrator). Otherwise it is left out,
-//! and an import's report says `not_allowed`.
+//! shopping lists (`shopping_read`, or the administrator role), and an import takes it when
+//! the visitor may change them (`shopping_write`, or the administrator role). Otherwise it is
+//! left out, and an import's report says `not_allowed`. The meal plan part follows
+//! `meal_plan_read` and `meal_plan_write` in the same way.
 
 use std::collections::BTreeMap;
 
@@ -23,7 +27,7 @@ use serde_json::json;
 use tokio::io::AsyncWriteExt;
 
 use super::{caller_of, ep, header_str, Endpoint, Granted, State};
-use crate::access::{Group, Rule};
+use crate::access::{Decision, Group, Rule};
 use crate::access::Visitor;
 use crate::auth::{Actor, SessionCheck};
 use crate::backup::{Choice, Choices, Source};
@@ -41,11 +45,12 @@ pub(super) fn rows() -> Vec<(Endpoint, MethodRouter<Live>)> {
                 "GET",
                 "/api/backup/export",
                 "",
-                "a zip: simmer-backup.json, recipes/<the repository's files>; streamed; docs/BACKUP.md; CLI: simmer export-backup; not exposed over MCP",
+                "a zip: simmer-backup.json, recipes/<the repository's files>; streamed; at most 4 exports at once (2 without a login), else 503 with Retry-After; docs/BACKUP.md; CLI: simmer export-backup; not exposed over MCP",
             ),
             get(|State(s): State<AppService>, granted: Option<Extension<Granted>>, headers: HeaderMap| async move {
-                let lists = may_see_lists(&s, &granted, &headers).await;
-                export_with(s, Export::All, lists).await
+                let visitor = visitor_of(&s, &granted, &headers).await;
+                let seen = seen_by(&s, visitor);
+                export_with(s, Export::All, seen, visitor).await
             }),
         ),
         (
@@ -55,22 +60,26 @@ pub(super) fn rows() -> Vec<(Endpoint, MethodRouter<Live>)> {
                 "POST",
                 "/api/backup/export",
                 "",
-                "JSON {recipes: [id, slug or path, ...]}; the same archive with only those recipes and the pictures they use, no tag definitions, never accounts; goes back in through Import; an unknown reference is a 404; docs/BACKUP.md; the MCP tool recipes_export takes the same optional recipes list (as JSON, not an archive)",
+                "JSON {recipes: [id, slug or path, ...]} (at most 500); the same archive with only those recipes and the pictures they use, no tag definitions, never accounts; goes back in through Import; an unknown reference is a 404; docs/BACKUP.md; the MCP tool recipes_export takes the same optional recipes list (as JSON, not an archive)",
             ),
-            post(|State(s): State<AppService>, Json(b): Json<SelectionExport>| async move { export_with(s, Export::Selection(b.recipes), false).await }),
+            post(|State(s): State<AppService>, granted: Option<Extension<Granted>>, headers: HeaderMap, Json(b): Json<SelectionExport>| async move {
+                let visitor = visitor_of(&s, &granted, &headers).await;
+                export_with(s, Export::Selection(b.recipes), Seen::default(), visitor).await
+            }),
         ),
         (
             ep(
-                Rule::AllOf(&[Group::Read, Group::Admin]),
+                Rule::Administrator(&[Group::Read, Group::Admin]),
                 "Export backup with accounts",
                 "GET",
                 "/api/backup/export/full",
                 "",
-                "the same archive plus accounts/user-state.json (password hashes, never passwords; no settings, tokens or keys); CLI: simmer export-backup --with-accounts; not exposed over MCP",
+                "the same archive plus accounts/user-state.json (password hashes, never passwords; no settings, tokens or keys); the export limits as above; the administrator role whatever access.admin says; CLI: simmer export-backup --with-accounts; not exposed over MCP",
             ),
             get(|State(s): State<AppService>, granted: Option<Extension<Granted>>, headers: HeaderMap| async move {
-                let lists = may_see_lists(&s, &granted, &headers).await;
-                export_with(s, Export::WithAccounts, lists).await
+                let visitor = visitor_of(&s, &granted, &headers).await;
+                let seen = seen_by(&s, visitor);
+                export_with(s, Export::WithAccounts, seen, visitor).await
             }),
         ),
         (
@@ -92,7 +101,7 @@ pub(super) fn rows() -> Vec<(Endpoint, MethodRouter<Live>)> {
                 "POST",
                 "/api/backup/import/source",
                 "",
-                "{git: {url, ref, subdir, username, password}} or {path, subdir}; https/http/ssh addresses must be public unless SIMMER_IMPORT_GIT_ALLOW_PRIVATE; file:// and paths inside SIMMER_IMPORT_ROOTS; changes nothing; answers like the upload, with upload.origin; CLI: simmer import --git; not exposed over MCP",
+                "{git: {url, ref, subdir, username, password}} or {path, subdir}; an https or http address for add; an ssh address (the server's own key), a file:// address, a path or {path} needs the administrator role whatever access.admin says; https/http/ssh addresses must be public unless SIMMER_IMPORT_GIT_ALLOW_PRIVATE; file:// and paths inside SIMMER_IMPORT_ROOTS; changes nothing; answers like the upload, with upload.origin; CLI: simmer import --git; not exposed over MCP",
             ),
             post(from_source),
         ),
@@ -125,7 +134,7 @@ pub(super) fn rows() -> Vec<(Endpoint, MethodRouter<Live>)> {
                 "POST",
                 "/api/backup/import/{id}",
                 "",
-                "{preview_token, choices: {\"<index>\": keep_mine | use_imported | keep_both}, on_certain, on_probable, accounts, preview}; one commit; use_imported also needs modify, accounts needs admin; Idempotency-Key; CLI: simmer import; not exposed over MCP",
+                "{preview_token, choices: {\"<index>\": keep_mine | use_imported | keep_both}, on_certain, on_probable, accounts, preview}; one commit; use_imported also needs modify, accounts needs the administrator role whatever access.admin says, and admin not off; Idempotency-Key; CLI: simmer import; not exposed over MCP",
             ),
             post(apply),
         ),
@@ -158,23 +167,43 @@ pub(super) fn rows() -> Vec<(Endpoint, MethodRouter<Live>)> {
     ]
 }
 
-/// What this visitor may do beyond `add`. Without the gate (tests through `api_router`)
-/// nobody is known and nothing is refused here.
+/// What this visitor may do beyond `add`. The accounts part needs the administrator role and
+/// `admin` not off, never only the level of `admin`. Without the gate (tests through
+/// `api_router`) nobody is known and nothing is refused here.
 fn rights(granted: &Option<Extension<Granted>>) -> ImportRights {
     match granted {
-        Some(Extension(g)) => ImportRights { modify: g.require(Group::Modify).is_ok(), admin: g.require(Group::Admin).is_ok() },
+        Some(Extension(g)) => ImportRights {
+            modify: g.require(Group::Modify).is_ok(),
+            accounts: g.require_administrator(ACCOUNTS).is_ok(),
+            admin: g.is_administrator(),
+        },
         None => ImportRights::all(),
     }
 }
 
-/// May this visitor see the shopping lists (the shopping part of an export)? `shopping_read`
-/// or an administrator. Without the gate, yes.
+/// The groups that must be on for the accounts part of an import, beside the administrator
+/// role.
+const ACCOUNTS: &[Group] = &[Group::Admin];
+
+/// What of the household's state this visitor may see, for an export.
+#[derive(Debug, Clone, Copy, Default)]
+struct Seen {
+    /// The shopping lists: `shopping_read` or the administrator role.
+    lists: bool,
+    /// The meal plan: `meal_plan_read` or the administrator role.
+    plan: bool,
+}
+
+/// Who is asking, for an export: the gate's visitor, with the session looked at when the gate
+/// did not. `None` without the gate (tests through the bare router), which counts as logged
+/// in with every right.
 ///
 /// Where reading is open to anyone, the gate lets a read through without looking at the
 /// session, so it knows the visitor only as anonymous; the session is looked at here then (a
-/// read needs no CSRF token), so a logged-in visitor gets the lists they may see.
-async fn may_see_lists(s: &AppService, granted: &Option<Extension<Granted>>, headers: &HeaderMap) -> bool {
-    let Some(Extension(g)) = granted else { return true };
+/// read needs no CSRF token), so a logged-in visitor gets what they may see, and the export
+/// slot of a logged-in visitor ([`crate::export_lane`]).
+pub(super) async fn visitor_of(s: &AppService, granted: &Option<Extension<Granted>>, headers: &HeaderMap) -> Option<Visitor> {
+    let Some(Extension(g)) = granted else { return None };
     let mut visitor = g.visitor;
     if visitor == Visitor::Anonymous
         && let Some(secret) = s.cfg.session_secret.as_deref()
@@ -183,14 +212,32 @@ async fn may_see_lists(s: &AppService, granted: &Option<Extension<Granted>>, hea
     {
         visitor = if admin { Visitor::Admin } else { Visitor::User };
     }
-    [Group::ShoppingRead, Group::Admin].into_iter().any(|grp| Rule::Group(grp).decide(&s.cfg.access, visitor).allowed())
+    Some(visitor)
+}
+
+/// May this visitor see the shopping lists and the meal plan (the shopping and meal plan parts
+/// of an export)? `shopping_read`, `meal_plan_read`, or the administrator role (not the level
+/// of `admin`). Without the gate (`None`), yes.
+fn seen_by(s: &AppService, visitor: Option<Visitor>) -> Seen {
+    let Some(visitor) = visitor else { return Seen { lists: true, plan: true } };
+    let may = |grp: Group| visitor == Visitor::Admin || Rule::Group(grp).decide(&s.cfg.access, visitor).allowed();
+    Seen { lists: may(Group::ShoppingRead), plan: may(Group::MealPlanRead) }
 }
 
 /// May this visitor change the shopping lists (the shopping part of an import)?
-/// `shopping_write` or an administrator. Without the gate, yes.
+/// `shopping_write` or the administrator role. Without the gate, yes.
 fn may_change_lists(granted: &Option<Extension<Granted>>) -> bool {
     match granted {
-        Some(Extension(g)) => g.require(Group::ShoppingWrite).is_ok() || g.require(Group::Admin).is_ok(),
+        Some(Extension(g)) => g.is_administrator() || g.require(Group::ShoppingWrite).is_ok(),
+        None => true,
+    }
+}
+
+/// May this visitor change the meal plan (the meal plan part of an import)? `meal_plan_write`
+/// or the administrator role. Without the gate, yes.
+fn may_change_plan(granted: &Option<Extension<Granted>>) -> bool {
+    match granted {
+        Some(Extension(g)) => g.is_administrator() || g.require(Group::MealPlanWrite).is_ok(),
         None => true,
     }
 }
@@ -209,40 +256,69 @@ enum Export {
     Selection(Vec<String>),
 }
 
-async fn export_with(s: AppService, what: Export, lists: bool) -> AppResult<Response> {
-    // the archive is written to an unnamed temporary file and streamed from there
-    let dir = s.import_staging().dir().to_path_buf();
-    let tmp = tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&dir)?;
-        tempfile::tempfile_in(&dir)
-    })
-    .await
-    .map_err(|e| AppError::Internal(format!("temporary file: {e}")))??;
-    let selection = matches!(what, Export::Selection(_));
-    let (manifest, mut file) = match what {
-        Export::All => s.export_backup_with(tmp, false, lists).await?,
-        Export::WithAccounts => s.export_backup_with(tmp, true, lists).await?,
-        Export::Selection(refs) => s.export_selection(tmp, &refs).await?,
+/// An export through the export lane ([`crate::export_lane`]): a slot first (503 at once when
+/// none is free), then the archive, written to a temporary file whose bytes are reserved,
+/// then a producer task that streams it under the idle timeout and the deadline.
+async fn export_with(s: AppService, what: Export, seen: Seen, visitor: Option<Visitor>) -> Response {
+    let lane = s.export_lane.clone();
+    let slot = match lane.try_enter(visitor == Some(Visitor::Anonymous)) {
+        Ok(slot) => slot,
+        Err(refused) => return refused,
     };
-    // a stat and a seek of the archive file: blocking calls, off the async workers
-    let (len, file) = crate::blocking::unbounded(move || -> std::io::Result<_> {
-        let len = file.metadata()?.len();
-        std::io::Seek::rewind(&mut file)?;
-        Ok((len, file))
-    })
-    .await??;
+    let selection = matches!(what, Export::Selection(_));
+    let svc = s.clone();
+    let written = lane
+        .write_archive(&slot, s.import_staging(), |tmp| async move {
+            match what {
+                Export::All => svc.export_backup_with(tmp, false, seen.lists, seen.plan).await,
+                Export::WithAccounts => svc.export_backup_with(tmp, true, seen.lists, seen.plan).await,
+                Export::Selection(refs) => svc.export_selection(tmp, &refs).await,
+            }
+        })
+        .await;
+    let (manifest, download) = match written {
+        Ok(w) => w,
+        Err(refused) => return refused,
+    };
     let kind = if selection { "recipes" } else { "backup" };
     let name = format!("simmer-{kind}-{}.zip", manifest.created_at.format("%Y%m%d-%H%M%S"));
-    let stream = tokio_util::io::ReaderStream::with_capacity(tokio::fs::File::from_std(file), 64 * 1024);
-    let mut resp = Body::from_stream(stream).into_response();
-    let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let mut headers = vec![(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
     if let Ok(v) = HeaderValue::from_str(&super::content_disposition("attachment", &name)) {
-        h.insert(header::CONTENT_DISPOSITION, v);
+        headers.push((header::CONTENT_DISPOSITION, v));
     }
-    Ok(resp)
+    lane.respond(slot, download, "application/zip", &headers)
+}
+
+/// `GET /api/export` (the zip, or `json` for `{count, files}`) through the export lane, like
+/// the backup exports: a slot first, then the archive or the JSON, then the producer task.
+pub(super) async fn export_recipes(s: AppService, granted: &Option<Extension<Granted>>, headers: &HeaderMap, json: bool) -> Response {
+    let visitor = visitor_of(&s, granted, headers).await;
+    let lane = s.export_lane.clone();
+    let slot = match lane.try_enter(visitor == Some(Visitor::Anonymous)) {
+        Ok(slot) => slot,
+        Err(refused) => return refused,
+    };
+    if json {
+        let svc = s.clone();
+        let built = lane.write_archive(&slot, s.import_staging(), |tmp| async move {
+            svc.export_json_into(tmp).await.map(|f| ((), f))
+        }).await;
+        return match built {
+            Ok(((), download)) => lane.respond(slot, download, "application/json", &[]),
+            Err(refused) => refused,
+        };
+    }
+    // written to an unnamed temporary file and streamed from there, so the archive (pictures
+    // included) is never held in memory as a whole
+    let svc = s.clone();
+    let written = lane.write_archive(&slot, s.import_staging(), |tmp| async move { svc.export_zip_into(tmp).await.map(|f| ((), f)) }).await;
+    match written {
+        Ok(((), download)) => {
+            let headers = [(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"recipes.zip\""))];
+            lane.respond(slot, download, "application/zip", &headers)
+        }
+        Err(refused) => refused,
+    }
 }
 
 /// Receive the files of a multipart upload into the upload's directory. The total is capped
@@ -307,7 +383,7 @@ async fn upload(State(s): State<AppService>, actor: Option<Extension<Actor>>, gr
         }
     };
     let staged = s.stage_import(pending, sources).await?;
-    let report = s.backup_import_with(&staged.id, BackupImportRequest::default(), rights(&granted), may_change_lists(&granted), BulkOptions { preview: true, ..Default::default() }).await;
+    let report = s.backup_import_with(&staged.id, BackupImportRequest::default(), rights(&granted), may_change_lists(&granted), may_change_plan(&granted), BulkOptions { preview: true, ..Default::default() }).await;
     match report {
         Ok(r) => Ok((StatusCode::CREATED, Json(r)).into_response()),
         Err(e) => {
@@ -364,16 +440,53 @@ async fn from_source(State(s): State<AppService>, actor: Option<Extension<Actor>
         (None, Some(path)) => ImportSource::Directory { path, subdir: b.subdir },
         _ => return Err(AppError::BadRequest("give either `git` (a repository) or `path` (a folder on the server), not both".into())),
     };
+    // a folder on the server, a repository on its disk, or one reached with its own ssh key:
+    // the administrator role, decided before anything touches the disk or the network
+    if let Some(Extension(g)) = &granted
+        && reaches_the_server(&source)?
+        && let Some(refusal) = server_side_refusal(g)
+    {
+        return Ok(refusal);
+    }
     let s = s.as_caller(caller_of(&actor));
     let rules = SourceRules { allow_private: s.cfg.security.import_git_allow_private, any_path: false };
     let staged = s.stage_import_source(source, rules).await?;
-    let report = s.backup_import_with(&staged.id, BackupImportRequest::default(), rights(&granted), may_change_lists(&granted), BulkOptions { preview: true, ..Default::default() }).await;
+    let report = s.backup_import_with(&staged.id, BackupImportRequest::default(), rights(&granted), may_change_lists(&granted), may_change_plan(&granted), BulkOptions { preview: true, ..Default::default() }).await;
     match report {
         Ok(r) => Ok((StatusCode::CREATED, Json(r)).into_response()),
         Err(e) => {
             s.import_staging().remove_async(&staged.id).await;
             Err(e)
         }
+    }
+}
+
+/// The groups that must be on for an import that uses the server itself (a folder on its disk,
+/// a repository on its disk or over ssh with its own key), beside the administrator role: the
+/// route's own `add`, as for `POST /api/import/dir`.
+pub(super) const SERVER_SIDE: &[Group] = &[Group::Add];
+
+/// Does this source use what only the server has: its disk (a folder, a local path or
+/// `file://` repository) or its ssh key? An https or http address is what any visitor could
+/// read themselves. An address that cannot be parsed is the parser's own error, for anyone.
+fn reaches_the_server(source: &ImportSource) -> AppResult<bool> {
+    Ok(match source {
+        ImportSource::Directory { .. } => true,
+        ImportSource::Git(g) => !matches!(crate::git::remote::parse(&g.url)?.kind(), crate::git::remote::Kind::Http),
+    })
+}
+
+/// The refusal of an import that uses the server itself, for a visitor without the
+/// administrator role: the gate's answer ([`Rule::Administrator`] with [`SERVER_SIDE`]), with a
+/// message that says what to do instead. `None`: allowed.
+fn server_side_refusal(g: &Granted) -> Option<Response> {
+    match Rule::Administrator(SERVER_SIDE).decide(&g.access, g.visitor) {
+        Decision::Allow => None,
+        d @ Decision::Forbidden(group) => {
+            let message = "only an administrator may import from an ssh address or from a folder on this server (both use the server's own key or disk); use an https:// address, or ask an administrator";
+            Some((d.status(), Json(json!({ "error": { "code": d.code(), "message": message, "group": group.name() } }))).into_response())
+        }
+        d => Some(d.refusal(false)),
     }
 }
 
@@ -462,7 +575,7 @@ async fn apply(
             return refusal;
         }
         if b.accounts
-            && let Err(refusal) = g.require(Group::Admin)
+            && let Err(refusal) = g.require_administrator(ACCOUNTS)
         {
             return refusal;
         }
@@ -473,7 +586,7 @@ async fn apply(
     };
     let opts = BulkOptions { preview: b.preview, preview_token: b.preview_token, expected_revision: None, idempotency_key: key, latest: false };
     let req = BackupImportRequest { choices, accounts: b.accounts };
-    match s.as_caller(caller_of(&actor)).backup_import_with(&id, req, rights(&granted), may_change_lists(&granted), opts).await {
+    match s.as_caller(caller_of(&actor)).backup_import_with(&id, req, rights(&granted), may_change_lists(&granted), may_change_plan(&granted), opts).await {
         Ok(r) => Json(r).into_response(),
         Err(e) => e.into_response(),
     }

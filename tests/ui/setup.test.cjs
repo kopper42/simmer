@@ -231,6 +231,37 @@ test('setup: ticked, shopping lists are written as shopping.enabled = true; the 
     assert.match(await page.locator('[data-report=shopping]').textContent(), /^Shopping lists are on\./);
   }));
 
+test('setup: the meal plan is a third tick box, unticked; ticked, it is written as meal_plan.enabled = true', () =>
+  withPage(SETUP, async ({ page, stub }) => {
+    await openQuick(page);
+    const box = quick(page).getByRole('checkbox', { name: 'Meal plan' });
+    assert.equal(await box.isChecked(), false, 'off unless ticked');
+    assert.deepEqual(await quick(page).locator('.setup-samples, .setup-shopping, .setup-meal-plan').evaluateAll((all) => all.map((x) => x.dataset.part)), ['samples', 'shopping', 'meal-plan']);
+    await fillQuickAdmin(page);
+    await box.check();
+    await page.getByRole('button', { name: 'More options' }).click();
+    await step(page).waitFor();
+    await goTo(page, 'summary');
+    assert.equal(await step(page).getByRole('checkbox', { name: 'Meal plan' }).isChecked(), true, 'what was chosen on the quick screen stays');
+    await step(page).getByRole('button', { name: 'Finish setup' }).click();
+    await page.getByRole('heading', { name: 'Simmer is set up' }).waitFor();
+    assert.equal(stub.finished.body.set['meal_plan.enabled'], true);
+    assert.ok(!('shopping.enabled' in stub.finished.body.set), 'only what was ticked');
+    assert.equal(stub.mealPlan().enabled, true);
+    assert.match(await page.locator('[data-report=meal-plan]').textContent(), /^The meal plan is on\./);
+  }));
+
+test('setup quick: unticked, nothing about the meal plan is sent', () =>
+  withPage(SETUP, async ({ page, stub }) => {
+    await openQuick(page);
+    await fillQuickAdmin(page);
+    await quickFinish(page).click();
+    await page.getByRole('heading', { name: 'Simmer is set up' }).waitFor();
+    assert.ok(!('meal_plan.enabled' in (stub.finished.body.set || {})), JSON.stringify(stub.finished.body.set));
+    assert.equal(stub.mealPlan().enabled, false);
+    assert.equal(await page.locator('[data-report=meal-plan]').count(), 0);
+  }));
+
 test('setup quick: shopping lists given by a variable are not offered', () =>
   withPage(withSetup({ fixed: { 'shopping.enabled': { value: true, variable: 'SIMMER_SHOPPING_ENABLED' } } }), async ({ page, stub }) => {
     await openQuick(page);
@@ -540,13 +571,13 @@ test('setup: each preset fills the table of who may do what; a line can then be 
   withPage(SETUP, async ({ page, stub }) => {
     await open(page);
     await goTo(page, 'access');
-    const user = { 'access.add': 'user', 'access.modify': 'user', 'access.remove': 'user', 'access.note': 'user', 'access.ai': 'user', 'access.shopping_read': 'user', 'access.shopping_write': 'user' };
+    const user = { 'access.add': 'user', 'access.modify': 'user', 'access.remove': 'user', 'access.note': 'user', 'access.ai': 'user', 'access.shopping_read': 'user', 'access.shopping_write': 'user', 'access.meal_plan_read': 'user', 'access.meal_plan_write': 'user' };
     assert.ok(await page.locator('input[name=access-preset][value=shared]').isChecked(), 'Shared is the choice to begin with');
     assert.deepEqual(await levels(page), user);
     assert.equal(await page.locator('tr[data-setting="access.read"] td').textContent(), 'Anyone');
 
     await page.getByRole('radio', { name: 'Open (kiosk)' }).check();
-    assert.deepEqual(await levels(page), { 'access.add': 'off', 'access.modify': 'off', 'access.remove': 'off', 'access.note': 'off', 'access.ai': 'user', 'access.shopping_read': 'off', 'access.shopping_write': 'off' });
+    assert.deepEqual(await levels(page), { 'access.add': 'off', 'access.modify': 'off', 'access.remove': 'off', 'access.note': 'off', 'access.ai': 'user', 'access.shopping_read': 'off', 'access.shopping_write': 'off', 'access.meal_plan_read': 'off', 'access.meal_plan_write': 'off' });
     assert.equal(await page.locator('tr[data-setting="access.read"] td').textContent(), 'Anyone');
 
     await page.getByRole('radio', { name: 'Private' }).check();

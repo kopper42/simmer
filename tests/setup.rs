@@ -400,42 +400,50 @@ fn from(addr: &str, mut req: Request<Body>) -> Request<Body> {
 }
 
 #[tokio::test]
-async fn wrong_setup_codes_are_limited_per_address_and_in_total() {
+async fn wrong_setup_codes_are_limited_per_address_and_never_block_the_right_code() {
     let i = Install::new(&[]);
     let state = |code: &str| request("GET", "/api/setup/state", &[("x-setup-code", code)], Value::Null);
-    // one address: ten wrong codes, then nothing more is looked at
+    // one address: ten wrong codes, then the answer is "wait"
     for n in 0..setup::CODE_TRIES_PER_ADDRESS {
-        let (s, _, v) = send(&i.app, from("10.0.0.1:4000", state("WRNG-WRNG-WRNG-WRNG"))).await;
+        let (s, _, v) = send(&i.app, from("192.0.2.1:4000", state("WRNG-WRNG-WRNG-WRNG"))).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED, "attempt {n}: {v}");
     }
-    let (s, h, v) = send(&i.app, from("10.0.0.1:4001", state("WRNG-WRNG-WRNG-WRNG"))).await;
+    let (s, h, v) = send(&i.app, from("192.0.2.1:4001", state("WRNG-WRNG-WRNG-WRNG"))).await;
     assert_eq!((s, v["error"]["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("too_many_attempts")));
     let wait: u64 = h.get("retry-after").unwrap().to_str().unwrap().parse().unwrap();
     assert!((1..=setup::CODE_WINDOW_SECS).contains(&wait), "{wait}");
-    // also the right code: a blocked address cannot keep guessing and see when it hits
-    let (s, _, _) = send(&i.app, from("10.0.0.1:4002", state(&i.code))).await;
+    // fresh addresses of the same IPv6 /64 share one count
+    for n in 0..setup::CODE_TRIES_PER_ADDRESS {
+        let (s, _, _) = send(&i.app, from(&format!("[2001:db8:1:2::{:x}]:4000", n + 1), state("WRNG-WRNG-WRNG-WRNG"))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, _, _) = send(&i.app, from("[2001:db8:1:2::ffff]:4000", state("WRNG-WRNG-WRNG-WRNG"))).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
-    let (s, _, v) = send(&i.app, from("10.0.0.1:4002", request("POST", "/api/setup/finish", &[("x-setup-code", &i.code)], json!({ "admin_password": PASSWORD })))).await;
-    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
-    assert!(!i.config_file().exists());
-    // another address is not affected, and a right code is not counted
-    for _ in 0..3 {
-        let (s, _, _) = send(&i.app, from("10.0.0.2:4000", state(&i.code))).await;
-        assert_eq!(s, 200);
+    // a missing or empty code is answered as before and not counted
+    for code in [None, Some(" ")].into_iter().cycle().take(2 * setup::CODE_TRIES_PER_ADDRESS as usize) {
+        let headers: Vec<(&str, &str)> = code.map(|c| ("x-setup-code", c)).into_iter().collect();
+        let (s, _, v) = send(&i.app, from("192.0.2.3:4000", request("POST", "/api/setup/test/store", &headers, json!({})))).await;
+        assert_eq!((s, v["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("setup_code_required")), "{v}");
     }
+    let (s, _, v) = send(&i.app, from("192.0.2.3:4000", state("WRNG-WRNG-WRNG-WRNG"))).await;
+    assert_eq!((s, v["error"]["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("setup_code_invalid")), "the first wrong code of this address");
 
-    // many addresses: the limit over all of them together
-    let mut refused_at = None;
-    for n in 0..(setup::CODE_TRIES_TOTAL + 5) {
-        let (s, _, _) = send(&i.app, from(&format!("10.1.{}.{}:4000", n / 200, n % 200 + 1), state("WRNG-WRNG-WRNG-WRNG"))).await;
-        if s == StatusCode::TOO_MANY_REQUESTS {
-            refused_at = Some(n);
-            break;
-        }
+    // many other addresses send wrong codes too (more than the old limit over all addresses)
+    for n in 0..60u32 {
+        let (s, _, _) = send(&i.app, from(&format!("198.51.100.{}:4000", n + 1), state("WRNG-WRNG-WRNG-WRNG"))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "each address has its own count");
     }
-    assert_eq!(refused_at, Some(setup::CODE_TRIES_TOTAL - setup::CODE_TRIES_PER_ADDRESS), "the earlier wrong codes count");
-    let (s, _, _) = send(&i.app, from("10.0.0.2:4000", state(&i.code))).await;
-    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "then everyone waits");
+    // the right code still gets in, from the blocked address and from anywhere else
+    for addr in ["192.0.2.1:4002", "[2001:db8:1:2::5]:4000", "192.0.2.2:4000", "198.51.100.1:4001"] {
+        let (s, _, v) = send(&i.app, from(addr, state(&i.code))).await;
+        assert_eq!(s, StatusCode::OK, "{addr}: {v}");
+    }
+    // and a right code is not counted
+    for _ in 0..setup::CODE_TRIES_PER_ADDRESS + 2 {
+        let (s, _, _) = send(&i.app, from("192.0.2.2:4000", state(&i.code))).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    assert!(!i.config_file().exists());
 }
 
 // ----- finishing --------------------------------------------------------------------------------
@@ -639,6 +647,12 @@ async fn a_finish_that_fails_leaves_no_config_and_setup_can_be_tried_again() {
     let (s, v) = i.finish(json!({ "admin_password": PASSWORD, "set": { "server.cookie_secure": true } })).await;
     assert_eq!((s, &v["error"]["settings"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!(["server.cookie_secure", "server.public_origin"])), "{v}");
     assert!(!v["error"]["message"].as_str().unwrap().contains("COOKIE_SECURE") && !v["error"]["message"].as_str().unwrap().contains("PUBLIC_ORIGIN"), "{v}");
+    // an SSH file name that ssh would read as something else (security review S1)
+    for (key, path, why) in [("storage.ssh_key", "~/.ssh/id_ed25519", "~"), ("storage.known_hosts", "/data/.ssh/known hosts", "white space"), ("storage.ssh_key", "/data/%h.key", "%")] {
+        let (s, v) = i.finish(json!({ "admin_password": PASSWORD, "set": { key: path } })).await;
+        assert_eq!((s, v["error"]["code"].as_str(), &v["error"]["setting"]), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_settings"), &json!(key)), "{path}: {v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains(why), "{path}: {v}");
+    }
     untouched("invalid settings");
 
     // a body of another shape: the usual error shape, and which field
@@ -842,6 +856,29 @@ async fn the_store_test_reaches_the_repository_checks_the_branch_and_the_right_t
     // a key file that is not there is said before anything is contacted
     let (_, v) = i.setup("POST", "/api/setup/test/store", json!({ "kind": "git", "url": "ssh://git@127.0.0.1:1/me/recipes.git", "ssh_key": root.join("no-key").to_str().unwrap() })).await;
     assert_eq!((&v["ok"], &check(&v, "ssh_key")["ok"]), (&json!(false), &json!(false)), "{v}");
+    // security review S1: a key file whose name holds a shell command. The name is accepted
+    // with unbraced $IFS before the absolute path. The file is there, git runs ssh, and the command is not run.
+    let marker = root.join("pwned");
+    let key = PathBuf::from(format!("{}/k$(touch$IFS{})/key", root.display(), marker.display()));
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, "not a key\n").unwrap();
+    let (s, v) = i.setup("POST", "/api/setup/test/store", json!({ "kind": "git", "url": "ssh://git@127.0.0.1:1/me/recipes.git", "ssh_key": key.to_str().unwrap(), "known_hosts": key.to_str().unwrap() })).await;
+    assert_eq!((s, &check(&v, "ssh_key")["ok"], &check(&v, "reach")["ok"]), (StatusCode::OK, &json!(true), &json!(false)), "{v}");
+    assert!(!marker.exists(), "the shell ran a command from the key's file name: {v}");
+    // names ssh would read as something else are refused before anything runs
+    for (field, bad, why) in [
+        ("ssh_key", "~/.ssh/id_ed25519", "~"),
+        ("known_hosts", "/tmp/known hosts", "white space"),
+        ("known_hosts", "/tmp/${HOME}/hosts", "${"),
+        ("ssh_key", "/tmp/${USER}.key", "${"),
+        ("ssh_key", "/tmp/%d.key", "%"),
+        ("ssh_key", "-oProxyCommand=x", "-"),
+    ] {
+        let (s, v) = i.setup("POST", "/api/setup/test/store", json!({ "kind": "git", "url": "ssh://git@127.0.0.1:1/me/recipes.git", field: bad })).await;
+        assert_eq!((s, v["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_request")), "{bad}: {v}");
+        let m = v["error"]["message"].as_str().unwrap();
+        assert!(m.starts_with(&format!("{field}: ")) && m.contains(why), "{bad}: {v}");
+    }
 
     // the local repository of a new installation: nothing there yet, which is fine
     let (s, v) = i.setup("POST", "/api/setup/test/store", json!({ "kind": "local" })).await;

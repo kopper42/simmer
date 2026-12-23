@@ -55,7 +55,7 @@ impl AppService {
     /// recipes are added; a recipe the collection has already (by the import's duplicate
     /// rules) is left alone. Definitions are taken with `rights.modify`, as in every import.
     pub async fn import_samples(&self, rights: ImportRights, dry_run: bool) -> AppResult<ImportReport> {
-        let rights = ImportRights { modify: rights.modify, admin: false };
+        let rights = ImportRights { modify: rights.modify, accounts: false, admin: false };
         let data_dir = self.cfg.data_dir.clone();
         let staging = self.import_staging();
         let limits = self.import_limits();

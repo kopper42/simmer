@@ -27,11 +27,12 @@ impl AppService {
     /// Convert a finished scale result to weights (`mode` other than off), with the cache and,
     /// when `lookup` is set, one model call for the names nothing is known about. The caller has
     /// checked that a lookup is allowed.
-    pub(crate) async fn convert_weights(&self, result: &mut ScaleResult, mode: WeightMode, small: bool, lookup: bool) -> AppResult<()> {
+    pub(crate) async fn convert_weights(&self, result: ScaleResult, mode: WeightMode, small: bool, lookup: bool) -> AppResult<ScaleResult> {
         if mode == WeightMode::Off {
-            return Ok(());
+            return Ok(result);
         }
-        let unknown = density::unknown_names(result, small);
+        // the name lookups and the conversion read every ingredient: the bounded lane, not an async worker
+        let (unknown, result) = crate::blocking::run(&crate::blocking::COMPUTE, move || (density::unknown_names(&result, small), result)).await?;
         let keys: Vec<String> = unknown.iter().map(|(k, _)| k.clone()).collect();
         let mut cache = verdicts(db::densities::get_many(&self.pool, &keys).await?);
         let (mut asked, mut model) = (0, None);
@@ -66,13 +67,19 @@ impl AppService {
                 }
             }
         }
-        let known = |n: &str| density::resolve(n, cache.get(&density::name_key(n)));
-        density::apply_weights_small(result, mode, small, &known)?;
+        let (mut result, done) = crate::blocking::run(&crate::blocking::COMPUTE, move || {
+            let mut result = result;
+            let known = |n: &str| density::resolve(n, cache.get(&density::name_key(n)));
+            let done = density::apply_weights_small(&mut result, mode, small, &known);
+            (result, done)
+        })
+        .await?;
+        done?;
         if let Some(w) = result.weights.as_mut() {
             w.looked_up = asked;
             w.model = model;
         }
-        Ok(())
+        Ok(result)
     }
 
     /// `GET /api/admin/densities`: the cache and the built-in table.

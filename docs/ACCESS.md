@@ -15,7 +15,7 @@ these levels (section 6).
 | Group | What it covers |
 |---|---|
 | `read` | Reading: the recipe list and search, a recipe, its `.cook` file, pictures, tags, categories, ingredients, the filter counts, the export, the sync status, a recipe's history (its versions and their changes), the live preview of unsaved text, and plain (linear) scaling. |
-| `add` | Creating a recipe. File import follows it (JSON, upload, a directory on the server). |
+| `add` | Creating a recipe. File import follows it (JSON, upload, an https git address, web addresses). A folder on the server and a git repository over ssh or on the server's disk also need the administrator role (below). |
 | `modify` | Changing a recipe, restoring an earlier version of it included. Tags and categories (create, rename, merge, delete, assign), tag groups, pictures (upload), ingredient rename and merge, giving a recipe an id, moving tag definitions into the repository and asking for a re-index follow it. |
 | `remove` | Deleting a recipe. |
 | `note` | Adding a note to a recipe. |
@@ -23,6 +23,8 @@ these levels (section 6).
 | `admin` | Administration: ending sessions, the MCP connection details, giving every recipe an id, the density cache of weight conversion. |
 | `shopping_read` | Seeing the shopping lists, the staples and the aisles ([SHOPPING_LISTS.md](SHOPPING_LISTS.md)). |
 | `shopping_write` | Changing the shopping lists: their lines, ticks, the recipes on a list, creating and archiving lists, the staples, the aisles and their order, a food's aisle. |
+| `meal_plan_read` | Seeing the meal plan ([MEAL_PLAN.md](MEAL_PLAN.md)). |
+| `meal_plan_write` | Changing the meal plan: adding, changing, moving and removing entries, and Undo of a remove. |
 
 The two shopping groups apply only while shopping lists are on (`[shopping] enabled`). While
 they are off, every endpoint of the lists answers 403 `feature_off` with
@@ -31,6 +33,20 @@ group, like a household's list on the fridge. Adding a recipe to a list needs `s
 not `modify`: the recipe does not change. The AI suggestions of a list need `shopping_write`,
 not `ai`. Of the endpoints under `/api/shopping/` ([SHOPPING_API.md](SHOPPING_API.md)), the
 reads (`GET`) need `shopping_read` and every other one `shopping_write`.
+
+The two meal plan groups apply only while the meal plan is on (`[meal_plan] enabled`). While it is
+off, every endpoint under `/api/meal-plan` answers 403 `feature_off` with `"feature": "meal_plan"`,
+whatever the levels say. Like the lists, the plan belongs to the household: everyone with the
+group sees and changes the same plan. Of those endpoints the reads (`GET`) need `meal_plan_read`
+and every other one `meal_plan_write`. The plan does not need shopping lists, and they do not need
+the plan.
+
+**The day on a shopping list built from the plan belongs to the list.** When a list is built from
+the plan, each recipe on it keeps the day it is planned for. That day is part of the list:
+everyone who may see the list sees it (`shopping_read`), also without `meal_plan_read`, and also
+after the plan is switched off. It is in the copy the browser keeps of a list for use without a
+connection. It goes to nobody else: the apps a list is linked to get its lines, not the days.
+Building the list from the plan needs `shopping_write` and `meal_plan_read`, and both switches on.
 
 Some endpoints need more than one group:
 
@@ -64,11 +80,29 @@ A few endpoints belong to no group:
 
 `admin` (the group) can be `admin`, `user` or `off`. `anyone` is refused at start and by
 `simmer check-config`: the administration features are never open to people who are not logged
-in. With `admin = "user"` every logged-in user may end sessions and run the id migration; the
-MCP token is still shown to administrators only, and only an administrator may manage the
-local accounts (`/api/accounts`) and see or change the settings (`/api/settings`,
-[SETUP_API.md](SETUP_API.md)). The settings stay reachable for an administrator with
-`admin = "off"` too, so that the level can be changed back.
+in. With `admin = "user"` every logged-in user may end sessions and run the id migration.
+Some things need the administrator role whatever `admin` says, because they hand out accounts,
+password hashes or the whole server:
+
+- the MCP token (shown, created and replaced for administrators only);
+- managing the local accounts (`/api/accounts`);
+- the settings (`/api/settings`, [SETUP_API.md](SETUP_API.md));
+- the backup with accounts (`GET /api/backup/export/full`), which holds every account's password
+  hash, and the accounts part of an import (`"accounts": true` on
+  `POST /api/backup/import/{id}`), which could make an account of the importer's choosing;
+- imports that use the server itself: a folder on the server (`POST /api/import/dir`, and
+  `path` on `POST /api/backup/import/source`), and a git repository given as an ssh address
+  (`ssh://...` or `user@host:path`, read with the server's own ssh key) or as a path or
+  `file://` address on the server. Anyone with `add` may still import an `https://` or
+  `http://` git address, upload files and import web addresses. A refusal says to use an https
+  address or ask an administrator. With `add` off these are switched off for administrators too.
+
+The backup's shopping and meal plan parts follow their own groups: an export carries them for
+`shopping_read` and `meal_plan_read`, an import takes them for `shopping_write` and
+`meal_plan_write`, and the administrator role always may. The level of `admin` plays no part there.
+`off` is still off: with `read` or `admin` off the backup with accounts is switched off for
+administrators too, and with `admin` off so is the accounts part of an import. The settings stay
+reachable for an administrator with `admin = "off"` too, so that the level can be changed back.
 
 "User" and "administrator" mean what the login session says: the role of a local account, or
 for an LDAP user `auth.admin_users` and `auth.ldap.admin_group` (the advanced LDAP method
@@ -89,9 +123,12 @@ only). Who can log in, and how, is in [docs/LOGIN.md](LOGIN.md).
 | `admin` | admin | admin | admin |
 | `shopping_read` | off | user | user |
 | `shopping_write` | off | user | user |
+| `meal_plan_read` | off | user | user |
+| `meal_plan_write` | off | user | user |
 
-A shopping list shows what a household buys and cooks, so no preset makes `shopping_read` or
-`shopping_write` `anyone`, also where `read` is `anyone`. An administrator may set either to
+A shopping list and a meal plan show what a household buys and cooks, so no preset makes
+`shopping_read`, `shopping_write`, `meal_plan_read` or `meal_plan_write` `anyone`, also where
+`read` is `anyone`. An administrator may set either to
 `anyone` explicitly, for a kitchen tablet nobody logs in to:
 
 ```toml
@@ -150,14 +187,15 @@ model, which the visitor may not use. The batch itself is not refused.
 {
   "uid": null, "csrf": null, "admin": false,
   "can": { "read": true, "add": false, "modify": false, "remove": false, "note": false, "ai": false, "admin": false,
-           "shopping_read": false, "shopping_write": false },
+           "shopping_read": false, "shopping_write": false, "meal_plan_read": false, "meal_plan_write": false },
   "access": {
     "preset": "shared",
     "login": true,
     "levels": { "read": "anyone", "add": "user", "modify": "user", "remove": "user", "note": "user", "ai": "user", "admin": "admin",
-                "shopping_read": "user", "shopping_write": "user" }
+                "shopping_read": "user", "shopping_write": "user", "meal_plan_read": "user", "meal_plan_write": "user" }
   },
-  "shopping": { "enabled": false, "unit_hint": "off", "offline": false }
+  "shopping": { "enabled": false, "unit_hint": "off", "offline": false },
+  "meal_plan": { "enabled": false, "week_start": "monday" }
 }
 ```
 
@@ -169,13 +207,16 @@ method: local accounts or LDAP). `GET /api/me` also carries `local` and `login`
 are on (`enabled`), which units they prefer (`unit_hint`: `off`, `metric` or `us`) and whether
 the browser may keep them for use without the server (`offline`: `[shopping] offline` and the
 lists both on; docs/SHOPPING_LISTS.md section 8a); the two shopping groups in `can` say whether
-this visitor may use them. The fields that were there
+this visitor may use them. `meal_plan` says whether the meal plan is on (`enabled`) and the
+first day of its week (`week_start`: `monday`, `sunday` or `saturday`); the two meal plan groups
+in `can` say whether this visitor may see and change it. The fields that were there
 before (`uid`, `csrf`, `admin`, `drafts`, `images`) are unchanged.
 
 ## 5. Open editing and its protection
 
 When `add`, `modify`, `remove` or `note` is `anyone`, people change recipes without a session;
-when `shopping_write` is `anyone`, they change the shopping lists.
+when `shopping_write` is `anyone`, they change the shopping lists, and when `meal_plan_write` is
+`anyone`, the meal plan.
 A logged-in user's changes are protected against other web sites by the CSRF token; a visitor
 has none. So a state-changing request that is let through without a session must pass two
 checks (`ai = "anyone"` gets the same two, so another site cannot spend the model's time through
@@ -194,9 +235,12 @@ a visitor's browser):
    A refused request gets 403 `forbidden`.
 2. **A limit per client address**: `open_write_limit` changes (default 60) per
    `open_write_window_secs` (default 60). Over it: 429 `busy` with `Retry-After`. Logged-in
-   users are not counted. The client address is the one the login limit uses: behind a reverse
-   proxy it is the visitor's address only when the proxy is in `server.trusted_proxies`;
-   otherwise every visitor shares the proxy's count.
+   users are not counted. The client address is the one the login limit uses: an IPv4
+   address, or the /64 network of an IPv6 address, so a home line cannot use a fresh address
+   for each change. Behind a reverse proxy it is the visitor's address only when the proxy is
+   in `server.trusted_proxies`; otherwise every visitor shares the proxy's count. The server
+   remembers 10,000 addresses; when they are all in use it forgets the oldest, so a sender
+   with many addresses cannot shut everyone else out.
 
 Changes made this way are recorded in the repository with the caller `visitor`, and a note has
 no name in its line.
@@ -224,7 +268,9 @@ state-changing request, the `X-CSRF-Token` from the login answer (and a matching
 This is the one change for a server with no `[access]` table.
 
 MCP tools and `simmer mcp-stdio` are not governed by the levels above: the token (or shell
-access, for stdio) is the credential there.
+access, for stdio) is the credential there. This holds for the shopping list and meal plan tools
+too: `shopping_*` and `meal_plan_*` groups do not apply over MCP, and those tools follow only their
+feature switches ([MCP.md](MCP.md#meal-plan)).
 
 Where sign-in with an OIDC provider is set up for `/mcp`
 ([MCP.md](MCP.md#sign-in-with-an-oidc-provider)), a person's sign-in token is a credential there

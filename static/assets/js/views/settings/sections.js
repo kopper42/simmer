@@ -38,7 +38,7 @@ const server = (id) => () => import('./server.js').then((m) => m.section(id));
 export const GROUPS = Object.freeze([
   { id: 'people', title: 'People & access' },
   { id: 'ai', title: 'AI' },
-  { id: 'lists', title: 'Shopping' },
+  { id: 'lists', title: 'Shopping and meals' },
   { id: 'server', title: 'Server' },
 ]);
 
@@ -54,6 +54,8 @@ export const SECTIONS = Object.freeze([
   { id: 'mcp', group: 'ai', label: 'AI assistants', title: 'AI assistants (MCP)', when: admin, load: server('mcp') },
   // shopping lists: the switch and the unit hint (docs/SHOPPING_LISTS.md section 5)
   { id: 'shopping', group: 'lists', label: 'Shopping lists', title: 'Shopping lists', when: admin, load: server('shopping') },
+  // the meal plan: the switch and the first day of the week (docs/MEAL_PLAN.md section 6)
+  { id: 'meal-plan', group: 'lists', label: 'Meal plan', title: 'Meal plan', when: admin, load: server('meal_plan') },
   { id: 'reach', group: 'server', label: 'Reaching it', title: 'How this server is reached', when: admin, load: server('reach') },
   { id: 'storage', group: 'server', label: 'Database & store', title: 'Database and recipe store', when: admin, load: server('storage') },
   { id: 'backup', group: 'server', label: 'Backup', title: 'Backup', load: () => import('./backup.js') },

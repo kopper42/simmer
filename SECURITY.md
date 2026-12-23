@@ -34,7 +34,24 @@ Simmer is maintained by one person, and only the newest release gets fixes.
   in with an OIDC provider of your own as well, each with their own rights.
   [docs/MCP.md](docs/MCP.md#sign-in-with-an-oidc-provider).
 - **Secrets** are never written into the config file; it names files that hold them.
-  `simmer check-config` hides them.
+  `simmer check-config` hides them. A session secret, MCP token or webhook secret of fewer
+  than 32 characters stops the start (`openssl rand -hex 32` makes a good one). Wrong tokens
+  at `/mcp` are limited per client address (429 after 10 a minute); the right token always
+  gets in.
+- **Browser protection.** The page runs under a strict `Content-Security-Policy` (scripts and
+  styles from the server only, no inline code, no plugins) and cannot be framed, unless an
+  administrator names the sites that may (`server.frame_origins`: then those sites alone may
+  frame the page); every answer sends `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: same-origin`, every answer but such a page `X-Frame-Options: DENY`, and the answers that carry the MCP token or the settings are never
+  stored. Session cookies are `SameSite=Strict` and every change needs a CSRF token.
+  [docs/HTTPS_ROLLOUT.md](docs/HTTPS_ROLLOUT.md#1-what-the-server-does).
+- **Load.** Requests in flight are limited (256, of which 64 without a session), so a flood
+  of anonymous requests cannot lock out people who are logged in; ordinary requests have a
+  30-second timeout, a request head must arrive within 10 seconds, and open connections are
+  capped. Numbers and what a proxy should add:
+  [docs/OPERATIONS.md](docs/OPERATIONS.md#22-limits-and-overload). The limits are per server,
+  not per client address: a server reachable from the internet needs a proxy that limits each
+  address.
 - **Fetching web pages for drafts** refuses private, loopback and link-local addresses unless
   a setting allows them. [docs/DRAFTS.md](docs/DRAFTS.md#safety-rules-for-fetching-pages).
 - **Trust boundary of the repository.** Anyone with push access to the recipes repository can
@@ -51,17 +68,29 @@ These are known and not fixed yet. None needs more than the access it names.
 - **Without `PUBLIC_ORIGIN`, any `Host` is accepted.** The check that stops DNS rebinding is
   active only when `PUBLIC_ORIGIN` is set; set it whenever a proxy or a fixed address is in
   front of the server.
+- **A stranger can keep a login name refused for new places.** Login attempts are limited per
+  address and per name ([docs/LOGIN.md](docs/LOGIN.md#too-many-attempts)). Whoever keeps
+  sending wrong passwords for a name keeps that name refused from every place it has not
+  logged in from before, until 15 minutes after they stop; places it has logged in from are
+  not affected. Changing the password (`simmer set-admin-password` for `admin`) does not lift
+  this; log in from a known place or wait.
+- **The login limit has room for 10,000 counts.** An IPv6 address counts as its /64, but
+  someone with a /48 has 65,536 /64 networks, more than the table holds. A count at its limit
+  is never dropped to make room, so they cannot lift their own refusal this way. But when the
+  table is full of counts at their limit, a login from an address not yet in the table is
+  refused until the first count ends: at most 15 minutes after the sender stops. Places that
+  are already counted are not affected.
 - **Programs the server starts inherit its environment.** Git, ssh and the other helper
   programs (yt-dlp excepted) see every environment variable of the server, secrets given as
   `SIMMER_*` variables included. Keep secrets in the files the settings name, not in
-  environment variables, where a hook or an ssh configuration could read them.
+  environment variables, where a hook could read them. ssh is started with `-F /dev/null`,
+  so no ssh configuration file applies; the server's own git still reads the service
+  account's git configuration (`~/.gitconfig`), so keep that file out of reach of others.
 - **Names from the repository reach the log unescaped.** A file or folder name with a line
   break in it can add a line of its own to the server's log, which administrators read in
   Settings, Logs. Only someone with push access to the recipes repository can do this.
 - **Release files and images are not signed.** `SHA256SUMS` and the image digest show that a
   download is complete and unchanged, not who made it: they are only as trustworthy as the
   GitHub repository and the image registry they come from.
-- **The web pages send no `Content-Security-Policy` or frame protection** yet (pictures do).
-  Session cookies are `SameSite=Strict` and every change needs a CSRF token.
 - **File names with quotes, semicolons or line breaks** in the recipes repository are indexed;
   downloads quote them safely. Only someone with push access can create them.

@@ -273,8 +273,13 @@ pub struct AnswerIn {
 /// `POST /api/shopping/lists/{list}/recipes` (`AddRequest`).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct AddRequest {
-    /// The recipes to add (at most 20).
+    /// The recipes to add (at most 20). Not sent with `plan`.
+    #[serde(default)]
     pub recipes: Vec<AddRecipe>,
+    /// Build the list from the meal plan instead of `recipes`: the recipe entries of the days
+    /// `from` to `to` (docs/MEAL_PLAN.md, section 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanRequest>,
     /// Leave the staples out; defaults to the household setting.
     #[serde(default)]
     pub skip_staples: Option<bool>,
@@ -295,6 +300,19 @@ pub struct AddRequest {
     /// Commit only: the preview's `learned`, unchanged.
     #[serde(default)]
     pub learned: Option<Learned>,
+}
+
+/// The `plan` of an `AddRequest`: build the list from the meal plan.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+pub struct PlanRequest {
+    /// The first day, `YYYY-MM-DD`.
+    pub from: String,
+    /// The last day, `YYYY-MM-DD`; at most 31 days from `from`, counting both.
+    pub to: String,
+    /// Plan entries (ids) whose recipe left this list and stays off it (`action: declined` in
+    /// the preview), to add again.
+    #[serde(default)]
+    pub restore: Vec<String>,
 }
 
 /// `PATCH /api/shopping/lists/{list}/recipes/{list_recipe}`: `servings` or `factor`.
@@ -436,6 +454,11 @@ pub struct ListRecipeOut {
     pub base_servings: Option<f64>,
     pub scale_factor: f64,
     pub parent_id: Option<String>,
+    /// The meal plan entry it was built from (null when it did not come from the plan).
+    pub plan_entry_id: Option<String>,
+    /// That entry's day when the list was last built from the plan, `YYYY-MM-DD`; kept when the
+    /// plan is switched off or the entry is gone.
+    pub plan_day: Option<String>,
     pub item_ids: Vec<String>,
     pub added_by: String,
     pub added_at: DateTime<Utc>,
@@ -610,6 +633,65 @@ pub struct Preview {
     /// whatever the request's own `skip_staples` says. Not covered by the token.
     #[serde(default)]
     pub skip_staples_default: bool,
+    /// Only for a request with `plan`: what the build does with each entry, and the lines that
+    /// go or change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PreviewPlan>,
+}
+
+/// The `plan` of a preview built from the meal plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewPlan {
+    pub from: String,
+    pub to: String,
+    /// The recipe entries of the days, in order, then the recipes on the list whose entry left
+    /// the days.
+    pub entries: Vec<PreviewPlanEntry>,
+    /// The lines that the recipes taken off or rescaled change and that no arriving line joins
+    /// (an arriving line that joins one shows the whole change in its `after_text`).
+    pub removes: Vec<PreviewRemove>,
+}
+
+/// One entry of a build from the plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewPlanEntry {
+    /// The plan entry's id.
+    pub entry: String,
+    /// The entry's day now; null when it was removed from the plan.
+    pub day: Option<String>,
+    /// The recipe's id.
+    pub recipe: String,
+    pub title: String,
+    pub servings: Option<f64>,
+    pub factor: f64,
+    /// `add`, `keep`, `rescale`, `remove`, `declined` or `skipped`.
+    pub action: String,
+    /// `declined`: `removed` (taken off the list by a person) or `emptied` (bought and
+    /// cleared, or its last line deleted); `skipped`: `deleted` (not in the collection) or
+    /// `bad_factor` (the entry's stored factor is outside 0.05 to 20);
+    /// `remove`: `moved` (out of the days) or `not_planned` (removed from the plan); `keep` of a
+    /// recipe that left the days: `partly_bought`. Else null.
+    pub why: Option<String>,
+    /// `add`: the `index` of its recipe in the preview's `recipes`.
+    pub index: Option<usize>,
+    /// The recipe on the list it is (`keep`, `rescale`, `remove`).
+    pub list_recipe_id: Option<String>,
+    /// The recipe is no longer in the collection.
+    pub recipe_deleted: bool,
+    /// The recipe on the list was edited in the collection since it was added.
+    pub recipe_changed: bool,
+    /// The same recipe is on the list as one added by hand (it is not absorbed).
+    pub also_by_hand: bool,
+}
+
+/// A line that a build changes without an arriving line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PreviewRemove {
+    pub item: String,
+    pub name: String,
+    pub before: String,
+    /// The line after; null when it goes.
+    pub after: Option<String>,
 }
 
 /// A food with a learned aisle (`GET /api/shopping/foods`).

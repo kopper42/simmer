@@ -16,6 +16,71 @@ use serde_json::{Map, Value};
 
 use crate::metadata_edit::{self, ReadValue};
 
+/// Counters of work done on recipe text. The tests read them to prove that the paths a
+/// visitor can reach with a recipe of the largest allowed size stay linear (or n log n):
+/// they count steps, never wall-clock time. In a normal build every counter is a no-op.
+#[doc(hidden)]
+pub mod work {
+    #[cfg(any(test, feature = "testing"))]
+    pub struct Counter {
+        id: usize,
+        total: std::sync::atomic::AtomicU64,
+    }
+    #[cfg(not(any(test, feature = "testing")))]
+    pub struct Counter;
+
+    #[cfg(any(test, feature = "testing"))]
+    thread_local! {
+        static LOCAL: [std::cell::Cell<u64>; 5] = const { [const { std::cell::Cell::new(0) }; 5] };
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    impl Counter {
+        const fn new(id: usize) -> Self {
+            Counter { id, total: std::sync::atomic::AtomicU64::new(0) }
+        }
+        #[inline(always)]
+        pub fn add(&self, n: u64) {
+            self.total.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            LOCAL.with(|l| l[self.id].set(l[self.id].get() + n));
+        }
+        /// The count over all threads so far.
+        pub fn get(&self) -> u64 {
+            self.total.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        /// The count of the calling thread so far.
+        pub fn local(&self) -> u64 {
+            LOCAL.with(|l| l[self.id].get())
+        }
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    impl Counter {
+        const fn new(_id: usize) -> Self {
+            Counter
+        }
+        #[inline(always)]
+        pub fn add(&self, _n: u64) {}
+        pub fn get(&self) -> u64 {
+            0
+        }
+        pub fn local(&self) -> u64 {
+            0
+        }
+    }
+
+    /// Documents the metadata editor parsed (one per `Doc::new`).
+    pub static META_PARSES: Counter = Counter::new(0);
+    /// Words looked at by the weight lookup (window words joined and outside words checked).
+    pub static WEIGHT_LOOKUP: Counter = Counter::new(1);
+    /// Rows matched against parsed ingredients by the weight conversion.
+    pub static WEIGHT_ROWS: Counter = Counter::new(2);
+    /// Comparisons made while de-duplicating picture values.
+    pub static PICTURE_DEDUP: Counter = Counter::new(3);
+    /// Bytes scanned to place lint issues on a line and column, or to find picture values.
+    pub static LINT_SCAN: Counter = Counter::new(4);
+}
+
 // ----------------------------------------------------------------------------
 // Model
 // ----------------------------------------------------------------------------
@@ -752,8 +817,8 @@ pub fn parse_quantity(q: &str) -> Option<f64> {
     }
     fn frac(s: &str) -> Option<f64> {
         if let Some((a, b)) = s.split_once('/') {
-            let a: f64 = a.trim().parse().ok()?;
-            let b: f64 = b.trim().parse().ok()?;
+            let a: f64 = a.trim().parse().ok().filter(|v: &f64| v.is_finite())?;
+            let b: f64 = b.trim().parse().ok().filter(|v: &f64| v.is_finite())?;
             if b == 0.0 {
                 return None;
             }
@@ -761,7 +826,8 @@ pub fn parse_quantity(q: &str) -> Option<f64> {
         } else {
             let s = s.trim();
             // a decimal comma ("1,5") only costs a copy when there is one
-            if s.contains(',') { s.replace(',', ".").parse().ok() } else { s.parse().ok() }
+            let v: f64 = if s.contains(',') { s.replace(',', ".").parse().ok()? } else { s.parse().ok()? };
+            v.is_finite().then_some(v)
         }
     }
     let mut parts = q.split_whitespace();
@@ -769,10 +835,13 @@ pub fn parse_quantity(q: &str) -> Option<f64> {
     if parts.next().is_some() {
         return None;
     }
-    match second {
-        None => frac(first),
-        Some(second) => Some(frac(first)? + frac(second)?),
-    }
+    let v = match second {
+        None => frac(first)?,
+        Some(second) => frac(first)? + frac(second)?,
+    };
+    // `inf`, `NaN`, `1e999` and subnormals (`1e-320`) are not amounts: the text reads as a
+    // quantity that is not a number, like any other word
+    (v == 0.0 || v.is_normal()).then_some(v)
 }
 
 fn first_number(q: &str) -> Option<f64> {
@@ -1440,11 +1509,24 @@ pub fn lint(src: &str) -> Vec<ParseIssue> {
     // picture references (docs/IMAGES.md)
     if src.contains("image") {
         let recipe = parse(src);
+        // the findings come sorted by offset: one walk over the text places them all
+        let (mut walked, mut line, mut column) = (0usize, 1usize, 1usize);
         for (at, message) in crate::images::lint_pictures(src, &recipe) {
             let at = at.min(src.len());
-            let line = 1 + src.as_bytes()[..at].iter().filter(|&&b| b == b'\n').count();
-            let begin = src[..at].rfind('\n').map_or(0, |n| n + 1);
-            sink.push(line, 1 + src[begin..at].chars().count(), message);
+            if at < walked {
+                // not expected (they are sorted); start the walk again
+                (walked, line, column) = (0, 1, 1);
+            }
+            for c in src[walked..at].chars() {
+                if c == '\n' {
+                    (line, column) = (line + 1, 1);
+                } else {
+                    column += 1;
+                }
+            }
+            work::LINT_SCAN.add((at - walked) as u64);
+            walked = at;
+            sink.push(line, column, message);
         }
         sink.issues.sort_by_key(|i| (i.line, i.column));
     }

@@ -121,13 +121,14 @@ What happens to a line that was ticked, changed by hand or deleted is in section
 
 ### 3.4 From the week's plan
 
-This needs a meal planner, which Simmer does not have yet; the list should not wait for it, but
-its data model should allow it. One action builds the list from a date range. Leftover days
-point at the meal they reuse and are not bought twice. Only uncertain merges ask.
+Built as the meal plan, which has its own design: [MEAL_PLAN.md](MEAL_PLAN.md), section 5 for
+building the list (the web API is in [SHOPPING_API.md](SHOPPING_API.md), "From the meal
+plan"). One action builds the list from a date range. Leftover days point at the meal they
+reuse and are not bought twice. Only uncertain merges ask.
 
-Building again after the plan changed offers two modes. **Update** (the default): recipes taken
-off the plan lose their items, new ones are added, hand-added and ticked items are untouched.
-**Add on top**: the earlier items stay and the range is added again.
+Building again after the plan changed is an **Update**: recipes taken off the plan lose their
+items, new ones are added, hand-added and ticked items are untouched. The second mode drawn
+here, **Add on top**, was dropped (MEAL_PLAN.md, section 13).
 
 ![From the plan](shopping-lists/04-plan-to-list.png)
 
@@ -261,7 +262,10 @@ outbox              id, list_id, at, change               -- read by `simmer ser
 - A line deleted by a person keeps its row with `removed_at`, so a rescale, a plan update or a
   sync does not bring it back (section 4.4).
 - Destination secrets are not in these tables (section 6.4).
-- `plan_entry_id` and `kind = plan` refer to the planner, which comes later.
+- `plan_entry_id` names the meal plan entry a recipe on the list was built from, with
+  `plan_day` and `plan_factor` beside it (MEAL_PLAN.md, section 3). The source kind `plan`
+  that the tables allow is not used: a recipe built from the plan has sources of kind
+  `recipe`.
 
 ### 4.2 What counts as the same food
 
@@ -552,7 +556,7 @@ The item tools take the item's id, the recipe tools the id of the recipe's entry
 | `shopping_lists_get` | yes | One list: its store's aisles, the items (amount, sources, aisle, checked, revisions, open questions), the recipes on it, the skipped staples |
 | `shopping_lists_text` | yes | The open lines by aisle as plain text |
 | `shopping_lists_create`, `_update` (rename, make default, archive or bring back; `list` required), `_delete` | no | The life of a list |
-| `shopping_lists_preview_add` | yes | Recipes with servings (later also a plan date range): what would be added, merged or skipped as a staple, and the questions to answer. Writes nothing, learned aisles included |
+| `shopping_lists_preview_add` | yes | Recipes with servings, or a range of days of the meal plan: what would be added, merged or skipped as a staple, and the questions to answer. Writes nothing, learned aisles included |
 | `shopping_lists_add_recipes` | no | Commits a preview with `preview_token`, `learned`, the answers and any lines to exclude or include. Learned aisles and confirmed conversions are saved here |
 | `shopping_lists_rescale_recipe`, `_remove_recipe`, `_refresh_recipe` | no | Change a recipe's servings, take it off, or read it again after it was edited, adjusting its share of merged lines |
 | `shopping_lists_add_items` | no | Free text, e.g. `["2 lemons", "paper towels"]` |
@@ -600,7 +604,8 @@ and voice through Home Assistant Assist, which can use MCP servers.
 4. Live updates in the browser (server-sent events fed from the outbox).
 5. Without a connection (section 8a): the list can be read, and ticks made there are kept and
    sent later (a queue of ticks, replayed as states). Done.
-6. A meal planner and building a list from it (section 3.4).
+6. A meal planner and building a list from it (section 3.4): designed in
+   [MEAL_PLAN.md](MEAL_PLAN.md).
 7. Todoist and Grocy, if asked for (Grocy product matching with it); Microsoft and Google last.
 
 ## 8a. Without a connection

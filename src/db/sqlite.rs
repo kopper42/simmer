@@ -46,7 +46,8 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use super::backend::{sqlite_now, sqlite_ts, RowX};
-use super::fts::{self, Expansions, FtsQuery};
+use super::fts::{self, FtsQuery};
+use super::search_words::Prepared;
 use super::{summary_from_row, IdentityDiag};
 use crate::error::{AppError, AppResult};
 use crate::models::*;
@@ -564,15 +565,17 @@ pub(super) struct Search {
     pub binds: Vec<String>,
 }
 
-/// `text`: the trimmed search text, if any. `first`: the number of the first parameter this
-/// search may use. `ex`: the completions of its fragments (`search_words::expansions`).
-pub(super) fn search(text: Option<&str>, first: usize, ex: &Expansions) -> Search {
+/// `text`: the search text, if any, read once and with the completions of its fragments
+/// (`search_words::prepare`). `first`: the number of the first parameter this search may use.
+pub(super) fn search(text: Option<&Prepared>, first: usize) -> Search {
     let Some(text) = text else {
         return Search { with: String::new(), join: "", condition: "1".into(), rank: NO_RANK, binds: vec![] };
     };
     let mut binds = vec![];
     let mut next = first;
-    let fts: FtsQuery = fts::translate_with(text, ex);
+    // at most fts::MAX_ALTERNATIVES negation-only alternatives, so the OR chain of NOT IN below
+    // stays far from SQLite's expression depth limit
+    let fts: FtsQuery = fts::translate_with(&text.parsed, &text.ex);
     let mut alternatives: Vec<String> = vec![];
     let (mut with, mut join, mut rank) = (String::new(), "", NO_RANK);
     if let Some(positive) = fts.positive {
@@ -603,16 +606,15 @@ enum Bind {
 
 /// See [`super::list_recipes`]: the same shape (filters written only when set, the page cut
 /// before the summary columns are computed). The full-text clause comes from [`search`].
-pub(super) async fn list_recipes(pool: &SqlitePool, q: &ListQuery, ex: &Expansions) -> AppResult<RecipeList> {
+pub(super) async fn list_recipes(pool: &SqlitePool, q: &ListQuery, text: Option<&Prepared>) -> AppResult<RecipeList> {
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let offset = q.offset.unwrap_or(0).max(0);
-    let text = q.q.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let tags = q.tag_filters();
     let category = q.category.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_lowercase);
     let ingredient = q.ingredient.as_deref().filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_lowercase());
     // parameters are numbered as they are used: the search's first, then the filters that
     // are set (SQLite counts parameters up to the highest number used)
-    let s = search(text.as_deref(), 1, ex);
+    let s = search(text, 1);
     let mut binds: Vec<Bind> = s.binds.iter().cloned().map(Bind::Text).collect();
     let mut param = |v: Bind| {
         binds.push(v);
@@ -687,11 +689,10 @@ pub(super) async fn list_recipes(pool: &SqlitePool, q: &ListQuery, ex: &Expansio
 }
 
 /// See [`super::facet_rows`]: one row per matching recipe, the labels joined and grouped.
-pub(super) async fn facet_rows(pool: &SqlitePool, q: &ListQuery, ex: &Expansions) -> AppResult<Vec<(Vec<String>, Vec<String>)>> {
-    let text = q.q.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+pub(super) async fn facet_rows(pool: &SqlitePool, q: &ListQuery, text: Option<&Prepared>) -> AppResult<Vec<(Vec<String>, Vec<String>)>> {
     let ingredient = q.ingredient.as_deref().filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_lowercase());
     // the same text, ingredient and variation conditions as `list_recipes`
-    let s = search(text.as_deref(), 2, ex);
+    let s = search(text, 2);
     let mut extra: Vec<String> = vec![];
     let Some(variation) = super::variation_conds(
         q,

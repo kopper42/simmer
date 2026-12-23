@@ -24,8 +24,9 @@ macro_rules! fixture_with {
         let guard = DB_LOCK.lock().await;
         match Fx::with($files, $tweak).await {
             Some(f) => {
-                // shopping lists left by another test file would put a shopping part into
-                // every export (tests/shopping_backup.rs tests that part)
+                // shopping lists or a meal plan left by another test file would put a part
+                // into every export (tests/shopping_backup.rs and tests/meal_plan_backup.rs
+                // test those parts)
                 wipe_shopping(&f.svc.pool).await;
                 (f, guard)
             }
@@ -37,10 +38,30 @@ macro_rules! fixture_with {
     }};
 }
 
-/// Every shopping table emptied, children first.
+/// Every shopping table and the meal plan's entries emptied, children first.
 async fn wipe_shopping(pool: &simmer::db::Pool) {
-    let names = ["outbox", "outbox_cursor", "list_write", "item_history", "sync_link", "list_destination", "item_source", "item", "list_recipe", "list", "aisle", "store", "staple", "food_aisle", "food_conversion", "density_confirmed", "setting"];
-    let tables: Vec<String> = names.iter().map(|n| pool.pick(&format!("user_state.shopping_{n}"), &format!("user_state_shopping_{n}")).to_string()).collect();
+    let names = [
+        "shopping_outbox",
+        "shopping_outbox_cursor",
+        "shopping_list_write",
+        "shopping_item_history",
+        "shopping_sync_link",
+        "shopping_list_destination",
+        "shopping_item_source",
+        "shopping_item",
+        "shopping_list_recipe",
+        "shopping_list_plan_declined",
+        "shopping_list",
+        "shopping_aisle",
+        "shopping_store",
+        "shopping_staple",
+        "shopping_food_aisle",
+        "shopping_food_conversion",
+        "shopping_density_confirmed",
+        "shopping_setting",
+        "meal_plan_entry",
+    ];
+    let tables: Vec<String> = names.iter().map(|n| pool.pick(&format!("user_state.{n}"), &format!("user_state_{n}")).to_string()).collect();
     let refs: Vec<&str> = tables.iter().map(String::as_str).collect();
     simmer::db::testing::truncate(pool, &refs, "CASCADE").await;
 }
@@ -166,7 +187,7 @@ async fn an_exported_backup_restores_an_empty_collection_exactly() {
     assert_eq!(zip_names(&bytes), expected, "no accounts, no history, no unused picture");
     assert_eq!(zip_entry(&bytes, "recipes/old.cook"), b">> title: Old\r\n\r\nStir.\r\n", "files are in the archive as they are");
     let m: Value = serde_json::from_slice(&zip_entry(&bytes, "simmer-backup.json")).unwrap();
-    assert_eq!((m["format"].as_str(), m["version"].as_u64(), m["accounts"].as_bool()), (Some("simmer-backup"), Some(simmer::backup::VERSION), Some(false)));
+    assert_eq!((m["format"].as_str(), m["version"].as_u64(), m["accounts"].as_bool()), (Some("simmer-backup"), Some(simmer::backup::VERSION_WITHOUT_PLAN), Some(false)));
     assert_eq!(std::fs::metadata(&archive).unwrap().permissions().mode_bits() & 0o077, 0, "the archive is private");
 
     // a fresh, empty collection (the same database, wiped)
@@ -769,7 +790,8 @@ async fn the_commands_export_and_import_with_a_dry_run() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let manifest: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!((manifest["counts"]["recipes"].as_u64(), manifest["accounts"].as_bool(), manifest["shopping"].as_bool()), (Some(2), Some(false), Some(false)), "no shopping part without lists");
-    assert_eq!(manifest["version"], simmer::backup::VERSION);
+    assert_eq!(manifest["version"], simmer::backup::VERSION_WITHOUT_PLAN, "no plan: the version the release before reads");
+    assert!(manifest.get("meal_plan").is_none(), "{manifest}");
     assert_eq!(zip_names(&std::fs::read(&archive).unwrap()), ["recipes/bread.cook", "recipes/soup.cook", "simmer-backup.json"]);
     let out = cli(&fx, &["export-backup", archive.to_str().unwrap(), "--with-accounts"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

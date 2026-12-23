@@ -69,8 +69,32 @@
 //! vocabulary and stays a prefix. The vocabulary is not thinned by a single delete (see
 //! `search_words`), so a word no recipe uses any more still counts as known, and matches
 //! nothing, until a full reindex.
+//!
+//! Limits. Search is open to anonymous visitors in the default configuration, so the text is
+//! read once per request ([`read`]) and refused (400, never cut short) when it is longer than
+//! [`MAX_QUERY_CHARS`] characters, has more than [`MAX_TERMS`] terms or more than
+//! [`MAX_ALTERNATIVES`] alternatives. The other repeated pieces of the syntax are bounded by
+//! these: the words of a phrase (or of a word with punctuation inside) and the `*` and `-`
+//! marks by the length, negations by the terms, the completions of a fragment by
+//! [`MAX_EXPANSIONS`]. So the generated query has at most [`MAX_TERMS`] terms of at most
+//! [`MAX_EXPANSIONS`] + 1 words each (a phrase: at most half the length in words), and SQLite
+//! at most [`MAX_ALTERNATIVES`] negation-only subqueries.
 
 use std::collections::{HashMap, HashSet};
+
+use crate::error::{AppError, AppResult};
+
+/// The longest search text, in characters (not bytes) of the trimmed text, counted before any
+/// other work. Provisional: the owner signs the three limits off. The numbers are also written
+/// in the description of `q` (src/models.rs), of the MCP tool `recipes_search` (src/mcp.rs),
+/// of `GET /api/recipes` (src/routes.rs), in docs/MCP.md ("Search") and tests/search_limits.rs.
+pub(crate) const MAX_QUERY_CHARS: usize = 256;
+/// The most terms of one search: words and quoted phrases, negated ones included, each counted
+/// once per alternative after repeats and stop words are dropped (`pie pie` is one term).
+pub(crate) const MAX_TERMS: usize = 32;
+/// The most alternatives (groups joined with `or`) of one search; an empty one (a dangling
+/// `or`) does not count.
+pub(crate) const MAX_ALTERNATIVES: usize = 8;
 
 /// The stop words of Postgres's `english` text search configuration (`english.stop`).
 const STOP_WORDS: &[&str] = &[
@@ -165,19 +189,20 @@ pub(super) fn vocabulary_word(token: &str) -> Option<String> {
 /// term, positive or negated, of [`MIN_FRAGMENT`] to [`MAX_WORD`] characters, lower-cased,
 /// each once, in the order they appear, at most [`MAX_FRAGMENTS`]. Empty when the search has
 /// no such term (then no lookup is needed).
-pub(super) fn fragments(query: &str) -> Vec<String> {
+pub(super) fn fragments(query: &Parsed) -> Vec<String> {
     looked_up(query).into_iter().map(|(f, _)| f).collect()
 }
 
 /// The words of `query` to look for in the vocabulary to tell whether a term is a known word
 /// (module comment, "Known words"): the [`neighbours`] of every fragment of [`fragments`] that
 /// is typed at least once without a trailing `*`, each once.
-pub(super) fn known_candidates(query: &str) -> Vec<String> {
+pub(super) fn known_candidates(query: &Parsed) -> Vec<String> {
     let mut out: Vec<String> = vec![];
+    let mut seen: HashSet<String> = HashSet::new();
     for (f, plain) in looked_up(query) {
         if plain {
             for w in neighbours(&f) {
-                if !out.contains(&w) {
+                if seen.insert(w.clone()) {
                     out.push(w);
                 }
             }
@@ -187,17 +212,20 @@ pub(super) fn known_candidates(query: &str) -> Vec<String> {
 }
 
 /// [`fragments`], each with whether it is typed at least once without a trailing `*`.
-fn looked_up(query: &str) -> Vec<(String, bool)> {
+fn looked_up(query: &Parsed) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = vec![];
-    for g in parse(query) {
+    // fragment -> its place in `out`
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for g in &query.0 {
         for t in g.positive.iter().chain(g.negative.iter()) {
             if let Some(f) = fragment_of(t) {
-                if let Some(seen) = out.iter_mut().find(|(s, _)| *s == f) {
-                    seen.1 |= !t.star;
+                if let Some(&k) = at.get(&f) {
+                    out[k].1 |= !t.star;
                 } else {
                     if out.len() == MAX_FRAGMENTS {
                         return out;
                     }
+                    at.insert(f.clone(), out.len());
                     out.push((f, !t.star));
                 }
             }
@@ -306,7 +334,7 @@ pub(super) fn tokens(s: &str) -> Vec<&str> {
 
 /// One search term: a word, or several words that must follow each other (a quoted phrase,
 /// or an unquoted word with punctuation inside). Tokens hold letters and digits only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Term {
     words: Vec<String>,
     /// Unquoted: every word matches as a prefix, unless a single word is a known word.
@@ -336,11 +364,55 @@ fn term(text: &str, prefix: bool) -> Option<Term> {
 struct Group {
     positive: Vec<Term>,
     negative: Vec<Term>,
+    /// The terms of `positive` and `negative` (with whether negated), to keep each once.
+    seen: HashSet<(bool, Term)>,
+}
+
+/// The text of the search box, read into alternatives and checked against the limits (see the
+/// module comment). Read once per request by [`read`]; every function that writes or looks up
+/// a search takes this, not the text.
+#[derive(Default)]
+pub(super) struct Parsed(Vec<Group>);
+
+impl Parsed {
+    /// Read without the limits: only for tests of the parser on long texts.
+    #[cfg(test)]
+    pub(super) fn unchecked(query: &str) -> Self {
+        Parsed(parse(query))
+    }
+
+    /// The number of terms of every alternative (what [`MAX_TERMS`] bounds).
+    pub(super) fn terms(&self) -> usize {
+        self.0.iter().map(|g| g.positive.len() + g.negative.len()).sum()
+    }
+
+    /// The number of alternatives (what [`MAX_ALTERNATIVES`] bounds).
+    pub(super) fn alternatives(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Read the text of the search box (trimmed by the caller) once, refusing it with a 400 when
+/// it is over one of the limits: [`MAX_QUERY_CHARS`] is counted before any parsing work, the
+/// other two on the parse. A text over a limit is never cut short.
+pub(super) fn read(query: &str) -> AppResult<Parsed> {
+    // stops counting at the first character past the limit
+    if query.chars().nth(MAX_QUERY_CHARS).is_some() {
+        return Err(AppError::BadRequest(format!("The search text is too long: at most {MAX_QUERY_CHARS} characters.")));
+    }
+    let parsed = Parsed(parse(query));
+    if parsed.alternatives() > MAX_ALTERNATIVES {
+        return Err(AppError::BadRequest(format!("The search has too many alternatives: at most {MAX_ALTERNATIVES} joined with \"or\".")));
+    }
+    if parsed.terms() > MAX_TERMS {
+        return Err(AppError::BadRequest(format!("The search has too many terms: at most {MAX_TERMS} words or quoted phrases.")));
+    }
+    Ok(parsed)
 }
 
 /// Read the text of the search box into alternatives (see the module comment). Groups with
-/// no term are dropped; a repeated term within a group is kept once (`a AND a` is `a`), so a
-/// pasted text that repeats a word does not grow the query.
+/// no term are dropped; a repeated term within a group is kept once (`a AND a` is `a`, looked
+/// up in a set), so a pasted text that repeats a word does not grow the query.
 fn parse(query: &str) -> Vec<Group> {
     let chars: Vec<char> = query.chars().collect();
     let mut groups: Vec<Group> = vec![Group::default()];
@@ -384,9 +456,8 @@ fn parse(query: &str) -> Vec<Group> {
             // `pie*`: tokens() drops the `*`, so it is read from the text
             t.star = !quoted && t.words.len() == 1 && text.ends_with('*');
             let g = groups.last_mut().expect("there is always a group");
-            let list = if negated { &mut g.negative } else { &mut g.positive };
-            if !list.contains(&t) {
-                list.push(t);
+            if g.seen.insert((negated, t.clone())) {
+                if negated { g.negative.push(t) } else { g.positive.push(t) }
             }
         }
     }
@@ -418,15 +489,15 @@ fn fts5_term(t: &Term, ex: &Expansions) -> String {
 /// Translate the text of the search box into FTS5 query text, without completing fragments.
 #[cfg(test)]
 pub(super) fn translate(query: &str) -> FtsQuery {
-    translate_with(query, &Expansions::new())
+    translate_with(&Parsed::unchecked(query), &Expansions::new())
 }
 
-/// Translate the text of the search box into FTS5 query text, completing fragments through
-/// `ex` (from [`fragments`] of the same text). See the module comment.
-pub(super) fn translate_with(query: &str, ex: &Expansions) -> FtsQuery {
+/// Translate the search into FTS5 query text, completing fragments through `ex` (from
+/// [`fragments`] of the same search). See the module comment.
+pub(super) fn translate_with(query: &Parsed, ex: &Expansions) -> FtsQuery {
     let mut out = FtsQuery::default();
     let mut alternatives: Vec<String> = vec![];
-    for g in parse(query) {
+    for g in &query.0 {
         let pos: Vec<String> = g.positive.iter().map(|t| fts5_term(t, ex)).collect();
         let neg: Vec<String> = g.negative.iter().map(|t| fts5_term(t, ex)).collect();
         match (pos.is_empty(), neg.is_empty()) {
@@ -467,12 +538,14 @@ fn tsquery_term(t: &Term, ex: &Expansions) -> String {
 /// fragments.
 #[cfg(test)]
 pub(super) fn tsquery(query: &str) -> Option<String> {
-    tsquery_with(query, &Expansions::new())
+    tsquery_with(&Parsed::unchecked(query), &Expansions::new())
 }
 
-/// [`tsquery`], completing fragments through `ex` (from [`fragments`] of the same text).
-pub(super) fn tsquery_with(query: &str, ex: &Expansions) -> Option<String> {
-    let alternatives: Vec<String> = parse(query)
+/// [`tsquery`] of a search read by [`read`], completing fragments through `ex` (from
+/// [`fragments`] of the same search).
+pub(super) fn tsquery_with(query: &Parsed, ex: &Expansions) -> Option<String> {
+    let alternatives: Vec<String> = query
+        .0
         .iter()
         .map(|g| {
             let pos: Vec<String> = g.positive.iter().map(|t| tsquery_term(t, ex)).collect();
@@ -492,6 +565,20 @@ pub(super) fn tsquery_with(query: &str, ex: &Expansions) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // the tests below read texts longer than the limits allow, so without the limits
+    fn fragments(q: &str) -> Vec<String> {
+        super::fragments(&Parsed::unchecked(q))
+    }
+    fn known_candidates(q: &str) -> Vec<String> {
+        super::known_candidates(&Parsed::unchecked(q))
+    }
+    fn translate_with(q: &str, ex: &Expansions) -> FtsQuery {
+        super::translate_with(&Parsed::unchecked(q), ex)
+    }
+    fn tsquery_with(q: &str, ex: &Expansions) -> Option<String> {
+        super::tsquery_with(&Parsed::unchecked(q), ex)
+    }
 
     fn pos(q: &str) -> Option<String> {
         translate(q).positive
@@ -750,5 +837,86 @@ mod tests {
         assert_eq!(pos("soup - stew").as_deref(), Some("(\"soup\"* AND \"stew\"*)"));
         assert_eq!(pos("soup -").as_deref(), Some("(\"soup\"*)"));
         assert_eq!(tsquery("or soup or").as_deref(), Some("('soup':*)"));
+    }
+
+    fn refused(q: &str) -> String {
+        match read(q) {
+            Err(AppError::BadRequest(m)) => m,
+            Err(e) => panic!("{q:?}: not a bad request: {e:?}"),
+            Ok(p) => panic!("{q:?}: accepted with {} terms, {} alternatives", p.terms(), p.alternatives()),
+        }
+    }
+
+    /// `n` distinct words that are not stop words: `w001 w002 ..`.
+    fn words(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("w{i:03}")).collect()
+    }
+
+    #[test]
+    fn the_length_is_counted_in_characters_before_parsing() {
+        assert!(read(&"a".repeat(MAX_QUERY_CHARS)).is_ok());
+        assert!(refused(&"a".repeat(MAX_QUERY_CHARS + 1)).contains(&MAX_QUERY_CHARS.to_string()));
+        // characters, not bytes: 256 two-byte letters are allowed
+        assert!(read(&"é".repeat(MAX_QUERY_CHARS)).is_ok());
+        assert!(read(&"é".repeat(MAX_QUERY_CHARS + 1)).is_err());
+        // what read the whole text before: 64 KB of distinct words
+        let pasted = words(16_000).join(" ");
+        assert!(refused(&pasted).contains("too long"));
+    }
+
+    #[test]
+    fn terms_and_alternatives_are_capped() {
+        let at = words(MAX_TERMS).join(" ");
+        assert!(at.chars().count() <= MAX_QUERY_CHARS);
+        assert_eq!(read(&at).unwrap().terms(), MAX_TERMS);
+        assert!(refused(&words(MAX_TERMS + 1).join(" ")).contains(&MAX_TERMS.to_string()));
+        // negations and phrases are terms too
+        let mixed: Vec<String> = words(MAX_TERMS + 1).iter().enumerate().map(|(i, w)| if i % 2 == 0 { format!("-{w}") } else { format!("\"{w} x\"") }).collect();
+        assert!(refused(&mixed.join(" ")).contains("terms"));
+        // repeats and stop words are not counted: they are not written
+        let repeated = format!("{at} w001 W002 w001 the and with");
+        assert!(repeated.chars().count() <= MAX_QUERY_CHARS);
+        assert_eq!(Parsed::unchecked(&repeated).terms(), MAX_TERMS + 1, "W002 is another term (case is kept)");
+        assert!(refused(&repeated).contains("terms"));
+        let repeated = format!("{at} w001 w002 w001 the and with");
+        assert_eq!(read(&repeated).unwrap().terms(), MAX_TERMS);
+
+        let at = words(MAX_ALTERNATIVES).join(" or ");
+        assert_eq!(read(&at).unwrap().alternatives(), MAX_ALTERNATIVES);
+        assert!(refused(&words(MAX_ALTERNATIVES + 1).join(" or ")).contains(&MAX_ALTERNATIVES.to_string()));
+        // dangling `or`s make no alternative
+        assert_eq!(read(&format!("or or {at} or or")).unwrap().alternatives(), MAX_ALTERNATIVES);
+        // negation-only alternatives: the shape SQLite answered "Expression tree is too large"
+        let neg: Vec<String> = words(MAX_ALTERNATIVES + 1).iter().map(|w| format!("-{w}")).collect();
+        assert!(refused(&neg.join(" or ")).contains("alternatives"));
+        assert_eq!(super::translate_with(&read(&neg[..MAX_ALTERNATIVES].join(" or ")).unwrap(), &Expansions::new()).negative_only.len(), MAX_ALTERNATIVES);
+    }
+
+    #[test]
+    fn a_repeated_term_is_kept_once_in_first_seen_order() {
+        let p = read("oil egg Oil oil egg -egg -egg \"egg\" \"egg\"").unwrap();
+        assert_eq!(p.terms(), 5);
+        assert_eq!(super::tsquery_with(&p, &Expansions::new()).as_deref(), Some("('oil':* & 'egg':* & 'Oil':* & 'egg' & !('egg':*))"));
+    }
+
+    #[test]
+    fn the_largest_allowed_search_writes_a_bounded_query() {
+        // 32 fragments, each with more completions in the vocabulary than are written
+        let ws: Vec<String> = (0..MAX_TERMS).map(|i| format!("roa{i}")).collect();
+        let q = ws.join(" ");
+        assert!(q.chars().count() <= MAX_QUERY_CHARS);
+        let p = read(&q).unwrap();
+        let mut e = Expansions::new();
+        for w in &ws {
+            for k in 0..100 {
+                e.add_completion(w.to_lowercase(), format!("{w}x{k}"));
+            }
+        }
+        let bound = MAX_TERMS * (MAX_EXPANSIONS + 1);
+        let ts = super::tsquery_with(&p, &e).unwrap();
+        assert_eq!(ts.matches('\'').count() / 2, bound);
+        let f = super::translate_with(&p, &e);
+        assert_eq!(f.positive.unwrap().matches('"').count() / 2, bound);
+        assert_eq!(super::fragments(&p).len(), MAX_TERMS);
     }
 }

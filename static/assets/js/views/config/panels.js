@@ -105,8 +105,8 @@ const PRESET_CHOICES = [
   { value: 'shared', label: 'Shared', text: 'Anyone can read. People log in to add or change recipes.' },
   { value: 'private', label: 'Private', text: 'People log in for everything, reading too. Shared links and printed QR codes then need an account.' },
 ];
-const ROW_LABELS = { add: 'Add recipes', modify: 'Change recipes', remove: 'Delete recipes', note: 'Add notes to recipes', ai: 'Use the AI features', shopping_read: 'See the shopping lists', shopping_write: 'Change the shopping lists' };
-// the groups that change recipes; shopping_write changes the lists (docs/ACCESS.md section 5)
+const ROW_LABELS = { add: 'Add recipes', modify: 'Change recipes', remove: 'Delete recipes', note: 'Add notes to recipes', ai: 'Use the AI features', shopping_read: 'See the shopping lists', shopping_write: 'Change the shopping lists', meal_plan_read: 'See the meal plan', meal_plan_write: 'Change the meal plan' };
+// the groups that change recipes; shopping_write changes the lists and meal_plan_write the plan (docs/ACCESS.md section 5)
 const RECIPE_CHANGES = ['add', 'modify', 'remove', 'note'];
 
 /** @param {PanelCtx} ctx */
@@ -125,10 +125,14 @@ export function accessPanel(ctx) {
   const reading = el('td', { class: 'cfg-reading' });
   const paintNotes = () => {
     const anyone = rowKeys.filter((k) => levels.get(k) === 'anyone').map(group);
-    const recipes = anyone.some((g) => RECIPE_CHANGES.includes(g)), lists = anyone.includes('shopping_write');
-    const what = recipes && lists ? 'the recipes and the shopping lists' : lists ? 'the shopping lists' : 'the recipes';
-    open.textContent = recipes || lists ? `With "Anyone", everyone who can reach this server may change ${what} without logging in.`
-      : anyone.includes('shopping_read') ? 'With "Anyone", everyone who can reach this server may see the shopping lists without logging in.' : '';
+    // what anyone may change, and what anyone may only see (the household's lists and plan)
+    const join = (xs) => (xs.length > 1 ? xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1] : xs[0]);
+    const change = [anyone.some((g) => RECIPE_CHANGES.includes(g)) && 'the recipes', anyone.includes('shopping_write') && 'the shopping lists', anyone.includes('meal_plan_write') && 'the meal plan'].filter(Boolean);
+    const see = [anyone.includes('shopping_read') && !anyone.includes('shopping_write') && 'the shopping lists', anyone.includes('meal_plan_read') && !anyone.includes('meal_plan_write') && 'the meal plan'].filter(Boolean);
+    open.textContent = [
+      change.length ? `With "Anyone", everyone who can reach this server may change ${join(change)} without logging in.` : '',
+      see.length ? `With "Anyone", everyone who can reach this server may see ${join(see)} without logging in.` : '',
+    ].filter(Boolean).join(' ');
     const read = model.get('access.read') || presetLevel(model.get(P), 'access.read');
     reading.textContent = levelLabel(read || 'anyone');
   };

@@ -73,17 +73,25 @@ The contract between the server and the web pages for shopping lists
   had none). `bought_note` is null or a sentence
   part such as "bought 4 cups, now needed 3".
 - `extra_of` is the id of the ticked line this line holds extra demand for.
-- `kind` of a source is `recipe`, `plan`, `hand` or `remote`.
+- `kind` of a source is `recipe`, `hand` or `remote`. (The tables also allow `plan`, which is
+  not used: a recipe built from the meal plan has sources of kind `recipe`, and its entry is
+  recorded on the recipe on the list, below.)
 
 **Recipe on a list** (`ListRecipe`):
 
 ```json
 {"id": "…", "recipe_id": "…", "recipe_title": "Butter Chicken", "recipe_exists": true,
  "recipe_changed": false, "servings": 8, "base_servings": 4, "scale_factor": 2,
- "parent_id": null, "item_ids": ["…"], "added_by": "alex", "added_at": "…"}
+ "parent_id": null, "plan_entry_id": "…", "plan_day": "2026-12-19",
+ "item_ids": ["…"], "added_by": "alex", "added_at": "…"}
 ```
 
 `recipe_changed` is true when the recipe's revision is no longer the one stored.
+`plan_entry_id` and `plan_day` are set on a recipe built from the meal plan ("From the meal
+plan", below): the entry's id and its day (`YYYY-MM-DD`) when the list was last built. They
+are null on every other recipe. The day belongs to the list: everyone who may read the list
+sees it, also when the plan is switched off or the entry is gone. A list built from the plan
+lists its recipes in the plan's order (day, then the place in the day) within one build.
 
 **Full list** (`ListDetail`), the answer of the list read and of every write that changes more
 than one item:
@@ -157,6 +165,11 @@ the list's revision cover it, so a reader of `/changes` reads the list again and
 recipes gone. Adding, rescaling and refreshing never take a recipe off, so a recipe added with
 every line left out stays until the next clear or deleted line. A recipe left with no line by
 an older version of Simmer also goes at the next clear or deleted line.
+
+A recipe built from the meal plan that leaves this way is remembered as *declined* for its
+entry, with the reason `emptied`, in the same write; one a person removes with `DELETE
+.../recipes/{list_recipe}` is remembered with the reason `removed`. The next build from the
+plan leaves a declined entry off until it is asked for again ("From the meal plan").
 
 `AddRequest`:
 
@@ -304,6 +317,108 @@ model is busy or slow, or its answer is not usable, the preview goes on with the
 reports no error. The commit checks `learned` the same way and never calls the model or uses
 what the server remembers, so a token stays good when a later preview knows more. The caller
 needs `shopping_write`, not `ai`.
+
+### From the meal plan
+
+The same two endpoints build a list from the meal plan ([MEAL_PLAN.md](MEAL_PLAN.md), section
+5) when the body has `plan` in place of `recipes`:
+
+```json
+{"plan": {"from": "2026-12-21", "to": "2026-12-27", "restore": ["<entry id>"]},
+ "skip_staples": true}
+```
+
+- `plan` and `recipes` exclude each other; exactly one is sent. `from` and `to` are dates
+  (`YYYY-MM-DD`), both included, at most 31 days. `restore` names declined entries to add
+  again (at most 1000; an id that is not declined is ignored).
+- The days may hold at most 60 recipe entries. Leftovers and notes count for nothing.
+- Over a limit the answer is 400 `bad_request` with `reason: "too_many_days"` and `days`, or
+  `reason: "too_many_recipes"` and `recipes`, and `limit`. A day that is not a date, `to`
+  before `from`, or both `plan` and `recipes` are 400 too.
+- Access: `shopping_write` as always, and also `meal_plan_read` (403 as the gate answers it:
+  `forbidden`, `unauthorized` or `switched_off`). The plan's switch must be on (403
+  `feature_off` with `feature: "meal_plan"`). Both are checked before anything is read or
+  written; a body without `plan` is answered as before whatever they say.
+- There is one way to build, called Update: a first build is an Update of a list that holds
+  nothing of the days. The commit sends the same body with `preview_token`, `learned`,
+  `answers`, `exclude` and `include`, as for recipes.
+
+What is counted: every recipe entry of the days that is not removed, with its servings and
+factor, in the order day, place in the day, time added, id. Each entry is a recipe of its own on
+the list (as `if_present: "again"`), also when the same recipe is on the list from another day
+or by hand: nothing is raised and nothing is asked about it. References to other recipes are not
+expanded.
+
+A recipe on the list *belongs* to the entry it was built from (`plan_entry_id`, one per entry
+and list). What Update does with each entry, as the preview's `plan.entries` names it:
+
+| `action` | `why` | When | What the commit does |
+|---|---|---|---|
+| `add` | null | the entry has no recipe on the list | adds it, with `plan_entry_id`, `plan_day` and the factor the plan asks for |
+| `keep` | null | its recipe is on the list, the plan's factor unchanged since the last build | nothing; `plan_day` follows the entry's day |
+| `rescale` | null | its recipe is on the list, the plan's factor changed | the recipe on the list changes by the difference (its factor plus the plan's new factor minus the plan's last one, kept between 0.05 and 20), so a raise or "Change servings" made on the list stays; `plan_day` follows |
+| `declined` | `removed` or `emptied` | its recipe left this list (removed by a person; or bought and cleared, or its last line deleted, here or in the linked app) and the entry is not in `restore` | nothing |
+| `skipped` | `deleted` | no recipe on the list and its recipe is no longer in the collection | nothing |
+| `skipped` | `bad_factor` | the entry's stored factor is not a number from 0.05 to 20 (an entry from an older import) | nothing: none of it is added, rescaled or removed |
+| `remove` | `moved` | a recipe on the list with `plan_day` in the days, whose entry is now on a day outside them, nothing of it ticked | takes it off as `DELETE .../recipes/{list_recipe}` does (not declined) |
+| `keep` | `partly_bought` | the same, but a line of it is ticked | nothing to its lines; `plan_day` follows the entry's new day |
+| `remove` | `not_planned` | a recipe on the list with `plan_day` in the days, whose entry was removed from the plan | takes it off as above |
+
+A recipe whose entry moved into the days from another week is found by its entry and kept, so
+it is never on the list twice. Recipes that did not come from the plan, lines added by hand
+and plan recipes of other days are never touched. A recipe on the list whose recipe was deleted
+from the collection is kept (and can still be rescaled); one that was edited is kept, with
+`recipe_changed` on the preview row and on the list, as for any recipe on a list.
+
+The net change is computed and written once: the sources of the recipes that leave go, the
+factors of the rescaled ones change, the sources of the new ones are added, and every touched
+line is settled once, by the rules of rescale and remove above (a ticked line stays bought, a
+removed line stays removed). A line that loses one recipe and gains another stays the same
+line, with its aisle, note and place. One transaction, one new list revision, one outbox row
+of kind `plan_applied`. An Update that changes nothing writes nothing (no revision, no outbox
+row) and answers the list as it is with the newest `change`; an Update with nothing to add is
+valid.
+
+**The preview** is the `Preview` of an add of the recipes with `action: "add"`, in the order of
+the entries: `recipes[i].index` is their place, line ids are `r<i>-l<n>`, and `exclude`,
+`include`, `questions` and `answers` work as for recipes. It is computed on the list as it will
+be after the removals and rescales, so a line that an arriving recipe joins shows the whole
+change in `before_text` and `after_text`. It also has `plan`:
+
+```json
+"plan": {"from": "2026-12-21", "to": "2026-12-27",
+  "entries": [
+    {"entry": "…", "day": "2026-12-21", "recipe": "…", "title": "Butter Chicken",
+     "servings": 4, "factor": 1, "action": "add", "why": null, "index": 0,
+     "list_recipe_id": null, "recipe_deleted": false, "recipe_changed": false,
+     "also_by_hand": false}],
+  "removes": [{"item": "…", "name": "cream", "before": "200 ml cream", "after": null}]}
+```
+
+- `entries`: the recipe entries of the days in order, then the recipes on the list whose entry
+  left the days (`remove`, or `keep` with `partly_bought`). `entry` is the plan entry's id (the
+  id `restore` takes), `day` its day now (null when it was removed from the plan), `recipe` the
+  recipe's id, `servings` and `factor` what the plan asks for (for a recipe whose entry left
+  the days: what the list holds). `index` is set for `add`: the recipe's place in `recipes`.
+  `list_recipe_id` names the recipe on the list for `keep`, `rescale` and `remove`.
+  `recipe_deleted`: the recipe is no longer in the collection. `also_by_hand`: the same recipe
+  is on the list as one added by hand (it is not absorbed: the plan adds its own).
+- `removes`: the lines that the removals and rescales change and that no arriving line joins:
+  `before` and `after` are the line's text, `after` null when the line goes. A line that grows
+  (a rescale up) is in it too. A ticked line is not changed; its extra line is, and when a new
+  extra line would be made, the row names the ticked line with `after` "<line> + <extra>".
+
+The token covers what it covers for recipes, plus the `plan` of the request, the recipe entries
+of the days (id, revision, day, recipe, factor) and whether each recipe is in the collection,
+the recipes on the list the build looks at (id, `plan_day`, the plan's last factor, factor,
+whether a line is ticked), the declined entries, and every line the removals and rescales touch
+(id, revision, removed or not). A change to any of them between preview and commit answers 409
+`preview_expired` with a fresh preview, as for recipes.
+
+The commit answers `{"detail": ListDetail, "added": [ListRecipe ids], "raised": [],
+"removed": [ListRecipe ids, sub-recipes included], "rescaled": [ListRecipe ids], "skipped":
+[{"line_id", "item_id", "reason": "removed"}], "change"}`. An entry in `restore` that is added
+is no longer declined.
 
 ## Staples, aisles and household settings
 

@@ -1,7 +1,7 @@
 # Installing Simmer: instructions for an AI assistant
 
 You are an AI assistant, and a person has asked you to install Simmer on a computer. This file
-is the whole procedure for release **0.1.0-rc.9**; every command in it is meant to be run as
+is the whole procedure for release **0.1.0-rc.10**; every command in it is meant to be run as
 written. Follow one of the two paths. Do not improvise steps that are not here: if something
 fails in a way this file does not cover, stop and tell the person what you saw.
 
@@ -49,11 +49,11 @@ Facts that hold for both paths:
 
 ```bash
 mkdir simmer && cd simmer
-curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.9/deploy/compose/single/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.10/deploy/compose/single/compose.yaml
 ```
 
 On Windows PowerShell the download is
-`Invoke-WebRequest https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.9/deploy/compose/single/compose.yaml -OutFile compose.yaml`.
+`Invoke-WebRequest https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.10/deploy/compose/single/compose.yaml -OutFile compose.yaml`.
 
 Choices go into a file `.env` in the same directory, never into `compose.yaml`:
 
@@ -83,12 +83,14 @@ Install what the build needs. This is the only step that uses root; ask before y
 | Fedora | `sudo dnf install rust cargo gcc pkgconf-pkg-config openssl-devel git` |
 
 Rust must be a current stable release (the project is built with 1.100; `rustc --version`).
+git should be 2.37 or newer (`git --version`; Ubuntu 22.04 has 2.34): an older git works, but the
+server then refuses the import from an https:// git address. Tell the owner if it is older.
 If you are root already (a new container or virtual machine with no other user), leave out
 `sudo`. The build has been done with 4 GB of memory and used about 4 GB of disk; it took ten minutes
 on four cores.
 
 ```bash
-git clone --branch v0.1.0-rc.9 https://github.com/kopper42/simmer.git simmer && cd simmer
+git clone --branch v0.1.0-rc.10 https://github.com/kopper42/simmer.git simmer && cd simmer
 cargo build --release                                 # a few minutes; the result is target/release/simmer
 ```
 
@@ -235,6 +237,7 @@ There is no variable that holds the password itself.
 | `no matching manifest for linux/arm64` | The machine is arm64; no image is published for it. Path B on Linux, or stop. |
 | `permission denied while trying to connect to the Docker daemon` | The user may not use Docker. Tell the person; do not use `sudo docker` without asking. |
 | The container stops at once and the log names `/data` | The data folder belongs to another user. Use the named volume, or set `user:` in a `compose.override.yaml` to the folder's owner. |
+| `Read-only file system` from a command run in the container | The compose example runs the container read-only: only `/data` and `/tmp` are writable. Put files there; do not switch it off. |
 | `cargo build` fails on `openssl-sys` | The OpenSSL headers or `pkg-config` are missing. Install the packages in the table. |
 | `cargo build` says the Rust version is too old | Install a current Rust from <https://rustup.rs>. |
 | The setup code is refused | The server was restarted and made a new code. Read the log again. |

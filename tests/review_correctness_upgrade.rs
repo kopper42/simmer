@@ -108,7 +108,8 @@ async fn first_start_after_upgrade_with_the_remote_unreachable_serves_the_local_
     assert_eq!(body["status"], serde_json::json!("degraded"), "{body}");
     assert_eq!(body["degraded"], serde_json::json!(true));
     assert_eq!(body["checks"]["remote"]["ok"], serde_json::json!(false), "{body}");
-    assert!(body["checks"]["remote"]["error"].as_str().is_some_and(|e| !e.is_empty()), "{body}");
+    // a fixed text: `/ready` is open to everyone, git's message (paths, host) is in the log
+    assert_eq!(body["checks"]["remote"]["error"], serde_json::json!("cannot reach the recipe repository"), "{body}");
     assert_eq!(body["checks"]["index"]["indexed_head"], serde_json::json!(head));
     let n = db::testing::int(&svc.pool, "SELECT count(*) FROM recipes", &[]).await;
     assert_eq!(n, 3);

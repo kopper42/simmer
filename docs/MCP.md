@@ -275,6 +275,7 @@ The result is never more than `mcp.mode` allows:
 | sign-in token, may read | 403 `mcp_off` | read-only | read-only |
 | sign-in token, may do nothing | 403 `mcp_off` | 403 `insufficient_scope` | 403 `insufficient_scope` |
 | missing or invalid token | 401 | 401 | 401 |
+| more than 10 wrong tokens in 60 seconds from one address | 429 | 429 | 429 |
 
 A read-only grant works like the server-wide read-only mode: the assistant is offered only the
 read-only tools, and the others answer `mcp_read_only`.
@@ -351,6 +352,16 @@ For people who debug a client. Nothing here is a secret.
   is empty. A token that was sent and refused adds
   `error="invalid_token"`. While sign-in is off, or `mcp.mode` is `off`, the header is the bare
   `Bearer` as before.
+- **Too many wrong tokens.** Wrong bearer tokens are counted per client address (an IPv6
+  address counts as its /64): a token that is neither the shared token nor a valid sign-in
+  token, and a sign-in token sent over plain HTTP where `mcp.oidc.require_https` refuses it.
+  After 10 in 60 seconds, a wrong token gets **429 `too_many_attempts` with `Retry-After`**
+  (the seconds until the window ends) instead of 401. The right token is checked first and
+  always gets in, also from an address that is over the limit, so a stranger behind the same
+  address cannot lock an assistant out. Not counted: a request without an `Authorization:
+  Bearer` header (an assistant's first request, before it signs in, carries none), a valid
+  sign-in token without a grant (403), and a sign-in token that could not be checked (503).
+  The numbers are provisional.
 - **The metadata document** (RFC 9728, OAuth Protected Resource Metadata) tells a client where
   to sign in. It is served without a login at `/.well-known/oauth-protected-resource/mcp` and
   at `/.well-known/oauth-protected-resource`:
@@ -726,8 +737,9 @@ Results are structured JSON (`structuredContent`, also mirrored as text). Failur
 `{"error": {"code", "message", ...}}`, the same object the HTTP API returns (`bad_request`, `not_found`, `conflict`,
 `revision_required`, `idempotency_key_reused`, `outcome_unknown`, `not_saved`, `git_error`, …). Recipe ids accept a uuid, a slug or a repo path.
 
-There are 57 tools: 35 for the recipes and 22 for the [shopping lists](#shopping-lists), which are
-listed only while shopping lists are switched on. The tool descriptions are written for an assistant
+There are 59 tools: 35 for the recipes, 22 for the [shopping lists](#shopping-lists), which are
+listed only while shopping lists are switched on, and 2 for the [meal plan](#meal-plan), listed only
+while the meal plan is switched on. The tool descriptions are written for an assistant
 and say when to use a tool; the conventions all tools share (recipe ids, revisions, retries, the
 preview of multi-file operations) are in the server's instructions, which a client receives when it
 connects. Some REST routes have no tool on purpose (below; the parity table at the end marks them with —).
@@ -750,6 +762,7 @@ connects. Some REST routes have no tool on purpose (below; the parity table at t
 | repo | `repo_sync` (`full`), `repo_sync_status` |
 | operations | `operations_get` (`id`: an operation id) |
 | shopping lists | `shopping_lists_list`, `shopping_lists_get`, `shopping_lists_text`, `shopping_lists_create`, `shopping_lists_update`, `_delete`, `shopping_lists_preview_add`, `shopping_lists_add_recipes`, `_rescale_recipe`, `_remove_recipe`, `_refresh_recipe`, `shopping_lists_add_items`, `shopping_lists_check`, `_update_item`, `_answer_item`, `_delete_item`, `_restore_item`, `shopping_lists_clear_checked`, `staples_list`, `staples_update`, `aisles_list`, `aisles_update`; see [Shopping lists](#shopping-lists) |
+| meal plan | `meal_plan_get` (`from`, `to`), `meal_plan_set` (`add`, `update`, `remove`, `idempotency_key`); see [Meal plan](#meal-plan) |
 
 `labels_assign`, `labels_unassign` and `recipes_add_note` name the recipe `id`, like every `recipes_*` tool; the
 old name `recipe` is still accepted.
@@ -770,6 +783,9 @@ Multi-file tools (`labels_create`/`rename`/`merge`/`delete`, `ingredients_rename
 | `POST /api/import/dir` | `recipes_import` with the files' content; on the server, `simmer import-dir` |
 | `POST /api/recipes/{id}/normalize-id`, `POST /api/recipes/{id}/new-id`, `POST /api/admin/assign-ids` | none: administration, see [Recipe id operations](#recipe-id-operations) (`simmer assign-ids`) |
 | `POST /api/taxonomy/export` | none: a one-time migration, `simmer export-taxonomy` |
+| `GET /api/meal-plan/changes` | `meal_plan_get` answers `change`; polling is for the page |
+| `GET /api/meal-plan/recent` | `recipes_search`; the recently planned recipes are for the page's picker |
+| `POST /api/meal-plan/entries/{id}/restore` | none: Undo of the page. Over MCP, add the entry again with `meal_plan_set` (it gets a new id) |
 
 ## Feature switches: MCP mode, Origin check, AI features
 
@@ -792,14 +808,16 @@ error with the code `mcp_read_only`; nothing is run. `GET /api/mcp/connection` (
 assistant" dialog, [above](#the-connect-an-ai-assistant-dialog)) carries `mode`, one of the three values.
 
 A tool is marked read-only (`annotations.readOnlyHint: true`) only when it writes nothing on the
-server: not the repository, not the index, not a pending picture, not a shopping list. These 18 are:
+server: not the repository, not the index, not a pending picture, not a shopping list, not the meal
+plan. These 19 are:
 
 `server_version`, `recipes_search`, `recipes_get`, `recipes_preview`, `recipes_export`, `recipes_scale`,
 `recipes_history`, `recipes_history_get`, `recipes_deleted`, `operations_get`, `labels_list`,
 `ingredients_list`, `repo_sync_status`, and of the shopping lists `shopping_lists_list`,
-`shopping_lists_get`, `shopping_lists_text`, `shopping_lists_preview_add`, `staples_list`, `aisles_list`.
+`shopping_lists_get`, `shopping_lists_text`, `shopping_lists_preview_add`, `staples_list`, `aisles_list`,
+and of the meal plan `meal_plan_get`.
 
-The other 39 are not, and are refused in `read-only` mode. Besides the tools that commit, that is
+The other 40 are not, and are refused in `read-only` mode. Besides the tools that commit, that is
 `repo_sync` (it moves the clone and rewrites the index), `images_upload` and `images_generate` (they
 store a pending picture), and `recipes_draft` and `recipes_draft_variation`: they save no recipe, but a
 draft from a page or a video stores that page's picture as a pending upload, and `recipes_draft` fetches
@@ -816,10 +834,12 @@ Per the MCP specification a tool that is not read-only counts as destructive unl
 otherwise. The tools that only add say `destructiveHint: false`: `recipes_create`, `recipes_draft`,
 `recipes_draft_variation`, `images_upload`, `images_generate`, `recipes_import`, `recipes_add_note`,
 `recipes_undelete`, `labels_create`, `labels_assign` and `repo_sync`. `recipes_delete`,
-`recipes_delete_many` and `labels_delete` say `destructiveHint: true`. `recipes_draft`,
+`recipes_delete_many`, `labels_delete` and `meal_plan_set` (it can remove entries) say
+`destructiveHint: true`. `recipes_draft`,
 `recipes_draft_variation` and `images_generate` say `openWorldHint: true`.
 
-The shopping tools also follow `[shopping] enabled`; see [Shopping lists](#shopping-lists).
+The shopping tools also follow `[shopping] enabled`; see [Shopping lists](#shopping-lists). The meal
+plan's tools follow `[meal_plan] enabled`; see [Meal plan](#meal-plan).
 
 ### Origin and Host of `/mcp`
 
@@ -873,6 +893,9 @@ llama-server, Ollama and the like) or a hosted ("frontier") one. For hosted mode
 settings offer a **Provider** list that fills in the address and says where to get a key.
 A preset only fills in fields. What is saved is the address, key and model as before, so
 the presets need no migration and changing the list never changes a saved setting.
+
+Simmer does not follow redirects from the AI address: set the final address. A redirect
+answer is reported as an error.
 
 Built in, by name:
 
@@ -1367,6 +1390,9 @@ copied back from the commit before the deletion, with their thumbnails, in the s
 `q` on `GET /api/recipes`, `GET /api/facets` and `recipes_search` searches the full-text index:
 the title, description, ingredient names, tags, categories, steps and cookware. Both databases read the same syntax:
 
+* **Limits.** At most 256 characters, 32 terms (words and quoted phrases, negated ones included; a repeated term
+  counts once) and 8 alternatives joined with `or`. A longer search is refused with a 400 `bad_request` that names
+  the limit; it is never cut short.
 * **Words.** Every word must match, without regard to case. A word that is a word of the collection matches as a
   whole word: `pie` finds "pie" and "pies", not "piece" or "pierce"; `egg` does not find "eggplant". A word that is
   not one matches as the start of a word: `tom` finds "tomato", `garl pas` finds "Garlic Pasta". Words are stemmed in
@@ -1497,7 +1523,7 @@ no tool here commits.
 | `shopping_lists_create` | no | `name` | `POST /api/shopping/lists` |
 | `shopping_lists_update` | no | `list` (required), any of `name`, `is_default: true`, `archived` (true or false), `expected_revision`; rename, make default, archive, bring back | `PATCH .../{list}` (not `store_id`) |
 | `shopping_lists_delete` | no | `list` (required) | `DELETE .../{list}` |
-| `shopping_lists_preview_add` | yes | `list`, `recipes`, `skip_staples`; writes nothing | `POST .../{list}/preview` |
+| `shopping_lists_preview_add` | yes | `list`, `recipes` or `plan` (`from`, `to`, `restore`: build from the meal plan), `skip_staples`; writes nothing | `POST .../{list}/preview` |
 | `shopping_lists_add_recipes` | no | the preview's request plus `preview_token`, `learned`, `answers`, `exclude`, `include` | `POST .../{list}/recipes` |
 | `shopping_lists_rescale_recipe` | no | `list`, `list_recipe`, `servings` or `factor`, `expected_revision` | `PATCH .../{list}/recipes/{list_recipe}` |
 | `shopping_lists_remove_recipe` | no | `list`, `list_recipe`, `expected_revision` | `DELETE .../{list}/recipes/{list_recipe}` |
@@ -1597,6 +1623,102 @@ server runs: `/mcp` reads it on every `tools/list` and every call, also in a ses
 when it starts. In `read-only` mode only the six read-only tools are listed; the others answer
 `mcp_read_only`, and nothing is run.
 
+## Meal plan
+
+When the meal plan is switched on (`[meal_plan] enabled`), two tools read and change it: thin
+wrappers over the same service as the plan's page ([MEAL_PLAN.md](MEAL_PLAN.md), sections 4 and
+7). They use the web API's rules and error codes. The plan lives in the database, not in Git: no
+tool here commits.
+
+| Tool | Read-only | Main arguments; what it does | Routes |
+|---|---|---|---|
+| `meal_plan_get` | yes | `from`, `to` (dates); every day of the range with its entries | `GET /api/meal-plan` |
+| `meal_plan_set` | no | `add`, `update`, `remove`, `idempotency_key`; several changes in one transaction | `POST /api/meal-plan/entries`, `PATCH` and `DELETE /api/meal-plan/entries/{id}` |
+
+**Days.** A day is a date, `YYYY-MM-DD`. Without `from`, `meal_plan_get` reads from the server's
+today, which in a container is the day in UTC unless `TZ` is set, and may not be the person's.
+So the tool's description asks the assistant to send dates worked out from the person's today, and
+the answer says which days it read. Without `to`, the range is 7 days. A read covers at most 92
+days.
+
+**`meal_plan_get`** answers
+
+```
+{ from, to, today, change,
+  days: [{ day, weekday, entries: [{ id, day, kind, recipe, title, recipe_deleted,
+                                     servings, factor, leftover_of, leftover_of_day,
+                                     note, revision }] }] }
+```
+
+`today` is the server's day; `days` holds every day of the range, the empty ones too, and the
+entries of a day in their order. `kind` is `recipe`, `leftover` or `note`. A recipe entry has
+`servings` (null for a recipe without numeric servings) and `factor`; leftovers have neither and
+name their meal in `leftover_of`, with its day in `leftover_of_day` (also when it is outside the
+range; null when the meal was removed); a note has `note`. `recipe` is the recipe's id, for
+leftovers the meal's recipe. `title` is the recipe's title now, or the one stored with the entry
+when the recipe was deleted (`recipe_deleted: true`).
+
+**`meal_plan_set`** takes up to three lists, at most 100 rows together:
+
+- `remove`: entry ids.
+- `update`: `[{id, day, before | after, servings, factor, note, expected_revision}]`, the fields of
+  `PATCH /api/meal-plan/entries/{id}`. `day` moves the entry; `before` or `after` names an entry of
+  that day it goes next to (neither: the end of the day). `expected_revision` that does not match
+  is `conflict` with `id` and `revision`.
+- `add`: `[{day, recipe | leftover_of | note, servings | factor, ref}]`, the body of `POST
+  /api/meal-plan/entries`, at the end of the day, in the order sent. `ref` is a name the caller
+  chooses; `leftover_of` is an entry id or the `ref` of another row of the same `add`, so a meal
+  and its leftovers are planned in one call.
+
+The rows are applied in the order remove, update, add, in one transaction. The updates run in the
+order they are sent, so a later one can be placed next to an entry an earlier one moved.
+Leftovers are never on a day before their meal (the same day is fine), and this is checked once,
+against the days as they are after the whole call: a meal and its leftovers can be moved forward
+together in one call, which two single moves cannot do. An entry is named at most once per call.
+Any refusal rolls the whole call back: nothing of it is written. The error's message starts with
+the row (`add[1]: ...`), and an error with more fields carries it as `row`, for example
+`{"code": "bad_request", "reason": "before_meal", "row": "add[1]", "day": "2026-12-24",
+"entry": "..."}`. The reasons of the leftovers rule are those of the web API: `not_a_meal`,
+`before_meal` and `after_leftovers`.
+
+It answers
+
+```
+{ change, added: [entry + ref], updated: [entry], removed: [id] }
+```
+
+with the entries in the form of `meal_plan_get`, as they are after the call. `change` is the
+plan's change counter, raised once by the call. With `idempotency_key`, a retry answers the first
+result, its ids included, with `replayed: true`, and plans nothing twice; the same key with another
+request is `idempotency_key_reused`. A call that only removes entries that are removed already
+changes nothing.
+
+An example: plan a soup for Monday that is eaten again on Tuesday.
+
+```json
+→ meal_plan_set {"add": [{"day": "2026-12-21", "recipe": "leek-soup", "servings": 4, "ref": "soup"},
+                         {"day": "2026-12-22", "leftover_of": "soup"}],
+                 "idempotency_key": "4f1c2a9e-plan"}
+← {"change": 57, "removed": [], "updated": [],
+   "added": [{"id": "6a0f…", "ref": "soup", "day": "2026-12-21", "kind": "recipe", "title": "Leek soup",
+              "servings": 4.0, "factor": 1.0, "leftover_of": null, "revision": 1, …},
+             {"id": "c2d8…", "ref": null, "day": "2026-12-22", "kind": "leftover", "title": "Leek soup",
+              "leftover_of": "6a0f…", "leftover_of_day": "2026-12-21", "revision": 1, …}]}
+```
+
+Moving both to Thursday and Friday later is one call:
+`{"update": [{"id": "6a0f…", "day": "2026-12-24"}, {"id": "c2d8…", "day": "2026-12-25"}]}`.
+
+**Who.** A new entry is attributed to the MCP caller in `added_by` (`bearer` over `/mcp` with the
+shared token, the stdio actor over `simmer mcp-stdio`). The `[access]` groups `meal_plan_read` and
+`meal_plan_write` govern the web API only; over MCP the token decides.
+
+**The switch and the modes.** While `[meal_plan] enabled` is false the two tools are not listed
+and a call answers `feature_off` with `feature: "meal_plan"`, in every mode; `/mcp` reads the switch
+on every `tools/list` and every call, as for the shopping lists. The plan does not need shopping
+lists, and the shopping tools do not need the plan. In `read-only` mode only `meal_plan_get` is
+listed.
+
 ## Conditional reads: ETag and 304
 
 The read-only index endpoints `GET /api/tags`, `GET /api/categories`, `GET /api/facets`,
@@ -1641,7 +1763,7 @@ Every error is `{"error": {"code", "message", ...}}` over HTTP and the same obje
 | 400 | `bad_request` | Invalid input, including NUL bytes or text over `SIMMER_MAX_RECIPE_BYTES` (default 1 MiB) in a preview, create, update or import file, a tag or category in a `cook` text that the naming rule refuses (no `,` `/` or newline, at most 80 characters; a value the file already carries is accepted on update), an explicit segment or section name that would not read back unchanged (Cooklang markup in it), a symlinked path, a `preview_token` that belongs to another request, an invalid idempotency key, `expected_revision` and `If-Match` that disagree, Ask limits, an ambiguous scale anchor. Nothing was saved. |
 | 401 | `unauthorized` | Missing or wrong bearer token or session (`WWW-Authenticate: Bearer`; on `/mcp` with sign-in on, the header also names `resource_metadata` and `scope`, see [What clients see](#what-clients-see)). |
 | 403 | `forbidden` | Missing or wrong CSRF token, `Origin` not `SIMMER_PUBLIC_ORIGIN`, login refused by `SIMMER_REQUIRE_HTTPS_LOGIN` or a foreign origin, account not allowed by the group/allow-list, admin required. |
-| 403 | `feature_off` | An AI feature that is switched off (`[ai] enabled`, `[ai.features]`), with `feature`: `ask`, `smart_scale` (also for `lookup: true` of `recipes_scale`), `drafts` or `picture_gen`. Nothing was sent to the AI endpoint. Also the shopping lists while `[shopping] enabled` is false, with `feature: "shopping"` (every shopping endpoint and tool). See [Feature switches](#feature-switches-mcp-mode-origin-check-ai-features). |
+| 403 | `feature_off` | An AI feature that is switched off (`[ai] enabled`, `[ai.features]`), with `feature`: `ask`, `smart_scale` (also for `lookup: true` of `recipes_scale`), `drafts` or `picture_gen`. Nothing was sent to the AI endpoint. Also the shopping lists while `[shopping] enabled` is false, with `feature: "shopping"` (every shopping endpoint and tool). Also the meal plan while `[meal_plan] enabled` is false, with `feature: "meal_plan"` (every endpoint under `/api/meal-plan` and both meal plan tools). See [Feature switches](#feature-switches-mcp-mode-origin-check-ai-features). |
 | 403 | `mcp_off` | A request to `/mcp` (with a valid token) while `[mcp] mode` is `off`. |
 | 403 | `mcp_read_only` | MCP tool error only: a tool that is not read-only, called while `[mcp] mode` is `read-only`. Nothing was run. |
 | 403 | `origin_not_allowed` | A request to `/mcp` whose `Origin` is neither this server's address nor in `[mcp] allowed_origins`. |
@@ -1735,7 +1857,7 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Show the current web session | `GET /api/me` | always | — | returns uid, CSRF token and admin flag when logged in; always `drafts` (which draft sources are available, and their limits) and `images` (picture limits and types; `generate`: whether a picture-making AI model is set up); for an administrator `ytdlp_update`, the newer yt-dlp release the last check found, or null |
 | Revoke one user's sessions | `POST /api/sessions/revoke` | `admin` | — | access group admin; body {"uid": "..."}; not exposed over MCP |
 | Revoke all sessions | `POST /api/sessions/revoke-all` | `admin` | — | access group admin; logs every web user out; not exposed over MCP |
-| Show how to connect an MCP client (menu, "Connect an AI assistant") | `GET /api/mcp/connection` | `admin` | — | access group admin; {"url": the Streamable HTTP address of `/mcp` (from SIMMER_PUBLIC_ORIGIN, else this request's Host), "mode": off, read-only or read-write, "token": the MCP bearer token, null when there is none or the caller is not an administrator, "token_fixed": true when the token is set in the settings (mcp.token_file / SIMMER_MCP_TOKEN) and so cannot be replaced here, "token_admin": true when the caller may see and replace the token}; the token is a credential for every recipe, so it is only shown to administrators; not exposed over MCP |
+| Show how to connect an MCP client (menu, "Connect an AI assistant") | `GET /api/mcp/connection` | `admin` | — | access group admin; {"url": the Streamable HTTP address of `/mcp` (from SIMMER_PUBLIC_ORIGIN, else this request's Host), "mode": off, read-only or read-write, "token": the MCP bearer token, null when there is none or the caller is not an administrator, "token_fixed": true when the token is set in the settings (mcp.token_file / SIMMER_MCP_TOKEN) and so cannot be replaced here, "token_admin": true when the caller may see and replace the token}; the token is a credential for every recipe, so it is only shown to administrators; Cache-Control: no-store; not exposed over MCP |
 | Generate the MCP token (the dialog's "Generate a token") | `POST /api/mcp/token` | `admin` | — | administrators only, whatever the level of group admin; makes a random token (32 bytes from the system's random source, URL-safe text), stores it in `<data directory>/secrets/mcp-token` (mode 600) and uses it at once; answers like `GET /api/mcp/connection`; 409 when a token exists already (replace it instead) or when the token is set in the settings; does not change `mcp.mode`; not exposed over MCP |
 | Replace the MCP token (the dialog's "Replace token") | `POST /api/mcp/token/replace` | `admin` | — | administrators only, whatever the level of group admin; makes a new token as `POST /api/mcp/token` does; the token before it stops working at once, without a restart; 409 when the token is set in the settings; not exposed over MCP |
 | List the local accounts | `GET /api/accounts` | `admin` | — | answers {"accounts": [{name, role, created_at, updated_at}]}, never a password or a hash; access group admin, and the caller must be an administrator whatever access.admin says; 403 local_accounts_off when auth.local.enabled is false; not exposed over MCP |
@@ -1777,8 +1899,8 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Shopping lists: tick or untick items | `POST /api/shopping/lists/{list}/check` | `shopping_write` | `shopping_lists_check` | {items: [{id, checked}]} or {names: [], checked}; sets a state, takes no revision; unticking joins a line with its extra line; {applied: [Item], ambiguous, not_found, change}; Idempotency-Key |
 | Shopping lists: clear the cart | `POST /api/shopping/lists/{list}/clear-checked` | `shopping_write` | `shopping_lists_clear_checked` | deletes the ticked lines with their sources; {removed: n, change}; Idempotency-Key |
 | Shopping lists: restore a removed item | `POST /api/shopping/items/{item}/restore` | `shopping_write` | `shopping_lists_restore_item` | brings a removed line back with its sources; an unticked one joins the open line of the same food when there is one; 404 unless the line is removed; {item: Item, change}; Idempotency-Key |
-| Shopping lists: preview adding recipes | `POST /api/shopping/lists/{list}/preview` | `shopping_write` | `shopping_lists_preview_add` | AddRequest {recipes: [{recipe, servings | factor, if_present, expand}], skip_staples}; writes nothing; Preview with preview_token (15 minutes), each line's aisle and effect (new, merge, extra, removed), questions, skipped staples and what the AI proposed (learned); needs shopping_write |
-| Shopping lists: add recipes (commit a preview) | `POST /api/shopping/lists/{list}/recipes` | `shopping_write` | `shopping_lists_add_recipes` | the AddRequest of the preview plus preview_token, answers, exclude, include, learned; {detail: ListDetail, added, raised, skipped, change}; 409 preview_expired with a fresh preview; Idempotency-Key |
+| Shopping lists: preview adding recipes | `POST /api/shopping/lists/{list}/preview` | `shopping_write` | `shopping_lists_preview_add` | AddRequest {recipes: [{recipe, servings | factor, if_present, expand}], skip_staples} or {plan: {from, to, restore}, skip_staples}; writes nothing; Preview with preview_token (15 minutes), each line's aisle and effect (new, merge, extra, removed), questions, skipped staples and what the AI proposed (learned), with plan also what the build does with each entry; needs shopping_write, with plan also meal_plan_read |
+| Shopping lists: add recipes (commit a preview) | `POST /api/shopping/lists/{list}/recipes` | `shopping_write` | `shopping_lists_add_recipes` | the AddRequest of the preview plus preview_token, answers, exclude, include, learned; {detail: ListDetail, added, raised, skipped, change}, with plan also removed and rescaled; 409 preview_expired with a fresh preview; Idempotency-Key; with plan also meal_plan_read |
 | Shopping lists: rescale a recipe on a list | `PATCH /api/shopping/lists/{list}/recipes/{list_recipe}` | `shopping_write` | `shopping_lists_rescale_recipe` | {servings} or {factor}; optional expected_revision (the list's); its sub-recipes follow by the same ratio; ticked lines stay, extra demand goes on an extra line; {detail, rescaled, change}; Idempotency-Key |
 | Shopping lists: remove a recipe from a list | `DELETE /api/shopping/lists/{list}/recipes/{list_recipe}` | `shopping_write` | `shopping_lists_remove_recipe` | ?expected_revision=N (the list's); its sub-recipes and their shares go; a line left without sources goes unless changed by hand or ticked; {detail, removed, change}; Idempotency-Key |
 | Shopping lists: refresh a recipe on a list from the recipe | `POST /api/shopping/lists/{list}/recipes/{list_recipe}/refresh` | `shopping_write` | `shopping_lists_refresh_recipe` | optional {expected_revision} (the list's); the entry's lines are read again from the recipe as it is now, at the same servings; {detail, skipped, change}; Idempotency-Key |
@@ -1799,7 +1921,14 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Shopping lists: keep a list in step with a list in the destination | `PUT /api/shopping/lists/{list}/destination` | `admin` | — | access group admin; {remote_list} or {create: true, name}: map the list (a webhook: switch it on; the body may be {}); answers the list's destination object; 409 when either side is mapped already |
 | Shopping lists: stop keeping a list in step with the destination | `DELETE /api/shopping/lists/{list}/destination` | `admin` | — | access group admin; the links are dropped, the items there stay; {unmapped, list_id, links_dropped} |
 | Shopping lists: sync a list with its destination now | `POST /api/shopping/lists/{list}/sync` | `shopping_write` | — | ?wait=N seconds (0 to 20, default 10): asks the server's dispatcher to push and pull the list now, without waiting for a retry, and waits up to N seconds for it; {done, destination}; 400 when the list has no destination |
-| List and search recipes (search box, tag/category filters) | `GET /api/recipes` | `read` | `recipes_search` | q, tag, tags (comma-separated: all of them), category, ingredient, variation (true: only variations, false: none), adapted_from (the variations of this recipe: id, path or slug), limit, offset; each summary says variation: true|false; weak ETag; If-None-Match answers 304 (after the access check); Cache-Control: no-cache, private unless read is open to anyone |
+| Meal plan: read a range of days | `GET /api/meal-plan` | `meal_plan_read` | `meal_plan_get` | ?from=&to= (YYYY-MM-DD, 1900-01-01 to 9999-12-31; at most 92 days; default: the server's today and the 6 days after); {from, to, change, entries}: the entries by day and position, each with its recipe's current title and picture while it exists (recipe_deleted when not), and for leftovers leftover_of_day (the meal's day, also outside the range; null when the meal is gone); docs/MEAL_PLAN.md |
+| Meal plan: has the plan changed | `GET /api/meal-plan/changes` | `meal_plan_read` | — | ?since=N; {change, changed}: whether the plan's change counter is above N; one query, for polling every few seconds |
+| Meal plan: recipes planned recently | `GET /api/meal-plan/recent` | `meal_plan_read` | — | ?limit=N (default 12, at most 50); {recipes: [{recipe, title, image, day}]}: the recipes planned most recently that still exist, each once, newest day first; for the picker |
+| Meal plan: add an entry | `POST /api/meal-plan/entries` | `meal_plan_write` | `meal_plan_set` | {day, recipe, servings or factor}, {day, leftover_of} or {day, note}; at the end of the day; at most 40 on one day (400 bad_request, reason day_full); leftovers are never before their meal (400 bad_request with reason, day, entry); 201 {entry, change}; Idempotency-Key |
+| Meal plan: change or move an entry | `PATCH /api/meal-plan/entries/{id}` | `meal_plan_write` | `meal_plan_set` | any of {day, before or after, servings, factor, note}; before/after name an entry of the day (409 conflict with day and entries when it is not there); optional expected_revision (409 conflict with id and revision); a meal never after its leftovers, leftovers never before their meal (400 bad_request); {entry, change}; Idempotency-Key |
+| Meal plan: remove an entry | `DELETE /api/meal-plan/entries/{id}` | `meal_plan_write` | `meal_plan_set` | marks the entry removed (kept a day for Undo, then deleted); {removed: id, change}; Idempotency-Key |
+| Meal plan: undo removing an entry | `POST /api/meal-plan/entries/{id}/restore` | `meal_plan_write` | — | brings back a removed entry with its id while it is kept; {entry, change}; Idempotency-Key |
+| List and search recipes (search box, tag/category filters) | `GET /api/recipes` | `read` | `recipes_search` | q (at most 256 characters, 32 terms, 8 alternatives; more answers 400), tag, tags (comma-separated: all of them), category, ingredient, variation (true: only variations, false: none), adapted_from (the variations of this recipe: id, path or slug), limit, offset; each summary says variation: true|false; weak ETag; If-None-Match answers 304 (after the access check); Cache-Control: no-cache, private unless read is open to anyone |
 | Create a recipe | `POST /api/recipes` | `add` | `recipes_create` | structured JSON or a raw .cook text; optional Idempotency-Key header; commits to Forgejo |
 | Upload a recipe picture (main, gallery or step picture) | `POST /api/images` | `modify` | `images_upload` | JSON {media_type, data (base64), thumb?}; 201 pending (committed with the next recipe save that references it) or 200 already in the repository; SIMMER_IMAGE_MAX_BYTES / SIMMER_IMAGE_THUMB_MAX_BYTES (413); docs/IMAGES.md |
 | Create a picture with AI (main picture of a recipe or of the editor's draft) | `POST /api/images/generate` | `modify` and `ai` | `images_generate` | JSON {recipe: id/slug/path} or {draft: {title, description?, body?, tags?, categories?}}, plus hint? (how the picture should look, at most 300 characters, else 400; folded into the prompt as data, not stored); 202 {job, state: running, elapsed_secs}: the picture is made in the background (follow it with GET /api/images/generate/{job}); 503 unless SIMMER_IMAGE_GEN_BASE_URL is set; SIMMER_IMAGE_GEN_MAX_CONCURRENT at a time (429 busy); MCP images_generate waits and answers the picture (201 body: pending picture like an upload, with generated, model, prompt); docs/IMAGES.md |
@@ -1831,16 +1960,16 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Weight conversion: remove a density | `DELETE /api/admin/densities/{name}` | `admin` | — | access group admin; removes the cache entry of that name (ai or admin); 404 when there is none; the next lookup may ask the model again; not exposed over MCP |
 | Import .cook files (JSON body) | `POST /api/import` | `add` | `recipes_import` | files[{name, content}]; one commit; per-file results; preview, then preview_token; Idempotency-Key |
 | Upload .cook files (multipart form) | `POST /api/import/upload` | `add` | `recipes_import` | same operation as /api/import with multipart/form-data; ?preview=true / ?preview_token= |
-| Import a directory on the server | `POST /api/import/dir` | `add` | — | path must be inside SIMMER_IMPORT_ROOTS; preview, then preview_token |
-| Export all recipes | `GET /api/export` | `read` | `recipes_export` | ?format=zip (default) or ?format=json |
-| Export backup (recipes, pictures, tag definitions) | `GET /api/backup/export` | `read` | — | a zip: simmer-backup.json, recipes/<the repository's files>; streamed; docs/BACKUP.md; CLI: simmer export-backup; not exposed over MCP |
-| Export chosen recipes (Home: Select, then Export) | `POST /api/backup/export` | `read` | — | JSON {recipes: [id, slug or path, ...]}; the same archive with only those recipes and the pictures they use, no tag definitions, never accounts; goes back in through Import; an unknown reference is a 404; docs/BACKUP.md; the MCP tool recipes_export takes the same optional recipes list (as JSON, not an archive) |
-| Export backup with accounts | `GET /api/backup/export/full` | `read` and `admin` | — | the same archive plus accounts/user-state.json (password hashes, never passwords; no settings, tokens or keys); CLI: simmer export-backup --with-accounts; not exposed over MCP |
+| Import a directory on the server | `POST /api/import/dir` | an administrator; `add` not off | — | path must be inside SIMMER_IMPORT_ROOTS; the administrator role whatever access.admin says (a folder on the server's disk); preview, then preview_token; CLI: simmer import-dir |
+| Export all recipes | `GET /api/export` | `read` | `recipes_export` | ?format=zip (default) or ?format=json; at most 4 exports at once (2 without a login), else 503 with Retry-After; docs/BACKUP.md |
+| Export backup (recipes, pictures, tag definitions) | `GET /api/backup/export` | `read` | — | a zip: simmer-backup.json, recipes/<the repository's files>; streamed; at most 4 exports at once (2 without a login), else 503 with Retry-After; docs/BACKUP.md; CLI: simmer export-backup; not exposed over MCP |
+| Export chosen recipes (Home: Select, then Export) | `POST /api/backup/export` | `read` | — | JSON {recipes: [id, slug or path, ...]} (at most 500); the same archive with only those recipes and the pictures they use, no tag definitions, never accounts; goes back in through Import; an unknown reference is a 404; docs/BACKUP.md; the MCP tool recipes_export takes the same optional recipes list (as JSON, not an archive) |
+| Export backup with accounts | `GET /api/backup/export/full` | an administrator; `read`, `admin` not off | — | the same archive plus accounts/user-state.json (password hashes, never passwords; no settings, tokens or keys); the export limits as above; the administrator role whatever access.admin says; CLI: simmer export-backup --with-accounts; not exposed over MCP |
 | Import: upload and preview | `POST /api/backup/import` | `add` | — | multipart/form-data: a backup archive, a zip of .cook files, .cook files, or the export of another recipe app (Paprika, Mealie, Tandoor, Nextcloud Cookbook, schema.org Recipe JSON; converted to Cooklang); changes nothing; answers the report with upload.id and preview_token; the upload waits on the server (SIMMER_IMPORT_STAGING_TTL_SECS); not exposed over MCP |
-| Import: from a git repository or a folder on the server | `POST /api/backup/import/source` | `add` | — | {git: {url, ref, subdir, username, password}} or {path, subdir}; https/http/ssh addresses must be public unless SIMMER_IMPORT_GIT_ALLOW_PRIVATE; file:// and paths inside SIMMER_IMPORT_ROOTS; changes nothing; answers like the upload, with upload.origin; CLI: simmer import --git; not exposed over MCP |
+| Import: from a git repository or a folder on the server | `POST /api/backup/import/source` | `add` | — | {git: {url, ref, subdir, username, password}} or {path, subdir}; an https or http address for add; an ssh address (the server's own key), a file:// address, a path or {path} needs the administrator role whatever access.admin says; https/http/ssh addresses must be public unless SIMMER_IMPORT_GIT_ALLOW_PRIVATE; file:// and paths inside SIMMER_IMPORT_ROOTS; changes nothing; answers like the upload, with upload.origin; CLI: simmer import --git; not exposed over MCP |
 | Import: from web addresses | `POST /api/backup/import/urls` | `add` | — | {urls: ["https://...", ...]} (1 to SIMMER_IMPORT_URLS_MAX, duplicates read once); 202 with upload.id and progress; the addresses are read in the background, a few side by side (at most 2 per site, one AI request at a time) (schema.org data without AI, else the AI model, which needs the ai group: without it such an address is a failed item) and staged; poll the progress, then preview and apply as for an upload; CLI: simmer import --urls; not exposed over MCP |
 | Import: progress of reading web addresses | `GET /api/backup/import/{id}/progress` | `add` | — | state (reading, ready, failed, cancelled), done, total, current, items [{url, status, title, method, reason}]; not exposed over MCP |
-| Import: apply with choices | `POST /api/backup/import/{id}` | `add` | — | {preview_token, choices: {"<index>": keep_mine | use_imported | keep_both}, on_certain, on_probable, accounts, preview}; one commit; use_imported also needs modify, accounts needs admin; Idempotency-Key; CLI: simmer import; not exposed over MCP |
+| Import: apply with choices | `POST /api/backup/import/{id}` | `add` | — | {preview_token, choices: {"<index>": keep_mine | use_imported | keep_both}, on_certain, on_probable, accounts, preview}; one commit; use_imported also needs modify, accounts needs the administrator role whatever access.admin says, and admin not off; Idempotency-Key; CLI: simmer import; not exposed over MCP |
 | Import: add the sample recipes | `POST /api/import/samples` | `add` | — | the twelve sample recipes built into the server, with their tag definitions and pictures, through the same import; ?preview=true changes nothing; recipes the collection has already are kept, so a second run adds nothing; definitions need modify; not exposed over MCP |
 | Import: discard an upload | `DELETE /api/backup/import/{id}` | `add` | — | removes the waiting upload; not exposed over MCP |
 | Import: read an uploaded recipe | `GET /api/backup/import/{id}/recipes/{index}` | `add` | — | the uploaded text of one recipe (text/plain), to show next to the collection's; not exposed over MCP |
@@ -1869,6 +1998,6 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Show sync status (footer) | `GET /api/sync/status` | `read` | `repo_sync_status` |  |
 | Estimate the wait for an AI request | `GET /api/ai/status` | `read` | — | task = draft_text, draft_picture, ask, scale, weights or picture_gen; median and 90th percentile of recent successful calls, cold or warm, busy; null estimates with fewer than three calls; not exposed over MCP |
 | Resolve a write's outcome (pending or unknown) | `GET /api/operations/{id}` | `add` or `modify` or `remove` or `note` | `operations_get` | for whoever may change recipes (any of add, modify, remove, note); id is the operation_id / Idempotency-Key; answers from the cache, else from Git (one lookup at a time; 429 busy with Retry-After meanwhile): saved, not_saved or unknown |
-| Forgejo push webhook | `POST /api/webhooks/forgejo` | signature | — | called by Forgejo (HMAC signature), not a user action |
+| Forgejo push webhook | `POST /api/webhooks/forgejo` | signature | — | called by Forgejo (HMAC signature), not a user action; 401 before the body is read when no webhook secret is set; body at most 1 MiB (413) |
 | MCP transport (Streamable HTTP) | `POST /mcp` | bearer | all tools | JSON-RPC 2.0 |
 <!-- PARITY:END -->

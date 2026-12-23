@@ -1,5 +1,5 @@
 // Settings, the server's own settings (docs/SETUP_API.md section 7): how the server is reached,
-// who may do what, the AI features, MCP, logging in, shopping lists, the database and the recipe store (shown,
+// who may do what, the AI features, MCP, logging in, shopping lists, the meal plan, the database and the recipe store (shown,
 // not changed here) and the settings that are changed in the config file by hand.
 //
 // Every section reads the one answer of GET /api/settings (asked once per visit of the page,
@@ -26,8 +26,9 @@ import { createModel, emptyChange, settingOf, labelOf } from '../config/model.js
 import { say, shown } from '../config/controls.js';
 import { reachPanel, accessPanel, databasePanel, storePanel, aiPanel, mcpPanel, loginPanel } from '../config/panels.js';
 import { shoppingPanel } from './shopping.js';
+import { mealPlanPanel } from './meal-plan.js';
 
-const PANELS = { reach: reachPanel, access: accessPanel, ai: aiPanel, mcp: mcpPanel, login: loginPanel, shopping: shoppingPanel };
+const PANELS = { reach: reachPanel, access: accessPanel, ai: aiPanel, mcp: mcpPanel, login: loginPanel, shopping: shoppingPanel, meal_plan: mealPlanPanel };
 const KEY = 'server-settings';
 
 const RESTART = 'restart needed';
@@ -54,7 +55,7 @@ export function load(ctx) {
 
 /**
  * A section of the settings page for one group of the server's settings.
- * @param {'reach'|'access'|'ai'|'mcp'|'login'|'shopping'|'storage'|'other'} id
+ * @param {'reach'|'access'|'ai'|'mcp'|'login'|'shopping'|'meal_plan'|'storage'|'other'} id
  * @returns {{ mount: (body: HTMLElement, ctx: { current: () => boolean, shared: Map<string, any> }) => Promise<void> }}
  */
 export const section = (id) => ({ mount: (body, ctx) => mount(id, body, ctx) });

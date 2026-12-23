@@ -127,10 +127,10 @@ async fn get(app: &Router, path: &str, host: &str) -> Answer {
     send(app, Request::builder().uri(path).header("host", host).body(Body::empty()).unwrap()).await
 }
 
-/// The tools of a mode, without the shopping tools (switched off in [`service`]).
+/// The tools of a mode, without the shopping and meal plan tools (switched off in [`service`]).
 fn tools_of(mode: McpMode) -> BTreeSet<String> {
-    let shopping: BTreeSet<&String> = RecipeMcp::shopping_tool_names().iter().collect();
-    RecipeMcp::tools().into_iter().filter(|(n, ro)| !shopping.contains(n) && (mode == McpMode::ReadWrite || *ro)).map(|(n, _)| n).collect()
+    let switched: BTreeSet<&String> = RecipeMcp::shopping_tool_names().iter().chain(RecipeMcp::meal_plan_tool_names()).collect();
+    RecipeMcp::tools().into_iter().filter(|(n, ro)| !switched.contains(n) && (mode == McpMode::ReadWrite || *ro)).map(|(n, _)| n).collect()
 }
 
 /// The challenge with OIDC on and the server read-write.

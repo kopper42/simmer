@@ -77,6 +77,24 @@ test('export: everyone who may read finds "Export backup" in the Library; the op
     assert.equal(note, 'The same backup, and also every account’s name, role and password hash, and people’s colour themes. Keep this file as private as a password file.');
     assert.equal((await context.request.get('/api/backup/export/full')).status(), 200);
   });
+  // `admin = "user"` gives every user the administration features, never the password hashes
+  await withPage({ hash: '#/library', login: 'alice', stub: { access: { levels: { admin: 'user' } } } }, async ({ page, context }) => {
+    const sec = page.getByRole('region', { name: 'Backup and import' });
+    await sec.getByRole('link', { name: 'Export backup', exact: true }).waitFor();
+    assert.equal(await sec.getByRole('link', { name: 'Export with accounts' }).count(), 0, 'the role, not the admin group');
+    const r = await context.request.get('/api/backup/export/full');
+    assert.equal(r.status(), 403);
+    assert.equal((await r.json()).error.group, 'admin');
+  });
+  // and the administrator, while the admin group is off: switched off, so not offered
+  await withPage({ hash: '#/library', login: 'alice', stub: { admins: ['alice'], access: { levels: { admin: 'off' } } } }, async ({ page, context }) => {
+    const sec = page.getByRole('region', { name: 'Backup and import' });
+    await sec.getByRole('link', { name: 'Export backup', exact: true }).waitFor();
+    assert.equal(await sec.getByRole('link', { name: 'Export with accounts' }).count(), 0);
+    const r = await context.request.get('/api/backup/export/full');
+    assert.equal(r.status(), 403);
+    assert.equal((await r.json()).error.code, 'switched_off');
+  });
 });
 
 test('export and import in Settings, Backup: the same controls, for the administrator', () =>
@@ -417,6 +435,41 @@ test('the shopping part of a backup: said in the preview, taken with the import,
   });
 });
 
+test('the meal plan part of a backup: said in the preview, taken with the import, its outcome in the result; refused or failed says so', async () => {
+  const archive = { kind: 'backup', manifest: { format: 'simmer-backup', version: 3, created_at: '2026-12-20T18:04:11Z', simmer_version: '0.1.0', counts: { recipes: 1 }, shopping: false, meal_plan: true },
+    meal_plan: true, files: [{ name: 'recipes/lentil-soup.cook', text: NEW[1] }] };
+  const extrasOf = (page) => page.getByRole('region', { name: 'What comes along' });
+  // someone who may change the plan: not a choice, it comes along
+  await withPage({ hash: '#/import', login: 'alice' }, async ({ page, stub }) => {
+    stub.archives['simmer-backup.zip'] = archive;
+    await preview(page, [['simmer-backup.zip', 'PK']]);
+    assert.match(await extrasOf(page).locator('.import-meal-plan').textContent(), /^Meal planThis backup also holds a meal plan\. It comes along with the import: an entry of the backup replaces the one here with the same id, and nothing here is removed\.$/);
+    assert.equal(await extrasOf(page).getByRole('checkbox').count(), 0, 'nothing to tick');
+    assert.equal(await extrasOf(page).locator('.import-shopping').count(), 0);
+    await page.getByRole('button', { name: 'Import 1 recipe' }).click();
+    await page.getByRole('heading', { name: 'Import finished', level: 2 }).waitFor();
+    assert.equal(await page.locator('.import-result .banner-ok').textContent(), 'The meal plan of the backup was imported: 4 entries. 1 leftovers entry lost the meal it belongs to, which is in neither place.');
+    assert.deepEqual(Object.keys(applyBody(stub)[0]).sort(), ['accounts', 'choices', 'on_certain', 'on_probable', 'preview_token'], 'nothing extra is sent for it');
+  });
+  // the part fails: the recipes stay imported
+  await withPage({ hash: '#/import', login: 'alice', stub: { importMealPlanFail: true } }, async ({ page, stub }) => {
+    stub.archives['simmer-backup.zip'] = archive;
+    await preview(page, [['simmer-backup.zip', 'PK']]);
+    await page.getByRole('button', { name: 'Import 1 recipe' }).click();
+    const b = page.locator('.import-result .banner-error', { hasText: 'The meal plan was not imported.' });
+    await b.waitFor();
+    assert.match(await b.textContent(), /meal_plan\.entries\[0\]\.day must be a day \(YYYY-MM-DD\)\. Nothing of the plan changed\. The recipes stay imported\./);
+  });
+  // without meal_plan_write: told, and left out
+  await withPage({ hash: '#/import', login: 'alice', stub: { access: { levels: { meal_plan_write: 'admin' } } } }, async ({ page, stub }) => {
+    stub.archives['simmer-backup.zip'] = archive;
+    await preview(page, [['simmer-backup.zip', 'PK']]);
+    assert.match(await extrasOf(page).locator('.import-meal-plan').textContent(), /This backup also holds a meal plan\. Only someone who may change the meal plan can import it; it is left out\./);
+    await page.getByRole('button', { name: 'Import 1 recipe' }).click();
+    await page.locator('.import-result .banner-info', { hasText: 'The meal plan of the backup was left out' }).waitFor();
+  });
+});
+
 // ---- apply ----------------------------------------------------------------------------------------
 
 test('apply: one request with the token, the choices and an idempotency key; the result counts and links every recipe', () =>
@@ -726,7 +779,7 @@ test('from a folder on the server: for administrators; a folder outside the impo
     await form().getByLabel('Folder on the server').fill('/etc');
     await form().getByRole('button', { name: 'Read the folder' }).click();
     await page.locator('.banner', { hasText: 'This folder cannot be imported.' }).waitFor();
-    assert.match(await page.locator('.import-msg').textContent(), /outside the allowed import roots/);
+    assert.match(await page.locator('.import-msg').textContent(), /[Tt]he path must name an existing folder inside one of the server's import folders \(IMPORT_ROOTS\)/);
     assert.equal(await form().getByLabel('Folder on the server').inputValue(), '/etc');
     await form().getByLabel('Folder on the server').fill('/srv/import/old');
     await form().getByRole('button', { name: 'Read the folder' }).click();
@@ -736,6 +789,35 @@ test('from a folder on the server: for administrators; a folder outside the impo
     await page.getByRole('button', { name: 'Import 1 recipe' }).click();
     await page.getByRole('heading', { name: 'Import finished', level: 2 }).waitFor();
   }));
+
+test('ssh addresses and folders on the server are for the administrator role: the hint says so, the server\'s refusal is shown, an administrator gets past it', async () => {
+  const ssh = 'git@example.org:team/recipes.git';
+  // an ordinary user, and one with `admin = "user"` (the admin group, not the role)
+  for (const stubOpts of [{}, { access: { levels: { admin: 'user' } } }]) {
+    await withPage({ hash: '#/import', login: 'alice', stub: stubOpts, allowConsole: [/Failed to load resource/] }, async ({ page, stub }) => {
+      await page.getByText('From a git repository').click();
+      assert.equal(await page.getByText('From a folder on the server').count(), 0, 'no folder form');
+      const form = page.locator('.import-source-form[data-source="git"]');
+      await form.getByText('Addresses over ssh and folders on the server are for administrators.').waitFor();
+      await form.getByLabel('Address of the repository').fill(ssh);
+      await form.getByRole('button', { name: 'Read the repository' }).click();
+      await page.locator('.banner', { hasText: 'Only an administrator may import this repository.' }).waitFor();
+      assert.match(await page.locator('.import-msg').textContent(), /use an https:\/\/ address, or ask an administrator\. Nothing was imported\./);
+      assert.equal(await page.locator('.import-source-form[data-source="git"]').getByLabel('Address of the repository').inputValue(), ssh, 'what was typed is kept');
+      assert.equal(stub.uploads.size, 0, 'nothing was read');
+    });
+  }
+  // the administrator: the hint names ssh, and the address goes on to the server's clone
+  await withPage({ hash: '#/import', login: 'alice', stub: { admins: ['alice'] }, allowConsole: [/Failed to load resource/] }, async ({ page }) => {
+    await page.getByText('From a git repository').click();
+    const form = page.locator('.import-source-form[data-source="git"]');
+    await form.getByText(/ssh:\/\/… and user@host:path with the server's own key/).waitFor();
+    assert.equal(await form.getByText(/are for administrators/).count(), 0);
+    await form.getByLabel('Address of the repository').fill(ssh);
+    await form.getByRole('button', { name: 'Read the repository' }).click();
+    await page.locator('.banner', { hasText: 'The repository could not be read.' }).waitFor();
+  });
+});
 
 // ---- exports of other apps ----------------------------------------------------------------------
 

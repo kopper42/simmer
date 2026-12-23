@@ -131,6 +131,19 @@
 //! removed line goes. Outbox `item_restored`. `GET /api/shopping/foods` lists every food with a
 //! learned aisle, ordered by name.
 //!
+//! A recipe of the meal plan (a top-level entry with a `plan_entry_id`) that leaves this way is
+//! remembered in `shopping_list_plan_declined` with `why = emptied`, in the same transaction,
+//! and one a person removes ("Remove recipe") with `why = removed`: the next build from the plan
+//! leaves it off (`recipes/plan.rs`).
+//!
+//! # Building from the meal plan
+//!
+//! A request with `plan` in place of `recipes` is the build of section 5 of
+//! `docs/MEAL_PLAN.md`; it is in `recipes/plan.rs`. It uses the two parts every write here is
+//! made of: changing the sources (taking an entry's off, changing an entry's factor, adding
+//! sources) and settling the touched lines once, each also in a form that works on a
+//! [`ListState`] in memory, which is how its preview computes what the commit will write.
+//!
 //! # Locks
 //!
 //! As every write: the list's row first, then its lines.
@@ -151,6 +164,9 @@ use crate::db::shopping::{AisleRow, FoodAisleRow, ItemRow, ListRecipeRow, Skippe
 use crate::db::{Conn, Pool};
 use crate::service::ref_check::{is_recipe_reference, reference_target};
 use crate::shopping::{Amount, Answer, Confirm, Conversion, ConversionSource, Offered, Source, Staple, TickedState};
+
+mod plan;
+use plan::plan_range;
 
 /// Most recipes in one add.
 pub const MAX_RECIPES: usize = 20;
@@ -257,6 +273,13 @@ fn scale_of(servings: Option<f64>, factor: Option<f64>, base: Option<f64>, title
 
 /// Check an add's request before anything is read.
 fn validate_request(req: &AddRequest) -> AppResult<()> {
+    if req.exclude.len() > MAX_IDS || req.include.len() > MAX_IDS || req.answers.len() > MAX_IDS {
+        return Err(bad(format!("at most {MAX_IDS} ids in `exclude`, `include` and `answers`")));
+    }
+    if req.plan.is_some() {
+        // checked by `plan_range`
+        return Ok(());
+    }
     if req.recipes.is_empty() {
         return Err(bad("name at least one recipe in `recipes`"));
     }
@@ -399,6 +422,7 @@ impl AppService {
 // ----- the list as the plan sees it -----------------------------------------------------------
 
 /// Everything the plan reads about the list, in one transaction or connection.
+#[derive(Clone)]
 struct ListState {
     list: ListRow,
     aisles: Vec<AisleRow>,
@@ -905,6 +929,7 @@ fn plan(state: &ListState, entries: &[Entry], req: &AddRequest, learned: &Learne
         learned: learned.clone(),
         suggesting: false,
         skip_staples_default: state.skip_default,
+        plan: None,
     };
     Plan { preview, digest, lines, raises, questions: question_of, asks }
 }
@@ -926,11 +951,6 @@ fn parse_token(t: &str) -> AppResult<(i64, String)> {
         return Err(badt());
     }
     Ok((e.parse::<i64>().map_err(|_| badt())?, m.to_ascii_lowercase()))
-}
-
-/// Constant-time comparison of two hex strings.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 // ----- writing lines --------------------------------------------------------------------------
@@ -1257,24 +1277,191 @@ impl AppService {
 
     /// Change an entry's factor (and its sub-recipes' by the same ratio) and settle its lines.
     async fn rescale_entry(&self, conn: &mut Conn, list: &ListRow, entry: &ListRecipeRow, factor: f64, by: &str) -> AppResult<Vec<Uuid>> {
-        let ratio = factor / entry.scale_factor;
-        let all = q::list_recipes(conn, list.id).await?;
-        let family = family_of(&all, entry.id);
-        for lr in all.iter().filter(|r| family.contains(&r.id)) {
-            let mut u = lr.clone();
-            u.scale_factor = if lr.id == entry.id { factor } else { lr.scale_factor * ratio };
-            u.servings = lr.base_servings.map(|b| b * u.scale_factor).or(lr.servings.map(|s| s * ratio));
-            q::update_list_recipe(conn, &u).await?;
-        }
-        let mut touched = vec![];
-        for id in &family {
-            for s in q::sources_of_list_recipe(conn, *id).await? {
-                if !touched.contains(&s.item_id) {
-                    touched.push(s.item_id);
-                }
+        let touched = change_factor(conn, list.id, entry, factor).await?;
+        self.settle(conn, list, &touched, &HashSet::new(), by).await
+    }
+}
+
+// ----- changing the sources, then settling ----------------------------------------------------
+//
+// A write that changes recipes on a list does it in two parts: it changes the sources (takes an
+// entry's sources off, changes an entry's factor, adds sources by `write_lines`), and then it
+// settles every line it touched, once ([`AppService::settle`]). Each part has a form that works on
+// the tables, in a transaction, and one that works on a [`ListState`] in memory, so a preview can
+// compute what a write will do without writing.
+
+/// The lines that have a source of one of these entries, each once, in the order found.
+async fn lines_of_entries(conn: &mut Conn, family: &[Uuid]) -> AppResult<Vec<Uuid>> {
+    let mut touched = vec![];
+    for id in family {
+        for s in q::sources_of_list_recipe(conn, *id).await? {
+            if !touched.contains(&s.item_id) {
+                touched.push(s.item_id);
             }
         }
-        self.settle(conn, list, &touched, &HashSet::new(), by).await
+    }
+    Ok(touched)
+}
+
+/// Take an entry and its expanded sub-recipes off the list: the entries and all their sources go
+/// (the foreign keys cascade). The lines the sources were on, to settle; and the family.
+async fn take_sources(conn: &mut Conn, list_id: Uuid, entry: Uuid) -> AppResult<(Vec<Uuid>, Vec<Uuid>)> {
+    let all = q::list_recipes(conn, list_id).await?;
+    let family = family_of(&all, entry);
+    let touched = lines_of_entries(conn, &family).await?;
+    q::delete_list_recipe(conn, entry).await?;
+    Ok((touched, family))
+}
+
+/// Change an entry's factor, and its sub-recipes' by the same ratio. The lines its sources are
+/// on, to settle.
+async fn change_factor(conn: &mut Conn, list_id: Uuid, entry: &ListRecipeRow, factor: f64) -> AppResult<Vec<Uuid>> {
+    let ratio = factor / entry.scale_factor;
+    let all = q::list_recipes(conn, list_id).await?;
+    let family = family_of(&all, entry.id);
+    for lr in all.iter().filter(|r| family.contains(&r.id)) {
+        let mut u = lr.clone();
+        rescaled(&mut u, entry.id, factor, ratio);
+        q::update_list_recipe(conn, &u).await?;
+    }
+    lines_of_entries(conn, &family).await
+}
+
+/// A member of a family after its head `head` goes to `factor` (`ratio` of the old one).
+fn rescaled(lr: &mut ListRecipeRow, head: Uuid, factor: f64, ratio: f64) {
+    let old = lr.clone();
+    lr.scale_factor = if old.id == head { factor } else { old.scale_factor * ratio };
+    lr.servings = old.base_servings.map(|b| b * lr.scale_factor).or(old.servings.map(|s| s * ratio));
+}
+
+/// What settling would do to one line, computed in memory ([`ListState::settled`]).
+#[derive(Debug, Clone)]
+struct Settled {
+    item: Uuid,
+    name: String,
+    before: String,
+    /// The line's text after; `None` when the line goes.
+    after: Option<String>,
+}
+
+impl ListState {
+    /// The recipes on the list, in the order added.
+    fn recipe_rows(&self) -> Vec<ListRecipeRow> {
+        let mut v: Vec<ListRecipeRow> = self.recipes.values().cloned().collect();
+        v.sort_by(|a, b| a.added_at.cmp(&b.added_at).then(a.id.cmp(&b.id)));
+        v
+    }
+
+    /// The lines that have a source of one of these entries, each once.
+    fn lines_of_entries(&self, family: &[Uuid]) -> Vec<Uuid> {
+        let mut touched: Vec<Uuid> = vec![];
+        for i in &self.items {
+            if self.sources.get(&i.id).is_some_and(|v| v.iter().any(|s| s.list_recipe_id.is_some_and(|r| family.contains(&r)))) {
+                touched.push(i.id);
+            }
+        }
+        touched
+    }
+
+    /// [`take_sources`] in memory. The lines touched, and the family.
+    fn take_sources(&mut self, entry: Uuid) -> (Vec<Uuid>, Vec<Uuid>) {
+        let family = family_of(&self.recipe_rows(), entry);
+        let touched = self.lines_of_entries(&family);
+        for id in &family {
+            self.recipes.remove(id);
+        }
+        for v in self.sources.values_mut() {
+            v.retain(|s| !s.list_recipe_id.is_some_and(|r| family.contains(&r)));
+        }
+        (touched, family)
+    }
+
+    /// [`change_factor`] in memory. The lines touched.
+    fn change_factor(&mut self, entry: Uuid, factor: f64) -> Vec<Uuid> {
+        let Some(head) = self.recipes.get(&entry).cloned() else { return vec![] };
+        let ratio = factor / head.scale_factor;
+        let family = family_of(&self.recipe_rows(), entry);
+        for id in &family {
+            if let Some(lr) = self.recipes.get_mut(id) {
+                rescaled(lr, entry, factor, ratio);
+            }
+        }
+        self.lines_of_entries(&family)
+    }
+
+    /// What [`AppService::settle`] would do to these lines, as the state holds them now: an open
+    /// line is computed again, or goes when it has no source and no `override_text`; a ticked
+    /// line stays as it is, and its extra line takes the difference (or goes). A removed line
+    /// is not changed. Only lines whose text changes are answered.
+    fn settled(&self, touched: &[Uuid]) -> Vec<Settled> {
+        let mut out: Vec<Settled> = vec![];
+        let mut seen = HashSet::new();
+        for id in touched.iter().filter(|id| seen.insert(**id)) {
+            let Some(item) = self.item(*id) else { continue };
+            if item.removed_at.is_some() {
+                continue;
+            }
+            let rows = self.sources.get(id).map(Vec::as_slice).unwrap_or(&[]);
+            let line = view::line_of(item, rows, &self.recipes, &self.know);
+            if item.checked_at.is_none() {
+                let overridden = item.override_text.as_deref().map(str::trim).is_some_and(|t| !t.is_empty());
+                let after = if rows.is_empty() && !overridden {
+                    None
+                } else {
+                    let mut i = item.clone();
+                    view::apply_line(&mut i, &line);
+                    Some(i.display_text)
+                };
+                if after.as_deref() != Some(item.display_text.as_str()) {
+                    out.push(Settled { item: item.id, name: item.name.clone(), before: item.display_text.clone(), after });
+                }
+                continue;
+            }
+            // a ticked line: its extra line (open, holding the one extra source) follows
+            let state = shopping::ticked_state(&view::bought_of(item), &line, &self.know.of(&item.name, &item.food_key));
+            let want = match state {
+                TickedState::Extra { extra, .. } => Some(extra.amount),
+                _ => None,
+            };
+            let is_extra = |s: &SourceRow| s.kind == "recipe" && s.list_recipe_id.is_none();
+            let holder = self.items.iter().find(|e| e.extra_of == Some(item.id) && e.is_open() && self.sources.get(&e.id).is_some_and(|v| v.iter().any(is_extra)));
+            let holder = holder.or_else(|| if want.is_some() { self.items.iter().find(|e| e.extra_of == Some(item.id) && e.is_open()) } else { None });
+            let mut rows: Vec<SourceRow> = holder.and_then(|h| self.sources.get(&h.id)).into_iter().flatten().filter(|s| !is_extra(s)).cloned().collect();
+            if let Some(a) = &want {
+                rows.push(SourceRow {
+                    id: Uuid::nil(),
+                    item_id: holder.map(|h| h.id).unwrap_or(item.id),
+                    kind: "recipe".into(),
+                    list_recipe_id: None,
+                    base_min: Some(a.min),
+                    base_max: Some(a.max),
+                    unit: Some(a.unit.clone()).filter(|u| !u.is_empty()),
+                    fixed: true,
+                    optional: false,
+                    note: None,
+                    raw_text: None,
+                    name: item.name.clone(),
+                    position: 0,
+                });
+            }
+            let base = holder.cloned().unwrap_or_else(|| ItemRow::new(item.list_id, &item.food_key, &item.name, item.aisle_id, 0.0, ""));
+            let overridden = base.override_text.as_deref().map(str::trim).is_some_and(|t| !t.is_empty());
+            let after = if rows.is_empty() && !overridden {
+                None
+            } else {
+                let mut i = base.clone();
+                view::apply_line(&mut i, &view::line_of(&base, &rows, &self.recipes, &self.know));
+                Some(i.display_text)
+            };
+            match holder {
+                Some(h) if after.as_deref() != Some(h.display_text.as_str()) => out.push(Settled { item: h.id, name: h.name.clone(), before: h.display_text.clone(), after }),
+                Some(_) => {}
+                // a new extra line: answered under the ticked line, with its text before as it is
+                None if after.is_some() => out.push(Settled { item: item.id, name: item.name.clone(), before: item.display_text.clone(), after: after.map(|a| format!("{} + {a}", item.display_text)) }),
+                None => {}
+            }
+        }
+        out
     }
 }
 
@@ -1328,6 +1515,10 @@ pub(super) async fn prune_empty_recipes(conn: &mut Conn, list_id: Uuid) -> AppRe
         if family.iter().any(|id| live.contains(id)) {
             continue;
         }
+        // a recipe of the meal plan stays off the list at the next build from the plan
+        if let (None, Some(entry)) = (r.parent_id, r.plan_entry_id.as_deref()) {
+            q::decline_plan_entry(conn, list_id, entry, "emptied").await?;
+        }
         roots.push(r.id);
         out.recipes.extend(family);
     }
@@ -1371,6 +1562,10 @@ impl AppService {
     pub async fn shopping_preview(&self, list: &str, req: &AddRequest) -> AppResult<Preview> {
         self.shopping_ready().await?;
         validate_request(req)?;
+        if let Some(range) = plan_range(req)? {
+            self.require_meal_plan()?;
+            return self.plan_preview(list, req, &range, true).await;
+        }
         let entries = self.read_entries(req).await?;
         let (first, aisles) = {
             let mut c = db::acquire(&self.pool).await?;
@@ -1398,16 +1593,23 @@ impl AppService {
     /// "raised", "skipped", "change"}`.
     pub async fn shopping_recipes_add(&self, list: &str, req: &AddRequest, key: Option<&str>) -> AppResult<Value> {
         self.shopping_ready().await?;
+        if req.plan.is_some() {
+            self.require_meal_plan()?;
+        }
         let (idem, replay) = self.shopping_idem(key, "recipes_add", list, req).await?;
         if let Some(r) = replay {
             return Ok(r);
         }
         validate_request(req)?;
+        let range = plan_range(req)?;
         let token = req.preview_token.as_deref().map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad("send the `preview_token` of a preview of this request"))?;
         let (expires, mac) = parse_token(token)?;
         let mut answers: Vec<(String, Answer)> = vec![];
         for (k, a) in &req.answers {
             answers.push((k.clone(), answer_of(a)?));
+        }
+        if let Some(range) = range {
+            return self.plan_commit(list, req, &range, &idem, (expires, mac), &answers).await;
         }
         let entries = self.read_entries(req).await?;
         let by = self.shopping_by();
@@ -1418,7 +1620,7 @@ impl AppService {
         let learned = suggest::validate(&first.asks, &state.aisles, req.learned.as_ref().unwrap_or(&Learned::default()));
         let p = if first.asks.is_empty() { first } else { plan(&state, &entries, req, &learned) };
         let expired = expires < Utc::now().timestamp();
-        if expired || !same(&token_mac(&self.preview_key(), expires, &p.digest), &mac) {
+        if expired || !crate::auth::ct_eq(token_mac(&self.preview_key(), expires, &p.digest).as_bytes(), mac.as_bytes()) {
             drop(tx);
             let (fresh, _) = self.sealed(p);
             let mut details = Map::new();
@@ -1468,6 +1670,8 @@ impl AppService {
                 scale_factor: e.factor,
                 parent_id: e.parent.and_then(|x| ids.get(&x).copied()),
                 plan_entry_id: None,
+                plan_day: None,
+                plan_factor: None,
                 added_by: by.clone(),
                 added_at: Utc::now(),
             };
@@ -1578,17 +1782,11 @@ impl AppService {
         let mut tx = db::begin(&self.pool).await?;
         let (row, lr) = self.entry_for_write(&mut tx, list, entry).await?;
         check_revision("list", row.id, row.revision, expected_revision)?;
-        let all = q::list_recipes(&mut tx, row.id).await?;
-        let family = family_of(&all, lr.id);
-        let mut touched = vec![];
-        for id in &family {
-            for s in q::sources_of_list_recipe(&mut tx, *id).await? {
-                if !touched.contains(&s.item_id) {
-                    touched.push(s.item_id);
-                }
-            }
+        let (touched, family) = take_sources(&mut tx, row.id, lr.id).await?;
+        // a recipe of the meal plan stays off the list at the next build from the plan
+        if let (None, Some(entry)) = (lr.parent_id, lr.plan_entry_id.as_deref()) {
+            q::decline_plan_entry(&mut tx, row.id, entry, "removed").await?;
         }
-        q::delete_list_recipe(&mut tx, lr.id).await?;
         let changed = self.settle(&mut tx, &row, &touched, &HashSet::new(), &by).await?;
         q::bump_list(&mut tx, row.id).await?;
         let change = outbox(&mut tx, row.id, "recipe_removed", &changed, &by).await?;
@@ -1792,9 +1990,9 @@ mod tests {
         let t = format!("{TOKEN_PREFIX}.100.{mac}");
         let (e, m) = parse_token(&t).unwrap();
         assert_eq!(e, 100);
-        assert!(same(&m, &token_mac("k", 100, "abc")));
-        assert!(!same(&m, &token_mac("k", 101, "abc")), "another expiry is another mac");
-        assert!(!same(&m, &token_mac("other", 100, "abc")), "another key is another mac");
+        assert!(crate::auth::ct_eq(m.as_bytes(), token_mac("k", 100, "abc").as_bytes()));
+        assert!(!crate::auth::ct_eq(m.as_bytes(), token_mac("k", 101, "abc").as_bytes()), "another expiry is another mac");
+        assert!(!crate::auth::ct_eq(m.as_bytes(), token_mac("other", 100, "abc").as_bytes()), "another key is another mac");
         assert!(parse_token("sp1.100.xyz").is_err());
         assert!(parse_token("v1.100.00").is_err());
         assert!(parse_token("").is_err());

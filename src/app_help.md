@@ -20,7 +20,7 @@ Simmer is a recipe collection that runs on the household's own server. Recipes a
 - "Start a timer" (the timer button) starts a kitchen timer of any length; see Timers. On a very narrow screen it is in the menu instead.
 - "Add recipe" opens the Add screen.
 - "Shopping list" opens the shopping list (where the lists are on).
-- The menu (top right) holds: Shopping list, Library, Theme (colour palette and light, dark or match device), "Open on phone" (a QR code of the page you are on, to open it on a phone or print as a label), "Install app" (where the browser can install Simmer as an app; on an iPhone or iPad it shows the steps: Share, then Add to Home Screen, then Add), Settings (administrators), "Connect an AI assistant" (where it is offered), "Change password" (local accounts), and Log in or Log out.
+- The menu (top right) holds: Meal plan (where it is on), Shopping list, Library, Theme (colour palette and light, dark or match device), "Open on phone" (a QR code of the page you are on, to open it on a phone or print as a label), "Install app" (where the browser can install Simmer as an app; on an iPhone or iPad it shows the steps: Share, then Add to Home Screen, then Add), Settings (administrators), "Connect an AI assistant" (where it is offered), "Change password" (local accounts), and Log in or Log out.
 
 ## Home: the recipe list
 - Home lists every recipe as cards or as a list (a switch; the choice is kept in this browser).
@@ -97,7 +97,7 @@ A deleted recipe can be brought back by an administrator: Settings → Recently 
 ## Adding a recipe
 "Add recipe" offers four ways:
 - "Type it in" opens an empty editor.
-- From a web address: paste the link to a recipe page. Pages that carry recipe data are read without AI.
+- From a web address: paste the link to a recipe page. Pages that carry recipe data are read without AI, together with the notes of the recipe card.
 - The other ways are listed below when they are available.
 Nothing is saved until you press Save in the editor. A link to the original can be added and is kept as the recipe's source.
 
@@ -127,7 +127,7 @@ A recipe without a main picture offers "Create a picture with AI" where the pict
 Import (the "Import them" link on the Add screen, or Library → Backup and import) brings in:
 - a Simmer backup archive, a zip of .cook files or loose .cook files;
 - exports of other recipe apps: Paprika, Mealie, Tandoor, Nextcloud Cookbook, schema.org Recipe JSON;
-- a git repository, or (administrators) a folder on the server;
+- a git repository at an https address (administrators also: an ssh address, a repository or a folder on the server);
 - a list of web addresses (typed, pasted, or from a bookmarks file).
 A preview shows what is new, already here, or matches an existing recipe; for each match choose keep mine, use the imported one, or keep both, and "Compare" shows both side by side. Nothing changes until you apply. The sample recipes can be added with one button there, and removed again with "Remove the sample recipes".
 
@@ -155,6 +155,18 @@ An administrator can link the lists to Home Assistant, a CalDAV task list or a w
 ## Using the shopping list without a connection
 <!-- needs: shopping_lists -->
 When an administrator turns on offline use (Settings → Shopping lists; the server must be reached over https), a list that was opened once stays readable in the shop without a connection. Ticks made offline wait and are sent when the connection is back.
+
+## Meal plan
+<!-- needs: meal_plan -->
+- The meal plan (the calendar icon in the top bar, or Meal plan in the menu) shows two weeks, this week and the next, with Previous, Next and Today (they move one week at a time). On a wide screen each week is a row of seven days; on a phone the days are one list starting at today and running through next week ("Earlier this week" shows the days before). The plan is shared by the household. The first day of the week is set in Settings → Meal plan.
+- "Add" at the foot of a day: search for a recipe (before you type it shows the recipes planned lately), or choose "A note instead" for a day without a recipe ("Eating out"). A recipe is added with its own servings.
+- From a recipe: its More menu has "Add to meal plan", with the next 14 days and the servings.
+- A card's menu: Open recipe and Cook (both at the planned servings), Change servings, Move, "Leftovers on another day", Remove. Leftovers are eaten but not bought again, and are never on a day before their meal; a meal cannot be moved past its leftovers (move the leftovers first).
+- Move: the Move dialog picks the day and the place among that day's cards (it also changes the order within a day). With a mouse on a wide screen a card can also be dragged to another day or place; Escape puts it back. After a move or a remove, Undo puts it back.
+
+## Shopping list from the meal plan
+<!-- needs: meal_plan, shopping_lists -->
+"Build shopping list" on the meal plan puts the recipes of the week (or of other days you choose) on a list. It shows what it will do first, as "Add to list" does. Leftovers and notes add nothing. Running it again updates the list: recipes taken off the plan come off, new ones are added, changed servings follow. A recipe removed from the list by hand, or bought and cleared, stays off unless you tick it in the dialog. On the list each such recipe shows its day.
 
 ## AI assistants (MCP)
 <!-- needs: mcp -->

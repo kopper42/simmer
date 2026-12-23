@@ -226,7 +226,8 @@ makes is removed at its end; it publishes nothing.
 
 `scripts/ci/audit.sh deps` runs `cargo audit` (cargo-audit 0.23.0, the RustSec database) over
 `Cargo.lock`; `scripts/ci/audit.sh image IMAGE` runs Trivy 0.77.0 (from its image) over the
-image, for HIGH and CRITICAL findings that have a fix.
+image, for HIGH and CRITICAL findings that have a fix. Trivy reads a `docker save` copy of the
+image mounted read-only and gets no docker socket, so it cannot change the image it scans.
 
 - **They do not block pull requests.** A new advisory appears without any change to the code,
   and should not stop unrelated work. `audit.yml` runs both weekly and by hand.

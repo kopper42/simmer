@@ -1,5 +1,5 @@
 //! Feature switches: which AI features this server offers, the MCP mode, and whether shopping
-//! lists are on.
+//! lists and the meal plan are on.
 //!
 //! [`Config::feature`] is the one answer to "is this AI feature available": the master switch
 //! (`[ai] enabled`) is on, the feature's own switch (`[ai.features]`) is on, and the endpoint
@@ -11,7 +11,8 @@
 //! * `feature_off`: the feature is switched off by the administrator. Different from
 //!   `unavailable` (503), which is what a feature that is on answers when its model is not
 //!   configured or cannot be reached. Its `feature` names the feature: an AI feature's key, or
-//!   `shopping` for the shopping lists (`[shopping] enabled`, [`AppService::require_shopping`]).
+//!   `shopping` for the shopping lists (`[shopping] enabled`, [`AppService::require_shopping`]),
+//!   `meal_plan` for the meal plan (`[meal_plan] enabled`, [`AppService::require_meal_plan`]).
 //! * `mcp_off`: `[mcp] mode = "off"`.
 //! * `mcp_read_only`: a tool that changes something, called while the mode is `read-only`.
 //! * `origin_not_allowed`: a request to `/mcp` from a web page of another site.
@@ -242,6 +243,24 @@ impl AppService {
     pub fn shopping_features(&self) -> Value {
         json!({ "enabled": self.cfg.shopping.enabled, "unit_hint": self.cfg.shopping.unit_hint.as_str(), "offline": self.shopping_offline() })
     }
+
+    /// Is the meal plan switched on (`[meal_plan] enabled`)? Read from this request's snapshot.
+    pub fn meal_plan_enabled(&self) -> bool {
+        self.cfg.meal_plan.enabled
+    }
+
+    /// The meal plan must be switched on: else 403 `feature_off` with `feature: "meal_plan"`.
+    /// Every endpoint of the plan asks this first; who may use it is answered by the access
+    /// groups `meal_plan_read` and `meal_plan_write`.
+    pub fn require_meal_plan(&self) -> AppResult<()> {
+        if self.meal_plan_enabled() { Ok(()) } else { Err(meal_plan_off()) }
+    }
+
+    /// The `meal_plan` object of `GET /api/me`: `{"enabled": bool, "week_start": "monday" |
+    /// "sunday" | "saturday"}`.
+    pub fn meal_plan_features(&self) -> Value {
+        json!({ "enabled": self.cfg.meal_plan.enabled, "week_start": self.cfg.meal_plan.week_start.as_str() })
+    }
 }
 
 // ----- shopping lists --------------------------------------------------------------------------
@@ -300,6 +319,61 @@ pub struct ShoppingSettings {
 impl Default for ShoppingSettings {
     fn default() -> Self {
         Self { enabled: false, unit_hint: UnitHint::Off, offline: false }
+    }
+}
+
+// ----- the meal plan ---------------------------------------------------------------------------
+
+/// The key of the meal plan in a `feature_off` error.
+pub const MEAL_PLAN: &str = "meal_plan";
+
+/// The 403 `feature_off` error of a meal plan that is switched off.
+pub fn meal_plan_off() -> AppError {
+    AppError::SwitchedOff {
+        code: "feature_off",
+        message: "the meal plan is switched off on this server (setting meal_plan.enabled); an administrator can switch it on in Settings".into(),
+        feature: Some(MEAL_PLAN),
+    }
+}
+
+/// `[meal_plan] week_start`: the first day of a week on the plan's page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeekStart {
+    Monday,
+    Sunday,
+    Saturday,
+}
+
+impl WeekStart {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "monday" | "" => Ok(WeekStart::Monday),
+            "sunday" => Ok(WeekStart::Sunday),
+            "saturday" => Ok(WeekStart::Saturday),
+            other => Err(format!("MEAL_PLAN_WEEK_START={other:?} is not one of monday, sunday, saturday")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WeekStart::Monday => "monday",
+            WeekStart::Sunday => "sunday",
+            WeekStart::Saturday => "saturday",
+        }
+    }
+}
+
+/// `[meal_plan]`. Off by default: an upgrade never turns the plan on; the setup screen offers
+/// it as a tick box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MealPlanSettings {
+    pub enabled: bool,
+    pub week_start: WeekStart,
+}
+
+impl Default for MealPlanSettings {
+    fn default() -> Self {
+        Self { enabled: false, week_start: WeekStart::Monday }
     }
 }
 

@@ -32,6 +32,8 @@ const TABLES: &[&str] = &[
     "list_write",
     "outbox",
     "outbox_cursor",
+    // the entries a list declined (the meal plan, migration 0020)
+    "list_plan_declined",
 ];
 
 async fn db(tag: &str) -> Option<(TempDatabase, Pool)> {

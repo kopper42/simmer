@@ -1,7 +1,8 @@
 // Recipe (#/r/:id): header (back link, title, "Adapted from" for a saved variation, description,
 // meta pills, categories and tags), action row (Cook, Scale, "Add to list" where the shopping
 // lists are on and the visitor may change them (views/shopping-add.js), Ask, "More" menu with
-// "Make a variation" (views/recipe-variation.js), Download .cook, Share (views/recipe-share.js: the
+// "Make a variation" (views/recipe-variation.js), "Add to meal plan" where the plan is on and the
+// visitor may change it (views/meal-plan-add.js), Download .cook, Share (views/recipe-share.js: the
 // recipe as text, with its picture, through the share sheet or the clipboard, or as a PDF of the
 // printed page without this server's address), Print, History (views/recipe-history.js), "Keep
 // screen on" and, logged in, Edit and Delete),
@@ -54,6 +55,7 @@ const loadVariation = () => import('./recipe-variation.js');
 const loadHistory = () => import('./recipe-history.js');
 const loadShare = () => import('./recipe-share.js');
 const loadShopAdd = () => import('./shopping-add.js');
+const loadPlanAdd = () => import('./meal-plan-add.js');
 // ... the panels "Add a note" (when this visitor may add one), the picture offer (only for a
 // recipe without a main picture that this visitor may give one) and the "By weight" toggle (only
 // for a recipe with something to weigh): loaded after the recipe is in (loadPanels) and put into
@@ -91,7 +93,7 @@ export async function show(ctx) {
   // after a login through the form, GET /api/me again for this user's capabilities (images.generate)
   const caps = state.loggedIn() ? ensureDrafts() : null;
   // what decides which tools the page shows: what the visitor may do and which AI features are on
-  const toolsKey = () => { const s = state.getSession(); return JSON.stringify([s.can, s.ai, s.images.generate, state.shoppingOn()]); };
+  const toolsKey = () => { const s = state.getSession(); return JSON.stringify([s.can, s.ai, s.images.generate, state.shoppingOn(), state.mealPlanOn()]); };
   // "Add a note" depends only on the visitor: its module loads while the recipe is asked for
   loadPanels(null);
   // the Variations of this recipe are asked for together with it (`adapted_from` takes an id, a
@@ -379,6 +381,9 @@ function recipePage(r, keepStatus) {
   // `keepStatus`: the banner slot of the page this one replaces, so a message that explains why
   // the tools changed (a refusal, a session that ended) stays on screen
   const status = keepStatus || el('div', { class: 'page-banners recipe-status' });
+  // opened from a card of the meal plan whose amount is not the recipe's own: say so, once
+  const planned = keepStatus ? null : plannedNote(r);
+  if (planned) status.append(planned);
   // every picture of the recipe, in reading order; any of them opens the lightbox at its place
   const pics = recipePictures(r);
   // a main picture made by AI says so wherever it is shown large (docs/IMAGES.md, "Pictures made by AI")
@@ -488,6 +493,39 @@ function recipePage(r, keepStatus) {
 let layout = null;
 
 /** Stop the layout work of the page shown now. */
+/**
+ * The note of a recipe opened from the meal plan (views/meal-plan-common.js rememberScale leaves
+ * `simmer-planned:<id>` in the tab's storage; it is read once): the page shows the recipe as
+ * written, so when the plan asks for another amount the note says both and opens the Scale sheet,
+ * which starts at the planned amount. Nothing when the amounts are the same.
+ * @param {object} r recipe detail
+ * @returns {HTMLElement|null}
+ */
+function plannedNote(r) {
+  let p = null;
+  try {
+    p = JSON.parse(sessionStorage.getItem('simmer-planned:' + r.id) || 'null');
+    sessionStorage.removeItem('simmer-planned:' + r.id);
+  } catch { /* storage unavailable */ }
+  if (!p) return null;
+  const base = Number(r.servings) > 0 ? Number(r.servings) : null;
+  const num = (n) => String(+Number(n).toFixed(2));
+  let title, label;
+  if (base && Number(p.servings) > 0 && Math.abs(Number(p.servings) - base) > 1e-9) {
+    title = `Planned for ${num(p.servings)}`;
+    label = `Scale to ${num(p.servings)}`;
+    return banner({ kind: 'info', title, role: 'status', message: `The meal plan has this recipe for ${num(p.servings)} servings. It is shown as written, for ${num(base)}.`,
+      actions: [button({ label, icon: 'scale', onClick: () => withModule(loadScale, (m) => m.openScale(r), null) })] });
+  }
+  if (!base && Number(p.factor) > 0 && Math.abs(Number(p.factor) - 1) > 1e-9) {
+    title = `Planned ×${num(p.factor)}`;
+    label = `Scale ×${num(p.factor)}`;
+    return banner({ kind: 'info', title, role: 'status', message: `The meal plan has this recipe ×${num(p.factor)}. It is shown as written.`,
+      actions: [button({ label, icon: 'scale', onClick: () => withModule(loadScale, (m) => m.openScale(r), null) })] });
+  }
+  return null;
+}
+
 function stopLayout() {
   layout?.stop();
   layout = null;
@@ -797,12 +835,16 @@ export function metaPills(r) {
 function actionRow(r, status, split = false) {
   // a sheet whose module arrives after the visitor has left the page is not opened
   const here = () => status.isConnected;
+  // the first group: "Add to meal plan" (docs/MEAL_PLAN.md section 2.3: in the menu, the row is
+  // full already) and "Make a variation" (a new recipe written by the AI: it needs Ask, AI drafts
+  // and the right to add; few visits use it, so it is not a button)
+  const first = [
+    state.mealPlanOn() && state.can('meal_plan_write') && !state.offlineSession()
+      && { label: 'Add to meal plan', icon: 'calendar', onSelect: () => withModule(loadPlanAdd, (m) => m.openAddToPlan(r), here) },
+    state.variationsOffered() && { label: 'Make a variation', icon: 'variation', onSelect: () => withModule(loadVariation, (m) => m.openVariation(r), here) },
+  ].filter(Boolean);
   const items = [
-    // a variation is a new recipe written by the AI: it needs Ask, AI drafts and the right to add.
-    // Few visits use it, so it is the menu's first item (a group of its own), not a button
-    ...(state.variationsOffered()
-      ? [{ label: 'Make a variation', icon: 'variation', onSelect: () => withModule(loadVariation, (m) => m.openVariation(r), here) }, { separator: true }]
-      : []),
+    ...(first.length ? [...first, { separator: true }] : []),
     { label: 'Download .cook', icon: 'download', href: '/api/recipes/' + encodeURIComponent(r.id) + '/cook' },
     { label: 'Share', icon: 'share', onSelect: () => withModule(loadShare, (m) => m.openShare(shownRecipe(r), { print: () => printRecipe({ sharing: true }) }), here) },
     { label: 'Print', icon: 'print', onSelect: () => printRecipe() },

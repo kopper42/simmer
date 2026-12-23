@@ -62,7 +62,7 @@ pub const GROUPS: &[GroupDef] = &[
         name: "reach",
         title: "How this server is reached",
         applies: Applies::Live,
-        settings: &["PUBLIC_ORIGIN", "COOKIE_SECURE", "TRUSTED_PROXIES", "REQUIRE_HTTPS_LOGIN", "ALLOWED_HOSTS"],
+        settings: &["PUBLIC_ORIGIN", "COOKIE_SECURE", "TRUSTED_PROXIES", "REQUIRE_HTTPS_LOGIN", "ALLOWED_HOSTS", "FRAME_ORIGINS"],
     },
     GroupDef {
         name: "access",
@@ -79,6 +79,8 @@ pub const GROUPS: &[GroupDef] = &[
             "ACCESS_ADMIN",
             "ACCESS_SHOPPING_READ",
             "ACCESS_SHOPPING_WRITE",
+            "ACCESS_MEAL_PLAN_READ",
+            "ACCESS_MEAL_PLAN_WRITE",
         ],
     },
     GroupDef { name: "database", title: "Database", applies: Applies::Locked, settings: &["DATABASE_URL"] },
@@ -175,6 +177,7 @@ pub const GROUPS: &[GroupDef] = &[
             "SHOPPING_DESTINATION_TLS_CA",
         ],
     },
+    GroupDef { name: "meal_plan", title: "Meal plan", applies: Applies::Live, settings: &["MEAL_PLAN_ENABLED", "MEAL_PLAN_WEEK_START"] },
 ];
 
 /// The group a setting is in, if any.
@@ -584,6 +587,9 @@ pub fn notes(cfg: &Config, resolved: &Resolved, named: &[&str]) -> Vec<String> {
     if access.level(Group::ShoppingRead) == Level::Anyone {
         w.push("People who are not logged in may see the shopping lists (access.shopping_read = anyone)".to_string());
     }
+    if access.level(Group::MealPlanRead) == Level::Anyone {
+        w.push("People who are not logged in may see the meal plan (access.meal_plan_read = anyone)".to_string());
+    }
     let rank = |l: Level| match l {
         Level::Off => 0,
         Level::Admin => 1,
@@ -591,7 +597,8 @@ pub fn notes(cfg: &Config, resolved: &Resolved, named: &[&str]) -> Vec<String> {
         Level::Anyone => 3,
     };
     let read = access.level(Group::Read);
-    // the shopping lists are not recipes: being open to more people than reading is no contradiction
+    // the shopping lists and the meal plan are not recipes: being open to more people than
+    // reading is no contradiction
     let wider: Vec<Group> = Group::ALL.into_iter().filter(|g| *g != Group::Read && !g.shopping() && rank(access.level(*g)) > rank(read)).collect();
     if !wider.is_empty() {
         w.push(format!("{} is open to more people than reading (access.read = {}): they can change what they cannot see", keys_of(&wider), read.name()));
@@ -876,12 +883,16 @@ pub fn live_merge(running: &Config, new: &Config) -> Config {
     c.security.trusted_proxies = new.security.trusted_proxies.clone();
     c.security.require_https_login = new.security.require_https_login;
     c.security.allowed_hosts = new.security.allowed_hosts.clone();
+    // the page's frame-ancestors (src/security_headers.rs), read for every answer of `/`
+    c.security.frame_origins = new.security.frame_origins.clone();
     // the scheduled yt-dlp check (src/ytdlp.rs); the scheduler reads it at every tick
     c.drafts.video_ytdlp_check = new.drafts.video_ytdlp_check;
     // shopping lists: the switch and the unit hint (src/features.rs)
     c.shopping = new.shopping.clone();
     // where the lists go (src/shopping_sync/); the dispatcher reads it at every step
     c.shopping_destination = new.shopping_destination.clone();
+    // the meal plan: the switch and the first day of the week (src/features.rs)
+    c.meal_plan = new.meal_plan.clone();
     c
 }
 

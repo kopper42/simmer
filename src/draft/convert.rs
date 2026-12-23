@@ -31,6 +31,26 @@ pub fn plain_cooklang_text(s: &str) -> String {
     out.trim_start_matches(|c: char| c == '>' || c == '=' || c.is_whitespace()).trim_end_matches(|c: char| c == '=' || c.is_whitespace()).to_string()
 }
 
+/// Note text (the line after `> `): cleaned like step text ([`plain_cooklang_text`]), except
+/// that a `#` before a number stays as the page writes it ("add it in step #3"): cookware
+/// whose name starts with a digit needs braces, and the cleaning leaves none.
+fn plain_note_text(s: &str) -> String {
+    let t = plain_cooklang_text(s);
+    let mut out = String::with_capacity(t.len());
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '#' && chars.peek() == Some(&' ') {
+            let mut ahead = chars.clone();
+            ahead.next();
+            if ahead.peek().is_some_and(char::is_ascii_digit) {
+                chars.next();
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 enum Piece {
     Text(String),
@@ -178,6 +198,9 @@ fn number_variants(name: &str) -> Vec<String> {
 pub struct Converted {
     pub draft: Draft,
     pub warnings: Vec<String>,
+    /// The body without the page's recipe-card notes, when notes were added
+    /// ([`LdRecipe::notes`]): the draft to fall back to should the notes make it fail a check.
+    pub body_without_notes: Option<String>,
 }
 
 /// Convert a schema.org Recipe into a draft. `page_url` becomes the draft's `source`.
@@ -312,6 +335,26 @@ pub fn structured_draft_from(r: &LdRecipe, page_url: &str, material: Material) -
             Block::Tip(t) => paras.push(format!("> {t}")),
         }
     }
+    // the notes of a web page's recipe card, after the steps, as note lines like the tips
+    // (never searched for ingredients); one the page's data already has as a tip is not repeated
+    let mut body_without_notes = None;
+    if material == Material::Page && !r.notes.is_empty() {
+        let key = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let mut seen: Vec<String> = blocks.iter().filter_map(|b| if let Block::Tip(t) = b { Some(key(t)) } else { None }).collect();
+        let before = paras.len();
+        for n in &r.notes {
+            let t = plain_note_text(n);
+            let k = key(&t);
+            if k.is_empty() || seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
+            paras.push(format!("> {t}"));
+        }
+        if paras.len() > before {
+            body_without_notes = Some(format!("{}\n", paras[..before].join("\n\n")));
+        }
+    }
     let body = format!("{}\n", paras.join("\n\n"));
 
     if !gather_names.is_empty() {
@@ -398,7 +441,7 @@ pub fn structured_draft_from(r: &LdRecipe, page_url: &str, material: Material) -
         source_images: vec![],
         adapted_from: None,
     };
-    Some(Converted { draft, warnings })
+    Some(Converted { draft, warnings, body_without_notes })
 }
 
 #[cfg(test)]
@@ -509,5 +552,42 @@ mod tests {
         assert!(number_variants("tomato").contains(&"tomatoes".to_string()));
         assert_eq!(find_word("Add the eggs, then eggplant", "egg"), None);
         assert_eq!(find_word("Add the Eggs.", "eggs"), Some((8, 12)));
+    }
+
+    #[test]
+    fn page_notes_follow_the_steps_as_note_lines() {
+        let html = r#"<script type="application/ld+json">{"@type":"Recipe","name":"Lentil Tofu Curry","recipeYield":"4","recipeIngredient":["1 cup red lentils","1 onion"],
+            "recipeInstructions":[{"@type":"HowToStep","text":"Cook the red lentils with the onion."},{"@type":"HowToTip","text":"Keeps 3 days."}]}</script>
+            <div class="tasty-recipes-notes"><h3>Notes</h3><p><strong>To Use Onion Powder:</strong> Swap the onion for 1 teaspoon of onion powder and add it in step #3.</p>
+            <p>Keeps 3 days.</p><p>Top with @cilantro{} -- or {lime}. [- not a comment -] ~2 minutes</p></div>"#;
+        let r = super::super::jsonld::find_recipe(html).unwrap();
+        assert_eq!(r.notes.len(), 3);
+        let c = structured_draft(&r, "https://example.com/p").unwrap();
+        assert_eq!(
+            c.draft.body,
+            "Cook the @red lentils{1%cup} with the @onion{1}.\n\n> Keeps 3 days.\n\n\
+             > To Use Onion Powder: Swap the onion for 1 teaspoon of onion powder and add it in step #3.\n\n\
+             > Top with @ cilantro() – or (lime). [ - not a comment - ] ~ 2 minutes\n"
+        );
+        assert_eq!(c.body_without_notes.as_deref(), Some("Cook the @red lentils{1%cup} with the @onion{1}.\n\n> Keeps 3 days.\n"));
+        // nothing in a note is markup: two ingredients (from the step), no cookware, timers or problems
+        assert!(crate::cooklang::lint(&c.draft.body).is_empty(), "{:?}", crate::cooklang::lint(&c.draft.body));
+        let mut p = crate::cooklang::parse(&c.draft.body);
+        p.finalize();
+        assert_eq!(p.ingredients().len(), 2, "{}", c.draft.body);
+        assert!(p.cookware().is_empty() && p.timers().is_empty(), "{}", c.draft.body);
+        // a note line even without the note's cleaning: `#3` after `> ` is not cookware
+        let mut p = crate::cooklang::parse("Stir.\n\n> add it in step #3 and #4\n");
+        p.finalize();
+        assert!(p.cookware().is_empty());
+        // a file import never takes notes, and without notes nothing changes
+        let file = structured_draft_from(&r, "", Material::File).unwrap();
+        assert_eq!(file.draft.body, c.body_without_notes.clone().unwrap());
+        assert!(file.body_without_notes.is_none());
+        let mut plain = r.clone();
+        plain.notes.clear();
+        let c2 = structured_draft(&plain, "u").unwrap();
+        assert_eq!(Some(c2.draft.body), c.body_without_notes);
+        assert!(c2.body_without_notes.is_none());
     }
 }

@@ -19,7 +19,8 @@
 //! one of the test-only `extra_allowed` addresses. Not public are, in IPv4: 0/8 (unspecified,
 //! "this network"), 10/8, 100.64/10 (carrier-grade NAT, also Alibaba's metadata address
 //! 100.100.100.200), 127/8, 169.254/16 (link-local, the cloud metadata address
-//! 169.254.169.254), 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15,
+//! 169.254.169.254), 168.63.129.16 (Azure's wire server, which hands out VM settings and
+//! keys), 172.16/12, 192.0.0/24, 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15,
 //! 198.51.100/24, 203.0.113/24, and 224/4 and above (multicast, reserved, broadcast). In IPv6:
 //! everything outside 2000::/3 (unspecified, loopback, IPv4-compatible `::/96`, unique-local
 //! fc00::/7 including AWS's metadata address fd00:ec2::254, link-local fe80::/10, site-local,
@@ -212,6 +213,7 @@ fn v4_public(a: Ipv4Addr) -> bool {
         || in_net([100, 64, 0, 0], 10)           // carrier-grade NAT
         || o[0] == 127                           // loopback
         || in_net([169, 254, 0, 0], 16)          // link-local (cloud metadata)
+        || n == u32::from(Ipv4Addr::new(168, 63, 129, 16)) // Azure's wire server (a public address, reachable only from inside Azure)
         || in_net([172, 16, 0, 0], 12)           // private
         || in_net([192, 0, 0, 0], 24)            // IETF protocol assignments
         || in_net([192, 0, 2, 0], 24)            // documentation
@@ -262,7 +264,7 @@ fn refused(host: &str, setting: &str) -> AppError {
 /// the first address. A host that does not resolve is `fetch_failed`; one with an address
 /// that is not allowed is `url_not_allowed`, naming `setting` as the switch that allows it.
 /// Shared by the recipe page fetch (for IP literals), the URL batch import's up-front check
-/// and the import from a git repository.
+/// and the import from a git repository (which tells git to connect to the returned address).
 pub async fn check_host(host: url::Host<&str>, port: u16, allowed: &(dyn Fn(IpAddr) -> bool + Sync), setting: &str) -> AppResult<SocketAddr> {
     match host {
         url::Host::Ipv4(a) => {
@@ -667,13 +669,13 @@ mod tests {
     fn address_classes() {
         for bad in [
             "0.0.0.0", "127.0.0.1", "127.8.9.10", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "224.0.0.1",
-            "255.255.255.255", "240.0.0.1", "192.0.2.1", "198.18.0.1", "::", "::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::127.0.0.1",
+            "255.255.255.255", "240.0.0.1", "192.0.2.1", "198.18.0.1", "::", "::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::127.0.0.1", "168.63.129.16", "::ffff:168.63.129.16",
             "fc00::1", "fd12:3456::1", "fe80::1", "fec0::1", "ff02::1", "64:ff9b::a00:1", "2002:a00:1::", "2001:db8::1", "2001::1", "100::1",
         ] {
             let ip: IpAddr = bad.parse().unwrap();
             assert!(!is_public(ip), "{bad} must not be public");
         }
-        for good in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "93.184.216.34", "2606:4700::1111", "2a00:1450:4001::200e", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::"] {
+        for good in ["8.8.8.8", "1.1.1.1", "168.63.129.15", "168.63.129.17", "172.32.0.1", "93.184.216.34", "2606:4700::1111", "2a00:1450:4001::200e", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::"] {
             let ip: IpAddr = good.parse().unwrap();
             assert!(is_public(ip), "{good} is public");
         }

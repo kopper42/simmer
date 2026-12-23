@@ -97,6 +97,8 @@ impl AppService {
     /// first, following renames. The log is read from the tip (where `recipe.path` is the
     /// file's path) and stopped after the page and one more version (which sets `has_more`).
     pub async fn recipe_history(&self, reference: &str, q: HistoryQuery) -> AppResult<RecipeHistory> {
+        // a few history reads at once (src/overload.rs): each forks git
+        let _slot = crate::overload::HISTORY_READS.enter().await?;
         let recipe = self.history_link(reference).await?;
         let limit = q.limit.unwrap_or(HISTORY_DEFAULT_LIMIT).clamp(1, HISTORY_MAX_LIMIT);
         let repo = self.git.history_reader();
@@ -126,6 +128,8 @@ impl AppService {
     /// `GET /api/recipes/{id}/history/{commit}`: the recipe as of `commit`, parsed from the
     /// file at that commit.
     pub async fn recipe_version(&self, reference: &str, commit: &str) -> AppResult<RecipeVersion> {
+        // a commit that did not change the file reads its whole history: a few at once
+        let _slot = crate::overload::HISTORY_READS.enter().await?;
         let path = db::resolve(&self.pool, reference).await?;
         let repo = self.git.history_reader();
         let tip = self.history_tip(&repo).await?;
@@ -143,6 +147,7 @@ impl AppService {
 
     /// `GET /api/recipes/{id}/history/{commit}?diff=true`: what `commit` changed in the file.
     pub async fn recipe_version_diff(&self, reference: &str, commit: &str) -> AppResult<VersionDiff> {
+        let _slot = crate::overload::HISTORY_READS.enter().await?;
         let path = db::resolve(&self.pool, reference).await?;
         let repo = self.git.history_reader();
         let tip = self.history_tip(&repo).await?;

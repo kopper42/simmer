@@ -91,6 +91,8 @@ pub enum MetaError {
     IdAlreadySet { existing: String },
     #[error("the recipe keeps its metadata in `>>` lines and has no YAML front matter; move it into front matter first")]
     MetaLinesOnly,
+    #[error("could not change the list value {value:?}: the edited text still reads differently than intended; the recipe is unchanged")]
+    ListEditFailed { value: String },
     #[error(
         "this recipe's id is {existing}, but the text you sent carries a different id ({sent}). An edit cannot change a recipe's id: \
          keep the `id` line as it was (or remove it; it is then written back). To give a recipe a new id, use the repair operation \
@@ -645,6 +647,7 @@ fn parse_item_scalar(s: &str) -> Result<Item, String> {
 
 impl<'a> Doc<'a> {
     fn new(src: &'a str) -> Self {
+        crate::cooklang::work::META_PARSES.add(1);
         let bom = if src.starts_with('\u{feff}') { 3 } else { 0 };
         let lines = split_lines(src, bom);
         let eol = lines
@@ -1403,11 +1406,13 @@ fn sep_of(parts: &[Range<usize>], src: &str) -> String {
 }
 
 /// Remove item `k` (and one separator) from a comma/flow list given part ranges.
+#[cfg(test)]
 fn remove_part(parts: &[Range<usize>], k: usize) -> Range<usize> {
     if k == 0 { parts[0].start..parts[1].start } else { parts[k - 1].end..parts[k].end }
 }
 
 /// Remove item `k`. Removing the last item removes the whole key (entry or `>>` line).
+#[cfg(test)]
 fn remove_item(doc: &Doc, occ: &Occ, k: usize) -> Vec<(Range<usize>, String)> {
     if occ.c.values().len() == 1 {
         return match &occ.whole {
@@ -1441,6 +1446,8 @@ fn remove_item(doc: &Doc, occ: &Occ, k: usize) -> Vec<(Range<usize>, String)> {
     }
 }
 
+/// One item at a time; the reference the one-pass edits are tested against.
+#[cfg(test)]
 fn replace_item(doc: &Doc, c: &Container, k: usize, new: &str) -> MetaResult<Vec<(Range<usize>, String)>> {
     Ok(match c {
         Container::Flow { items, .. } => vec![(items[k].range.clone(), encode(new, Ctx::Flow, items[k].quote))],
@@ -1478,15 +1485,206 @@ fn replace_item(doc: &Doc, c: &Container, k: usize, new: &str) -> MetaResult<Vec
 }
 
 fn append_item(doc: &Doc, c: &Container, new: &str) -> MetaResult<Vec<(Range<usize>, String)>> {
+    append_items(doc, c, &[new.to_string()])
+}
+
+/// What [`edit_items`] does with one list item.
+#[derive(Debug, Clone, PartialEq)]
+enum Act {
+    Keep,
+    Remove,
+    Replace(String),
+}
+
+/// Deletions (`from..to`) of one comma or flow list, given the part ranges and which parts
+/// go: the same text sequential one-at-a-time removals leave (a removed part takes the
+/// separator before it, a leading run of removed parts the separator after it). At least
+/// one part must stay.
+fn part_deletions(parts: &[Range<usize>], removed: &[bool]) -> Vec<Range<usize>> {
+    let mut out = vec![];
+    let first_kept = removed.iter().position(|r| !r).unwrap_or(parts.len());
+    for k in 0..parts.len() {
+        if !removed[k] {
+            continue;
+        }
+        if k < first_kept {
+            out.push(parts[k].start..parts[k + 1].start);
+        } else {
+            out.push(parts[k - 1].end..parts[k].end);
+        }
+    }
+    out
+}
+
+/// The values of a container after `acts`.
+fn values_after(c: &Container, acts: &[Act]) -> Vec<String> {
+    c.values()
+        .into_iter()
+        .zip(acts)
+        .filter_map(|(v, a)| match a {
+            Act::Keep => Some(v),
+            Act::Remove => None,
+            Act::Replace(n) => Some(n.clone()),
+        })
+        .collect()
+}
+
+/// The edits that apply `acts` (one per item, not all `Remove`) to one container in one go,
+/// the way [`replace_item`] and [`remove_item`] would one item at a time.
+fn container_edits(doc: &Doc, c: &Container, acts: &[Act]) -> MetaResult<Vec<(Range<usize>, String)>> {
+    let removed: Vec<bool> = acts.iter().map(|a| *a == Act::Remove).collect();
+    let dels = |r: &[Range<usize>]| part_deletions(r, &removed).into_iter().map(|d| (d, String::new())).collect::<Vec<_>>();
+    let replaced = || acts.iter().enumerate().filter_map(|(k, a)| if let Act::Replace(n) = a { Some((k, n.as_str())) } else { None });
+    Ok(match c {
+        Container::Flow { items, .. } => {
+            let r: Vec<_> = items.iter().map(|i| i.range.clone()).collect();
+            let mut e = dels(&r);
+            e.extend(replaced().map(|(k, n)| (items[k].range.clone(), encode(n, Ctx::Flow, items[k].quote))));
+            e
+        }
+        Container::Block { items, .. } => {
+            let mut e: Vec<_> = (0..items.len())
+                .filter(|&k| removed[k])
+                .map(|k| {
+                    let l = doc.lines[items[k].line];
+                    (l.start..l.end, String::new())
+                })
+                .collect();
+            e.extend(replaced().map(|(k, n)| (items[k].item.range.clone(), encode(n, Ctx::Block, items[k].item.quote))));
+            e
+        }
+        Container::Comma { fm: true, value_range, parts, .. } => {
+            if replaced().all(|(_, n)| comma_plain_ok(n)) {
+                let r: Vec<_> = parts.iter().map(|p| p.1.clone()).collect();
+                let mut e = dels(&r);
+                e.extend(replaced().map(|(k, n)| (parts[k].1.clone(), n.to_string())));
+                e
+            } else {
+                vec![(value_range.clone(), flow_from(&values_after(c, acts)))]
+            }
+        }
+        Container::Comma { fm: false, parts, .. } => {
+            let r: Vec<_> = parts.iter().map(|p| p.1.clone()).collect();
+            let mut e = dels(&r);
+            for (k, n) in replaced() {
+                check_meta_item(n)?;
+                e.push((parts[k].1.clone(), n.to_string()));
+            }
+            e
+        }
+        Container::QuotedComma { value_range, decoded, quote } => {
+            if replaced().any(|(_, n)| n.contains(',') || unquote_part(n) != n) {
+                vec![(value_range.clone(), flow_from(&values_after(c, acts)))]
+            } else {
+                let parts = comma_parts(decoded).1;
+                let r: Vec<_> = parts.iter().map(|p| p.1.clone()).collect();
+                let mut e = dels(&r);
+                e.extend(replaced().map(|(k, n)| (parts[k].1.clone(), n.to_string())));
+                vec![(value_range.clone(), encode(&apply(decoded, e), Ctx::Block, *quote))]
+            }
+        }
+        Container::Empty(_) => vec![],
+    })
+}
+
+/// Deletions that remove the `>>` lines `gone` (ascending line indexes) the way
+/// [`Doc::remove_meta_line`] removes them one after the other, in document order: a line
+/// already removed is no longer a neighbour, a line left blank is a blank neighbour.
+fn meta_line_deletions(doc: &Doc, gone: &[usize]) -> Vec<Range<usize>> {
+    use std::collections::HashMap;
+    // per removed line: true = left blank, false = gone
+    let mut state: HashMap<usize, bool> = HashMap::new();
+    // per removed line: the nearest line before it that is still there when it is removed
+    let mut near_of: HashMap<usize, Option<usize>> = HashMap::new();
+    let first_body = doc.fm.as_ref().map(|f| f.0 + 1).unwrap_or(0);
+    let mut out: Vec<Range<usize>> = vec![];
+    for &i in gone {
+        let l = doc.lines[i];
+        let near = match i.checked_sub(1) {
+            None => None,
+            Some(j) if state.get(&j) == Some(&false) => near_of.get(&j).copied().flatten(),
+            Some(j) => Some(j),
+        };
+        near_of.insert(i, near);
+        let prev = match near {
+            Some(j) if j >= first_body => state.get(&j).is_none() && doc.is_text_line(j),
+            _ => false,
+        };
+        let next = i + 1 < doc.lines.len() && doc.is_text_line(i + 1);
+        if prev && next {
+            out.push(l.start..l.text_end);
+            state.insert(i, true);
+        } else if l.end == l.text_end && near.is_some() {
+            // the last line (only it can lack a newline): walk back once
+            let from = (0..i)
+                .rev()
+                .find(|&p| state.get(&p).is_none() && !blank(doc.line_text(p)))
+                .map(|p| doc.lines[p].text_end)
+                .unwrap_or(doc.bom);
+            out.push(from..l.end);
+            state.insert(i, false);
+        } else {
+            out.push(l.start..l.end);
+            state.insert(i, false);
+        }
+    }
+    // the ranges are all deletions: merge them into disjoint ones
+    out.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = vec![];
+    for r in out {
+        match merged.last_mut() {
+            Some(m) if r.start <= m.end => m.end = m.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+/// Apply `act` to every item of every key and style the list is read from, in one pass:
+/// `act` sees the items in document order (occurrences in the order
+/// [`list_occurrences`] gives them). A key whose items are all removed is removed. The
+/// result is the text the one-item-at-a-time edits ([`replace_item`], [`remove_item`])
+/// give, but the document is parsed once, whatever the number of items.
+fn edit_items(src: &str, key: &ListKey, mut act: impl FnMut(&str) -> Act) -> MetaResult<String> {
+    let doc = Doc::new(src);
+    let occs = list_occurrences(&doc, key)?;
+    let mut edits: Vec<(Range<usize>, String)> = vec![];
+    let mut gone_lines: Vec<usize> = vec![];
+    for occ in &occs {
+        let values = occ.c.values();
+        let acts: Vec<Act> = values.iter().map(|v| act(v)).collect();
+        if acts.iter().all(|a| *a == Act::Keep) {
+            continue;
+        }
+        if acts.iter().all(|a| *a == Act::Remove) {
+            match (&occ.whole, &occ.c) {
+                (Some(r), _) => edits.push((r.clone(), String::new())),
+                (None, Container::Comma { meta_line: Some(l), .. }) => gone_lines.push(*l),
+                _ => {}
+            }
+            continue;
+        }
+        edits.extend(container_edits(&doc, &occ.c, &acts)?);
+    }
+    gone_lines.sort_unstable();
+    edits.extend(meta_line_deletions(&doc, &gone_lines).into_iter().map(|r| (r, String::new())));
+    Ok(apply(src, edits))
+}
+
+/// Append `new` (at least one value, none in the list yet) to container `c`: the text
+/// [`append_item`] gives one value at a time, in one edit.
+fn append_items(doc: &Doc, c: &Container, new: &[String]) -> MetaResult<Vec<(Range<usize>, String)>> {
     let src = doc.src;
+    let all = || c.values().into_iter().chain(new.iter().cloned()).collect::<Vec<_>>();
+    let joined = |sep: &str, enc: &dyn Fn(&str) -> String| new.iter().map(|n| format!("{sep}{}", enc(n))).collect::<String>();
     Ok(match c {
         Container::Flow { items, open, close } => {
             if items.is_empty() {
-                vec![(*open..*close + 1, format!("[{}]", yaml_flow_item(new)))]
+                vec![(*open..*close + 1, flow_from(new))]
             } else {
                 let r: Vec<_> = items.iter().map(|i| i.range.clone()).collect();
                 let at = r[r.len() - 1].end;
-                vec![(at..at, format!("{}{}", sep_of(&r, src), yaml_flow_item(new)))]
+                vec![(at..at, joined(&sep_of(&r, src), &|n| yaml_flow_item(n)))]
             }
         }
         Container::Block { items, .. } => {
@@ -1495,53 +1693,55 @@ fn append_item(doc: &Doc, c: &Container, new: &str) -> MetaResult<Vec<(Range<usi
             let prefix = &src[l.start..last.item.range.start];
             let eol = doc.eol_of(last.line);
             let eol = if eol.is_empty() { doc.eol } else { eol };
-            vec![(l.end..l.end, format!("{prefix}{}{eol}", encode(new, Ctx::Block, Quote::Plain)))]
+            let text = new.iter().map(|n| format!("{prefix}{}{eol}", encode(n, Ctx::Block, Quote::Plain))).collect::<String>();
+            vec![(l.end..l.end, text)]
         }
         Container::Comma { fm: true, value_range, parts, .. } => {
-            if parts.is_empty() {
-                vec![(value_range.clone(), flow_from(&[new.to_string()]))]
-            } else if comma_plain_ok(new) {
+            if !parts.is_empty() && new.iter().all(|n| comma_plain_ok(n)) {
                 let r: Vec<_> = parts.iter().map(|p| p.1.clone()).collect();
                 let at = r[r.len() - 1].end;
-                vec![(at..at, format!("{}{new}", sep_of(&r, src)))]
+                vec![(at..at, joined(&sep_of(&r, src), &|n| n.to_string()))]
+            } else if parts.is_empty() {
+                // the first value turns the scalar into a flow list
+                vec![(value_range.clone(), flow_from(new))]
             } else {
-                let mut vals: Vec<String> = parts.iter().map(|p| p.0.clone()).collect();
-                vals.push(new.to_string());
-                vec![(value_range.clone(), flow_from(&vals))]
+                vec![(value_range.clone(), flow_from(&all()))]
             }
         }
         Container::Comma { fm: false, value_range, inner, parts, space_before, .. } => {
-            check_meta_item(new)?;
+            for n in new {
+                check_meta_item(n)?;
+            }
             if parts.is_empty() {
+                let rest = joined(", ", &|n| n.to_string());
+                let rest = rest.strip_prefix(", ").unwrap_or(&rest);
                 if inner.start != value_range.start {
-                    // `>> tags: []`
-                    vec![(inner.clone(), new.to_string())]
+                    vec![(inner.clone(), rest.to_string())]
                 } else {
                     let pre = if *space_before { "" } else { " " };
-                    vec![(value_range.clone(), format!("{pre}{new}"))]
+                    vec![(value_range.clone(), format!("{pre}{rest}"))]
                 }
             } else {
                 let r: Vec<_> = parts.iter().map(|p| p.1.clone()).collect();
                 let at = r[r.len() - 1].end;
-                vec![(at..at, format!("{}{new}", sep_of(&r, src)))]
+                vec![(at..at, joined(&sep_of(&r, src), &|n| n.to_string()))]
             }
         }
         Container::QuotedComma { value_range, decoded, quote } => {
             let (_, parts) = comma_parts(decoded);
-            if new.contains(',') || unquote_part(new) != new {
-                let mut vals: Vec<String> = parts.iter().map(|p| p.0.clone()).collect();
-                vals.push(new.to_string());
-                vec![(value_range.clone(), flow_from(&vals))]
+            if new.iter().any(|n| n.contains(',') || unquote_part(n) != *n) {
+                vec![(value_range.clone(), flow_from(&all()))]
             } else if parts.is_empty() {
-                vec![(value_range.clone(), encode(new, Ctx::Block, *quote))]
+                let rest = joined(", ", &|n| n.to_string());
+                vec![(value_range.clone(), encode(rest.strip_prefix(", ").unwrap_or(&rest), Ctx::Block, *quote))]
             } else {
                 let r: Vec<_> = parts.iter().map(|p| p.1.clone()).collect();
                 let mut d = decoded.clone();
-                d.insert_str(r[r.len() - 1].end, &format!("{}{new}", sep_of(&r, decoded)));
+                d.insert_str(r[r.len() - 1].end, &joined(&sep_of(&r, decoded), &|n| n.to_string()));
                 vec![(value_range.clone(), encode(&d, Ctx::Block, *quote))]
             }
         }
-        Container::Empty(slot) => vec![(slot.at..slot.at, slot.fill(&flow_from(&[new.to_string()])))],
+        Container::Empty(slot) => vec![(slot.at..slot.at, slot.fill(&flow_from(new)))],
     })
 }
 
@@ -1558,8 +1758,6 @@ fn find_items(occs: &[Occ], value: &str) -> Vec<(usize, usize)> {
     }
     out
 }
-
-const MAX_STEPS: usize = 10_000;
 
 /// Add `value` to the list unless it is already in the effective list (compared
 /// case-insensitively). It goes into the first matching key (front matter first),
@@ -1598,39 +1796,60 @@ pub fn remove_list_value(src: &str, key: &ListKey, value: &str) -> MetaResult<St
     remove_matches(src, key, value, 0)
 }
 
-/// Remove all matches of `value` except the first `keep`.
+/// Remove all matches of `value` except the first `keep`, in one pass whatever their number.
+/// An error (and no change) if the result still holds a match it should not.
 fn remove_matches(src: &str, key: &ListKey, value: &str, keep: usize) -> MetaResult<String> {
-    let mut out = src.to_string();
-    for _ in 0..MAX_STEPS {
-        let doc = Doc::new(&out);
-        let occs = list_occurrences(&doc, key)?;
-        let found = find_items(&occs, value);
-        let Some(&(o, k)) = found.get(keep) else { return Ok(out) };
-        let edits = remove_item(&doc, &occs[o], k);
-        out = apply(&out, edits);
+    let want = norm_item(value);
+    let doc = Doc::new(src);
+    let before = find_items(&list_occurrences(&doc, key)?, value).len();
+    if before <= keep {
+        return Ok(src.to_string());
     }
-    unreachable!("list edit did not converge")
+    let mut seen = 0;
+    let out = edit_items(src, key, |v| {
+        if norm_item(v) != want {
+            return Act::Keep;
+        }
+        seen += 1;
+        if seen > keep { Act::Remove } else { Act::Keep }
+    })?;
+    if count_list_value(&out, key, value)? != keep {
+        return Err(MetaError::ListEditFailed { value: value.to_string() });
+    }
+    Ok(out)
 }
 
 /// Rename `from` to `to` everywhere it occurs. The first occurrence is replaced in
 /// place (keeping the list style); further occurrences are removed. If `to` is already
 /// in the list, `from` is simply removed (a merge). Unchanged when `from` is absent.
+/// One pass whatever the number of occurrences.
 pub fn rename_list_value(src: &str, key: &ListKey, from: &str, to: &str) -> MetaResult<String> {
     check_list_value(to)?;
     let doc = Doc::new(src);
     let occs = list_occurrences(&doc, key)?;
     let found = find_items(&occs, from);
-    let Some(&(o, k)) = found.first() else { return Ok(src.to_string()) };
+    if found.is_empty() {
+        return Ok(src.to_string());
+    }
     let case_only = norm_item(from) == norm_item(to);
     if !case_only && !find_items(&occs, to).is_empty() {
         return remove_list_value(src, key, from);
     }
-    let out = if occs[o].c.values()[k] == to {
-        src.to_string()
-    } else {
-        apply(src, replace_item(&doc, &occs[o].c, k, to)?)
-    };
-    remove_matches(&out, key, from, if case_only { 1 } else { 0 })
+    let want = norm_item(from);
+    let mut first = true;
+    let out = edit_items(src, key, |v| {
+        if norm_item(v) != want {
+            Act::Keep
+        } else if std::mem::take(&mut first) {
+            if v == to { Act::Keep } else { Act::Replace(to.to_string()) }
+        } else {
+            Act::Remove
+        }
+    })?;
+    if count_list_value(&out, key, from)? != usize::from(case_only) {
+        return Err(MetaError::ListEditFailed { value: from.to_string() });
+    }
+    Ok(out)
 }
 
 /// Make the effective list equal to `values` (case-insensitive set semantics) with the
@@ -1638,38 +1857,72 @@ pub fn rename_list_value(src: &str, key: &ListKey, from: &str, to: &str) -> Meta
 /// first list, a pure respelling is renamed in place, and when as many values are
 /// removed as added they are renamed pairwise so the list keeps its order.
 pub fn set_list(src: &str, key: &ListKey, values: &[String]) -> MetaResult<String> {
+    use std::collections::{HashMap, HashSet};
     let current = list(src, key)?;
     let mut wanted: Vec<String> = vec![];
+    let mut wanted_norms: HashSet<String> = HashSet::new();
     for v in values {
         let v = v.trim();
         check_list_value(v)?;
-        if !wanted.iter().any(|w| norm_item(w) == norm_item(v)) {
+        if wanted_norms.insert(norm_item(v)) {
             wanted.push(v.to_string());
         }
     }
-    let removed: Vec<&String> = current.iter().filter(|c| !wanted.iter().any(|w| norm_item(w) == norm_item(c))).collect();
-    let added: Vec<&String> = wanted.iter().filter(|w| !current.iter().any(|c| norm_item(c) == norm_item(w))).collect();
-    let respelled: Vec<(&String, &String)> = wanted
-        .iter()
-        .filter_map(|w| current.iter().find(|c| norm_item(c) == norm_item(w) && *c != w).map(|c| (c, w)))
-        .collect();
-    let mut out = src.to_string();
-    if removed.len() == added.len() {
-        for (r, a) in removed.iter().zip(added.iter()) {
-            out = rename_list_value(&out, key, r, a)?;
-        }
-    } else {
-        for r in &removed {
-            out = remove_list_value(&out, key, r)?;
-        }
-        for a in &added {
-            out = add_list_value(&out, key, a)?;
-        }
+    let current_by_norm: HashMap<String, &String> = current.iter().map(|c| (norm_item(c), c)).collect();
+    let removed: Vec<&String> = current.iter().filter(|c| !wanted_norms.contains(&norm_item(c))).collect();
+    let added: Vec<String> = wanted.iter().filter(|w| !current_by_norm.contains_key(&norm_item(w))).cloned().collect();
+    // a pure respelling: renamed in place, further spellings removed
+    let respelled: HashMap<String, &String> =
+        wanted.iter().filter(|w| current_by_norm.get(&norm_item(w)).is_some_and(|c| *c != *w)).map(|w| (norm_item(w), w)).collect();
+    // removed values renamed pairwise into the added ones (the list keeps its order), else removed
+    let pairwise = removed.len() == added.len();
+    let renamed: HashMap<String, &String> = if pairwise { removed.iter().map(|r| norm_item(r)).zip(added.iter()).collect() } else { HashMap::new() };
+    let removed: HashSet<String> = removed.iter().map(|r| norm_item(r)).collect();
+    if removed.is_empty() && respelled.is_empty() && added.is_empty() {
+        return Ok(src.to_string());
     }
-    for (old, new) in respelled {
-        out = rename_list_value(&out, key, old, new)?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = edit_items(src, key, |v| {
+        let n = norm_item(v);
+        let target = if let Some(a) = renamed.get(&n) {
+            *a
+        } else if let Some(w) = respelled.get(&n) {
+            *w
+        } else if removed.contains(&n) {
+            return Act::Remove;
+        } else {
+            return Act::Keep;
+        };
+        if !seen.insert(n) {
+            Act::Remove
+        } else if v == target.as_str() {
+            Act::Keep
+        } else {
+            Act::Replace(target.clone())
+        }
+    })?;
+    if !pairwise {
+        out = add_list_values(&out, key, &added)?;
     }
     Ok(out)
+}
+
+/// Add `values` (none in the list yet, all distinct) the way [`add_list_value`] adds them
+/// one after the other, parsing the document at most twice.
+fn add_list_values(src: &str, key: &ListKey, values: &[String]) -> MetaResult<String> {
+    let Some((first, rest)) = values.split_first() else { return Ok(src.to_string()) };
+    let out = add_list_value(src, key, first)?;
+    if rest.is_empty() {
+        return Ok(out);
+    }
+    for v in rest {
+        check_list_value(v)?;
+    }
+    let doc = Doc::new(&out);
+    let occs = list_occurrences(&doc, key)?;
+    let Some(o) = occs.first() else { return Err(MetaError::ListEditFailed { value: first.clone() }) };
+    let edits = append_items(&doc, &o.c, rest)?;
+    Ok(apply(&out, edits))
 }
 
 // ----------------------------------------------------------------------------
@@ -1824,28 +2077,25 @@ pub fn move_meta_lines_to_front_matter(src: &str) -> MetaResult<String> {
         return Ok(src.to_string());
     }
     let mut lines = vec![];
-    let mut seen: Vec<String> = vec![];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let fm_keys: std::collections::HashSet<String> = doc.entries().iter().map(|e| norm_key(&e.key)).collect();
     for m in &doc.meta {
         validate_key(&m.key)?;
         let n = norm_key(&m.key);
         if seen.contains(&n) {
             return Err(doc.dup_error(&m.key, doc.meta_matches(&n).iter().map(|&i| doc.meta[i].line)));
         }
-        if !doc.fm_matches(&n).is_empty() {
+        if fm_keys.contains(&n) {
             return Err(MetaError::KeyInBothStyles { key: m.key.clone() });
         }
-        seen.push(n);
+        seen.insert(n);
         let is_list = TAGS.matches(&m.key) || CATEGORIES.matches(&m.key);
         let v = if is_list { flow_from(&split_list_value(&m.value)) } else { yaml_scalar(&m.value) };
         lines.push(format!("{}: {v}", m.key));
     }
-    let mut out = src.to_string();
-    loop {
-        let d = Doc::new(&out);
-        let Some(m) = d.meta.first() else { break };
-        let edit = d.remove_meta_line(m.line);
-        out = apply(&out, vec![edit]);
-    }
+    // every `>>` line removed in one pass, as one removal after the other would
+    let gone: Vec<usize> = doc.meta.iter().map(|m| m.line).collect();
+    let out = apply(src, meta_line_deletions(&doc, &gone).into_iter().map(|r| (r, String::new())).collect());
     let d = Doc::new(&out);
     let eol = d.eol;
     let block: String = lines.iter().map(|l| format!("{l}{eol}")).collect();
@@ -2114,5 +2364,343 @@ mod tests {
         let p = "---\ntags: a, b\n---\nS\n";
         assert_eq!(add_list_value(p, &TAGS, "#x").unwrap(), "---\ntags: [a, b, \"#x\"]\n---\nS\n");
         assert_eq!(add_list_value(p, &TAGS, "c").unwrap(), "---\ntags: a, b, c\n---\nS\n");
+    }
+
+    // ----- one-pass list edits against the old one-item-at-a-time edits ------------------
+
+    /// The old `remove_matches`: re-parse and remove the first surplus match, until none is left.
+    fn ref_remove_matches(src: &str, key: &ListKey, value: &str, keep: usize) -> MetaResult<String> {
+        let mut out = src.to_string();
+        for _ in 0..10_000 {
+            let doc = Doc::new(&out);
+            let occs = list_occurrences(&doc, key)?;
+            let found = find_items(&occs, value);
+            let Some(&(o, k)) = found.get(keep) else { return Ok(out) };
+            let edits = remove_item(&doc, &occs[o], k);
+            out = apply(&out, edits);
+        }
+        panic!("reference did not converge")
+    }
+
+    fn ref_append_item(doc: &Doc, c: &Container, new: &str) -> MetaResult<Vec<(Range<usize>, String)>> {
+        let src = doc.src;
+        Ok(match c {
+            Container::Flow { items, open, close } => {
+                if items.is_empty() {
+                    vec![(*open..*close + 1, format!("[{}]", yaml_flow_item(new)))]
+                } else {
+                    let r: Vec<_> = items.iter().map(|i| i.range.clone()).collect();
+                    let at = r[r.len() - 1].end;
+                    vec![(at..at, format!("{}{}", sep_of(&r, src), yaml_flow_item(new)))]
+                }
+            }
+            Container::Block { items, .. } => {
+                let last = items.last().expect("block lists have items");
+                let l = doc.lines[last.line];
+                let prefix = &src[l.start..last.item.range.start];
+                let eol = doc.eol_of(last.line);
+                let eol = if eol.is_empty() { doc.eol } else { eol };
+                vec![(l.end..l.end, format!("{prefix}{}{eol}", encode(new, Ctx::Block, Quote::Plain)))]
+            }
+            Container::Comma { fm: true, value_range, parts, .. } => {
+                if parts.is_empty() {
+                    vec![(value_range.clone(), flow_from(&[new.to_string()]))]
+                } else if comma_plain_ok(new) {
+                    let r: Vec<_> = parts.iter().map(|p| p.1.clone()).collect();
+                    let at = r[r.len() - 1].end;
+                    vec![(at..at, format!("{}{new}", sep_of(&r, src)))]
+                } else {
+                    let mut vals: Vec<String> = parts.iter().map(|p| p.0.clone()).collect();
+                    vals.push(new.to_string());
+                    vec![(value_range.clone(), flow_from(&vals))]
+                }
+            }
+            Container::Comma { fm: false, value_range, inner, parts, space_before, .. } => {
+                check_meta_item(new)?;
+                if parts.is_empty() {
+                    if inner.start != value_range.start {
+                        // `>> tags: []`
+                        vec![(inner.clone(), new.to_string())]
+                    } else {
+                        let pre = if *space_before { "" } else { " " };
+                        vec![(value_range.clone(), format!("{pre}{new}"))]
+                    }
+                } else {
+                    let r: Vec<_> = parts.iter().map(|p| p.1.clone()).collect();
+                    let at = r[r.len() - 1].end;
+                    vec![(at..at, format!("{}{new}", sep_of(&r, src)))]
+                }
+            }
+            Container::QuotedComma { value_range, decoded, quote } => {
+                let (_, parts) = comma_parts(decoded);
+                if new.contains(',') || unquote_part(new) != new {
+                    let mut vals: Vec<String> = parts.iter().map(|p| p.0.clone()).collect();
+                    vals.push(new.to_string());
+                    vec![(value_range.clone(), flow_from(&vals))]
+                } else if parts.is_empty() {
+                    vec![(value_range.clone(), encode(new, Ctx::Block, *quote))]
+                } else {
+                    let r: Vec<_> = parts.iter().map(|p| p.1.clone()).collect();
+                    let mut d = decoded.clone();
+                    d.insert_str(r[r.len() - 1].end, &format!("{}{new}", sep_of(&r, decoded)));
+                    vec![(value_range.clone(), encode(&d, Ctx::Block, *quote))]
+                }
+            }
+            Container::Empty(slot) => vec![(slot.at..slot.at, slot.fill(&flow_from(&[new.to_string()])))],
+        })
+    }
+
+    fn ref_add(src: &str, key: &ListKey, value: &str) -> MetaResult<String> {
+        check_list_value(value)?;
+        let doc = Doc::new(src);
+        let occs = list_occurrences(&doc, key)?;
+        if !find_items(&occs, value).is_empty() {
+            return Ok(src.to_string());
+        }
+        let edits = match occs.first() {
+            Some(o) => ref_append_item(&doc, &o.c, value)?,
+            None => return add_list_value(src, key, value),
+        };
+        Ok(apply(src, edits))
+    }
+
+    fn ref_rename(src: &str, key: &ListKey, from: &str, to: &str) -> MetaResult<String> {
+        check_list_value(to)?;
+        let doc = Doc::new(src);
+        let occs = list_occurrences(&doc, key)?;
+        let found = find_items(&occs, from);
+        let Some(&(o, k)) = found.first() else { return Ok(src.to_string()) };
+        let case_only = norm_item(from) == norm_item(to);
+        if !case_only && !find_items(&occs, to).is_empty() {
+            return ref_remove_matches(src, key, from, 0);
+        }
+        let out = if occs[o].c.values()[k] == to { src.to_string() } else { apply(src, replace_item(&doc, &occs[o].c, k, to)?) };
+        ref_remove_matches(&out, key, from, if case_only { 1 } else { 0 })
+    }
+
+    /// The old `set_list`, one value at a time.
+    fn ref_set_list(src: &str, key: &ListKey, values: &[String]) -> MetaResult<String> {
+        let current = list(src, key)?;
+        let mut wanted: Vec<String> = vec![];
+        for v in values {
+            let v = v.trim();
+            check_list_value(v)?;
+            if !wanted.iter().any(|w| norm_item(w) == norm_item(v)) {
+                wanted.push(v.to_string());
+            }
+        }
+        let removed: Vec<&String> = current.iter().filter(|c| !wanted.iter().any(|w| norm_item(w) == norm_item(c))).collect();
+        let added: Vec<&String> = wanted.iter().filter(|w| !current.iter().any(|c| norm_item(c) == norm_item(w))).collect();
+        let respelled: Vec<(&String, &String)> = wanted
+            .iter()
+            .filter_map(|w| current.iter().find(|c| norm_item(c) == norm_item(w) && *c != w).map(|c| (c, w)))
+            .collect();
+        let mut out = src.to_string();
+        if removed.len() == added.len() {
+            for (r, a) in removed.iter().zip(added.iter()) {
+                out = ref_rename(&out, key, r, a)?;
+            }
+        } else {
+            for r in &removed {
+                out = ref_remove_matches(&out, key, r, 0)?;
+            }
+            for a in &added {
+                out = ref_add(&out, key, a)?;
+            }
+        }
+        for (old, new) in respelled {
+            out = ref_rename(&out, key, old, new)?;
+        }
+        Ok(out)
+    }
+
+    /// Documents for the comparison: the metadata fixtures plus lists in every style with
+    /// duplicates, neighbours and missing final newlines.
+    fn edit_corpus() -> Vec<String> {
+        let mut docs = vec![];
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/metadata");
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().and_then(|x| x.to_str()) == Some("cook") {
+                docs.push(std::fs::read_to_string(&p).unwrap());
+            }
+        }
+        docs.sort();
+        let lists = [
+            "tags: [a, b, A, c, a]",
+            "tags: [a]",
+            "tags: [a, a]",
+            "tags: [\"a\", 'b', a , c]",
+            "tags: a, b, a, c",
+            "tags: a,, a ,b",
+            "tags: 'a, b, A'",
+            "tags: \"a, x, a\"",
+            "tags:\n  - a\n  - b\n  - A\n  # note\n  - a",
+            "tags:\n  - a\n  - a",
+            "tags: []",
+            "tags:",
+            "tags: [b, c]\ntag: [a, b]",
+        ];
+        for l in lists {
+            docs.push(format!("---\ntitle: T\n{l}\nservings: 2\n---\nMix @flour{{1%cup}}.\n"));
+            docs.push(format!("---\n{l}\n---\n>> tags: a, b\n>> tags: a\nStep text.\n>> tags: A\n\n>> tag: a"));
+        }
+        let metas = [
+            ">> tags: a\n>> tags: a\n>> tags: b, a\n",
+            "Intro text.\n>> tags: a\n>> tags: A\nMore text.\n",
+            "Intro text.\n>> tags: a\nMore text.\n>> tags: a, a\n\n>> tags: a",
+            ">> title: T\n>> tags: a\n\n\n>> tags: a",
+            ">> tags: []\nStep.\n",
+            "Step one.\n\n>> tags: a\n>> tag: a\n>> tags: c\nStep two.\n>> tags: a",
+        ];
+        for m in metas {
+            docs.push(m.to_string());
+            docs.push(m.replace('\n', "\r\n"));
+            docs.push(format!("---\ntitle: T\n---\n{m}"));
+        }
+        docs
+    }
+
+    /// `new` is `old` without some comment lines: the one difference allowed. One item at a
+    /// time, emptying a block list whose last item follows a comment removed the items one
+    /// by one and left the comment behind as a stray line; removing the key in one go takes
+    /// the comment with it.
+    fn only_stray_comments_gone(new: &str, old: &str) -> bool {
+        let mut n = new.split_inclusive('\n').peekable();
+        for line in old.split_inclusive('\n') {
+            if n.peek() == Some(&line) {
+                n.next();
+            } else if !line.trim_start().starts_with('#') {
+                return false;
+            }
+        }
+        n.next().is_none()
+    }
+
+    /// The old way of [`move_meta_lines_to_front_matter`]: remove the first `>>` line, parse
+    /// again, until none is left.
+    fn ref_strip_meta_lines(src: &str) -> String {
+        let mut out = src.to_string();
+        loop {
+            let d = Doc::new(&out);
+            let Some(m) = d.meta.first() else { break };
+            let edit = d.remove_meta_line(m.line);
+            out = apply(&out, vec![edit]);
+        }
+        out
+    }
+
+    #[test]
+    fn meta_lines_are_removed_in_one_pass_as_one_at_a_time() {
+        let docs = [
+            ">> title: T\n>> tags: a\nStep one.\n>> servings: 2\nStep two.\n",
+            "Intro.\n>> a: 1\n>> b: 2\nMore.\n\n>> c: 3\n\n>> d: 4",
+            ">> a: 1\n\n\n>> b: 2",
+            "\u{feff}>> a: 1\r\nText\r\n>> b: 2\r\n>> c: 3\r\nText\r\n",
+            "---\ntitle: T\n---\n>> a: 1\nText\n>> b: 2",
+            "Text\n>> a: 1\n>> b: 2\n>> c: 3\nText\n>> d: 4\n",
+            ">> only: one",
+        ];
+        for src in docs {
+            let doc = Doc::new(src);
+            let gone: Vec<usize> = doc.meta.iter().map(|m| m.line).collect();
+            let one_pass = apply(src, meta_line_deletions(&doc, &gone).into_iter().map(|r| (r, String::new())).collect());
+            assert_eq!(one_pass, ref_strip_meta_lines(src), "{src:?}");
+        }
+        let many: String = (0..5000).map(|i| format!(">> key{i}: value {i}\nStep {i}.\n")).collect();
+        let before = parses();
+        let out = move_meta_lines_to_front_matter(&many).unwrap();
+        assert!(parses() - before <= 4, "{} parses", parses() - before);
+        assert!(out.starts_with("---\nkey0: value 0\n"), "{:.80}", out);
+        assert!(!out.contains(">>"));
+    }
+
+    #[test]
+    fn emptying_a_block_list_takes_its_comment_with_it() {
+        let doc = "---\ntitle: T\ntags:\n  - a\n  - b\n  # note\n  - a\nservings: 2\n---\nS\n";
+        assert_eq!(set_list(doc, &TAGS, &[]).unwrap(), "---\ntitle: T\nservings: 2\n---\nS\n");
+    }
+
+    #[test]
+    fn one_pass_list_edits_match_the_one_item_at_a_time_edits() {
+        let values = ["a", "A", "b", "c", "x", "Dessert"];
+        let mut checked = 0;
+        for doc in edit_corpus() {
+            for key in [&TAGS, &CATEGORIES] {
+                for v in values {
+                    for keep in [0, 1, 2] {
+                        assert_eq!(remove_matches(&doc, key, v, keep).ok(), ref_remove_matches(&doc, key, v, keep).ok(), "remove {v} keep {keep} in {doc:?}");
+                    }
+                    for to in ["a", "A", "z", "Zed", "x, y", "'q'", "b"] {
+                        assert_eq!(rename_list_value(&doc, key, v, to).ok(), ref_rename(&doc, key, v, to).ok(), "rename {v} → {to} in {doc:?}");
+                    }
+                }
+                for want in [
+                    vec![],
+                    vec!["a"],
+                    vec!["A", "b"],
+                    vec!["z"],
+                    vec!["z", "y"],
+                    vec!["c", "b", "a"],
+                    vec!["q, r", "a"],
+                    vec!["B", "new one", "x"],
+                    vec!["a", "b", "c", "d", "e"],
+                ] {
+                    let want: Vec<String> = want.into_iter().map(String::from).collect();
+                    let (new, old) = (set_list(&doc, key, &want).ok(), ref_set_list(&doc, key, &want).ok());
+                    if let (Some(n), Some(o)) = (&new, &old) {
+                        assert!(n == o || only_stray_comments_gone(n, o), "set {want:?} in {doc:?}:\n{n:?}\n{o:?}");
+                    } else {
+                        assert_eq!(new, old, "set {want:?} in {doc:?}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 500, "{checked}");
+    }
+
+    fn parses() -> u64 {
+        crate::cooklang::work::META_PARSES.local()
+    }
+
+    #[test]
+    fn ten_thousand_duplicate_tags_take_a_bounded_number_of_parses() {
+        let n = 10_000;
+        let flow = format!("---\ntitle: T\ntags: [{}]\n---\nStep.\n", vec!["dup"; n].join(", "));
+        let mut lines = String::from("Step.\n");
+        for _ in 0..n {
+            lines.push_str(">> tags: dup\n");
+        }
+        for doc in [flow, lines] {
+            let before = parses();
+            let out = remove_list_value(&doc, &TAGS, "dup").unwrap();
+            assert!(parses() - before <= 4, "remove took {} parses", parses() - before);
+            assert!(tags(&out).is_empty());
+            assert!(out.contains("Step."));
+
+            let before = parses();
+            let out = rename_list_value(&doc, &TAGS, "dup", "single").unwrap();
+            assert!(parses() - before <= 4, "rename took {} parses", parses() - before);
+            assert_eq!(tags(&out), vec!["single"]);
+
+            let before = parses();
+            let out = rename_list_value(&doc, &TAGS, "dup", "DUP").unwrap();
+            assert!(parses() - before <= 4, "respelling took {} parses", parses() - before);
+            assert_eq!(tags(&out), vec!["DUP"]);
+            assert_eq!(count_list_value(&out, &TAGS, "dup").unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn set_list_of_thousands_of_values_takes_a_bounded_number_of_parses() {
+        let old: Vec<String> = (0..4000).map(|i| format!("old{i}")).collect();
+        let doc = format!("---\ntitle: T\ntags: [{}]\n---\nStep.\n", old.join(", "));
+        for new in [(0..4000).map(|i| format!("new{i}")).collect::<Vec<_>>(), (0..10).map(|i| format!("new{i}")).collect(), vec![]] {
+            let before = parses();
+            let out = set_list(&doc, &TAGS, &new).unwrap();
+            assert!(parses() - before <= 6, "set_list took {} parses", parses() - before);
+            assert_eq!(tags(&out), new);
+        }
     }
 }

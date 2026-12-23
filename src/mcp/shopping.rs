@@ -129,8 +129,13 @@ pub struct PreviewAddParams {
     /// The list: its id, its name (exact, case ignored) or `default`. Left out: the default list.
     #[serde(default)]
     pub list: Option<String>,
-    /// The recipes to add, at most 20.
+    /// The recipes to add, at most 20. Leave out with `plan`.
+    #[serde(default)]
     pub recipes: Vec<AddRecipe>,
+    /// Build the list from the meal plan instead of `recipes`: `{from, to}` (dates, YYYY-MM-DD, at
+    /// most 31 days), and `restore`, entry ids the preview answered as `declined` to add again.
+    #[serde(default)]
+    pub plan: Option<PlanRequest>,
     /// Leave the staples (salt, oil, ...) out. Left out: the household's `skip_staples` (staples_list).
     #[serde(default)]
     pub skip_staples: Option<bool>,
@@ -145,7 +150,7 @@ pub struct AddRecipesParams {
     /// Optional idempotency key; see shopping_lists_create.
     #[serde(default)]
     pub idempotency_key: Option<String>,
-    /// The preview's request (`recipes`, `skip_staples`) unchanged, plus `preview_token`,
+    /// The preview's request (`recipes` or `plan`, `skip_staples`) unchanged, plus `preview_token`,
     /// `learned` (as the preview answered it), and the choices: `answers`, `exclude`, `include`.
     #[serde(flatten)]
     pub request: AddRequest,
@@ -429,14 +434,14 @@ impl RecipeMcp {
     // ----- recipes on a list
 
     #[tool(
-        description = "Step 1 of adding recipes to a shopping list: shows what would be added, merged, skipped as a staple and asked, and writes nothing. Never commit without a preview. Show the person what will be merged, skipped and asked, and ask the `questions`; then call shopping_lists_add_recipes with the same request, the `preview_token` (good for 15 minutes) and `learned` unchanged. Each line has an `id` (`r0-l3`), an `effect` and `selected`: what the commit adds unless told otherwise (false for optional ingredients, skipped staples and foods removed from the list); line ids go in the commit's `exclude` or `include`. Each question has an `id` (`q1`) for the commit's `answers`.",
+        description = "Step 1 of adding recipes to a shopping list: shows what would be added, merged, skipped as a staple and asked, and writes nothing. Never commit without a preview. Show the person what will be merged, skipped and asked, and ask the `questions`; then call shopping_lists_add_recipes with the same request, the `preview_token` (good for 15 minutes) and `learned` unchanged. Each line has an `id` (`r0-l3`), an `effect` and `selected`: what the commit adds unless told otherwise (false for optional ingredients, skipped staples and foods removed from the list); line ids go in the commit's `exclude` or `include`. Each question has an `id` (`q1`) for the commit's `answers`. With `plan` (dates) instead of `recipes`, it builds the list from the meal plan: `plan.entries` says per planned recipe what happens (add, keep, rescale, remove, declined, skipped) and why; tell the person, and offer the declined ones (taken off the list by hand, or bought and cleared) for `plan.restore`.",
         annotations(read_only_hint = true)
     )]
     async fn shopping_lists_preview_add(&self, Parameters(p): Parameters<PreviewAddParams>) -> Result<CallToolResult, McpError> {
         let svc = self.current();
         ok(async {
             let l = list_of(&svc, p.list.as_deref()).await?;
-            svc.shopping_preview(&l, &AddRequest { recipes: p.recipes, skip_staples: p.skip_staples, ..Default::default() }).await
+            svc.shopping_preview(&l, &AddRequest { recipes: p.recipes, plan: p.plan, skip_staples: p.skip_staples, ..Default::default() }).await
         }
         .await)
     }

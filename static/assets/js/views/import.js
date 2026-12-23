@@ -1,7 +1,10 @@
 // Import (#/import, for everyone who may add): bring in a backup archive, a zip of .cook files or
 // loose .cook files, the export of another recipe app (Paprika, Mealie, Tandoor, Nextcloud
 // Cookbook, schema.org Recipe JSON; converted to Cooklang on the server), a git repository, or
-// (administrators) a folder on the server, or a list of web addresses (docs/BACKUP.md). The
+// (administrators) a folder on the server, or a list of web addresses (docs/BACKUP.md). A git
+// repository over ssh (the server's own key) or on the server's disk, and a folder on the
+// server, need the administrator role (not the level of the `admin` group): the folder form is
+// shown by the role, and the git address's hint says so to everyone else. The
 // sample recipes built into the server are one button before those (POST /api/import/samples),
 // with a "Remove the sample recipes" link for a visitor with `can.remove` (Home in select mode with
 // the recipes tagged sample chosen: #/?tags=sample&select=all).
@@ -84,6 +87,15 @@ function shoppingWords(rep) {
   const parts = [n ? `The shopping lists of the backup were imported: ${plural(n, 'list')} changed.` : 'The shopping lists of the backup were imported.'];
   if (rep.default_list_kept) parts.push('The default list here stays the default; the backup’s default list came in as an ordinary list.');
   if (rep.skipped) parts.push(`${plural(rep.skipped, 'entry', 'entries')} of the backup ${rep.skipped === 1 ? 'was' : 'were'} left out because what ${rep.skipped === 1 ? 'it belongs' : 'they belong'} to is in neither place.`);
+  return parts.join(' ');
+}
+
+/** What the meal plan part of an import did, in one or two sentences (`meal_plan.report`). */
+function mealPlanWords(rep) {
+  const n = (rep.entries && rep.entries.in_file) || 0;
+  const parts = [n ? `The meal plan of the backup was imported: ${plural(n, 'entry', 'entries')}.` : 'The meal plan of the backup was imported.'];
+  const lost = rep.references_cleared || 0;
+  if (lost) parts.push(`${plural(lost, 'leftovers entry', 'leftovers entries')} lost the meal ${lost === 1 ? 'it belongs' : 'they belong'} to, which is in neither place.`);
   return parts.join(' ');
 }
 
@@ -216,7 +228,12 @@ export async function show(ctx) {
     const subdir = text('import-git-subdir', kept.subdir);
     const username = text('import-git-username', kept.username);
     const password = input({ type: 'password', name: 'import-git-password', autocomplete: 'new-password' });
-    const urlField = field({ label: 'Address of the repository', control: url, hint: 'https://…, or ssh://… and user@host:path with the server\'s own key. Another Simmer\'s recipe repository, or any repository of .cook files.' });
+    // ssh and the server's disk are the administrator's (the role); the server refuses them to
+    // anyone else with a message that says so, shown like any other refusal
+    const urlHint = state.isAdmin()
+      ? 'https://…, or ssh://… and user@host:path with the server\'s own key, or a repository on the server. Another Simmer\'s recipe repository, or any repository of .cook files.'
+      : 'An https:// address. Another Simmer\'s recipe repository, or any repository of .cook files. Addresses over ssh and folders on the server are for administrators.';
+    const urlField = field({ label: 'Address of the repository', control: url, hint: urlHint });
     const gitForm = el('form', { class: 'stack-sm import-source-form', dataset: { source: 'git' }, novalidate: true },
       urlField,
       el('div', { class: 'form-grid' },
@@ -455,6 +472,9 @@ export async function show(ctx) {
     const said = e.message ? sentence(e.message) : '';
     const code = (e.data && e.data.error && e.data.error.code) || '';
     if (code === 'url_not_allowed') return banner({ kind: 'error', title: 'This address cannot be used.', message: `${said} Nothing was imported.` });
+    // ssh, a repository on the server or a folder, for someone without the administrator role:
+    // the server's own message, which says what to use instead
+    if (e.status === 403 && code === 'forbidden') return banner({ kind: 'error', title: git ? 'Only an administrator may import this repository.' : 'Only an administrator may import a folder on the server.', message: `${said} Nothing was imported.` });
     if (code === 'fetch_failed') return banner({ kind: 'error', title: 'The repository could not be read.', message: `${said} Check the address, the branch and, for a private repository, the user name and token. Nothing was imported.` });
     if (e.status === 413) return banner({ kind: 'error', title: git ? 'This repository is larger than the server takes in one import.' : 'This folder is larger than the server takes in one import.', message: `${said} Nothing was imported. Use a folder inside it, or ask the administrator to raise the limit.` });
     if (e.status === 400) return banner({ kind: 'error', title: git ? 'This repository cannot be imported.' : 'This folder cannot be imported.', message: `${said} Nothing was imported.` });
@@ -729,6 +749,14 @@ export async function show(ctx) {
           ? el('p', { class: 'muted' }, 'This backup also holds shopping lists. Only someone who may change the shopping lists can import those; they are left out.')
           : el('p', {}, 'This backup also holds shopping lists, with their staples and aisles. They come along with the import: a list, line or staple of the backup replaces the one here with the same id, and nothing here is removed.')));
     }
+    // the meal plan part likewise: taken when this visitor may change the plan
+    const plan = report.meal_plan || {};
+    if (plan.present) {
+      extras.push(el('div', { class: 'import-extra import-meal-plan' }, el('h3', {}, 'Meal plan'),
+        plan.status === 'not_allowed'
+          ? el('p', { class: 'muted' }, 'This backup also holds a meal plan. Only someone who may change the meal plan can import it; it is left out.')
+          : el('p', {}, 'This backup also holds a meal plan. It comes along with the import: an entry of the backup replaces the one here with the same id, and nothing here is removed.')));
+    }
 
     // ---- apply and cancel ----------------------------------------------------------------------
     const errBox = el('div', { class: 'import-error' });
@@ -869,6 +897,10 @@ export async function show(ctx) {
     if (shop.status === 'imported') notes.push(banner({ kind: 'ok', message: shoppingWords(shop.report || {}) }));
     if (shop.status === 'failed') notes.push(banner({ kind: 'error', title: 'The shopping lists were not imported.', message: `${shop.error ? sentence(shop.error) + ' ' : ''}Nothing of the lists changed. The recipes stay imported.` }));
     if (shop.status === 'not_allowed') notes.push(banner({ kind: 'info', message: 'The shopping lists of the backup were left out: only someone who may change the shopping lists can import them.' }));
+    const plan = r.meal_plan || {};
+    if (plan.status === 'imported') notes.push(banner({ kind: 'ok', message: mealPlanWords(plan.report || {}) }));
+    if (plan.status === 'failed') notes.push(banner({ kind: 'error', title: 'The meal plan was not imported.', message: `${plan.error ? sentence(plan.error) + ' ' : ''}Nothing of the plan changed. The recipes stay imported.` }));
+    if (plan.status === 'not_allowed') notes.push(banner({ kind: 'info', message: 'The meal plan of the backup was left out: only someone who may change the meal plan can import it.' }));
     const defsAdded = (defs.added_tags || []).length + (defs.added_categories || []).length + (defs.added_groups || []).length + (defs.added_group_members || []).length;
     const also = [
       pics.added ? `${plural(pics.added, 'picture file')} added` : null,

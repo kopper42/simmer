@@ -67,6 +67,8 @@ Running a server is covered by [INSTALL.md](INSTALL.md); the API contract by [MC
     their sources, staples, stores and aisles, what the household confirmed about a food, the outbox and
     the links to a destination. They are not in Git. Kept by a rebuild, and part of the backup
     ([BACKUP.md](BACKUP.md)).
+  - the meal plan (`user_state.meal_plan_*`, [MEAL_PLAN.md](MEAL_PLAN.md)): the entries of each day and
+    the plan's change counter. Not in Git; kept by a rebuild, like the shopping lists.
   - `operations`, a cache of completed writes for idempotency. Losing it is harmless: the evidence is
     in the commit trailers, which the server searches for 90 days.
 - **Recipe ids.** A recipe's id is the `id:` value in its YAML front matter when present (a persistent
@@ -174,6 +176,7 @@ and for a file without a usable id, a new random id as for a create). Endpoints 
   `{"full": true}` re-parses every file. A poller does the same every `SIMMER_SYNC_INTERVAL_SECS` (300 s).
   A push webhook from the git server (`POST /api/webhooks/forgejo`, HMAC-signed with
   `SIMMER_WEBHOOK_SECRET`; the route is named after Forgejo, whose format it reads) triggers a sync early.
+  Its body may be 1 MiB; without a webhook secret it is refused (401) before the body is read.
 - Files are read from Git objects, never through the work tree; committed symlinks and submodules are
   never followed. A file that cannot be indexed gets a diagnostic; if an earlier version was indexed,
   that version is still served and marked `stale: true` with the diagnostic attached.
@@ -198,7 +201,9 @@ Both need the AI features only in their "smart" forms; linear scaling needs noth
   - `{"ingredient": "spaghetti", "quantity": "400", "unit": "g"}`: the amount the cook has of one
     ingredient. When the ingredient name occurs more than once, send `occurrence` (the ingredient's
     `index` from the recipe) or get a `400` listing the candidates. The factor is have/anchor after unit
-    conversion.
+    conversion and must be within 0.05 to 20, as for the other targets (the same `400`). An amount that
+    is not a plain number (`inf`, `NaN`, `1e999`, a subnormal such as `1e-320`), zero or negative is a
+    `400` too.
 
   Every target becomes one linear factor `f`; the rest is the same for all three. Linear mode multiplies
   every scalable quantity by `f`; a range (`2-3`, `2 - 3`, `1/2–1`, `2—3`) scales at both ends and keeps
@@ -280,6 +285,8 @@ user in the database; migration 0015, SQLite 0006, drops that table.)
 The server uses its own parser (`src/cooklang.rs`): YAML front matter and `>>` metadata, ingredients
 with quantity, unit, note and modifiers, cookware, timers, comments, sections and notes, steps as
 ordered segments. Quantities are kept verbatim with a numeric value; fixed quantities (`=`) never scale.
+A quantity whose number is not zero or a normal finite number (`inf`, `NaN`, `1e999`, `1e-320`) has no
+numeric value: it reads like a word (`a pinch`) and is neither scaled nor weighed.
 `GET /api/recipes/{id}/cook` returns the stored text; `?normalize=true` regenerates it from the parsed
 model. Metadata edits (tags, categories, ids, form saves) go through `src/metadata_edit.rs`, which
 changes only the affected lines.
@@ -290,6 +297,7 @@ changes only the affected lines.
 |---|---|
 | `src/main.rs` | The command line |
 | `src/server.rs`, `src/setup/` | Start-up, setup mode, the setup and settings API ([SETUP_API.md](SETUP_API.md)) |
+| `src/listen.rs`, `src/overload.rs` | The accept loop (time to send a request head, cap on connections); requests in flight, the request timeout and the long routes, the other load limits ([OPERATIONS.md](OPERATIONS.md#22-limits-and-overload)) |
 | `src/routes.rs`, `src/routes/` | The route table (UI action, endpoint, MCP tool, access rule), the gate, the handlers |
 | `src/access.rs`, `src/features.rs` | Access groups and levels ([ACCESS.md](ACCESS.md)); the AI feature switches |
 | `src/mcp.rs`, `src/mcp_token.rs` | MCP tools (rmcp), thin wrappers over the service; the access token |
@@ -309,6 +317,7 @@ changes only the affected lines.
 | `src/providers.rs` | Provider presets for hosted AI models: the built-in list, the override file `ai-providers.toml`, the quirks the AI client applies ([MCP.md](MCP.md#provider-presets)) |
 | `src/density.rs`, `src/service/weights.rs` | Amounts by weight: the density table, name matching, conversion, the model lookup; the cache and its admin endpoints |
 | `src/shopping/`, `src/service/shopping/`, `src/db/shopping*.rs`, `src/routes/shopping.rs`, `src/mcp/shopping.rs` | Shopping lists ([SHOPPING_LISTS.md](SHOPPING_LISTS.md)): the pure rules about foods and amounts; the service (one write pattern: lock the list, change, add an outbox row); the SQL; the routes ([SHOPPING_API.md](SHOPPING_API.md)); the MCP tools |
+| `src/service/meal_plan.rs` (and `meal_plan/mcp.rs`), `src/db/meal_plan.rs`, `src/routes/meal_plan.rs`, `src/mcp/meal_plan.rs` | The meal plan ([MEAL_PLAN.md](MEAL_PLAN.md)): the service (every write one transaction that raises the plan's change counter first; places in a day; the leftovers rules; one call of several changes for the MCP tool); the SQL; the routes; the two MCP tools |
 | `src/shopping_sync/` | Keeping a list in step with a destination: the `Destination` interface, the dispatcher run by `simmer serve`, the comparison rules, and the types (webhook, Home Assistant, CalDAV) ([SHOPPING_DESTINATIONS.md](SHOPPING_DESTINATIONS.md)) |
 | `src/draft/`, `src/images.rs`, `src/imagegen.rs` | Recipe drafts ([DRAFTS.md](DRAFTS.md)); pictures ([IMAGES.md](IMAGES.md)) |
 | `src/service/imagegen.rs`, `src/service/picture_jobs.rs` | Pictures made by AI; the background jobs that make them for `POST /api/images/generate`, in memory only ([IMAGES.md](IMAGES.md#request-and-answer)) |

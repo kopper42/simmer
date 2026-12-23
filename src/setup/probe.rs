@@ -156,28 +156,28 @@ pub struct StoreTest {
 /// `user@host:path` and `http(s)://` without credentials are accepted: git has transports
 /// that run commands (`ext::`), and a password never belongs in the address.
 pub fn check_repo_url(url: &str) -> Result<(), String> {
+    const NOT_GIT: &str = "the address is not a git address (use ssh://git@host/owner/recipes.git, git@host:owner/recipes.git or file:///path)";
     let u = url.trim();
-    if u.is_empty() || u.starts_with('-') || u.contains(char::is_whitespace) || u.contains("::") {
-        return Err("the address is not a git address (use ssh://git@host/owner/recipes.git, git@host:owner/recipes.git or file:///path)".into());
+    // the store's own rules: a plain path is written file:///path, and its messages name the store
+    if u.is_empty() || u.starts_with('-') || u.starts_with('/') {
+        return Err(NOT_GIT.into());
     }
     if let Some((scheme, _)) = u.split_once("://") {
         if !matches!(scheme, "ssh" | "file" | "https" | "http") {
             return Err(format!("{scheme}:// is not accepted for the recipe store (use ssh://, file:// or https://)"));
         }
-        let parsed = url::Url::parse(u).map_err(|_| "the address is not a valid URL".to_string())?;
-        if parsed.password().is_some() {
+        if url::Url::parse(u).is_ok_and(|p| p.password().is_some()) {
             return Err("the address must not hold a password; use an SSH key (storage.ssh_key) instead".into());
         }
-        if scheme != "file" && parsed.host_str().is_none_or(str::is_empty) {
-            return Err("the address has no host".into());
-        }
-        return Ok(());
     }
-    // scp form: [user@]host:path
-    let ok = u.split_once(':').is_some_and(|(host, path)| {
-        !host.is_empty() && !path.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@')) && !host.starts_with('-')
-    });
-    if ok { Ok(()) } else { Err("the address is not a git address (use ssh://git@host/owner/recipes.git, git@host:owner/recipes.git or file:///path)".into()) }
+    // the rest are the rules of every git address the server uses (the import's too)
+    match crate::git::remote::parse(u) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let m = e.to_string();
+            if m == crate::git::remote::NOT_AN_ADDRESS { Err(NOT_GIT.into()) } else { Err(m.replace("`git.url`", "the address")) }
+        }
+    }
 }
 
 /// A store to test: its address, branch and SSH files.
@@ -208,12 +208,18 @@ pub fn store_of(req: &StoreTest, cfg: &Config) -> Result<Store, ApiError> {
     if branch.starts_with('-') || branch.contains(char::is_whitespace) || branch.contains("..") {
         return Err(bad_request("that is not a branch name"));
     }
-    let file = |given: &Option<String>, configured: &Option<PathBuf>| match text(given) {
-        Some(p) => Some(PathBuf::from(p)),
-        None if named => None,
-        None => configured.clone(),
+    let file = |field: &str, given: &Option<String>, configured: &Option<PathBuf>| {
+        let p = match text(given) {
+            Some(p) => Some(PathBuf::from(p)),
+            None if named => None,
+            None => configured.clone(),
+        };
+        if let Some(p) = &p {
+            crate::git::check_ssh_path(p).map_err(|why| bad_request(format!("{field}: {why}")))?;
+        }
+        Ok::<_, ApiError>(p)
     };
-    Ok(Store { url, branch, ssh_key: file(&req.ssh_key, &cfg.git_ssh_key), known_hosts: file(&req.known_hosts, &cfg.git_known_hosts) })
+    Ok(Store { url, branch, ssh_key: file("ssh_key", &req.ssh_key, &cfg.git_ssh_key)?, known_hosts: file("known_hosts", &req.known_hosts, &cfg.git_known_hosts)? })
 }
 
 /// How long one git command of a test may take.
@@ -228,15 +234,15 @@ async fn git(store: &Store, dir: Option<&Path>, args: &[&str]) -> Result<std::pr
     }
     c.args(["-c", "core.quotepath=off", "-c", "commit.gpgsign=false", "-c", "credential.helper="]);
     c.args(args);
-    let mut ssh = String::from("ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10");
-    if let Some(k) = &store.ssh_key {
-        ssh.push_str(&format!(" -i {}", k.display()));
-    }
-    if let Some(h) = &store.known_hosts {
-        ssh.push_str(&format!(" -o UserKnownHostsFile={}", h.display()));
-    }
-    c.env("GIT_SSH_COMMAND", ssh)
-        .env("GIT_TERMINAL_PROMPT", "0")
+    // the paths travel in the environment, never in the command text (`crate::git::apply_ssh`);
+    // neither the service account's git nor its ssh configuration applies to a test
+    crate::git::apply_ssh(
+        &mut c,
+        store.ssh_key.as_deref(),
+        store.known_hosts.as_deref(),
+        crate::git::SshOptions { connect_timeout_secs: Some(10), ignore_global_git_config: true },
+    );
+    c.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "ssh:file:https:http")
         .env("GIT_AUTHOR_NAME", "Simmer")
         .env("GIT_AUTHOR_EMAIL", crate::config::DEFAULT_AUTHOR_EMAIL)
@@ -1059,6 +1065,13 @@ pub async fn test_ai(t: &AiTarget) -> Report {
         r.fail("endpoint", format!("the endpoint answered {}: it wants a key, or does not accept this one", status.as_u16()));
         return r;
     }
+    if status.is_redirection() {
+        // the requests the AI features send do not follow it either (crate::llm::redirect_message)
+        let to = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).and_then(|l| resp.url().join(l).ok());
+        let to = to.map(|u| format!(" to {}", crate::draft::fetch::loggable(&u))).unwrap_or_default();
+        r.fail("endpoint", format!("the endpoint answered with a redirect{to} ({status}); Simmer does not follow redirects, set the address it points to"));
+        return r;
+    }
     let listed: Option<Vec<Listed>> = if status.is_success() {
         limited_body(resp).await.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| read_list(&v))
     } else {
@@ -1260,12 +1273,9 @@ async fn make_picture(r: &mut Report, t: &AiTarget, model: &str) {
     };
     let took = start.elapsed();
     // decoding and scaling is CPU work: on the blocking pool, as the other pictures
-    let small = crate::blocking::run(&crate::blocking::PICTURE, move || -> Option<Vec<u8>> {
-        let img = image::load_from_memory(&bytes).ok()?;
-        let mut out = std::io::Cursor::new(Vec::new());
-        img.thumbnail(320, 320).to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
-        Some(out.into_inner())
-    })
+    // decoded with the limits of every picture (crate::imagegen), a large one alone on the lane
+    let gate = crate::imagegen::gate_for(&bytes);
+    let small = crate::blocking::run_picture(gate, move || -> Option<Vec<u8>> { crate::imagegen::preview_jpeg(&bytes, 320).ok() })
     .await
     .ok()
     .flatten();
@@ -1560,6 +1570,17 @@ mod tests {
         for bad in ["", "ext::sh -c id", "ext::id", "--upload-pack=id", "-oProxyCommand=id", "https://me:pw@git.example.org/r.git", "ssh://git:pw@host/r.git", "git://host/r.git", "ftp://host/r.git", "ssh:///r.git", "host with space:r", "/srv/recipes.git", "recipes"] {
             assert!(check_repo_url(bad).is_err(), "{bad}");
         }
+        // the live server's store, IPv6 in brackets, and the same rules as the import (git::remote)
+        for ok in ["ssh://git@git.example.org:222/owner/recipes.git", "ssh://git@[2001:db8::1]:222/me/r.git", "git@[2001:db8::1]:me/r.git", "git_user@git.example.org:me/r.git"] {
+            assert_eq!(check_repo_url(ok), Ok(()), "{ok}");
+        }
+        // git dials port 2222 for the bracket form: refused, as for the import
+        for bad in ["git@[git.example.org:2222]:me/r.git", "[git.example.org:2222]:r.git", "SSH://git@host/r.git", "ssh://git@ho!st/r.git", "ssh://g$t@host/r.git", "file://elsewhere/srv/r.git", "g$t@host:r.git"] {
+            assert!(check_repo_url(bad).is_err(), "{bad}");
+            assert!(crate::git::remote::parse(bad).is_err(), "the import refuses it too: {bad}");
+        }
+        assert_eq!(check_repo_url("recipes").unwrap_err(), "the address is not a git address (use ssh://git@host/owner/recipes.git, git@host:owner/recipes.git or file:///path)");
+        assert!(check_repo_url("ssh://git:pw@host/r.git").unwrap_err().contains("storage.ssh_key"));
     }
 
     #[test]

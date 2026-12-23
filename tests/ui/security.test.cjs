@@ -1,6 +1,7 @@
 'use strict';
 // Data containing HTML or script must render as inert text everywhere it is shown; the page
-// runs under a strict CSP (the stub sends the same policy the server will) with no inline code.
+// runs under a strict CSP (the stub sends the policy the server sends, PAGE_CSP in
+// src/security_headers.rs) with no inline code.
 const { test, after } = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');

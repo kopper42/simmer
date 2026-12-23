@@ -11,6 +11,9 @@
 //! The gate of `/mcp` asks [`McpTokenStore::matches`] on every request, so a replaced token
 //! stops working with the next request. Whether `/mcp` answers at all is `mcp.mode`
 //! (src/features.rs); a token does not change the mode.
+//!
+//! Wrong tokens are counted per client address ([`WrongTokens`]): past the limit the gate
+//! answers 429 instead of 401. The token is compared first, so the right one always gets in.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +23,7 @@ use base64::Engine;
 
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
+use crate::fixed_window::{Bucket, FixedWindow, WhenFull};
 
 /// Bytes read from the system's random source for a generated token (256 bits).
 const TOKEN_BYTES: usize = 32;
@@ -37,6 +41,9 @@ pub struct McpTokenStore {
     live: RwLock<Option<String>>,
     /// One generation at a time, so the file and the live value cannot end up different.
     writing: Mutex<()>,
+    /// Wrong tokens per client address. Kept here so that a settings change, which keeps this
+    /// store, does not reset the count.
+    pub wrong: WrongTokens,
 }
 
 impl std::fmt::Debug for McpTokenStore {
@@ -56,7 +63,7 @@ impl McpTokenStore {
             Some(t) => (true, Some(t.to_string())),
             None => (false, read_token(&path)),
         };
-        Self { fixed, path, live: RwLock::new(token), writing: Mutex::new(()) }
+        Self { fixed, path, live: RwLock::new(token), writing: Mutex::new(()), wrong: WrongTokens::default() }
     }
 
     /// The token is set in the config file or the environment, so it cannot be replaced here.
@@ -102,6 +109,67 @@ impl McpTokenStore {
         tracing::info!(file = %self.path.display(), replaced = replace, "a new MCP token was generated");
         Ok(token)
     }
+}
+
+/// Wrong bearer tokens one client address may send to `/mcp` per window. Provisional.
+pub const WRONG_TOKENS_PER_ADDRESS: u32 = 10;
+/// Length of that window in seconds. Provisional.
+pub const WRONG_TOKEN_WINDOW_SECS: u64 = 60;
+/// Addresses counted one by one; addresses that find no room share one count. Provisional.
+pub const WRONG_TOKEN_MAX_ADDRESSES: usize = 4096;
+const WRONG_TOKEN_BUCKET: Bucket = Bucket { limit: WRONG_TOKENS_PER_ADDRESS, window: WRONG_TOKEN_WINDOW_SECS };
+
+/// Wrong bearer tokens at `/mcp` per address key ([`crate::auth::login_addr_key`]: an IPv6
+/// address counts as its /64), in the one limiter ([`FixedWindow`]). Addresses that find no
+/// room in a full table share one count ([`WhenFull::Shared`]). Only wrong tokens are counted
+/// and only their answers change: the gate compares a token before it counts, so a stranger
+/// behind the same address cannot lock out a client that has the right one.
+#[derive(Debug)]
+pub struct WrongTokens {
+    hits: Mutex<FixedWindow>,
+    /// Seconds added to the clock; only tests move it ([`WrongTokens::pass_time`]).
+    skew: std::sync::atomic::AtomicU64,
+}
+
+impl Default for WrongTokens {
+    fn default() -> Self {
+        Self { hits: Mutex::new(FixedWindow::new(WRONG_TOKEN_MAX_ADDRESSES, WhenFull::Shared)), skew: std::sync::atomic::AtomicU64::new(0) }
+    }
+}
+
+impl WrongTokens {
+    /// The clock the gate counts with: seconds since 1970, plus what tests added.
+    pub fn now(&self) -> u64 {
+        crate::auth::now().saturating_add(self.skew.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Count one wrong token from client `addr` (a client key, [`crate::auth::ClientAddr`])
+    /// at `now`: `Err(seconds until the window ends)` when the address is over its limit. A
+    /// refused one is not counted.
+    pub fn hit(&self, now: u64, addr: &str) -> Result<(), u64> {
+        self.hits.lock().unwrap_or_else(|e| e.into_inner()).hit(now, &crate::auth::login_addr_key(addr), WRONG_TOKEN_BUCKET)
+    }
+
+    /// Move the clock of [`WrongTokens::now`] forward, so a test can see a window end.
+    #[doc(hidden)]
+    pub fn pass_time(&self, secs: u64) {
+        self.skew.fetch_add(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The answer to a wrong token past the limit: 429 `too_many_attempts` in the usual error
+/// shape, with `Retry-After`. It does not say whether the token was close or which check failed.
+pub fn too_many_wrong_tokens(retry_after: u64) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let minutes = retry_after.div_ceil(60).max(1);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    let mut r = (
+        axum::http::StatusCode::TOO_MANY_REQUESTS,
+        axum::Json(serde_json::json!({ "error": { "code": "too_many_attempts", "message": format!("too many wrong tokens from this address; try again in {minutes} {unit}") } })),
+    )
+        .into_response();
+    r.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(retry_after));
+    r
 }
 
 /// 32 bytes from the system's random source as URL-safe text (43 characters, no padding).

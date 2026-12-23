@@ -23,7 +23,8 @@
 #   stop ends it within a few seconds with exit status 0
 #   a restart, and a new container on the same volume, find the recipe again
 #   it runs as another user id (12345:12345) on a folder that user owns
-#   it runs with a read-only root file system (only /data and /tmp writable)
+#   it runs with a read-only root file system (only /data and /tmp writable), no capabilities
+#   and no-new-privileges, as the compose examples run it
 #   yt-dlp and its JavaScript runtime start
 set -uo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." || exit 2
@@ -255,23 +256,26 @@ if ! $is_podman; then
   has "$("$docker" logs "${prefix}foreign" 2>&1)" "/data" "and names the directory"
 fi
 
-section "read-only root file system (--read-only --tmpfs /tmp)"
+section "read-only root file system, no capabilities (--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges)"
 new_volume "${prefix}ro"
-start "${prefix}ro" "${prefix}ro" --read-only --tmpfs /tmp
+start "${prefix}ro" "${prefix}ro" --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges
 eq 200 "$(finish_setup "${prefix}ro")" "setup is finished"
 check "answers 200 on /ready" wait_ready "${prefix}ro"
 eq 201 "$(save_recipe "${prefix}ro" "Read only")" "a recipe is saved"
 check "simmer healthcheck exits 0" "$docker" exec "${prefix}ro" simmer healthcheck
 check "the root file system is read-only" "$docker" exec "${prefix}ro" sh -c '! touch /usr/local/bin/x 2>/dev/null'
+eq "0000000000000000" "$("$docker" exec "${prefix}ro" sh -c 'sed -n "s/^CapBnd:[[:space:]]*//p" /proc/1/status')" "no capability is left, not even in the bounding set"
+eq 1 "$("$docker" exec "${prefix}ro" sh -c 'sed -n "s/^NoNewPrivs:[[:space:]]*//p" /proc/1/status')" "no-new-privileges is in force"
 stop_clean "${prefix}ro"
 eq 0 "$STOP_CODE" "stop: exit status 0"
 
-section "yt-dlp and its JavaScript runtime (read-only, as user 12345)"
+section "yt-dlp and its JavaScript runtime (read-only, no capabilities, as user 12345)"
+hard=(--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --user 12345:12345)
 pinned="$(sed -n 's/^ARG YTDLP_VERSION=//p' Dockerfile)"
-eq "$pinned" "$("$docker" run --rm --read-only --tmpfs /tmp --user 12345:12345 --entrypoint yt-dlp "$image" --version 2>/dev/null)" "yt-dlp --version is the pinned $pinned"
+eq "$pinned" "$("$docker" run --rm "${hard[@]}" --entrypoint yt-dlp "$image" --version 2>/dev/null)" "yt-dlp --version is the pinned $pinned"
 pinned="$(sed -n 's/^ARG DENO_VERSION=//p' Dockerfile)"
-has "$("$docker" run --rm --read-only --tmpfs /tmp --user 12345:12345 --entrypoint deno "$image" --version 2>/dev/null | head -n 1)" "deno $pinned" "deno --version is the pinned $pinned"
-eq 4 "$("$docker" run --rm --read-only --tmpfs /tmp --user 12345:12345 --entrypoint deno "$image" eval 'console.log(2+2)' 2>/dev/null)" "deno runs a script"
+has "$("$docker" run --rm "${hard[@]}" --entrypoint deno "$image" --version 2>/dev/null | head -n 1)" "deno $pinned" "deno --version is the pinned $pinned"
+eq 4 "$("$docker" run --rm "${hard[@]}" --entrypoint deno "$image" eval 'console.log(2+2)' 2>/dev/null)" "deno runs a script"
 has "$("$docker" run --rm --entrypoint sh "$image" -c 'echo $SIMMER_DRAFT_VIDEO_YTDLP')" "/usr/local/bin/yt-dlp" "the server is told where yt-dlp is"
 
 size="$("$docker" image inspect -f '{{.Size}}' "$image")"

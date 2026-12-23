@@ -503,8 +503,8 @@ function refreshSession() {
   return refreshing;
 }
 
-const DOING = Object.freeze({ read: 'read the recipes', add: 'add recipes', modify: 'change recipes', remove: 'delete recipes', note: 'add notes', ai: 'use the AI features', admin: 'use the administration features', shopping_read: 'see the shopping lists', shopping_write: 'change the shopping lists' });
-const FEATURE = Object.freeze({ ask: 'Ask', smart_scale: 'Smart (AI) scaling', drafts: 'Recipe drafts made by AI', picture_gen: 'Pictures made by AI', shopping: 'The shopping list' });
+const DOING = Object.freeze({ read: 'read the recipes', add: 'add recipes', modify: 'change recipes', remove: 'delete recipes', note: 'add notes', ai: 'use the AI features', admin: 'use the administration features', shopping_read: 'see the shopping lists', shopping_write: 'change the shopping lists', meal_plan_read: 'see the meal plan', meal_plan_write: 'change the meal plan' });
+const FEATURE = Object.freeze({ ask: 'Ask', smart_scale: 'Smart (AI) scaling', drafts: 'Recipe drafts made by AI', picture_gen: 'Pictures made by AI', shopping: 'The shopping list', meal_plan: 'The meal plan' });
 
 /**
  * A user-facing sentence for an API error. A 401 also clears the session (the menu then offers

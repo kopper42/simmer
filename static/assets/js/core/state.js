@@ -17,7 +17,9 @@ export const DRAFT_DEFAULTS = Object.freeze({ url: true, text: true, image: true
 export const IMAGE_DEFAULTS = Object.freeze({ max_bytes: 3145728, max_thumb_bytes: 307200, max_per_recipe: 24, types: Object.freeze(['image/jpeg', 'image/png', 'image/webp']) });
 
 /** The access groups of GET /api/me `can` (docs/ACCESS.md section 1). */
-export const GROUPS = Object.freeze(['read', 'add', 'modify', 'remove', 'note', 'ai', 'admin', 'shopping_read', 'shopping_write']);
+export const GROUPS = Object.freeze(['read', 'add', 'modify', 'remove', 'note', 'ai', 'admin', 'shopping_read', 'shopping_write', 'meal_plan_read', 'meal_plan_write']);
+/** The first days of the week the meal plan knows (GET /api/me `meal_plan.week_start`). */
+export const WEEK_STARTS = Object.freeze(['monday', 'sunday', 'saturday']);
 /** The AI features of GET /api/me `ai` (docs/SETTINGS.md `[ai.features]`). */
 export const AI_FEATURES = Object.freeze(['ask', 'smart_scale', 'drafts', 'picture_gen']);
 
@@ -35,6 +37,8 @@ const session = {
   ytdlpUpdate: null,
   // the shopping lists (GET /api/me `shopping`: { enabled, unit_hint, offline }); off until the server says
   shopping: { enabled: false, unit_hint: 'off', offline: false },
+  // the meal plan (GET /api/me `meal_plan`: { enabled, week_start }); off until the server says
+  mealPlan: { enabled: false, week_start: 'monday' },
   // true while the session is the one this browser saved, restored because the server gave no
   // answer (core/offline.js): it has no CSRF token, so nothing can be changed
   offline: false,
@@ -68,6 +72,11 @@ function mcpFrom(mcp, user) {
   if (mcp && typeof mcp === 'object') return { mode: typeof mcp.mode === 'string' ? mcp.mode : 'read-write', token: mcp.token !== false, connect: mcp.connect === true, oidc: mcp.oidc === true, known: true };
   return { mode: 'read-write', token: true, connect: !!user, oidc: false, known: false };
 }
+/** `meal_plan` of /api/me; a server without it (older) has no plan. */
+function mealPlanFrom(m) {
+  const o = m && typeof m === 'object' ? m : {};
+  return { enabled: o.enabled === true, week_start: WEEK_STARTS.includes(o.week_start) ? o.week_start : 'monday' };
+}
 const listeners = { session: new Set(), connection: new Set(), data: new Set(), setup: new Set(), shopping: new Set() };
 let connection = 'ok';
 let authGen = 0;
@@ -88,7 +97,7 @@ function emit(kind, value) {
  * @returns {{ user: string|null, csrf: string|null, admin: boolean, drafts: typeof DRAFT_DEFAULTS, draftsFor: string|null|undefined }}
  */
 export function getSession() {
-  return { ...session, drafts: { ...session.drafts }, images: { ...session.images }, can: { ...session.can }, ai: { ...session.ai }, mcp: { ...session.mcp }, access: session.access ? { ...session.access, levels: { ...session.access.levels } } : null };
+  return { ...session, mealPlan: { ...session.mealPlan }, drafts: { ...session.drafts }, images: { ...session.images }, can: { ...session.can }, ai: { ...session.ai }, mcp: { ...session.mcp }, access: session.access ? { ...session.access, levels: { ...session.access.levels } } : null };
 }
 
 /**
@@ -185,6 +194,19 @@ export const shopping = () => ({ ...session.shopping });
 export const shoppingOn = () => session.shopping.enabled && can('shopping_read');
 
 /**
+ * The meal plan (GET /api/me `meal_plan`): `{ enabled, week_start }`, `week_start` one of
+ * WEEK_STARTS. Off when the server does not say (an older server).
+ * @returns {{ enabled: boolean, week_start: 'monday'|'sunday'|'saturday' }}
+ */
+export const mealPlan = () => ({ ...session.mealPlan });
+
+/**
+ * May this visitor see the meal plan: the switch is on and they have `meal_plan_read`.
+ * @returns {boolean}
+ */
+export const mealPlanOn = () => session.mealPlan.enabled && can('meal_plan_read');
+
+/**
  * Is this the session the browser saved, restored because the server gave no answer when the
  * page started (core/api.js loadSession())? It shows who was logged in and what they may see,
  * but it has no CSRF token: nothing can be changed until the server answers GET /api/me again.
@@ -274,6 +296,7 @@ export function setSession(body, { fromMe = false, offline = false } = {}) {
     session.mcp = mcpFrom(b.mcp, session.user);
     session.ytdlpUpdate = session.admin && typeof b.ytdlp_update === 'string' ? b.ytdlp_update : null;
     session.shopping = { enabled: !!(b.shopping && b.shopping.enabled === true), unit_hint: (b.shopping && typeof b.shopping.unit_hint === 'string') ? b.shopping.unit_hint : 'off', offline: !!(b.shopping && b.shopping.enabled === true && b.shopping.offline === true) };
+    session.mealPlan = mealPlanFrom(b.meal_plan);
   } else {
     // a login through the form: the levels are known, so what this user may do follows from them
     session.can = derivedCan(session.access && session.access.levels, session.user, session.admin);

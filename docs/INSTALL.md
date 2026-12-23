@@ -8,8 +8,8 @@ Three ways of running it are supported. All three are the same program with the 
 | One container with `docker run` | a NAS screen, or a machine without compose | [2](#2-one-container) |
 | The program itself after a git clone | a Linux machine without containers | [3](#3-bare-metal-after-a-git-clone-linux) |
 
-These instructions belong to release **0.1.0-rc.9**. The image is `ghcr.io/kopper42/simmer:0.1.0-rc.9`
-and the files below are downloaded from the tag `v0.1.0-rc.9`, so the instructions, the compose
+These instructions belong to release **0.1.0-rc.10**. The image is `ghcr.io/kopper42/simmer:0.1.0-rc.10`
+and the files below are downloaded from the tag `v0.1.0-rc.10`, so the instructions, the compose
 files and the image always match. [The releases page](https://github.com/kopper42/simmer/releases)
 lists newer ones; each has its own copy of this file.
 
@@ -49,7 +49,7 @@ Each example is one directory under [`deploy/compose/`](../deploy/compose/) with
 |---|---|
 | [`single/`](../deploy/compose/single/compose.yaml) | One container and a named volume. Reachable from this computer only until you say otherwise. Start here. |
 | [`postgres/`](../deploy/compose/postgres/compose.yaml) | The same with PostgreSQL in a second container. The database password is a file secret, never a variable. |
-| [`https-proxy/`](../deploy/compose/https-proxy/compose.yaml) | Behind Caddy, which obtains certificates by itself. The four settings a proxy needs are set; the file's first comment says what to do if you already run a proxy. |
+| [`https-proxy/`](../deploy/compose/https-proxy/compose.yaml) | Behind Caddy, which obtains certificates by itself. The four settings a proxy needs are set; the file's first comment says what to do if you already run a proxy. Anyone who reaches the name can read the recipes and the export unless `access.preset` is `private` (the file says how). |
 
 You need Docker with its compose plugin (`docker compose version` answers), or Podman with
 `podman compose`. No clone and no build: make a directory, download the example into it,
@@ -57,7 +57,7 @@ start it.
 
 ```bash
 mkdir simmer && cd simmer
-curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.9/deploy/compose/single/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.10/deploy/compose/single/compose.yaml
 docker compose up -d
 docker compose logs simmer | grep 'setup code'
 ```
@@ -101,7 +101,10 @@ services:
 **Behind a proxy you already run:** the server needs to know its public address and which
 address the proxy comes from: `SIMMER_PUBLIC_ORIGIN=https://<name>`, `SIMMER_COOKIE_SECURE=true`,
 `SIMMER_TRUSTED_PROXIES=<the proxy's address as the server sees it>`,
-`SIMMER_REQUIRE_HTTPS_LOGIN=true`. [HTTPS_ROLLOUT.md](HTTPS_ROLLOUT.md) explains each.
+`SIMMER_REQUIRE_HTTPS_LOGIN=true`. [HTTPS_ROLLOUT.md](HTTPS_ROLLOUT.md) explains each. What the
+proxy should add against slow or too many requests (a header timeout, a limit per address, a long
+enough read timeout for AI drafts and imports) is in
+[OPERATIONS.md, section 22](OPERATIONS.md#22-limits-and-overload).
 
 ### The setup screen
 
@@ -145,7 +148,7 @@ docker compose ps                                           # "healthy" once it 
 
 ```bash
 docker run -d --name simmer --restart unless-stopped -p 127.0.0.1:8080:8080 \
-  -v simmer-data:/data ghcr.io/kopper42/simmer:0.1.0-rc.9
+  -v simmer-data:/data ghcr.io/kopper42/simmer:0.1.0-rc.10
 docker logs simmer | grep 'setup code'
 ```
 
@@ -196,8 +199,12 @@ cannot use. In practice:
   mount a passwd file that has a line for your number. Repositories reached over `https://`
   and the local repository work under any number.
 
-**Read-only root file system.** `--read-only --tmpfs /tmp` works: the server writes to `/data`
-and `/tmp` and nowhere else.
+**Read-only root file system, no capabilities.** `--read-only --tmpfs /tmp --cap-drop ALL
+--security-opt no-new-privileges` works: the server writes to `/data` and `/tmp` and nowhere
+else, and needs no Linux capability. The compose examples set all of these (`read_only`,
+`tmpfs`, `cap_drop`, `security_opt`), and on the Postgres and Caddy containers what those can
+run with. A `compose.override.yaml` that needs to undo one sets it back there, for example
+`read_only: false`.
 
 **Podman.** The image uses nothing that only Docker has. Rootless Podman works. One
 difference: Podman reads an image's health check only when the image is stored in Docker's
@@ -212,7 +219,7 @@ in `.env`). A self-built image is upgraded by building again, not by `pull`.
 
 ### On a NAS
 
-A NAS screen asks for the same things: the image (`ghcr.io/kopper42/simmer:0.1.0-rc.9`); a folder
+A NAS screen asks for the same things: the image (`ghcr.io/kopper42/simmer:0.1.0-rc.10`); a folder
 mapping from a folder **on the NAS's own disks** to `/data`; a port mapping to 8080;
 optionally variables (`SIMMER_...`) and a user. If the screen sets the user to the owner of the
 folder, that is all. If it does not and the folder does not belong to user 10001, either set
@@ -244,11 +251,14 @@ OpenSSL headers and `git`. On Debian or Ubuntu: `sudo apt install build-essentia
 libssl-dev git` (the only step that needs root, and only if they are missing).
 
 ```bash
-git clone --branch v0.1.0-rc.9 https://github.com/kopper42/simmer.git simmer && cd simmer
+git clone --branch v0.1.0-rc.10 https://github.com/kopper42/simmer.git simmer && cd simmer
 cargo build --release          # a few minutes; the result is target/release/simmer
 ```
 
-The web UI is inside that one file. At run time it needs `git` on the `PATH`, the system's
+The web UI is inside that one file. At run time it needs `git` on the `PATH` (2.37 or newer
+recommended: an older git works for everything but the import from an https:// or http://
+git address, which it refuses, because only from 2.37 on can git be told which checked address
+to connect to; the server logs the version at start), the system's
 OpenSSL 3 and CA certificates, `ssh` only for a recipe repository reached over ssh, and
 `yt-dlp` with `deno` only for video links.
 
@@ -379,7 +389,7 @@ For `docker run` (section 2) the same with the container's own volume:
 
 ```bash
 docker stop simmer
-docker run --rm --volumes-from simmer --entrypoint tar ghcr.io/kopper42/simmer:0.1.0-rc.9 czf - -C /data . > simmer-data-$(date +%F).tar.gz
+docker run --rm --volumes-from simmer --entrypoint tar ghcr.io/kopper42/simmer:0.1.0-rc.10 czf - -C /data . > simmer-data-$(date +%F).tar.gz
 docker start simmer
 ```
 
@@ -398,7 +408,7 @@ a database of its own in between:
 
 ```bash
 mkdir simmer && cd simmer
-curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.9/deploy/compose/single/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.10/deploy/compose/single/compose.yaml
 # put back .env and compose.override.yaml, if you had them
 docker compose run --rm --no-deps -T --entrypoint tar simmer xzf - -C /data < simmer-data-<date>.tar.gz
 docker compose up -d
@@ -419,7 +429,7 @@ docker compose up -d
 ```
 
 For `docker run`: `docker volume create simmer-data`, then
-`docker run --rm -i -v simmer-data:/data --entrypoint tar ghcr.io/kopper42/simmer:0.1.0-rc.9 xzf - -C /data < simmer-data-<date>.tar.gz`,
+`docker run --rm -i -v simmer-data:/data --entrypoint tar ghcr.io/kopper42/simmer:0.1.0-rc.10 xzf - -C /data < simmer-data-<date>.tar.gz`,
 then the `docker run -d ...` of section 2.
 
 Restoring from a recipe export instead: install, finish the setup screen, Import the archive

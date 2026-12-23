@@ -10,8 +10,32 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+## [0.1.0-rc.10] - 2026-12-23
+
+A release candidate for 0.1.0: what changed since 0.1.0-rc.9. It is a security release: every
+installation of 0.1.0-rc.9 or older should upgrade (see **Security**). Until an installation
+is upgraded, `access.preset = "private"` closes the faults that need no sign-in. The
+database changes (see **Upgrading**).
+
 ### Added
 
+- `server.frame_origins` (`SIMMER_FRAME_ORIGINS`) names the sites that may show Simmer inside
+  a frame, for example a Home Assistant dashboard panel
+  ([docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md)). It is changed in Settings without a
+  restart; empty (the default) keeps framing refused. Only the page itself may then be
+  framed. A login carries into the frame only when both pages are on the same site.
+- **A meal plan, behind its own switch.** A plan of what the household cooks on which day:
+  a recipe with its servings, leftovers of a meal on the same or a later day, or a note. The
+  page `#/plan` shows two weeks, this one and the next; entries are added from a day or from a
+  recipe's More menu, moved with the Move dialog or by dragging with a mouse (the dragged card is slightly
+  tipped), and a move or a remove can be undone.
+  **Build shopping list** puts the recipes of a range of days on a list and shows first what
+  it will do. Building again updates the list: recipes that left the plan come off, changed
+  servings are rescaled, and what was changed, removed or bought on the list stays as it is.
+  Two MCP tools, `meal_plan_get` and `meal_plan_set`, and `plan` in the two tools that add
+  recipes to a list. The plan is in the backup. Settings `[meal_plan] enabled` (off by
+  default, changed in Settings without a restart) and `[meal_plan] week_start`; access groups
+  `meal_plan_read` and `meal_plan_write` ([docs/MEAL_PLAN.md](docs/MEAL_PLAN.md)).
 - **Simmer says that it can be installed as an app.** The menu has "Install app" where the
   browser allows it. In Chrome, Edge and Samsung Internet it opens the browser's own install
   dialog. On an iPhone or iPad, where Apple offers no install dialog, it opens the steps:
@@ -30,6 +54,12 @@ running it on existing data. Read the notes of every release you pass.
   "Shopping list" in the menu. An empty or fully ticked list shows no number. It follows
   ticks at once, lines added from a recipe within a moment, and changes from another device
   at the next page change.
+- **A recipe added from a web page keeps the page's notes.** Many recipe sites put tips
+  under "Notes" in the recipe card ("To use onion powder: ..."). The recipe data a page
+  carries for other programs has no place for them, so they were lost when the page was read
+  without AI. Now the notes of the common recipe cards (Tasty Recipes, WP Recipe Maker,
+  Mediavine Create) are taken from the page itself and added after the steps, one note per
+  line, as plain text. At most 30 notes are taken.
 
 ### Changed
 
@@ -105,14 +135,239 @@ running it on existing data. Read the notes of every release you pass.
   person's own user. It now gives the system service for that case, `apt update` before the
   packages, and the rustup command to run as written.
 
+### Security
+
+- **A file name in the git settings could run a command.** The paths of the ssh key and the
+  known-hosts file were part of the command git hands to a shell, so an administrator who
+  set or tested such a path could run commands as the service account. The paths now reach
+  ssh through the environment, never through the command text. ssh also no longer reads an
+  ssh configuration file, and the store test ignores the service account's git
+  configuration. Who could use it: an administrator. In every release up to 0.1.0-rc.9.
+- **With `access.admin = "user"`, a user could become an administrator through a backup.**
+  The backup with accounts and the accounts part of an import followed the level of the
+  `admin` group where [docs/ACCESS.md](docs/ACCESS.md) promises the administrator role. They
+  need the role now, whatever `access.admin` says, and so do the shopping list and meal plan
+  parts of a backup beyond their own groups. Who could use it: any signed-in user, only on a
+  server with `access.admin = "user"` (not the default). In every release up to 0.1.0-rc.9.
+
+- **A visitor without a login could stall the server or fill its disk.** Several things are
+  limited now ([docs/OPERATIONS.md](docs/OPERATIONS.md), section 22, has every number):
+  - Search text may have at most 256 characters, 32 terms and 8 alternatives joined with
+    `or`; a longer search is answered 400. A huge search could tie up the server and its
+    database connections.
+  - At most 4 exports of the collection run at once, of which 2 without a login; more are
+    answered 503 with `Retry-After`. A download that makes no progress for 30 seconds, or
+    takes more than 15 minutes, is ended, and the space of its temporary file is counted. A
+    client that started many downloads and stopped reading could fill the disk.
+  - At most 256 requests are served at once, of which 64 without a login; more are answered
+    503 `overloaded` with `Retry-After` at once. `/health` and `/ready` are always answered.
+  - An ordinary request must have its answer started within 30 seconds (503 `timed_out`). A
+    change that takes longer goes on and may still be saved. The AI, pictures, imports,
+    exports, the sync and other long routes have no such limit.
+  - A client must send its request head within 10 seconds, and at most 1024 connections are
+    open at once.
+  - The Forgejo webhook refuses a request without a signature, and every request on a server
+    without a webhook secret, before reading the body; its body may be at most 1 MiB.
+  - At most two reads of a recipe's history run at once, `POST /api/backup/export` takes at
+    most 500 recipes, and `POST /mcp` refuses a body over the largest tool input (413).
+
+  Who could use it: anyone who can reach the server, in the default configuration. In every
+  release up to 0.1.0-rc.9.
+
+- **Some inputs could keep a processor core busy for minutes, use up the server's memory or
+  crash a request.**
+  - A web page given for import is read in one pass now. A tag that never closes swallows the
+    rest of the page, as in a browser, and a quote mark opens a quoted value only where an
+    attribute value starts. A page of unclosed tags or of `&` characters could take minutes.
+  - Recipe text that is very large or very repetitive no longer makes the preview, a save,
+    scaling by weight or a tag rename slow, and removing many copies of a tag can no longer
+    crash the request. No limit on a recipe's contents was added.
+  - Scaling to an amount of one ingredient has the same factor range as the other forms (0.05
+    to 20), and `inf`, `NaN` and the like are no longer numbers.
+  - The server decodes pictures up to 40 megapixels and within 320 MiB for all decoding at
+    once; a large picture is decoded alone. A small file that declares a huge picture could
+    use up the memory. A picture over the limit stays stored and shown as it was sent.
+  - The meal plan takes at most 40 entries on a day and reads at most 92 days at once; its
+    days are 1900-01-01 to 9999-12-31 (a far-future day crashed the request); an imported
+    plan meets the same rules as the web API or is refused as a whole, without failing the
+    rest of the import.
+
+  Who could use it: for the page reader, recipe text and pictures, anyone allowed to add or
+  preview recipes, which in the default configuration includes the preview without a login;
+  for the meal plan, a signed-in user, once the plan is switched on. In every release up to
+  0.1.0-rc.9 (the meal plan was never in a release).
+
+- **Import from a git repository could reach addresses inside the network.** The address was
+  checked and then looked up a second time by git, so a host name that answered differently
+  the second time led git to a private address, and git's error text came back to the caller.
+  Over https and http git is now told the checked address and uses no proxy, and a failed
+  clone answers one of a few fixed sentences; git's own words are in the server log. This
+  needs git 2.37 or newer: with an older git the server refuses that form (503) and says so.
+  The address rules are the ones of the recipe store now: IPv6 addresses are accepted,
+  `user@[host:port]:path` and addresses with odd characters in the host or user name are
+  refused. The address 168.63.129.16 is no longer fetched. Who could use it: any user who may
+  import (the `add` group). In every release up to 0.1.0-rc.9.
+- **Importing with the server's own key or from its disk needs the administrator role.**
+  This holds for a git repository over ssh (which uses the server's ssh key), a repository on
+  the server's disk (a path or `file://`), and a folder on the server (`POST /api/import/dir`,
+  `path` on `POST /api/backup/import/source`), whatever `access.admin` says. Uploads, https and
+  http git addresses and web addresses stay with the `add` group. Who could use it: any user
+  who may import. In every release up to 0.1.0-rc.9.
+- **A password could be guessed without limit over IPv6 or from many addresses.** Login
+  attempts were counted per exact address. An IPv6 address now counts as its /64 network, and
+  a name has a limit across all addresses: 20 attempts in 15 minutes, which does not apply to
+  a place the name has logged in from before. A refused attempt is answered 429 with
+  `Retry-After`, never more than 15 minutes ([docs/LOGIN.md](docs/LOGIN.md#too-many-attempts)).
+  Who could use it: anyone who can reach the login. In every release up to 0.1.0-rc.9.
+- **`/ready` and the sync status showed git's error text to everyone.** When the recipe
+  repository could not be reached, the text named its host, ssh user and paths. Both say
+  "cannot reach the recipe repository" now, and so do errors of the API; the detail is in the
+  server log. Who could read it: anyone who can reach the server.
+- **The AI client followed redirects.** A redirect from the AI address would have sent the
+  prompt and the key to another host. A redirect is an error now that asks for the final
+  address, and the settings Test says so.
+- **A stranger could block the setup code, and many addresses could block open editing.**
+  In setup mode, 50 wrong codes a minute stopped the right code from being accepted. The right
+  code is now always accepted; only wrong codes are counted, per address. The limit on changes
+  without a login refused everyone once 10,000 addresses were counted; it now forgets the
+  oldest, and an IPv6 address counts as its /64 network. Logins, setup codes and open editing
+  share one counter. Who could use it: anyone who can reach the server.
+- **The folder import told an administrator about any path on the server.** Different answers
+  said whether a path existed, where a link led and which folders were allowed. Every refusal
+  is one message now, a path outside the import folders is not looked at on disk, and the
+  reason is in the server log.
+- **The AI service's error text reached everyone who may use an AI feature.** Up to 300
+  characters of the service's answer were shown; they could name hosts or repeat the key. The
+  message now gives the status only. The answer goes to the server log on one line with the
+  key masked, and the settings Test for administrators still shows it, masked.
+- **A CalDAV server could send the shopping list's password to another server.** An item
+  address in its answer could name another host, and the next request went there with the
+  login. Every address must now be on the configured server: same scheme, host and port.
+  Answers of CalDAV servers and Home Assistant are read up to 8 MiB. Who could use it: the
+  CalDAV server set as destination, or someone who can alter its answers.
+- **The page sent no browser protection headers.** A mistake in the page that let through
+  someone else's HTML would have run it with the viewer's rights, and the page could be shown
+  inside another site's frame. The page now runs under a strict `Content-Security-Policy`;
+  every other answer sends `default-src 'none'`. Every answer sends
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin` and
+  `X-Frame-Options: DENY`. The answers that show the MCP token or the settings are not kept
+  by browsers or proxies (`Cache-Control: no-store`).
+- **Short secrets were accepted, and wrong tokens at `/mcp` were not limited.** A session
+  secret, MCP token or webhook secret set by the operator with fewer than 32 characters now
+  stops the start, with a message that names the setting. Wrong bearer tokens at `/mcp` are
+  limited to 10 a minute per client address (an IPv6 /64 counts as one); past that they get
+  429 with `Retry-After`. The right token is always accepted. Who could use it: anyone who
+  can reach the server, against an install with a short secret.
+- **Import ran the zip library's less common decoders on uploaded archives.** Import reads
+  standard zip archives only now (stored or deflate entries, no password); the AES, bzip2,
+  deflate64, LZMA, PPMd, xz and zstd decoders are no longer built in. An entry with another
+  method is reported with the method's name. Who could use it: anyone who may import.
+- **The install examples ran with more rights than needed.** The compose files run Simmer
+  with a read-only file system, no capabilities and no way to gain privileges, and Postgres
+  and Caddy with only what they need; they name `postgres:16.16-alpine` and
+  `caddy:2.11-alpine`. Both Caddyfiles send HSTS. The https-proxy example says that reading
+  is open to everyone unless `access.preset = "private"`.
+- **The release workflow held the registry login while it built and tested.** It now logs
+  in only to push, pushes the image id it tested, installs its test packages from the lock
+  file (`npm ci`), and scans a saved copy of the image without the container engine's socket.
+
 ### Upgrading
 
+- The database changes at the first start (migration 0021, SQLite 0012): one table of the
+  places each name has logged in from (`user_state.login_known_address`). Nothing to do on the
+  data, and no recipe is reindexed. Going back to the release before is as described for
+  migration 0020 below; the table stays in `user_state`, unused.
+- Import from a git repository over https or http needs git 2.37 or newer on the server
+  (`git --version`; the server logs the version at start and warns below 2.37). With an older
+  git that form is refused; the recipe store itself and ssh are not affected.
+- People who are not administrators can no longer import from an ssh address, a repository
+  on the server's disk or a folder on the server: they get 403 with a message that points to
+  https. Give them an https address (with a token for a private repository) or have an
+  administrator import. The command line (`simmer import --git`, `simmer import-dir`) is not
+  affected. With `add = anyone`, a visitor without a login can no longer import a folder.
+- A script that read git's message from `/ready` (`checks.remote.error`) or from
+  `/api/sync/status` (`remote_error`) finds a fixed text there; the message is in the journal.
+- If the AI address answers with a redirect, the AI features fail with a message that says
+  so: set the final address.
+- The database changes at the first start (migration 0020, SQLite 0011): the meal plan's
+  tables (`user_state.meal_plan_entry`, `user_state.meal_plan_state`), the table of plan
+  entries a shopping list declined (`user_state.shopping_list_plan_declined`), and two
+  columns on the recipes of a shopping list (`plan_day`, `plan_factor`). They are made whether
+  or not the plan is switched on. Nothing to do on the data, and no recipe is reindexed.
+- Going back to the release before does not work on the upgraded database: both databases
+  refuse migrations newer than the program knows. With PostgreSQL, rebuild the index with the
+  older program ([docs/INSTALL.md](docs/INSTALL.md#going-back-a-version)); the plan's tables
+  and the two columns stay in `user_state`, unused, and the plan is there again after the next
+  upgrade. With SQLite, put back the copy the upgrade made
+  (`backups/simmer-<time>-schema-<N>.db`): it holds nothing written after the upgrade, the
+  plan and also accounts and shopping changes.
+- A backup that holds meal plan data is written in a newer format (archive version 3,
+  user-state document version 5) and cannot be restored into the release before. A backup
+  without such data keeps the old format numbers ([docs/BACKUP.md](docs/BACKUP.md#versions)).
 - Pictures already in the collection keep loading in full until they have a thumbnail. Run
   `simmer make-thumbnails --dry-run` to see which would get one, then `simmer make-thumbnails`
   once (under systemd `sudo simmer-admin make-thumbnails`; with Docker Compose
   `docker compose exec simmer simmer make-thumbnails`): it adds them all in one commit and the
   lists use them at once. Nothing else to do;
   the database and the index format do not change.
+- `storage.ssh_key` and `storage.known_hosts` (`SIMMER_GIT_SSH_KEY`,
+  `SIMMER_GIT_KNOWN_HOSTS`) must be plain paths. A path with white space, `%`, `${`, a quote
+  or a backslash, or one that starts with `~` or `-`, stops the server at start;
+  `simmer check-config` names it. Move or link the file to a plain path before upgrading.
+- ssh no longer reads `~/.ssh/config` or `/etc/ssh/ssh_config` for the server's git. If the
+  address of the recipe repository uses a `Host` alias from such a file, write the real host
+  and port into `storage.repo_url` before upgrading.
+- With `access.admin = "user"`, an ordinary user can no longer download the backup with
+  accounts or import accounts (403, and the button is not shown), and gets the shopping
+  lists and the meal plan in a backup only where their own access groups allow it.
+- **Behind a proxy that reuses connections to Simmer (Caddy does), set the proxy's idle time
+  for them under 10 seconds.** Simmer now closes a connection that has been idle for 10
+  seconds; a proxy that keeps it longer can answer 502 for a request sent at that moment. In
+  Caddy: `keepalive 5s` in the `transport http` block of `reverse_proxy`, as the examples in
+  `deploy/` now have it ([docs/OPERATIONS.md](docs/OPERATIONS.md), section 22). Behind nginx,
+  raise `proxy_read_timeout` for AI drafts and imports (same section).
+- API and MCP clients can now get 503 `overloaded` or `timed_out` with `Retry-After` and
+  should try again; a search over the new limits gets 400 `bad_request` instead of results;
+  a Forgejo webhook payload must stay under 1 MiB.
+- A picture over 40 megapixels (a 48 or 50 megapixel photo sent at full size through the API,
+  MCP or an import), or one of a kind that needs unusually much memory, is still stored and
+  shown as sent but gets no thumbnail made by the server. `simmer make-thumbnails` lists it
+  with the new reason `too_large`, and a picture draft does not keep it as an original. The
+  web app shrinks its own uploads first and is not affected. Thumbnails and shrunk pictures
+  are made by a new resizer and can differ by a shade from those made before
+  ([docs/IMAGES.md](docs/IMAGES.md)).
+- Scaling to an amount of one ingredient refuses a factor outside 0.05 to 20 with the same
+  400 as `factor`.
+- A plan with more than 40 entries on one day or invalid values is refused on import.
+  Ordinary users can import up to 10,000 entries, attributed to them. Administrators and
+  command-line operators can restore larger plans with original authorship even when the
+  `admin` group is off. Export refuses a plan part over the 16 MiB the archive reader accepts.
+- JSON downloads now use the same temporary file and disk budget as ZIP downloads. The
+  `count` field follows `files` in the JSON object.
+- A shopping list destination over CalDAV: a redirect to another port of the same host, or
+  from a port other than 80 to https, is no longer followed. Set
+  `shopping.destination.url` to the final address. A list whose answer is larger than 8 MiB no
+  longer syncs.
+- Scripts that read the text of a refused folder import or of an AI error: both are fixed
+  texts now; the detail is in the server log. A folder path must be absolute.
+- **Check your secrets before upgrading.** A session secret (`auth.session_secret`), MCP
+  token (`mcp.token`) or webhook secret (`storage.webhook_secret`) with fewer than 32
+  characters stops the start. `simmer check-config` of the new version reports it. Make a new
+  one with `openssl rand -hex 32`. A new session secret signs everyone out once; a new MCP
+  token must be given to every assistant; a new webhook secret must be set in the git
+  server's webhook too. Secrets the server made itself are long enough.
+- Simmer can no longer be shown inside a frame of another page (a dashboard panel, for
+  example) unless that page's site is listed in the new setting `server.frame_origins`. A proxy that adds its own `Content-Security-Policy`, `X-Frame-Options` or
+  `Referrer-Policy` should stop doing so; keep HSTS in the proxy.
+- An archive made with another compression method (bzip2, LZMA or zstd in 7-Zip, for
+  example) or protected by a password must be saved again as a standard zip before it is
+  imported. Exports from Simmer are standard zips.
+- The compose examples: an override that writes outside `/data` or `/tmp` needs
+  `read_only: false`. Postgres is named as 16.16: a newer 16.x is an edit of that line, a
+  new major version needs a dump and a restore. Remove the HSTS line from the Caddyfile for
+  a test name or one that is ever served over plain HTTP.
+- `simmer-mcp-stdio` (and `simmer-admin`) run as the user systemd names for the service,
+  not always `recipes`. Without systemd, set `SIMMER_USER`.
 
 ## [0.1.0-rc.9] - 2026-12-19
 
@@ -389,7 +644,7 @@ A release candidate for 0.1.0: what changed since 0.1.0-rc.7. The database is un
 - **An eighth and a sixteenth of a spoon are shown as fractions** (1/8 tsp, 1/16 tsp), not as
   0.13 and 0.06.
 
-## [0.1.0] - not released yet (release candidates 0.1.0-rc.7 to 0.1.0-rc.9)
+## [0.1.0] - not released yet (release candidates 0.1.0-rc.7 to 0.1.0-rc.10)
 
 The first public release. This entry summarises what exists.
 

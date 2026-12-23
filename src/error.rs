@@ -33,6 +33,10 @@ pub struct ConflictDetails {
 pub enum AppError {
     #[error("{0}")]
     BadRequest(String),
+    /// A 400 `bad_request` whose error object carries more fields (`details`), such as the day
+    /// of the entry a meal-plan rule names.
+    #[error("{message}")]
+    BadRequestWith { message: String, details: Box<Map<String, Value>> },
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
@@ -89,6 +93,15 @@ pub enum AppError {
     Busy(String),
     #[error("{0}")]
     Unavailable(String),
+    /// 503 `unavailable` like [`AppError::Unavailable`], for a cause whose text can carry
+    /// internal detail (git stderr with the remote's host, user and paths): clients see
+    /// `message`; `detail` goes to the server log only (see [`AppError::public_message`]).
+    #[error("{message}: {detail}")]
+    UnavailableDetail { message: String, detail: String },
+    /// 503 for load (src/overload.rs): `overloaded` (no free slot) or `timed_out` (no answer
+    /// within the request timeout); `retry_after` becomes `Retry-After` when set.
+    #[error("{message}")]
+    Overloaded { code: &'static str, message: String, retry_after: Option<u64> },
     /// An upstream service answered, but with something unusable (e.g. an oversized LLM reply).
     #[error("{0}")]
     BadGateway(String),
@@ -128,7 +141,7 @@ impl AppError {
 
     pub fn code(&self) -> &'static str {
         match self {
-            AppError::BadRequest(_) => "bad_request",
+            AppError::BadRequest(_) | AppError::BadRequestWith { .. } => "bad_request",
             AppError::NotFound(_) => "not_found",
             AppError::Conflict(_) | AppError::StaleWrite { .. } | AppError::SetConflict { .. } => "conflict",
             AppError::PreviewExpired { .. } => "preview_expired",
@@ -137,12 +150,12 @@ impl AppError {
             AppError::OutcomeUnknown { .. } => "outcome_unknown",
             AppError::NotSaved { .. } => "not_saved",
             AppError::Unprocessable { .. } => "unprocessable",
-            AppError::ImageRefused { code, .. } | AppError::SwitchedOff { code, .. } | AppError::UpstreamRefused { code, .. } => code,
+            AppError::ImageRefused { code, .. } | AppError::SwitchedOff { code, .. } | AppError::UpstreamRefused { code, .. } | AppError::Overloaded { code, .. } => code,
             AppError::MissingPictures { .. } => "missing_pictures",
             AppError::Unauthorized(_) => "unauthorized",
             AppError::Forbidden(_) => "forbidden",
             AppError::Busy(_) => "busy",
-            AppError::Unavailable(_) => "unavailable",
+            AppError::Unavailable(_) | AppError::UnavailableDetail { .. } => "unavailable",
             AppError::BadGateway(_) => "bad_gateway",
             AppError::PayloadTooLarge(_) => "payload_too_large",
             AppError::NoRecipeFound(_) => "no_recipe_found",
@@ -156,7 +169,7 @@ impl AppError {
 
     pub fn status(&self) -> StatusCode {
         match self {
-            AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            AppError::BadRequest(_) | AppError::BadRequestWith { .. } => StatusCode::BAD_REQUEST,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Conflict(_) | AppError::StaleWrite { .. } | AppError::SetConflict { .. } | AppError::PreviewExpired { .. } => StatusCode::CONFLICT,
             AppError::RevisionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
@@ -166,7 +179,7 @@ impl AppError {
             AppError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) | AppError::SwitchedOff { .. } => StatusCode::FORBIDDEN,
             AppError::Busy(_) => StatusCode::TOO_MANY_REQUESTS,
-            AppError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            AppError::Unavailable(_) | AppError::UnavailableDetail { .. } | AppError::Overloaded { .. } => StatusCode::SERVICE_UNAVAILABLE,
             AppError::BadGateway(_) | AppError::UpstreamRefused { .. } => StatusCode::BAD_GATEWAY,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::NoRecipeFound(_) | AppError::UrlNotAllowed(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -185,6 +198,7 @@ impl AppError {
             AppError::Db(_) => Some("internal database error".to_string()),
             AppError::Internal(_) => Some("internal error".to_string()),
             AppError::Git(_) => Some("the recipe repository could not complete the operation".to_string()),
+            AppError::UnavailableDetail { message, .. } => Some(message.clone()),
             AppError::NotSaved { .. } => Some("not saved: the recipe repository did not accept the change; nothing was written, and retrying is safe".to_string()),
             AppError::OutcomeUnknown { .. } => Some(
                 "the change may or may not have been saved; resolve it with GET /api/operations/{operation_id} (MCP: operations_get) before retrying"
@@ -221,7 +235,7 @@ impl AppError {
                     e.extend(m);
                 }
             }
-            AppError::SetConflict { details, .. } | AppError::PreviewExpired { details, .. } => {
+            AppError::SetConflict { details, .. } | AppError::PreviewExpired { details, .. } | AppError::BadRequestWith { details, .. } => {
                 e.extend(details.as_ref().clone());
             }
             AppError::IdempotencyMismatch { operation_id, .. } => {
@@ -270,6 +284,9 @@ impl IntoResponse for AppError {
         let mut r = (self.status(), axum::Json(self.to_json())).into_response();
         if matches!(self, AppError::Busy(_)) {
             r.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(BUSY_RETRY_AFTER_SECS));
+        }
+        if let AppError::Overloaded { retry_after: Some(secs), .. } = self {
+            r.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(secs));
         }
         r
     }

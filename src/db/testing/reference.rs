@@ -56,11 +56,10 @@ pub async fn list_recipes(pool: &Pool, q: &ListQuery) -> AppResult<RecipeList> {
         Pool::Pg(p) => p,
         Pool::Sqlite(db) => {
             let pool = &db.pool;
-            let text = q.q.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             let tags = q.tag_filters();
             let category = q.category.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_lowercase);
             let ingredient = q.ingredient.as_deref().filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_lowercase());
-            let s = sqlite::search(text.as_deref(), 7, &search_words::expansions_of(whole, q).await?);
+            let s = sqlite::search(search_words::prepare(whole, q).await?.as_ref(), 7);
             let sql = format!(
                 "{with}SELECT {cols}, count(*) OVER() AS total
                  FROM recipes r LEFT JOIN index_diagnostics d ON d.path = r.path{join}
@@ -127,9 +126,8 @@ pub async fn facet_rows(pool: &Pool, q: &ListQuery) -> AppResult<Vec<(Vec<String
     let pool = match pool {
         Pool::Pg(p) => p,
         Pool::Sqlite(db) => {
-            let text = q.q.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             let ingredient = q.ingredient.as_deref().filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_lowercase());
-            let s = sqlite::search(text.as_deref(), 2, &search_words::expansions_of(whole, q).await?);
+            let s = sqlite::search(search_words::prepare(whole, q).await?.as_ref(), 2);
             let sql = format!(
                 "{with}SELECT (SELECT json_group_array(t.name_key) FROM recipe_tags rt JOIN tags t ON t.id = rt.tag_id
                                 WHERE rt.recipe_path = r.path AND t.kind = 'tag') AS tags,

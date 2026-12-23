@@ -5,12 +5,19 @@
 //!
 //! * **A git repository** is cloned with the `git` command (`--depth 1 --single-branch
 //!   --no-tags`, no submodules) into the upload's own directory, within
-//!   `IMPORT_GIT_TIMEOUT_SECS`. `https://` and `http://` addresses must resolve to public
-//!   addresses unless `IMPORT_GIT_ALLOW_PRIVATE` is on; so must the host of `ssh://` and
-//!   `user@host:path` addresses, which use the server's own ssh key and known hosts. Only the
-//!   one transport of the address is allowed to git, and redirects are not followed, so the
-//!   checked address cannot be swapped for another by the remote. A `file://` address or a
-//!   path must be inside `IMPORT_ROOTS`. A user name and password (or token) go to git through
+//!   `IMPORT_GIT_TIMEOUT_SECS`. The address is read by [`crate::git::remote::parse`], the
+//!   same rules as the recipe store's address. `https://` and `http://` addresses must resolve
+//!   to public addresses unless `IMPORT_GIT_ALLOW_PRIVATE` is on, and git is then told the
+//!   checked address (`http.curloptResolve`), so a host name that resolves to another address
+//!   the second time is not followed there; no proxy is used for them, and git older than 2.37
+//!   (which cannot be told) refuses this form ([`crate::git::version`]). The host of `ssh://`
+//!   and `user@host:path` addresses is checked the same way but not pinned (ssh has no such
+//!   switch; the server's own key and strict known hosts apply). Only the one transport of the
+//!   address is allowed to git, and redirects are not followed, so the checked address cannot
+//!   be swapped for another by the remote. A failed clone answers one of a few fixed sentences;
+//!   git's own words go to the server log only, so the answer says nothing about the network
+//!   beyond the address that was typed. A `file://` address or a path must be inside
+//!   `IMPORT_ROOTS`. A user name and password (or token) go to git through
 //!   an inline credential helper that reads them from the environment of that one process:
 //!   never in the address, the arguments, a log, `upload.json` or the report. A clone larger
 //!   than `IMPORT_UNPACKED_MAX_BYTES` or with more than `IMPORT_ARCHIVE_MAX_ENTRIES` files is
@@ -18,6 +25,7 @@
 //! * **A folder** must be inside `IMPORT_ROOTS` after its links are resolved (the rule of
 //!   `POST /api/import/dir`), and is read in place.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -25,6 +33,7 @@ use std::time::Duration;
 use super::{resolve_import_dir, AppService};
 use crate::backup::{clean_entry_name, tree_size, Origin, Staged};
 use crate::error::{AppError, AppResult};
+use crate::git::remote::Remote;
 use crate::models::BulkOptions;
 
 /// Longest address, branch name, folder name, user name or password accepted.
@@ -75,15 +84,14 @@ pub struct SourceRules {
     pub any_path: bool,
 }
 
-/// The address of a repository, sorted by transport.
-#[derive(Debug, PartialEq, Eq)]
-enum Remote {
-    /// `http` or `https`: the address to give git and the one to show.
-    Http { scheme: &'static str, url: url::Url },
-    /// `ssh://...` or `user@host:path`: the address as given, its host and port.
-    Ssh { given: String, host: String, port: u16 },
-    /// `file://...` or a path.
-    Local(String),
+/// What a test puts in place of what the server finds out itself. The server never sets it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CloneHooks {
+    /// The address git is told for an https/http host name, instead of [`crate::draft::fetch::check_host`]'s.
+    pub pin: Option<SocketAddr>,
+    /// The installed git's version, instead of [`crate::git::version::installed`].
+    pub git_version: Option<Option<crate::git::version::Version>>,
 }
 
 fn field(name: &str, v: &str) -> AppResult<()> {
@@ -96,67 +104,25 @@ fn field(name: &str, v: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn parse_remote(raw: &str) -> AppResult<Remote> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Err(AppError::BadRequest("`git.url` is empty: give the address of a git repository".into()));
-    }
-    field("git.url", raw)?;
-    if raw.starts_with('-') {
-        return Err(AppError::BadRequest("`git.url` cannot start with `-`".into()));
-    }
-    if raw.starts_with('/') {
-        return Ok(Remote::Local(raw.to_string()));
-    }
-    if let Some((scheme, _)) = raw.split_once("://") {
-        let url = url::Url::parse(raw).map_err(|_| AppError::BadRequest("`git.url` is not a valid address".into()))?;
-        let scheme = scheme.to_ascii_lowercase();
-        return match scheme.as_str() {
-            "http" | "https" => {
-                if !url.username().is_empty() || url.password().is_some() {
-                    return Err(AppError::UrlNotAllowed(
-                        "addresses with a user name or password in them are not used; give the user name and password (or token) in their own fields".into(),
-                    ));
-                }
-                if url.host().is_none() {
-                    return Err(AppError::BadRequest("the address has no host".into()));
-                }
-                Ok(Remote::Http { scheme: if scheme == "http" { "http" } else { "https" }, url })
-            }
-            "ssh" => {
-                if url.password().is_some() {
-                    return Err(AppError::UrlNotAllowed("addresses with a password in them are not used".into()));
-                }
-                let host = url.host_str().ok_or_else(|| AppError::BadRequest("the address has no host".into()))?.to_string();
-                Ok(Remote::Ssh { given: raw.to_string(), host, port: url.port().unwrap_or(22) })
-            }
-            "file" => {
-                if url.host_str().is_some_and(|h| !h.is_empty() && h != "localhost") {
-                    return Err(AppError::UrlNotAllowed("a file:// address must name a folder on this server".into()));
-                }
-                let path = url.to_file_path().map_err(|_| AppError::BadRequest("the file:// address is not a path".into()))?;
-                Ok(Remote::Local(path.to_string_lossy().to_string()))
-            }
-            other => Err(AppError::UrlNotAllowed(format!("only https, http, ssh and file addresses (or a path) can be imported, not {other}://"))),
-        };
-    }
-    // git's own transports (`ext::`, `fd::`, ...) are never used
-    if raw.contains("::") {
-        return Err(AppError::UrlNotAllowed("give an https://, http:// or ssh:// address, user@host:path, or a folder on the server".into()));
-    }
-    // the short ssh form: [user@]host:path (no scheme; a host before the first `:`, no `/` in it)
-    if let Some((before, path)) = raw.split_once(':')
-        && !before.contains('/')
-        && !path.is_empty()
+/// The address of a repository to import from: the shared rules
+/// ([`crate::git::remote::parse`]), and no user name in an https/http address (it has its own field).
+fn import_remote(raw: &str) -> AppResult<Remote> {
+    let remote = crate::git::remote::parse(raw)?;
+    if let Remote::Http { url, .. } = &remote
+        && !url.username().is_empty()
     {
-        let host = before.rsplit_once('@').map_or(before, |(_, h)| h);
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        if host.is_empty() || host.contains(':') && url::Host::parse(&format!("[{host}]")).is_err() {
-            return Err(AppError::BadRequest("`git.url` is not a valid address".into()));
-        }
-        return Ok(Remote::Ssh { given: raw.to_string(), host: host.to_string(), port: 22 });
+        return Err(AppError::UrlNotAllowed("addresses with a user name or password in them are not used; give the user name and password (or token) in their own fields".into()));
     }
-    Err(AppError::UrlNotAllowed("give an https://, http:// or ssh:// address, user@host:path, or a folder on the server".into()))
+    Ok(remote)
+}
+
+/// `-c http.curloptResolve=` value that makes git (through curl) connect `host:port` to `at`
+/// and to nothing else.
+fn pin_value(host: &str, port: u16, at: std::net::IpAddr) -> String {
+    match at {
+        std::net::IpAddr::V4(a) => format!("http.curloptResolve={host}:{port}:{a}"),
+        std::net::IpAddr::V6(a) => format!("http.curloptResolve={host}:{port}:[{a}]"),
+    }
 }
 
 /// A path inside a tree: no `..`, not absolute, no empty or hidden component. `None` for an
@@ -184,12 +150,36 @@ fn descend(base: &Path, sub: &str, name: &str) -> AppResult<PathBuf> {
     Ok(p)
 }
 
-/// A short, single-line excerpt of git's complaint (no control characters).
+/// A short, single-line excerpt of git's complaint (no control characters), for the server log.
 fn git_complaint(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).find(|l| l.starts_with("fatal:") || l.starts_with("error:")).or_else(|| text.lines().map(str::trim).rfind(|l| !l.is_empty())).unwrap_or("");
     let line: String = line.chars().filter(|c| !c.is_control()).take(300).collect();
     if line.is_empty() { "git gave no reason".into() } else { line }
+}
+
+/// Tell git the address to connect to (`pin`, from [`pin_value`]), and use no proxy: through a
+/// proxy the proxy resolves the name, and the pin means nothing.
+fn pinned(cmd: &mut tokio::process::Command, pin: &str) {
+    cmd.args(["-c", pin, "-c", "http.proxy="]);
+    for v in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] {
+        cmd.env_remove(v);
+    }
+}
+
+/// The answer to a failed clone: one of a few fixed sentences that name only what the caller
+/// typed (the address, the branch). Git's own words can tell which hosts and ports answer
+/// inside the server's network, so they go to the server log only.
+fn clone_failure(stderr: &[u8], shown: &str, git_ref: Option<&str>) -> AppError {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let msg = if let Some(r) = git_ref.filter(|_| text.contains("remote branch") && text.contains("not found")) {
+        format!("the repository {shown} has no branch or tag {r}; nothing was imported")
+    } else if ["not found", "returned error: 401", "returned error: 403", "returned error: 404", "authentication failed", "could not read username", "could not read password", "permission denied", "does not appear to be a git repository", "access denied", "repository not exported"].iter().any(|w| text.contains(w)) {
+        format!("the repository {shown} was not found, or the server refused access to it (check the address, the user name and the password); nothing was imported")
+    } else {
+        format!("the repository {shown} could not be reached or could not be cloned; nothing was imported")
+    };
+    AppError::FetchFailed(msg)
 }
 
 /// The full commit of `HEAD` in `dir`, when it is a git working tree.
@@ -273,7 +263,13 @@ impl AppService {
     /// Clone `g` into `into`; check its size and drop `.git`. Returns the origin and the
     /// folder to read.
     async fn clone_source(&self, g: &GitSource, rules: SourceRules, into: &Path) -> AppResult<(Origin, PathBuf)> {
-        let remote = parse_remote(&g.url)?;
+        self.clone_source_with(g, rules, into, CloneHooks::default()).await
+    }
+
+    /// [`AppService::clone_source`] with what a test puts in place ([`CloneHooks`]).
+    #[doc(hidden)]
+    pub async fn clone_source_with(&self, g: &GitSource, rules: SourceRules, into: &Path, hooks: CloneHooks) -> AppResult<(Origin, PathBuf)> {
+        let remote = import_remote(&g.url)?;
         let git_ref = match g.git_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(r) => {
                 field("git.ref", r)?;
@@ -294,6 +290,8 @@ impl AppService {
         }
         let with_credentials = username.is_some() || password.is_some();
         let allowed = |ip: std::net::IpAddr| rules.allow_private || crate::draft::fetch::is_public(ip);
+        // `-c http.curloptResolve=...`: the address git must connect to (https/http only)
+        let mut pin: Option<String> = None;
         let (target, shown, protocol) = match &remote {
             Remote::Http { scheme, url } => {
                 // over plain http a password could be read on the way: only where the
@@ -301,8 +299,24 @@ impl AppService {
                 if with_credentials && *scheme == "http" && !rules.allow_private {
                     return Err(AppError::BadRequest("a user name or password is sent over https only; use the https:// address".into()));
                 }
+                // git ignores a key it does not know: below 2.37 the pin would be dropped silently
+                let version = match hooks.git_version {
+                    Some(v) => v,
+                    None => crate::git::version::installed().await,
+                };
+                if !crate::git::version::can_pin(version) {
+                    return Err(AppError::Unavailable(crate::git::version::PIN_MISSING.into()));
+                }
                 let host = url.host().ok_or_else(|| AppError::BadRequest("the address has no host".into()))?;
-                crate::draft::fetch::check_host(host, url.port_or_known_default().unwrap_or(443), &allowed, "IMPORT_GIT_ALLOW_PRIVATE").await?;
+                let port = url.port_or_known_default().unwrap_or(443);
+                let checked = match hooks.pin {
+                    Some(a) => a,
+                    None => crate::draft::fetch::check_host(host.clone(), port, &allowed, "IMPORT_GIT_ALLOW_PRIVATE").await?,
+                };
+                // an IP address is not resolved again; a name is, so git is told the checked address
+                if let url::Host::Domain(d) = host {
+                    pin = Some(pin_value(d, port, checked.ip()));
+                }
                 (url.to_string(), crate::draft::fetch::loggable(url), *scheme)
             }
             Remote::Ssh { given, host, port } => {
@@ -334,6 +348,9 @@ impl AppService {
         // only this one transport; no redirects to another host; no stored credentials
         cmd.args(["-c", "protocol.allow=never", "-c", &format!("protocol.{protocol}.allow=always")])
             .args(["-c", "http.followRedirects=false", "-c", "credential.helper=", "-c", "submodule.recurse=false"]);
+        if let Some(p) = &pin {
+            pinned(&mut cmd, p);
+        }
         if with_credentials {
             // the helper's text is in the arguments; the values are only in this process's environment
             let helper = format!(r#"credential.helper=!f() {{ test "$1" = get || exit 0; printf 'username=%s\npassword=%s\n' "${ENV_USER}" "${ENV_PASS}"; }}; f"#);
@@ -352,14 +369,23 @@ impl AppService {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ASKPASS", "/bin/false")
             .env("SSH_ASKPASS", "/bin/false")
-            .env("GIT_SSH_COMMAND", crate::git::ssh_command(&self.cfg))
             .env("GIT_LFS_SKIP_SMUDGE", "1")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
+            // configuration from the server's own environment would come after ours
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // the server's own key and known hosts, through the environment (never the command text)
+        crate::git::apply_ssh(
+            &mut cmd,
+            self.cfg.git_ssh_key.as_deref(),
+            self.cfg.git_known_hosts.as_deref(),
+            crate::git::SshOptions { ignore_global_git_config: true, ..Default::default() },
+        );
         let secs = self.cfg.security.import_git_timeout_secs;
         let out = match tokio::time::timeout(Duration::from_secs(secs), cmd.output()).await {
             Err(_) => return Err(AppError::FetchFailed(format!("the clone of {shown} did not finish within {secs} seconds (IMPORT_GIT_TIMEOUT_SECS); nothing was imported"))),
@@ -369,7 +395,7 @@ impl AppService {
         if !out.status.success() {
             let why = git_complaint(&out.stderr);
             tracing::info!(url = %shown, reason = %why, "import: the clone failed");
-            return Err(AppError::FetchFailed(format!("the repository {shown} could not be cloned: {why}")));
+            return Err(clone_failure(&out.stderr, &shown, git_ref.as_deref()));
         }
         let commit = head_of(into).await;
         let limits = self.import_limits();
@@ -412,16 +438,49 @@ mod tests {
 
     #[test]
     fn remotes() {
-        assert!(matches!(parse_remote("https://example.org/a/b.git"), Ok(Remote::Http { scheme: "https", .. })));
-        assert!(matches!(parse_remote("git@example.org:team/recipes.git"), Ok(Remote::Ssh { ref host, port: 22, .. }) if host == "example.org"));
-        assert!(matches!(parse_remote("ssh://git@example.org:2222/r.git"), Ok(Remote::Ssh { ref host, port: 2222, .. }) if host == "example.org"));
-        assert!(matches!(parse_remote("file:///srv/r.git"), Ok(Remote::Local(ref p)) if p == "/srv/r.git"));
-        assert!(matches!(parse_remote("/srv/r"), Ok(Remote::Local(_))));
-        for refused in ["https://user:pw@example.org/r.git", "https://user@example.org/r.git", "git://example.org/r.git", "ext::sh -c x", "ftp://example.org/r"] {
-            assert_eq!(parse_remote(refused).unwrap_err().code(), "url_not_allowed", "{refused}");
+        // the shared rules are tested in git::remote; the import adds: no user name in an https address
+        assert!(matches!(import_remote("https://example.org/a/b.git"), Ok(Remote::Http { scheme: "https", .. })));
+        assert!(matches!(import_remote("git@example.org:team/recipes.git"), Ok(Remote::Ssh { .. })));
+        for refused in ["https://user:pw@example.org/r.git", "https://user@example.org/r.git", "http://user@example.org/r.git"] {
+            assert_eq!(import_remote(refused).unwrap_err().code(), "url_not_allowed", "{refused}");
         }
-        for bad in ["", "-u/x", "relative/path", "https://exa mple.org/\n"] {
-            assert!(parse_remote(bad).is_err(), "{bad}");
+        // git dials port 2222 for this one; it was checked on 22
+        assert!(import_remote("u@[host:2222]:p.git").is_err());
+    }
+
+    #[test]
+    fn pins() {
+        assert_eq!(pin_value("git.example.org", 443, "93.184.216.34".parse().unwrap()), "http.curloptResolve=git.example.org:443:93.184.216.34");
+        assert_eq!(pin_value("git.example.org", 8443, "2001:db8::1".parse().unwrap()), "http.curloptResolve=git.example.org:8443:[2001:db8::1]");
+    }
+
+    #[test]
+    fn a_pinned_clone_uses_no_proxy() {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.env("https_proxy", "http://proxy.example:3128");
+        pinned(&mut cmd, "http.curloptResolve=h:443:192.0.2.1");
+        let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        assert_eq!(args, ["-c", "http.curloptResolve=h:443:192.0.2.1", "-c", "http.proxy="]);
+        let removed: Vec<_> = cmd.as_std().get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().to_string()).collect();
+        for v in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] {
+            assert!(removed.iter().any(|r| r == v), "{v} is cleared: {removed:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_clone_says_a_fixed_sentence() {
+        let refused = b"Cloning into '/x'...\nfatal: unable to access 'https://h/r.git/': Failed to connect to 10.0.0.7 port 8080 after 0 ms: Couldn't connect to server\n";
+        let m = clone_failure(refused, "https://h/r.git", None).to_string();
+        assert_eq!(m, "the repository https://h/r.git could not be reached or could not be cloned; nothing was imported");
+        let gone = b"remote: Not Found\nfatal: repository 'https://h/r.git/' not found\n";
+        assert!(clone_failure(gone, "https://h/r.git", None).to_string().contains("was not found, or the server refused access"));
+        let auth = b"fatal: Authentication failed for 'https://h/r.git/'\n";
+        assert!(clone_failure(auth, "https://h/r.git", None).to_string().contains("refused access"));
+        let branch = b"warning: Could not find remote branch nope to clone.\nfatal: Remote branch nope not found in upstream origin\n";
+        assert_eq!(clone_failure(branch, "https://h/r.git", Some("nope")).to_string(), "the repository https://h/r.git has no branch or tag nope; nothing was imported");
+        for m in [clone_failure(refused, "https://h/r.git", None), clone_failure(gone, "https://h/r.git", None)] {
+            let m = m.to_string();
+            assert!(!m.contains("10.0.0.7") && !m.contains("8080") && !m.contains("fatal"), "{m}");
         }
     }
 

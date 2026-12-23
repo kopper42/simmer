@@ -14,7 +14,7 @@
 # Drill steps:
 #   1. refuse unless DBNAME matches the URL, is not in $PROTECTED_DBS (default "recipes") and
 #      the database is empty (--reset drops its public schema first; schema user_state, the
-#      local accounts and the shopping lists, is never dropped),
+#      local accounts, the shopping lists and the meal plan, is never dropped),
 #   2. clone the repository independently (with --ssh-key, the host key must already be pinned
 #      in --known-hosts: StrictHostKeyChecking=yes, which also exercises the pin),
 #   3. run `simmer sync --full` against the empty database: migrations, clone, full index,
@@ -26,13 +26,16 @@
 #      with --baseline, (id, path) pairs and taxonomy match a baseline exported from production,
 #      where database-only tags/categories are reported as the known, expected loss,
 #   5. with --user-state FILE (a backup written by `simmer export-user-state`: the local
-#      accounts and the shopping lists, which are not in the repository), restore it with
-#      `simmer import-user-state` and check that every account of the file is in the database
-#      exactly (name, role, password hash and times) and that every shopping row of the file
-#      (lists, lines, sources, recipes on a list, staples, stores, aisles, what was learned,
-#      settings, history) is in the database by its key; a file without shopping lists (written
-#      before they existed) is a WARN; without --user-state the drill WARNs that user state was
-#      not drilled,
+#      accounts, the shopping lists and the meal plan, which are not in the repository), restore
+#      it with `simmer import-user-state` and check that every account of the file is in the
+#      database exactly (name, role, password hash and times), that every shopping row of the
+#      file (lists, lines, sources, recipes on a list with the plan's day and factor, staples,
+#      stores, aisles, what was learned, settings, history, the plan entries a list declined) is
+#      in the database by its key, and that every meal plan entry of the file is there by its
+#      id, on its day, of its kind and not removed; a file without shopping lists (written
+#      before they existed) is a WARN; a file without a meal plan (nothing was planned, or it
+#      was written before user-state version 5) is said, not counted; without --user-state the
+#      drill WARNs that user state was not drilled,
 #   6. write a report to WORKDIR/report and exit 0 only if every check passed (--strict also
 #      fails on parse diagnostics).
 #
@@ -283,7 +286,9 @@ SELECT (SELECT d.s IS NOT NULL FROM d),
           WHEN 'stores' THEN EXISTS (SELECT 1 FROM user_state.shopping_store x WHERE x.id = (r.e ->> 'id')::uuid)
           WHEN 'aisles' THEN EXISTS (SELECT 1 FROM user_state.shopping_aisle x WHERE x.id = (r.e ->> 'id')::uuid)
           WHEN 'lists' THEN EXISTS (SELECT 1 FROM user_state.shopping_list x WHERE x.id = (r.e ->> 'id')::uuid AND x.name = r.e ->> 'name')
-          WHEN 'list_recipes' THEN EXISTS (SELECT 1 FROM user_state.shopping_list_recipe x WHERE x.id = (r.e ->> 'id')::uuid)
+          WHEN 'list_recipes' THEN EXISTS (SELECT 1 FROM user_state.shopping_list_recipe x WHERE x.id = (r.e ->> 'id')::uuid
+                                           AND (NOT r.e ? 'plan_day' OR x.plan_day IS NOT DISTINCT FROM (r.e ->> 'plan_day')::date)
+                                           AND (NOT r.e ? 'plan_factor' OR x.plan_factor IS NOT DISTINCT FROM (r.e ->> 'plan_factor')::double precision))
           WHEN 'items' THEN EXISTS (SELECT 1 FROM user_state.shopping_item x WHERE x.id = (r.e ->> 'id')::uuid AND x.display_text = r.e ->> 'display_text'
                                     AND (x.removed_at IS NULL) = (r.e ->> 'removed_at' IS NULL) AND (x.checked_at IS NULL) = (r.e ->> 'checked_at' IS NULL))
           WHEN 'item_sources' THEN EXISTS (SELECT 1 FROM user_state.shopping_item_source x WHERE x.id = (r.e ->> 'id')::uuid)
@@ -294,6 +299,8 @@ SELECT (SELECT d.s IS NOT NULL FROM d),
                                                AND x.from_unit = r.e ->> 'from_unit' AND x.to_unit = r.e ->> 'to_unit')
           WHEN 'densities_confirmed' THEN EXISTS (SELECT 1 FROM user_state.shopping_density_confirmed x WHERE x.food_key = r.e ->> 'food_key')
           WHEN 'settings' THEN EXISTS (SELECT 1 FROM user_state.shopping_setting x WHERE x.key = r.e ->> 'key' AND x.value = r.e ->> 'value')
+          WHEN 'plan_declined' THEN EXISTS (SELECT 1 FROM user_state.shopping_list_plan_declined x WHERE x.list_id = (r.e ->> 'list_id')::uuid
+                                            AND x.plan_entry_id = r.e ->> 'plan_entry_id' AND x.why = r.e ->> 'why')
           ELSE true END);
 SQL
 )" || shop_check="error"
@@ -309,9 +316,39 @@ SQL
         fail "user state: $sh_missing of $sh_rows shopping row(s) of the backup are missing or differ after import-user-state"
       fi
     fi
+    # the meal plan (user-state version 5 on): every entry of the file is in the database by its
+    # id, on its day, of its kind and not removed (an import keeps the entries the file does not
+    # have, raises the revision of those it replaces, and empties a leftovers link whose meal is
+    # nowhere, so neither is compared)
+    plan_check="$(q <<SQL
+\\set doc \`cat '$user_state'\`
+WITH d AS (SELECT (:'doc')::jsonb AS doc),
+e AS (
+  SELECT x FROM d, jsonb_array_elements(CASE WHEN (d.doc ->> 'version')::int >= 5 AND jsonb_typeof(d.doc #> '{meal_plan,entries}') = 'array'
+                                             THEN d.doc #> '{meal_plan,entries}' ELSE '[]'::jsonb END) AS x
+)
+SELECT (SELECT (doc ->> 'version')::int >= 5 AND doc ? 'meal_plan' FROM d),
+       (SELECT count(*) FROM e),
+       (SELECT count(*) FROM e WHERE NOT EXISTS (
+          SELECT 1 FROM user_state.meal_plan_entry m
+          WHERE m.id = (e.x ->> 'id')::uuid AND m.day = (e.x ->> 'day')::date AND m.kind = e.x ->> 'kind' AND m.removed_at IS NULL));
+SQL
+)" || plan_check="error"
+    if [ "$plan_check" = error ]; then
+      fail "user state: could not compare the meal plan of the database with $user_state"
+    else
+      IFS=$'\t' read -r mp_present mp_rows mp_missing <<<"$plan_check"
+      if [ "$mp_present" != t ]; then
+        say "user state: $user_state has no meal plan (nothing was planned, or it was written before user-state version 5); not drilled"
+      elif [ "$mp_missing" = 0 ]; then
+        pass "user state: all $mp_rows meal plan entries of the backup restored (each found by its id, day and kind)"
+      else
+        fail "user state: $mp_missing of $mp_rows meal plan entries of the backup are missing or differ after import-user-state"
+      fi
+    fi
   fi
 else
-  warn "no --user-state given: the local accounts and the shopping lists (schema user_state, not in the repository) were not restored or checked"
+  warn "no --user-state given: the local accounts, the shopping lists and the meal plan (schema user_state, not in the repository) were not restored or checked"
 fi
 
 if [ -n "$baseline" ]; then

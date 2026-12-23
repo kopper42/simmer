@@ -495,6 +495,32 @@ async fn import_dir_is_confined_to_import_roots() {
     assert!(resolve_import_dir(&s(&base.path().join("import2")), &roots).await.is_err(), "prefix sibling");
     assert!(resolve_import_dir(&s(&root.join("batch/ok.cook")), &roots).await.is_err(), "not a directory");
     assert!(resolve_import_dir(&s(&root), &[]).await.is_err(), "no roots configured");
+    // every refusal is the same message, naming no path and no root (security review S17)
+    let refused = [
+        s(&outside),
+        format!("{}/batch/../../outside", s(&root)),
+        s(&root.join("escape")),
+        s(&base.path().join("import2")),
+        s(&root.join("batch/ok.cook")),
+        s(&root.join("missing")),
+        "import/batch".to_string(),
+        "./batch".to_string(),
+        String::new(),
+    ];
+    for dir in &refused {
+        let e = resolve_import_dir(dir, &roots).await.unwrap_err();
+        assert!(matches!(&e, simmer::error::AppError::BadRequest(m) if m == simmer::service::IMPORT_DIR_REFUSED), "{dir:?}: {e:?}");
+    }
+    assert!(!simmer::service::IMPORT_DIR_REFUSED.contains(&s(base.path())));
+    // `.` and `..` that stay inside the root are fine
+    let canon = resolve_import_dir(&format!("{}/./batch/sub/..", s(&root)), &roots).await.unwrap();
+    assert_eq!(canon, std::fs::canonicalize(root.join("batch")).unwrap());
+    // a root that is itself a link: the path may be given through the link or its target
+    let via_link = base.path().join("root-link");
+    std::os::unix::fs::symlink(&root, &via_link).unwrap();
+    let link_roots = vec![via_link.clone()];
+    assert!(resolve_import_dir(&s(&via_link.join("batch")), &link_roots).await.is_ok());
+    assert!(resolve_import_dir(&s(&root.join("batch")), &link_roots).await.is_ok());
     let canon = resolve_import_dir(&s(&root.join("batch")), &roots).await.unwrap();
 
     let sec = SecurityConfig { import_max_file_bytes: 100, import_max_total_bytes: 1000, ..Default::default() };

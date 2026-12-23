@@ -45,6 +45,13 @@ const LD_ARRAY: &str = r#"<html><head><script type="application/ld+json">[{"@typ
 const LD_NESTED: &str = r#"<html><head><script type="application/ld+json">{"@type":"WebPage","mainEntity":{"@type":"Recipe","name":"Tea",
  "recipeYield":"1 pot","recipeIngredient":["1 tsp loose tea","500 ml water"],"recipeInstructions":"Boil the water.\nSteep the tea for 4 minutes."}}</script></head></html>"#;
 
+/// A Tasty Recipes card: the notes are only in the page's HTML (schema.org has no notes field).
+const LD_NOTES: &str = r#"<html><head><script type="application/ld+json">{"@type":"Recipe","name":"Lentil Curry","recipeYield":"4",
+ "recipeIngredient":["1 cup red lentils","1 onion"],"recipeInstructions":["Cook the red lentils with the onion."]}</script></head><body>
+<div class="tasty-recipes-notes"><h3>Notes</h3>
+<p><strong>To Use Onion Powder:</strong> Swap the onion for 1 teaspoon of onion powder and add it in step #3.</p>
+<p><strong>To Store:</strong> Keeps 4 days.</p></div></body></html>"#;
+
 const NO_LD: &str = r#"<html><head><title>Granny's Soup</title><script>var x=1;</script></head><body><nav>Home | About</nav>
 <article><h1>Granny's Soup</h1><ul><li>1 onion</li><li>2 carrots</li><li>1 l stock</li></ul>
 <p>Chop the onion and carrots, simmer in the stock for 20 minutes.</p></article><footer>(c)</footer></body></html>"#;
@@ -67,6 +74,7 @@ async fn page_server() -> Pages {
         .route("/ld-array", get(html(LD_ARRAY)))
         .route("/ld-nested", get(html(LD_NESTED)))
         .route("/no-ld", get(html(NO_LD)))
+        .route("/ld-notes", get(html(LD_NOTES)))
         .route("/redirect", get(|| async { (StatusCode::FOUND, [("location", "/ld-graph")]) }))
         .route(
             "/redirect/{n}",
@@ -240,6 +248,25 @@ async fn url_with_json_ld_graph_converts_without_ai() {
     assert_eq!(p["title"], "Weekend Pancakes");
     assert_eq!(p["ingredients"].as_array().unwrap().len(), 5);
     assert_eq!(p["slug"], "weekend-pancakes");
+}
+
+#[tokio::test]
+async fn url_with_recipe_card_notes_keeps_them_as_notes() {
+    let pages = page_server().await;
+    let svc = service_with(|c| c.drafts.url_allow_private = true);
+    let (st, v) = draft(&svc, json!({"source": "url", "url": format!("{}/ld-notes", pages.base)})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["method"], "structured_data");
+    assert_eq!(
+        v["draft"]["body"],
+        "Cook the @red lentils{1%cup} with the @onion{1}.\n\n\
+         > To Use Onion Powder: Swap the onion for 1 teaspoon of onion powder and add it in step #3.\n\n\
+         > To Store: Keeps 4 days.\n"
+    );
+    let p = &v["preview"];
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!(p["ingredients"].as_array().unwrap().len(), 2, "{p}");
+    assert_eq!(p["cookware"].as_array().map_or(0, Vec::len), 0, "{p}");
 }
 
 #[tokio::test]

@@ -28,14 +28,19 @@ impl AppService {
         if src.trim().is_empty() {
             return vec![];
         }
-        // the CPU-bound part (lint and parse) runs on the blocking pool, like the preview's
-        // own parse, so that a large recipe cannot block an async worker
+        // the CPU-bound part (lint and parse) runs on the bounded lane, like the preview's own
+        // parse, so that a large recipe cannot block an async worker; a failure there gives no
+        // warnings, as before
         let text = src.to_string();
-        let (advice, parsed) = tokio::task::spawn_blocking(move || {
-            let mut r = cooklang::parse(&text);
-            r.finalize();
-            (crate::recipe_lint::advisories_parsed(&text, &r), Some(r))
-        })
+        let (advice, parsed) = crate::blocking::run_or(
+            &crate::blocking::COMPUTE,
+            move || {
+                let mut r = cooklang::parse(&text);
+                r.finalize();
+                (crate::recipe_lint::advisories_parsed(&text, &r), Some(r))
+            },
+            |e| crate::error::AppError::Internal(format!("recipe warnings: {e}")),
+        )
         .await
         .unwrap_or_default();
         self.recipe_warnings_parsed(src, advice, parsed.as_ref(), path, editing_path, None).await
@@ -43,7 +48,7 @@ impl AppService {
 
     /// The combining step of [`Self::recipe_warnings`] for a caller that has already parsed
     /// `src` into `recipe` (finalized) and computed its markup `advice`
-    /// ([`crate::recipe_lint::advisories_parsed`], on the blocking pool), as the preview does.
+    /// ([`crate::recipe_lint::advisories_parsed`], on the bounded lane), as the preview does.
     /// `known_refs` reuses a reference lookup already made for this text and path.
     pub(crate) async fn recipe_warnings_parsed(
         &self,

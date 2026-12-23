@@ -14,6 +14,8 @@
 // answers 403 `feature_off`), `opts.mcpMode` ('off' | 'read-only' | 'read-write') and
 // `opts.shopping` ({ enabled, unit_hint, offline }; default off); GET /api/me reports `can`, `access`, `ai`,
 // `shopping` and `mcp` from them (the shopping list endpoints are in stub-shopping.cjs).
+// `opts.mealPlan` ({ enabled, week_start }; default off) is GET /api/me `meal_plan`; the plan's
+// endpoints are in stub-meal-plan.cjs.
 // GET /sw.js is the service worker: with `opts.shopping.offline` (and `enabled`) the worker made
 // from static/sw.js, as build.rs makes it but with the unversioned addresses this stub serves;
 // else static/sw-off.js, the worker that removes itself. It is off by default, so a test that
@@ -71,11 +73,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const cook = require('./cook.cjs');
+// the server's one answer to every refused import folder (src/service.rs IMPORT_DIR_REFUSED)
+const IMPORT_DIR_REFUSED = "the path must name an existing folder inside one of the server's import folders (IMPORT_ROOTS)";
 const PIC = require('./pictures.cjs');
 const SETUP = require('./stub-setup.cjs');
 const YTDLP = require('./stub-ytdlp.cjs');
 const SHOP = require('./stub-shopping.cjs');
 const DEST = require('./stub-shopping-dest.cjs');
+const PLAN = require('./stub-meal-plan.cjs');
 const LOGS = require('./stub-logs.cjs');
 
 const DUMP = require('../fixtures/service-dump.json');
@@ -87,7 +92,8 @@ const SW_OFF = path.resolve(__dirname, '../../../static/sw-off.js');
 /** The marker of the line of static/sw.js that the build writes (build.rs SW_MARKER). */
 const SW_MARKER = '// @simmer-build';
 const ASSETS = path.resolve(__dirname, '../../../static/assets');
-// The policy the page must work under (the server sends the same one, src/routes.rs). Chromium reports every
+// The policy the page must work under (the server sends the same one, PAGE_CSP in src/security_headers.rs;
+// tests/security_headers.rs checks that this line equals it). Chromium reports every
 // violation as a console error, which fails the test, so the whole suite proves CSP readiness.
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const ASSET_TYPES = { '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json', '.png': 'image/png' };
@@ -251,14 +257,14 @@ function pictureRecipes() {
   ];
 }
 
-const GROUPS = ['read', 'add', 'modify', 'remove', 'note', 'ai', 'admin', 'shopping_read', 'shopping_write'];
-// no preset opens the shopping lists to anyone (src/access.rs Preset::level)
+const GROUPS = ['read', 'add', 'modify', 'remove', 'note', 'ai', 'admin', 'shopping_read', 'shopping_write', 'meal_plan_read', 'meal_plan_write'];
+// no preset opens the shopping lists or the meal plan to anyone (src/access.rs Preset::level)
 const PRESETS = {
-  kiosk: { read: 'anyone', add: 'off', modify: 'off', remove: 'off', note: 'off', ai: 'user', admin: 'admin', shopping_read: 'off', shopping_write: 'off' },
-  shared: { read: 'anyone', add: 'user', modify: 'user', remove: 'user', note: 'user', ai: 'user', admin: 'admin', shopping_read: 'user', shopping_write: 'user' },
-  private: { read: 'user', add: 'user', modify: 'user', remove: 'user', note: 'user', ai: 'user', admin: 'admin', shopping_read: 'user', shopping_write: 'user' },
+  kiosk: { read: 'anyone', add: 'off', modify: 'off', remove: 'off', note: 'off', ai: 'user', admin: 'admin', shopping_read: 'off', shopping_write: 'off', meal_plan_read: 'off', meal_plan_write: 'off' },
+  shared: { read: 'anyone', add: 'user', modify: 'user', remove: 'user', note: 'user', ai: 'user', admin: 'admin', shopping_read: 'user', shopping_write: 'user', meal_plan_read: 'user', meal_plan_write: 'user' },
+  private: { read: 'user', add: 'user', modify: 'user', remove: 'user', note: 'user', ai: 'user', admin: 'admin', shopping_read: 'user', shopping_write: 'user', meal_plan_read: 'user', meal_plan_write: 'user' },
 };
-const DOING = { read: 'read recipes', add: 'add recipes', modify: 'change recipes', remove: 'delete recipes', note: 'add notes to recipes', ai: 'use the AI features', admin: 'use the administration features', shopping_read: 'see the shopping lists', shopping_write: 'change the shopping lists' };
+const DOING = { read: 'read recipes', add: 'add recipes', modify: 'change recipes', remove: 'delete recipes', note: 'add notes to recipes', ai: 'use the AI features', admin: 'use the administration features', shopping_read: 'see the shopping lists', shopping_write: 'change the shopping lists', meal_plan_read: 'see the meal plan', meal_plan_write: 'change the meal plan' };
 const FEATURE_LABEL = { ask: 'Ask', smart_scale: 'smart scaling', drafts: 'recipe drafts', picture_gen: 'pictures made by AI', shopping: 'shopping list suggestions' };
 const CHANGES = ['add', 'modify', 'remove', 'note'];
 /** The titles of the sample recipes (samples/*.cook), for POST /api/import/samples. */
@@ -542,6 +548,10 @@ class Stub {
     s.offline = s.enabled === true && s.offline === true;
     return s;
   }
+  /** GET /api/me `meal_plan`: `opts.mealPlan` over the defaults (off, the week from Monday). */
+  mealPlan() {
+    return { enabled: false, week_start: 'monday', ...(this.opts.mealPlan || {}) };
+  }
   mcpMode() { return this.opts.mcpMode || 'read-write'; }
   mcpToken() { return this.opts.mcpToken === undefined ? 'stub-mcp-token' : this.opts.mcpToken; }
   /**
@@ -564,8 +574,21 @@ class Stub {
   mcpTokenOff() { const o = this.oidc(); return !!o && o.enabled && o.shared_token === false; }
   /**
    * The rule of a route (src/routes.rs table): 'always', 'account', or { all: [groups] } /
-   * { any: [groups] }.
+   * { any: [groups] } / { administrator: [groups] } (the role, whatever `admin` says, with
+   * none of the groups off).
    */
+  /**
+   * An import that uses the server itself (a folder, a repository on its disk or over ssh):
+   * the administrator role with `add` not off, as src/routes/backup.rs `server_side_refusal`
+   * answers it. null: allowed.
+   */
+  serverSide(visitor) {
+    const no = this.decide({ administrator: ['add'] }, visitor);
+    if (!no) return null;
+    if (no.kind !== 'forbidden') return this.refusal(no);
+    return { status: 403, body: { error: { code: 'forbidden', group: 'admin', message: "only an administrator may import from an ssh address or from a folder on this server (both use the server's own key or disk); use an https:// address, or ask an administrator" } } };
+  }
+
   ruleOf(method, p, body) {
     const g = (...all) => ({ all });
     if (['/api/login', '/api/logout', '/api/me', '/api/version', '/health', '/ready', '/api/webhooks/forgejo', '/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'].includes(p)) return 'always';
@@ -574,7 +597,7 @@ class Stub {
     if (p === '/api/settings' || p.startsWith('/api/settings/')) return 'account';
     if (p === '/api/accounts' || p.startsWith('/api/accounts/')) return g('admin');
     if (p === '/api/backup/export') return g('read');
-    if (p === '/api/backup/export/full') return g('read', 'admin');
+    if (p === '/api/backup/export/full') return { administrator: ['read', 'admin'] };
     if (p === '/api/backup/import' || p.startsWith('/api/backup/import/')) return g('add');
     if (p === '/api/import/samples') return g('add');
     if (p.startsWith('/api/operations/')) return { any: CHANGES };
@@ -582,7 +605,11 @@ class Stub {
     // shopping lists (docs/SHOPPING_API.md, stub-shopping.cjs): reads `shopping_read`, the rest `shopping_write`
     // the destination (stub-shopping-dest.cjs): `admin`, a sync `shopping_write`
     if (DEST.handles(p)) return DEST.rule(p);
+    // a build from the meal plan (`plan` in the body) also needs `meal_plan_read`
+    if (/^\/api\/shopping\/lists\/[^/]+\/(preview|recipes)$/.test(p) && method === 'POST' && body && body.plan !== undefined) return g('shopping_write', 'meal_plan_read');
     if (p.startsWith('/api/shopping/')) return method === 'GET' ? g('shopping_read') : g('shopping_write');
+    // the meal plan (docs/MEAL_PLAN.md section 4, stub-meal-plan.cjs): reads `meal_plan_read`, the rest `meal_plan_write`
+    if (p === '/api/meal-plan' || p.startsWith('/api/meal-plan/')) return method === 'GET' ? g('meal_plan_read') : g('meal_plan_write');
     if (p === '/api/ask') return g('ai');
     if (/^\/api\/recipes\/[^/]+\/ask$/.test(p)) return g('read', 'ai');
     if (p === '/api/images/generate') return g('modify', 'ai');
@@ -612,6 +639,11 @@ class Stub {
     if (rule === 'account') return visitor === 'anonymous' ? { kind: 'login', group: null } : null;
     const levels = this.levels();
     const one = (group) => (allows(levels[group], visitor) ? null : levels[group] === 'off' ? { kind: 'off', group } : visitor === 'anonymous' ? { kind: 'login', group } : { kind: 'forbidden', group });
+    if (rule.administrator) {
+      const off = rule.administrator.find((group) => levels[group] === 'off');
+      if (off) return { kind: 'off', group: off };
+      return visitor === 'admin' ? null : { kind: visitor === 'anonymous' ? 'login' : 'forbidden', group: 'admin' };
+    }
     if (rule.all) {
       const ds = rule.all.map(one).filter(Boolean);
       return ds.find((d) => d.kind === 'off') || ds[0] || null;
@@ -803,6 +835,7 @@ class Stub {
 
     const r = DEST.handles(u.pathname) ? DEST.route(this, req.method, u, body)
       : u.pathname.startsWith('/api/shopping/') ? (DEST.before(this), SHOP.route(this, req.method, u, body, actor, entry))
+      : u.pathname === '/api/meal-plan' || u.pathname.startsWith('/api/meal-plan/') ? PLAN.route(this, req.method, u, body, actor, entry)
       : u.pathname === '/api/settings/yt-dlp' || u.pathname.startsWith('/api/settings/yt-dlp/')
       ? YTDLP.route(this, req.method, u.pathname, sess)
       : u.pathname === '/api/settings/logs'
@@ -868,6 +901,7 @@ class Stub {
         const levels = this.levels();
         me.ai = this.aiFeatures();
         me.shopping = this.shopping();
+        me.meal_plan = this.mealPlan();
         me.can = Object.fromEntries(GROUPS.map((g) => [g, allows(levels[g], visitor)]));
         me.login = { local: this.localOn(), ldap: (this.opts.access || {}).login !== false };
         me.access = { preset: (this.opts.access || {}).preset || 'shared', login: (this.opts.access || {}).login !== false, levels };
@@ -1256,7 +1290,9 @@ class Stub {
     const levels = this.levels();
     // the shopping part is taken by whoever may change the lists (or an administrator), not a choice
     const shopWrite = visitor === 'admin' || allows(levels.shopping_write, visitor);
-    const can = { use_imported: allows(levels.modify, visitor), definitions: allows(levels.modify, visitor), accounts: visitor === 'admin', shopping: !!up.shopping && shopWrite };
+    // the meal plan part likewise, with `meal_plan_write` (a user's group by default)
+    const planWrite = visitor === 'admin' || allows(levels.meal_plan_write || 'user', visitor);
+    const can = { use_imported: allows(levels.modify, visitor), definitions: allows(levels.modify, visitor), accounts: visitor === 'admin' && levels.admin !== 'off', shopping: !!up.shopping && shopWrite, meal_plan: !!up.meal_plan && planWrite };
     const norm = (t) => String(t).replace(/\r\n/g, '\n').replace(/\n+$/, '');
     const link = (u) => String(u || '').toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[?#].*$/, '').replace(/\/$/, '');
     const existing = [...this.recipes.values()];
@@ -1338,6 +1374,7 @@ class Stub {
       definitions,
       accounts: { present: !!up.accounts, status: !up.accounts ? 'absent' : !can.accounts ? 'not_allowed' : 'available', report: null, error: null },
       shopping: { present: !!up.shopping, status: !up.shopping ? 'absent' : !shopWrite ? 'not_allowed' : 'available', report: null, error: null },
+      meal_plan: { present: !!up.meal_plan, status: !up.meal_plan ? 'absent' : !planWrite ? 'not_allowed' : 'available', report: null, error: null },
     } };
   }
 
@@ -1352,7 +1389,7 @@ class Stub {
     if (this.opts.samplesError) { const e = this.opts.samplesError; return err(e.status || 500, e.code || 'internal', e.message || 'internal error'); }
     const visitor = this.visitorOf(sess);
     const levels = this.levels();
-    const can = { use_imported: allows(levels.modify, visitor), definitions: allows(levels.modify, visitor), accounts: false, shopping: false };
+    const can = { use_imported: allows(levels.modify, visitor), definitions: allows(levels.modify, visitor), accounts: false, shopping: false, meal_plan: false };
     const there = this.samplesAdded;
     const items = SAMPLE_TITLES.map((title, index) => {
       const path = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '.cook';
@@ -1375,6 +1412,7 @@ class Stub {
         : { ...none, changed: true, added_tags: ['sample'], added_categories: ['Desserts'], added_groups: ['Cuisine', 'Course', 'Diet'] },
       accounts: { present: false, status: 'absent', report: null, error: null },
       shopping: { present: false, status: 'absent', report: null, error: null },
+      meal_plan: { present: false, status: 'absent', report: null, error: null },
     } };
   }
 
@@ -1421,7 +1459,7 @@ class Stub {
           const a = this.archives[part.name];
           if (!a) return err(400, 'bad_request', `${part.name} is not a zip archive that can be read`);
           up.kind = a.kind || 'zip';
-          up.manifest = a.manifest || null; up.accounts = !!a.accounts; up.shopping = !!a.shopping; up.definitions = a.definitions || null; up.pictures = a.pictures || 0;
+          up.manifest = a.manifest || null; up.accounts = !!a.accounts; up.shopping = !!a.shopping; up.meal_plan = !!a.meal_plan; up.definitions = a.definitions || null; up.pictures = a.pictures || 0;
           for (const f of a.files || []) {
             if (/\.cook$/i.test(f.name)) take(f.name, f.text, f.converted);
             else up.notes.push({ name: f.name, result: f.result || 'skipped', reason: f.reason || 'not a recipe, a picture or the definitions file; left out' });
@@ -1456,7 +1494,10 @@ class Stub {
           if (sch[2] != null && sch[1].toLowerCase() !== 'ssh') return err(422, 'url_not_allowed', 'addresses with a user name or password in them are not used; give the user name and password (or token) in their own fields');
           host = sch[3];
         } else if (/^[^/:]+@?[^/:]*:./.test(url)) host = url.split(':')[0].split('@').pop();
-        else return err(422, 'url_not_allowed', 'give an https://, http:// or ssh:// address, user@host:path, or a folder on the server');
+        else if (!url.startsWith('/')) return err(422, 'url_not_allowed', 'give an https://, http:// or ssh:// address, user@host:path, or a folder on the server');
+        // ssh (the server's own key), file:// and a path (its disk): the administrator role,
+        // decided after the address is read and before it is used
+        if (!(sch && /^https?$/i.test(sch[1]))) { const no = this.serverSide(visitor); if (no) return no; }
         const priv = /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|\[(::1|f[cd]|fe80))/i;
         if (host && priv.test(host) && !this.opts.importGitAllowPrivate) return err(422, 'url_not_allowed', `${host} resolves to a private, loopback or link-local address; only public addresses are fetched (IMPORT_GIT_ALLOW_PRIVATE)`);
         if (req.git.password && /^http:/i.test(url) && !this.opts.importGitAllowPrivate) return err(400, 'bad_request', 'a user name or password is sent over https only; use the https:// address');
@@ -1467,17 +1508,19 @@ class Stub {
         kind = 'git';
         origin = { url: url.replace(/[?#].*$/, ''), ...(req.git.ref ? { ref: req.git.ref } : {}), ...(req.git.subdir ? { subdir: req.git.subdir } : {}), commit: src.commit || sha('commit' + url) };
       } else {
+        const no = this.serverSide(visitor);
+        if (no) return no;
         const path = String(req.path).trim();
         const roots = this.opts.importRoots || ['/srv/import'];
         if (!roots.some((r) => path === r || path.startsWith(r + '/'))) {
-          return err(400, 'bad_request', `${path} is outside the allowed import roots (${roots.join(', ')}); set IMPORT_ROOTS to allow more`);
+          return err(400, 'bad_request', IMPORT_DIR_REFUSED);
         }
         src = this.folders[path];
-        if (!src) return err(400, 'bad_request', `cannot read ${path}: No such file or directory (os error 2)`);
+        if (!src) return err(400, 'bad_request', IMPORT_DIR_REFUSED);
         kind = 'directory';
         origin = { path, ...(req.subdir ? { subdir: req.subdir } : {}), ...(src.commit ? { commit: src.commit } : {}) };
       }
-      const up = { id: crypto.randomBytes(16).toString('hex'), owner: actor || null, kind, origin, files: [], notes: [], manifest: src.manifest || null, accounts: !!src.accounts, shopping: !!src.shopping, definitions: src.definitions || null, pictures: src.pictures || 0,
+      const up = { id: crypto.randomBytes(16).toString('hex'), owner: actor || null, kind, origin, files: [], notes: [], manifest: src.manifest || null, accounts: !!src.accounts, shopping: !!src.shopping, meal_plan: !!src.meal_plan, definitions: src.definitions || null, pictures: src.pictures || 0,
         expires_at: new Date(Date.now() + 3600e3).toISOString(), applied: new Map() };
       for (const f of src.files || []) {
         if (/\.cook$/i.test(f.name)) {
@@ -1570,9 +1613,10 @@ class Stub {
       if (unknown.length) return err(400, 'bad_request', `unknown field \`${unknown[0]}\``);
       const all = [req.on_certain, req.on_probable, ...Object.values(req.choices || {})].filter((c) => c != null);
       if (all.some((c) => !['keep_mine', 'use_imported', 'keep_both'].includes(c))) return err(400, 'bad_request', 'a choice is keep_mine, use_imported or keep_both');
-      // what the route's rule cannot see: a replacement needs `modify`, the accounts part `admin`
+      // what the route's rule cannot see: a replacement needs `modify`, the accounts part the
+      // administrator role with `admin` not off
       if (all.includes('use_imported')) { const no = this.decide({ all: ['modify'] }, visitor); if (no) return this.refusal(no); }
-      if (req.accounts) { const no = this.decide({ all: ['admin'] }, visitor); if (no) return this.refusal(no); }
+      if (req.accounts) { const no = this.decide({ administrator: ['admin'] }, visitor); if (no) return this.refusal(no); }
       if (!up) return gone();
       if (this.importHold) await this.importHold;
       const key = entry.headers['idempotency-key'];
@@ -1607,6 +1651,12 @@ class Stub {
         report.shopping = { present: true, status: fail ? 'failed' : 'imported', error: fail ? 'shopping.lists[1].name must be a string' : null,
           report: fail ? null : { tables: { lists: { in_file: 2, inserted: 1, replaced: 1, skipped: 0 }, items: { in_file: 5, inserted: 4, replaced: 0, skipped: 1 } },
             skipped: 1, references_cleared: 0, aisles_merged: 1, aisle_orders_renumbered: 1, default_list_kept: '6d29431f-3147-45d2-a78b-9348f783c1f3', lists_touched: 2 } };
+      }
+      // the meal plan part likewise (stub.opts.importMealPlanFail fails it)
+      if (report.meal_plan.status === 'available') {
+        const fail = this.opts.importMealPlanFail;
+        report.meal_plan = { present: true, status: fail ? 'failed' : 'imported', error: fail ? 'meal_plan.entries[0].day must be a day (YYYY-MM-DD)' : null,
+          report: fail ? null : { entries: { in_file: 4, inserted: 3, replaced: 1, skipped: 0 }, references_cleared: 1, change: 7 } };
       }
       if (req.accounts && up.accounts) report.accounts = { present: true, status: this.opts.importAccountsFail ? 'failed' : 'imported', report: this.opts.importAccountsFail ? null : { accounts: 2, user_preferences: 1 }, error: this.opts.importAccountsFail ? 'a row of the accounts file is not valid; nothing of it was imported' : null };
       if (key) up.applied.set(key, clone(report));
@@ -2740,6 +2790,7 @@ function roundSmall(x) {
 function mapAmount(a, f) { return a.sep != null ? { lo: f(a.lo), sep: a.sep, hi: f(a.hi) } : { lo: f(a.lo) }; }
 
 SHOP.install(Stub);
+PLAN.install(Stub);
 DEST.install(Stub);
 
 module.exports = { SETUP_CODE: SETUP.SETUP_CODE, Stub, DUMP, WR, DR, detailFromSource, CSP, PIC, refOf };

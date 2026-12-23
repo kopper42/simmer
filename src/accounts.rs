@@ -332,6 +332,8 @@ pub async fn remove(pool: &Pool, name: &str) -> AppResult<()> {
         return Err(AppError::Conflict(format!("{} is the last administrator and cannot be removed", cur.name)));
     }
     db::accounts::delete(&mut tx, &k).await?;
+    // the places the name logged in from belong to the person who had it (the login limit)
+    db::known_logins::forget_on(&mut tx, &k).await?;
     db::accounts::bump_epoch(&mut tx, &k).await?;
     db::commit(tx).await?;
     tracing::info!(account = %k, "local account removed; its sessions are ended");

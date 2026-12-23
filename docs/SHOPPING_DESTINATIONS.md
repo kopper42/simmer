@@ -7,6 +7,11 @@ then mapped to one list there. The design is section 6 of
 [SHOPPING_LISTS.md](SHOPPING_LISTS.md); the endpoints are in [SHOPPING_API.md](SHOPPING_API.md),
 "Destinations". This page says, for each type, what to enter and what to expect.
 
+Every write to a list reaches the destination as the lines it changed, whatever the write was:
+adding recipes, rescaling or removing one, and building a list from the meal plan, which is one
+change however many recipes it adds, rescales and takes off (its outbox row has the kind
+`plan_applied`). A destination gets lines, never the days of the plan.
+
 ## Home Assistant
 
 Simmer keeps a list in step with a to-do list of Home Assistant, both ways. Tick milk on the
@@ -94,6 +99,8 @@ read at least that often anyway.
 - Simmer reads items with the `todo.get_items` action and `?return_response`, so an old Home
   Assistant whose REST API cannot return action data does not work. It was checked with
   Home Assistant 2026.12.
+- An answer of Home Assistant (or a WebSocket message) larger than 8 MiB is not read, and the
+  sync fails with a message that says so: a list that large cannot be kept in step.
 
 ### Checking it against a real Home Assistant
 
@@ -142,10 +149,15 @@ Use **https**. Simmer sends the password with every request (HTTP Basic). Over p
 anyone on the way can read it; the connection test says so. Plain `http` is fine only when the
 server runs on the same machine or a network you trust.
 
-Simmer never follows a redirect to another server, so the password does not leave the address
-you gave. A redirect on the same server (for example from `http` to `https`) is followed while
-Simmer looks for the lists. If the test says the server "sent ... on to another server", enter
-the address it names.
+Simmer never sends the password to another server, so it does not leave the address you gave.
+"The same server" means the same scheme, host and port; the one step allowed is from `http` to
+`https` on the same host when both use their default port (80 and 443). A redirect on the same
+server is followed while Simmer looks for the lists. If the test says the server "sent ... on to
+another server", enter the address it names. A list, calendar home or task that the server's
+own answer places on another server (another host, port or scheme) is never asked: it is left
+out of the lists, and a sync whose answer names such a task fails with "the CalDAV server named
+an item on another server". An answer larger than 8 MiB is not read either; a list that large
+cannot be kept in step.
 
 ### Nextcloud
 

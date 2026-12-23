@@ -77,10 +77,17 @@ const SPICE_BLEND: f64 = 0.65;
 const LEAVEN_BLEND: f64 = 0.75;
 /// Longest model note kept per occurrence.
 const MAX_NOTE_CHARS: usize = 300;
-/// Smallest factor a `factor` or `servings` target may ask for.
+/// Smallest factor a scale target (`factor`, `servings` or an ingredient amount) may ask for.
 pub const MIN_FACTOR: f64 = 0.05;
-/// Largest factor a `factor` or `servings` target may ask for.
+/// Largest factor a scale target (`factor`, `servings` or an ingredient amount) may ask for.
 pub const MAX_FACTOR: f64 = 20.0;
+
+/// True for a factor every scaling entry accepts: a finite, normal number from
+/// [`MIN_FACTOR`] to [`MAX_FACTOR`], both inclusive. A factor that misses a bound only by
+/// the rounding of a division (a relative 1e-9, as in 1/20 servings) still counts as on it.
+pub fn factor_in_range(f: f64) -> bool {
+    f.is_normal() && f >= MIN_FACTOR * (1.0 - 1e-9) && f <= MAX_FACTOR * (1.0 + 1e-9)
+}
 /// Longest `constraints` text (characters).
 pub const MAX_CONSTRAINT_CHARS: usize = 500;
 /// Longest model note per step, most step notes kept, longest practical text and yield text.
@@ -581,7 +588,7 @@ fn check_factor_range(f: f64, what: &str) -> AppResult<()> {
     if !f.is_finite() || f <= 0.0 {
         return Err(AppError::BadRequest(format!("{what} must be a positive number")));
     }
-    if !(MIN_FACTOR * (1.0 - 1e-9)..=MAX_FACTOR * (1.0 + 1e-9)).contains(&f) {
+    if !factor_in_range(f) {
         return Err(AppError::BadRequest(format!(
             "{what} gives a factor of {}; it must be between {MIN_FACTOR} and {MAX_FACTOR}",
             format_factor(f)
@@ -591,6 +598,10 @@ fn check_factor_range(f: f64, what: &str) -> AppResult<()> {
 }
 
 fn format_factor(f: f64) -> String {
+    // a far-off number (`1e300`, `1e-30`) in an error message stays short
+    if f.is_finite() && f != 0.0 && !(1e-3..1e6).contains(&f.abs()) {
+        return format!("{f:.3e}");
+    }
     let s = format!("{f:.3}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -688,9 +699,17 @@ pub fn resolve_target(recipe: &Recipe, req: &ScaleRequest) -> AppResult<Resolved
     }
     let have_in_anchor = convert(have, have_unit.as_deref(), anchor.unit.as_deref())?;
     let linear = have_in_anchor / anchor_qty;
-    if !linear.is_finite() || linear <= 0.0 {
-        return Err(AppError::BadRequest("the scaling factor must be a positive number".into()));
-    }
+    check_factor_range(
+        linear,
+        &format!(
+            "{} {} of {} instead of {} {}",
+            format_factor(have),
+            have_unit.as_deref().unwrap_or("count"),
+            anchor.name,
+            anchor.quantity.as_deref().unwrap_or("?"),
+            anchor.unit.as_deref().unwrap_or("count")
+        ),
+    )?;
     let target = ScaleTarget {
         kind: ScaleTargetKind::Ingredient,
         factor: linear,
@@ -900,10 +919,11 @@ fn valid_step_notes(obj: Option<&serde_json::Map<String, Value>>, steps: usize) 
 /// `practical` from the model: keys are occurrence ids (`i3`, also `3`) of scalable occurrences.
 fn valid_practical(obj: Option<&serde_json::Map<String, Value>>, ingredients: &[IngredientRef]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
+    let scalable: std::collections::HashSet<usize> = ingredients.iter().filter(|i| is_scalable(i)).map(|i| i.index).collect();
     for (k, v) in obj.into_iter().flatten() {
         let key = k.trim();
         let Ok(n) = key.strip_prefix('i').unwrap_or(key).parse::<usize>() else { continue };
-        if !ingredients.iter().any(|i| i.index == n && is_scalable(i)) {
+        if !scalable.contains(&n) {
             continue;
         }
         if let Some(text) = v.as_str().and_then(|s| clean_advice(s, MAX_PRACTICAL_CHARS)) {

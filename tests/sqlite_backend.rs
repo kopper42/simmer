@@ -78,6 +78,8 @@ async fn a_new_file_is_created_migrated_and_opened_with_the_right_settings() {
         "identity_diagnostics", "image_files", "index_diagnostics", "ingredients", "operations", "recipe_tags",
         "recipe_source_links", "recipes", "recipes_fts", "repo_state", "search_words", "session_epochs", "tags", "user_state_accounts",
         "user_state_density_cache", "user_state_shopping_list", "user_state_shopping_item", "user_state_shopping_outbox",
+        "user_state_meal_plan_entry", "user_state_meal_plan_state", "user_state_shopping_list_plan_declined",
+        "user_state_login_known_address",
     ] {
         assert!(tables.iter().any(|x| x == t), "table {t} is missing: {tables:?}");
     }
@@ -85,7 +87,7 @@ async fn a_new_file_is_created_migrated_and_opened_with_the_right_settings() {
     for t in ["cookware", "steps", "timers", "recipe_images"] {
         assert!(!tables.iter().any(|x| x == t), "the unread table {t} was dropped (migration 0010): {tables:?}");
     }
-    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations WHERE success", &[]).await, 10);
+    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations WHERE success", &[]).await, 12);
     assert_eq!(testing::int(&db.pool, "SELECT max(version) FROM _sqlx_migrations", &[]).await, db::latest_known_migration_of(&db.pool));
     assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM session_epochs WHERE uid = '*' AND epoch > 0", &[]).await, 1, "the global epoch row");
 
@@ -129,14 +131,14 @@ async fn a_new_file_is_created_migrated_and_opened_with_the_right_settings() {
 
     // a second start changes nothing; so do three at once on a brand-new file
     db::migrate(&db.pool).await.unwrap();
-    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 10);
+    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 12);
     let url2 = testing::sqlite_url_in(db.dir.path(), "second");
     let (p1, p2, p3) = (db::connect(&url2).await.unwrap(), db::connect(&url2).await.unwrap(), db::connect(&url2).await.unwrap());
     let (r1, r2, r3) = tokio::join!(db::migrate(&p1), db::migrate(&p2), db::migrate(&p3));
     r1.unwrap();
     r2.unwrap();
     r3.unwrap();
-    assert_eq!(testing::int(&p3, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 10);
+    assert_eq!(testing::int(&p3, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 12);
 
     // a file with a migration this binary does not know is refused, untouched
     testing::execute(&db.pool, "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (99990001, 'from the future', true, x'00', 0)", &[])
@@ -232,9 +234,12 @@ async fn no_search_text_is_a_syntax_error() {
         let ingredients = db::list_ingredients(&db.pool, &IngredientListQuery { q: Some(q.into()), limit: None, offset: None }).await;
         assert!(ingredients.is_ok(), "ingredients {q:?}: {:?}", ingredients.err());
     }
-    // a very long text is answered too (SQLite limits the length of a LIKE pattern)
-    let long = "pasta ".repeat(20_000);
+    // the longest search text allowed is answered; a longer one is refused, not a syntax error
+    let long = "pasta ".repeat(42);
     assert_eq!(search(&db.pool, &long).await, ["garlic-pasta.cook"]);
+    let too_long = db::list_recipes(&db.pool, &ListQuery { q: Some("pasta ".repeat(20_000)), ..Default::default() }).await;
+    assert!(matches!(too_long, Err(simmer::error::AppError::BadRequest(_))), "{:?}", too_long.err());
+    // (SQLite limits the length of a LIKE pattern)
     assert!(db::list_ingredients(&db.pool, &IngredientListQuery { q: Some("x".repeat(60_000)), limit: None, offset: None }).await.unwrap().is_empty());
     // the table is still there
     assert_eq!(db::count_recipes(&db.pool).await.unwrap(), 5);

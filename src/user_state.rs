@@ -1,9 +1,9 @@
 //! The state that is NOT a projection of the recipes repository, as one JSON document: the
-//! local accounts ([`crate::accounts`]) and the shopping lists (docs/SHOPPING_LISTS.md). It
-//! cannot be rebuilt from Git and must be backed up. `simmer export-user-state` prints the
-//! document and `import-user-state <file>` takes it in (docs/OPERATIONS.md, section 10); a
-//! backup archive carries the same document in two parts, the accounts and the shopping lists
-//! (docs/BACKUP.md).
+//! local accounts ([`crate::accounts`]), the shopping lists (docs/SHOPPING_LISTS.md) and the
+//! meal plan (docs/MEAL_PLAN.md). It cannot be rebuilt from Git and must be backed up. `simmer
+//! export-user-state` prints the document and `import-user-state <file>` takes it in
+//! (docs/OPERATIONS.md, section 10); a backup archive carries the same document in three
+//! parts, the accounts, the shopping lists and the meal plan (docs/BACKUP.md).
 //!
 //! Both live in their own Postgres schema, `user_state` (on SQLite: tables with the prefix
 //! `user_state_`), so that dropping and recreating `public` (scripts/rebuild-index.sh, a
@@ -16,13 +16,24 @@
 //! # The document
 //!
 //! ```text
-//! {"format": "recipe-server-user-state", "version": 4, "exported_at": "...",
+//! {"format": "recipe-server-user-state", "version": 5, "exported_at": "...",
 //!  "accounts": [{"name", "password_hash", "role", "created_at", "updated_at"}, ...],
 //!  "shopping": {"stores": [...], "aisles": [...], "lists": [...], "list_recipes": [...],
 //!               "items": [...], "item_sources": [...], "staples": [...], "food_aisles": [...],
 //!               "food_conversions": [...], "densities_confirmed": [...], "settings": [...],
-//!               "item_history": [...]}}
+//!               "item_history": [...], "plan_declined": [...]},
+//!  "meal_plan": {"entries": [...]}}
 //! ```
+//!
+//! # Versions
+//!
+//! Version 5 added the meal plan: the `meal_plan` object, and in `shopping` the columns
+//! `plan_day` and `plan_factor` of `list_recipes` and the table `plan_declined`. A document is
+//! written as version 5 only when it holds one of these ([`EXPORT_VERSION`]); otherwise it is
+//! written as version 4, without those keys ([`EXPORT_VERSION_WITHOUT_PLAN`]), so the release
+//! before the meal plan reads it. A document older than version 5 is read as before: its
+//! `meal_plan`, `plan_day`, `plan_factor` and `plan_declined` are not looked at, so the plan
+//! and those columns stay as they are.
 //!
 //! Each array of `shopping` holds the rows of one table, with the table's column names as keys
 //! (the tables and the form of a value: [`crate::db::shopping_export`]). Removed and ticked
@@ -31,8 +42,12 @@
 //! one installation: the link to a destination (another list app) and its secrets, the
 //! idempotency records of list writes and the outbox.
 //!
-//! A backup archive writes the accounts part without `shopping` and the shopping part without
-//! `accounts` ([`export_parts`]); [`import_parts`] takes the two in one transaction.
+//! A backup archive writes each part with only its own object ([`export_with`]);
+//! [`import_parts_with`] takes them in one transaction.
+//!
+//! `meal_plan.entries` holds the entries that are not removed, with every column but
+//! `removed_at` (the table and the form of a value: [`crate::db::meal_plan_export`]); the
+//! object is left out when there is no entry.
 //!
 //! # Import: all or nothing, merged by key
 //!
@@ -67,6 +82,29 @@
 //!
 //! A recipe on a list is a soft reference (its id and title): a line whose recipe is not in the
 //! collection keeps its stored title.
+//!
+//! The meal plan merges the same way ([`MealPlanReport`]): an entry of the file replaces the
+//! stored entry of the same id (a removed one is there again), others stay, and ids are kept,
+//! because a list's `plan_entry_id` names them. `leftover_of` is set in a second pass, after
+//! every entry is written; one whose meal is in neither the file nor the database is emptied
+//! (`references_cleared`, as the hourly clean-up leaves the leftovers of a meal deleted for
+//! good). A replaced entry gets a revision above both the stored and the file's one, and the
+//! import raises the plan's change counter, so open pages read again. The counter's row is
+//! locked first, before the accounts and the lists.
+//!
+//! The plan's rows meet the rules of the web API before anything is written (security wave 3):
+//! ordinary users may import at most [`crate::service::meal_plan::MAX_IMPORT_ENTRIES`] entries.
+//! Restores by administrators and local operators keep the original authors. All imports allow at most
+//! [`crate::service::meal_plan::MAX_DAY_ENTRIES`] on one day of the file;
+//! [`crate::service::meal_plan::check_entry`] on each row (days 1900-01-01 to 9999-12-31,
+//! factor 0.05 to 20, servings above 0, notes of 1 to 500 characters; what a kind does not use
+//! is emptied). After the merge, in the transaction: leftovers of a meal that is not removed
+//! must name a recipe entry on the same day or before, a meal of the file must not be after
+//! its leftovers, and no day the file puts an entry on may hold more than the day limit. Any
+//! row that fails refuses the whole plan (the message names the first such row and why): a
+//! plan is never half imported. `added_by` is kept only when the import keeps names
+//! ([`import_parts_by`] with `plan_by` `None`: the command line and an administrator's
+//! restore); otherwise every imported entry is attributed to the importing user.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -74,39 +112,114 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::db::meal_plan_export as mx;
 use crate::db::shopping_export::{self as sx, Table, Val};
 use crate::db::{self, Conn, Pool};
 use crate::error::{AppError, AppResult};
 
 /// `format` field of the export file.
 pub const EXPORT_FORMAT: &str = "recipe-server-user-state";
-/// `version` field of the export file. Version 2 added `accounts` (the local accounts, with
-/// password hashes, never passwords). Version 3 has no `user_preferences` (the colour themes
-/// once saved on the server). Version 4 added `shopping` (the shopping lists). Older files
-/// still import: their `user_preferences` are ignored, and without `shopping` the lists are
-/// left as they are.
-pub const EXPORT_VERSION: u64 = 4;
+/// `version` field of the export file, and the newest this build reads. Version 2 added
+/// `accounts` (the local accounts, with password hashes, never passwords). Version 3 has no
+/// `user_preferences` (the colour themes once saved on the server). Version 4 added `shopping`
+/// (the shopping lists). Version 5 added the meal plan (`meal_plan`, and `plan_day`,
+/// `plan_factor` and `plan_declined` in `shopping`). Older files still import: their
+/// `user_preferences` are ignored, without `shopping` the lists are left as they are, and
+/// before version 5 the plan is.
+pub const EXPORT_VERSION: u64 = 5;
+/// The version of a document that holds nothing of the meal plan: written as before it, so the
+/// release before reads it.
+pub const EXPORT_VERSION_WITHOUT_PLAN: u64 = 4;
 /// The oldest export version this build imports.
 pub const OLDEST_IMPORT_VERSION: u64 = 1;
 
-/// The JSON document `export-user-state` prints: the accounts (ordered by name) and the
-/// shopping lists. The file holds password hashes: keep it as private as a password file.
-pub async fn export(pool: &Pool) -> AppResult<Value> {
-    export_parts(pool, true, true).await
+/// Which parts a document holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Parts {
+    pub accounts: bool,
+    pub shopping: bool,
+    /// The meal plan: left out of the document when it has no entry.
+    pub meal_plan: bool,
 }
 
-/// The document with the accounts, the shopping lists or both (a backup archive writes them as
-/// two parts).
+/// The JSON document `export-user-state` prints: the accounts (ordered by name), the shopping
+/// lists and the meal plan. The file holds password hashes: keep it as private as a password
+/// file.
+pub async fn export(pool: &Pool) -> AppResult<Value> {
+    export_with(pool, Parts { accounts: true, shopping: true, meal_plan: true }).await
+}
+
+/// The document with the accounts, the shopping lists or both, and no meal plan.
 pub async fn export_parts(pool: &Pool, accounts: bool, shopping: bool) -> AppResult<Value> {
+    export_with(pool, Parts { accounts, shopping, meal_plan: false }).await
+}
+
+/// The document with these parts (a backup archive writes each as a part of its own). Its
+/// `version` is 5 when it holds anything of the meal plan, else 4 (see the module
+/// documentation).
+pub async fn export_with(pool: &Pool, parts: Parts) -> AppResult<Value> {
     let at = sx::time_text(chrono::Utc::now());
     let mut doc = json!({ "format": EXPORT_FORMAT, "version": EXPORT_VERSION, "exported_at": at });
-    if accounts {
+    if parts.accounts {
         doc["accounts"] = crate::accounts::export_rows(pool).await?;
     }
-    if shopping {
+    if parts.shopping {
         doc["shopping"] = export_shopping(pool).await?;
     }
+    if parts.meal_plan {
+        let plan = export_meal_plan(pool).await?;
+        if !meal_plan_is_empty(&plan) {
+            doc["meal_plan"] = plan;
+        }
+    }
+    set_version(&mut doc);
     Ok(doc)
+}
+
+/// Does this document hold anything that only version 5 has: a `meal_plan`, or in `shopping` a
+/// `plan_day` or `plan_factor` of a recipe entry or a declined entry?
+pub fn has_plan_data(doc: &Value) -> bool {
+    if doc.get("meal_plan").is_some_and(|p| !p.is_null()) {
+        return true;
+    }
+    let shopping = &doc["shopping"];
+    let declined = shopping[sx::PLAN_DECLINED.key].as_array().is_some_and(|a| !a.is_empty());
+    let values = shopping[sx::LIST_RECIPES.key].as_array().is_some_and(|rows| rows.iter().any(|r| sx::PLAN_COLUMNS.iter().any(|c| r.get(*c).is_some_and(|v| !v.is_null()))));
+    declined || values
+}
+
+/// Write the document's version: 5 with plan data; else 4, with the keys of version 5 taken out
+/// of `shopping` (they are all empty then), so the document is what the release before wrote.
+fn set_version(doc: &mut Value) {
+    if has_plan_data(doc) {
+        doc["version"] = json!(EXPORT_VERSION);
+        return;
+    }
+    doc["version"] = json!(EXPORT_VERSION_WITHOUT_PLAN);
+    if let Some(shopping) = doc.get_mut("shopping").and_then(Value::as_object_mut) {
+        shopping.remove(sx::PLAN_DECLINED.key);
+        for r in shopping.get_mut(sx::LIST_RECIPES.key).and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(r) = r.as_object_mut() {
+                for c in sx::PLAN_COLUMNS {
+                    r.remove(*c);
+                }
+            }
+        }
+    }
+}
+
+/// The `meal_plan` object: the entries that are not removed, in the order of their id.
+pub async fn export_meal_plan(pool: &Pool) -> AppResult<Value> {
+    let mut tx = db::begin(pool).await?;
+    sx::snapshot(&mut tx).await?;
+    let entries = sx::read_table(&mut tx, &mx::ENTRIES).await?;
+    db::commit(tx).await?;
+    Ok(json!({ mx::ENTRIES.key: entries }))
+}
+
+/// Does this `meal_plan` object hold no entry?
+pub fn meal_plan_is_empty(plan: &Value) -> bool {
+    plan[mx::ENTRIES.key].as_array().is_none_or(Vec::is_empty)
 }
 
 /// The `shopping` object: every carried table, rows in the order of their key. One read
@@ -142,6 +255,22 @@ pub struct ImportReport {
     /// What happened to the shopping lists; `null` when the file has none (older than version
     /// 4, or an accounts part).
     pub shopping: Option<ShoppingReport>,
+    /// What happened to the meal plan; left out when the file has none (older than version 5,
+    /// or another part).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meal_plan: Option<MealPlanReport>,
+}
+
+/// What the import did to the meal plan.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct MealPlanReport {
+    /// The entries: in the file, added, replaced (`skipped` is always 0: an entry has no
+    /// parent).
+    pub entries: TableReport,
+    /// `leftover_of` emptied because the meal is in neither the file nor the database.
+    pub references_cleared: usize,
+    /// The plan's change counter after the import.
+    pub change: i64,
 }
 
 /// What the import did to the shopping tables.
@@ -178,6 +307,11 @@ fn bad(m: String) -> AppError {
     AppError::BadRequest(format!("not a usable user-state export: {m}"))
 }
 
+/// The version of a document [`check_import`] accepted.
+fn version_of(doc: &Value) -> u64 {
+    doc["version"].as_u64().unwrap_or(EXPORT_VERSION)
+}
+
 /// Check the envelope; returns how many `user_preferences` rows an older file has.
 fn check_import(doc: &Value) -> AppResult<usize> {
     let obj = doc.as_object().ok_or_else(|| bad("expected a JSON object".into()))?;
@@ -195,36 +329,60 @@ fn check_import(doc: &Value) -> AppResult<usize> {
     }
 }
 
-/// Take in the accounts and the shopping lists of an export (all or nothing, in one
-/// transaction): see the module documentation for the rules. The whole file is checked before
-/// anything is written.
+/// Take in the accounts, the shopping lists and the meal plan of an export (all or nothing, in
+/// one transaction): see the module documentation for the rules. The whole file is checked
+/// before anything is written.
 pub async fn import(pool: &Pool, doc: &Value) -> AppResult<ImportReport> {
-    import_parts(pool, Some(doc), Some(doc)).await
+    import_parts_with(pool, Some(doc), Some(doc), Some(doc)).await
 }
 
-/// [`import`] with the accounts taken from one document and the shopping lists from another
-/// (the two parts of a backup archive); either may be absent. One transaction.
+/// [`import`] with the accounts taken from one document and the shopping lists from another;
+/// either may be absent. No meal plan. One transaction.
 pub async fn import_parts(pool: &Pool, accounts_doc: Option<&Value>, shopping_doc: Option<&Value>) -> AppResult<ImportReport> {
-    let mut preferences_ignored = 0;
+    import_parts_with(pool, accounts_doc, shopping_doc, None).await
+}
+
+/// [`import`] with the accounts, the shopping lists and the meal plan each taken from its own
+/// document (the parts of a backup archive); any may be absent. One transaction. The plan's
+/// `added_by` names are kept.
+pub async fn import_parts_with(pool: &Pool, accounts_doc: Option<&Value>, shopping_doc: Option<&Value>, plan_doc: Option<&Value>) -> AppResult<ImportReport> {
+    import_parts_by(pool, accounts_doc, shopping_doc, plan_doc, None).await
+}
+
+/// [`import_parts_with`], with `plan_by`: `Some(name)` attributes every imported plan entry to
+/// `name` (an import by someone who is not an administrator, who must not be able to put
+/// entries under another person's name); `None` keeps the names of the file (a restore).
+pub async fn import_parts_by(pool: &Pool, accounts_doc: Option<&Value>, shopping_doc: Option<&Value>, plan_doc: Option<&Value>, plan_by: Option<&str>) -> AppResult<ImportReport> {
+    let mut preferences_ignored = None;
     let mut accounts = vec![];
     if let Some(doc) = accounts_doc {
-        preferences_ignored = check_import(doc)?;
+        preferences_ignored = Some(check_import(doc)?);
         accounts = check_import_accounts(doc)?;
     }
     let mut shopping = None;
     if let Some(doc) = shopping_doc {
         let p = check_import(doc)?;
-        if accounts_doc.is_none() {
-            preferences_ignored = p;
-        }
+        preferences_ignored.get_or_insert(p);
         shopping = check_import_shopping(doc)?;
     }
+    let mut plan = None;
+    if let Some(doc) = plan_doc {
+        let p = check_import(doc)?;
+        preferences_ignored.get_or_insert(p);
+        plan = check_import_meal_plan(doc, plan_by.is_none())?;
+    }
+    let preferences_ignored = preferences_ignored.unwrap_or(0);
     let (mut accounts_inserted, mut accounts_updated) = (0, 0);
     let mut shopping_report = None;
-    if accounts.is_empty() && shopping.is_none() {
-        return Ok(ImportReport { accounts: 0, accounts_inserted, accounts_updated, preferences_ignored, shopping: None });
+    let mut plan_report = None;
+    if accounts.is_empty() && shopping.is_none() && plan.is_none() {
+        return Ok(ImportReport { accounts: 0, accounts_inserted, accounts_updated, preferences_ignored, shopping: None, meal_plan: None });
     }
     let mut tx = db::begin(pool).await?;
+    // the plan first: its counter's row is the lock every write of the plan takes first
+    if let Some(rows) = &plan {
+        plan_report = Some(merge_meal_plan(&mut tx, rows, plan_by).await?);
+    }
     if !accounts.is_empty() {
         db::accounts::lock(&mut tx).await?;
         for r in &accounts {
@@ -242,7 +400,7 @@ pub async fn import_parts(pool: &Pool, accounts_doc: Option<&Value>, shopping_do
         shopping_report = Some(merge_shopping(&mut tx, rows).await?);
     }
     db::commit(tx).await?;
-    Ok(ImportReport { accounts: accounts.len(), accounts_inserted, accounts_updated, preferences_ignored, shopping: shopping_report })
+    Ok(ImportReport { accounts: accounts.len(), accounts_inserted, accounts_updated, preferences_ignored, shopping: shopping_report, meal_plan: plan_report })
 }
 
 /// The `accounts` of an export: absent in a version 1 file, an array otherwise.
@@ -256,8 +414,44 @@ fn check_import_accounts(doc: &Value) -> AppResult<Vec<db::accounts::AccountRow>
 
 // ----- shopping lists ---------------------------------------------------------------------------
 
-/// The rows of the file, per table (in the order of [`sx::TABLES`]).
-type ShoppingRows = Vec<Vec<Vec<Val>>>;
+/// The shopping rows of a file.
+#[derive(Debug)]
+struct ShoppingRows {
+    /// Per table, in the order of [`sx::TABLES`].
+    rows: Vec<Vec<Vec<Val>>>,
+    /// The columns its recipe entries have: [`sx::LIST_RECIPES`], or before version 5
+    /// [`sx::LIST_RECIPES_V4`] (their `plan_day` and `plan_factor` stay as stored).
+    list_recipes: &'static Table,
+}
+
+/// The rows of one table of a part, checked: each a row of `t`, no key twice.
+fn check_rows(t: &Table, v: Option<&Value>) -> AppResult<Vec<Vec<Val>>> {
+    let rows = match v {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(rows)) => rows.iter().enumerate().map(|(i, r)| sx::parse_row(t, i, r)).collect::<Result<Vec<_>, _>>().map_err(bad)?,
+        Some(_) => return Err(bad(format!("\"{}.{}\" must be an array", t.part, t.key))),
+    };
+    let mut seen = HashSet::new();
+    for (i, r) in rows.iter().enumerate() {
+        if !seen.insert(sx::key_of(t, r)) {
+            return Err(bad(format!("{}.{}[{i}]: the same key occurs more than once", t.part, t.key)));
+        }
+    }
+    Ok(rows)
+}
+
+/// A text column of every row has one of these values (`None` allowed when `empty`).
+fn check_values(t: &Table, rows: &[Vec<Val>], col: &str, values: &[&str], empty: bool) -> AppResult<()> {
+    let c = t.col(col);
+    for (i, r) in rows.iter().enumerate() {
+        match r[c].text() {
+            None if empty => {}
+            Some(v) if values.contains(&v) => {}
+            _ => return Err(bad(format!("{}.{}[{i}].{col} must be one of {}", t.part, t.key, values.join(", ")))),
+        }
+    }
+    Ok(())
+}
 
 /// The `shopping` of an export, checked: `None` without one.
 fn check_import_shopping(doc: &Value) -> AppResult<Option<ShoppingRows>> {
@@ -266,19 +460,16 @@ fn check_import_shopping(doc: &Value) -> AppResult<Option<ShoppingRows>> {
         Some(Value::Object(o)) => o,
         Some(_) => return Err(bad("\"shopping\" must be an object".into())),
     };
+    let plan = version_of(doc) >= 5;
+    let list_recipes: &'static Table = if plan { &sx::LIST_RECIPES } else { &sx::LIST_RECIPES_V4 };
     let mut out = Vec::with_capacity(sx::TABLES.len());
     for t in sx::TABLES {
-        let rows = match obj.get(t.key) {
-            None | Some(Value::Null) => vec![],
-            Some(Value::Array(rows)) => rows.iter().enumerate().map(|(i, r)| sx::parse_row(t, i, r)).collect::<Result<Vec<_>, _>>().map_err(bad)?,
-            Some(_) => return Err(bad(format!("\"shopping.{}\" must be an array", t.key))),
+        let rows = match t.key {
+            // before version 5 there are no declined entries
+            k if k == sx::PLAN_DECLINED.key && !plan => vec![],
+            k if k == sx::LIST_RECIPES.key => check_rows(list_recipes, obj.get(k))?,
+            k => check_rows(t, obj.get(k))?,
         };
-        let mut seen = HashSet::new();
-        for (i, r) in rows.iter().enumerate() {
-            if !seen.insert(sx::key_of(t, r)) {
-                return Err(bad(format!("shopping.{}[{i}]: the same key occurs more than once", t.key)));
-            }
-        }
         out.push(rows);
     }
     let lists = &out[index_of(&sx::LISTS)];
@@ -286,7 +477,120 @@ fn check_import_shopping(doc: &Value) -> AppResult<Option<ShoppingRows>> {
     if lists.iter().filter(|r| r[flag] == Val::Bool(true)).count() > 1 {
         return Err(bad("more than one list in \"shopping.lists\" is the default".into()));
     }
-    Ok(Some(out))
+    check_values(&sx::PLAN_DECLINED, &out[index_of(&sx::PLAN_DECLINED)], "why", &["removed", "emptied"], false)?;
+    Ok(Some(ShoppingRows { rows: out, list_recipes }))
+}
+
+/// The `meal_plan` of an export, checked: `None` without one, and in a document older than
+/// version 5 (which has none).
+fn check_import_meal_plan(doc: &Value, restore: bool) -> AppResult<Option<Vec<Vec<Val>>>> {
+    if version_of(doc) < 5 {
+        return Ok(None);
+    }
+    let obj = match doc.get("meal_plan") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(bad("\"meal_plan\" must be an object".into())),
+    };
+    let t = &mx::ENTRIES;
+    let max = crate::service::meal_plan::MAX_IMPORT_ENTRIES;
+    if !restore && let Some(Value::Array(a)) = obj.get(t.key) && a.len() > max {
+        return Err(bad(format!("meal_plan.entries holds {} entries; one import takes at most {max}. Ask an administrator to restore this backup", a.len())));
+    }
+    let mut rows = check_rows(t, obj.get(t.key))?;
+    check_values(t, &rows, "kind", mx::KINDS, false)?;
+    check_values(t, &rows, "meal", mx::MEALS, true)?;
+    let (factor, rev) = (t.col("scale_factor"), t.col("revision"));
+    let mut per_day: HashMap<chrono::NaiveDate, (usize, i64)> = HashMap::new();
+    for (i, r) in rows.iter_mut().enumerate() {
+        if !matches!(r[factor], Val::Real(Some(x)) if x > 0.0) {
+            return Err(bad(format!("meal_plan.entries[{i}].scale_factor must be above 0")));
+        }
+        if !matches!(r[rev], Val::Int(n) if n >= 1) {
+            return Err(bad(format!("meal_plan.entries[{i}].revision must be 1 or more")));
+        }
+        // the rules of the web API, the same function
+        let mut e = plan_entry(r);
+        crate::service::meal_plan::check_entry(&mut e).map_err(|m| bad(format!("meal_plan.entries[{i}]: {m}")))?;
+        put_plan_entry(r, &e);
+        let d = per_day.entry(e.day).or_insert((i, 0));
+        d.1 += 1;
+    }
+    let limit = crate::service::meal_plan::MAX_DAY_ENTRIES;
+    if let Some((day, (i, n))) = per_day.iter().filter(|(_, (_, n))| *n > limit).min_by_key(|(_, (i, _))| *i) {
+        return Err(bad(format!(
+            "meal_plan.entries[{i}]: the file puts {n} entries on {}; a day of the plan holds at most {limit}",
+            db::meal_plan::day_text(*day)
+        )));
+    }
+    Ok(Some(rows))
+}
+
+/// A row of [`mx::ENTRIES`] as an entry of the plan (what [`crate::service::meal_plan::check_entry`]
+/// reads). A day the parser took but that is no date of the plan's range reads as `0000-01-01`,
+/// which the check refuses.
+fn plan_entry(r: &[Val]) -> db::meal_plan::EntryRow {
+    let t = &mx::ENTRIES;
+    let text = |c: &str| r[t.col(c)].text().unwrap_or("").to_string();
+    let real = |c: &str| match r[t.col(c)] {
+        Val::Real(x) => x,
+        _ => None,
+    };
+    let day = chrono::NaiveDate::parse_from_str(&text("day"), "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN);
+    let now = chrono::Utc::now();
+    db::meal_plan::EntryRow {
+        id: r[t.col("id")].id().unwrap_or_default(),
+        day,
+        position: real("position").unwrap_or(0.0),
+        kind: text("kind"),
+        recipe_id: text("recipe_id"),
+        recipe_title: text("recipe_title"),
+        servings: real("servings"),
+        base_servings: real("base_servings"),
+        scale_factor: real("scale_factor").unwrap_or(1.0),
+        leftover_of: r[t.col("leftover_of")].id(),
+        note: text("note"),
+        added_by: text("added_by"),
+        added_at: now,
+        updated_at: now,
+        revision: 1,
+        removed_at: None,
+    }
+}
+
+/// Write back what [`crate::service::meal_plan::check_entry`] may have changed.
+fn put_plan_entry(r: &mut [Val], e: &db::meal_plan::EntryRow) {
+    let t = &mx::ENTRIES;
+    r[t.col("recipe_id")] = Val::Text(Some(e.recipe_id.clone()));
+    r[t.col("recipe_title")] = Val::Text(Some(e.recipe_title.clone()));
+    r[t.col("servings")] = Val::Real(e.servings);
+    r[t.col("base_servings")] = Val::Real(e.base_servings);
+    r[t.col("scale_factor")] = Val::Real(Some(e.scale_factor));
+    r[t.col("note")] = Val::Text(Some(e.note.clone()));
+    set_id(t, r, "leftover_of", e.leftover_of);
+}
+
+/// The meal plan part of a document checked as an import checks it before writing anything
+/// (the envelope, the row count, each row's values and the days of the file), without the
+/// database: the preview of a backup import. The rules against the stored plan run when it is
+/// applied.
+pub fn check_meal_plan_file(doc: &Value, restore: bool) -> AppResult<()> {
+    check_import(doc)?;
+    check_import_meal_plan(doc, restore)?;
+    Ok(())
+}
+
+/// The meal plan part of a document checked fully, against the stored plan, by merging it in
+/// a transaction that is then rolled back (nothing is written): what a backup import runs
+/// before it writes the accounts, the lists and the plan together, so a plan it refuses does
+/// not take the other parts down with it.
+pub async fn check_meal_plan_part(pool: &Pool, doc: &Value, plan_by: Option<&str>) -> AppResult<()> {
+    check_import(doc)?;
+    let Some(rows) = check_import_meal_plan(doc, plan_by.is_none())? else { return Ok(()) };
+    let mut tx = db::begin(pool).await?;
+    merge_meal_plan(&mut tx, &rows, plan_by).await?;
+    drop(tx);
+    Ok(())
 }
 
 fn index_of(t: &Table) -> usize {
@@ -323,7 +627,8 @@ async fn stored_ids(tx: &mut Conn, t: &Table) -> AppResult<HashSet<Uuid>> {
 
 /// The shopping rows of a file merged into the database (the rules of the module
 /// documentation), inside the caller's transaction.
-async fn merge_shopping(tx: &mut Conn, file: &ShoppingRows) -> AppResult<ShoppingReport> {
+async fn merge_shopping(tx: &mut Conn, shopping: &ShoppingRows) -> AppResult<ShoppingReport> {
+    let file = &shopping.rows;
     let mut rep = ShoppingReport::default();
     let mut tables: Vec<TableReport> = file.iter().map(|rows| TableReport { in_file: rows.len(), ..Default::default() }).collect();
     let rows_of = |t: &Table| file[index_of(t)].clone();
@@ -433,7 +738,7 @@ async fn merge_shopping(tx: &mut Conn, file: &ShoppingRows) -> AppResult<Shoppin
             break;
         }
         let mut part = TableReport::default();
-        write_rows(tx, &sx::LIST_RECIPES, &ready, &mut part).await?;
+        write_rows(tx, shopping.list_recipes, &ready, &mut part).await?;
         tables[lr].inserted += part.inserted;
         tables[lr].replaced += part.replaced;
         for r in &ready {
@@ -554,6 +859,20 @@ async fn merge_shopping(tx: &mut Conn, file: &ShoppingRows) -> AppResult<Shoppin
     }
     write_rows(tx, &sx::ITEM_HISTORY, &history, &mut tables[h]).await?;
 
+    // the plan entries a list declined: of a list that exists (the entry is a soft reference)
+    let d = index_of(&sx::PLAN_DECLINED);
+    let mut declined = vec![];
+    for r in rows_of(&sx::PLAN_DECLINED) {
+        match id_at(&sx::PLAN_DECLINED, &r, "list_id") {
+            Some(l) if list_ids.contains(&l) => {
+                touched.insert(l);
+                declined.push(r);
+            }
+            _ => tables[d].skipped += 1,
+        }
+    }
+    write_rows(tx, &sx::PLAN_DECLINED, &declined, &mut tables[d]).await?;
+
     // every touched list: a revision above both sides and an outbox row
     let mut touched: Vec<Uuid> = touched.into_iter().filter(|l| list_ids.contains(l)).collect();
     touched.sort();
@@ -578,6 +897,79 @@ async fn merge_shopping(tx: &mut Conn, file: &ShoppingRows) -> AppResult<Shoppin
     Ok(rep)
 }
 
+// ----- the meal plan ------------------------------------------------------------------------------
+
+/// The plan's entries of a file merged into the database (the rules of the module
+/// documentation), inside the caller's transaction.
+async fn merge_meal_plan(tx: &mut Conn, file: &[Vec<Val>], plan_by: Option<&str>) -> AppResult<MealPlanReport> {
+    let t = &mx::ENTRIES;
+    let mut rep = MealPlanReport { entries: TableReport { in_file: file.len(), ..Default::default() }, ..Default::default() };
+    if file.is_empty() {
+        rep.change = db::meal_plan::change(tx).await?;
+        return Ok(rep);
+    }
+    // the plan's lock, and the number open pages compare with
+    rep.change = db::meal_plan::bump_change(tx).await?;
+    let stored = sx::revisions(tx, t).await?;
+    let rev = t.col("revision");
+    let mut rows = file.to_vec();
+    let mut leftovers: Vec<(Uuid, Uuid)> = vec![];
+    let mut replaced = vec![];
+    let by = t.col("added_by");
+    for r in rows.iter_mut() {
+        if let Some(name) = plan_by {
+            r[by] = Val::Text(Some(name.to_string()));
+        }
+        let Some(id) = id_at(t, r, "id") else { continue };
+        // the meal may come later in the file: set in a second pass
+        if let Some(of) = id_at(t, r, "leftover_of") {
+            leftovers.push((id, of));
+            set_id(t, r, "leftover_of", None);
+        }
+        if let (Some(s), Val::Int(n)) = (stored.get(&id), &r[rev]) {
+            r[rev] = Val::Int((*s).max(*n) + 1);
+            replaced.push(id);
+        }
+    }
+    write_rows(tx, t, &rows, &mut rep.entries).await?;
+    for id in replaced {
+        mx::clear_removed(tx, id).await?;
+    }
+    let ids = stored_ids(tx, t).await?;
+    let row_of: HashMap<Uuid, usize> = file.iter().enumerate().filter_map(|(i, r)| id_at(t, r, "id").map(|id| (id, i))).collect();
+    let at = |id: Uuid, e: AppError| bad(format!("meal_plan.entries[{}]: {e}", row_of.get(&id).copied().unwrap_or(0)));
+    for (id, of) in leftovers {
+        if of == id {
+            return Err(at(id, AppError::BadRequest("leftovers cannot be of themselves".into())));
+        }
+        if ids.contains(&of) {
+            mx::set_leftover_of(tx, id, Some(of)).await?;
+        } else {
+            rep.references_cleared += 1;
+        }
+    }
+    // the rules of the web API against the plan as it is after the merge (only entries that
+    // are not removed count, as there)
+    use crate::service::meal_plan as mp;
+    let mut days: HashSet<chrono::NaiveDate> = HashSet::new();
+    for r in file {
+        let Some(id) = id_at(t, r, "id") else { continue };
+        let Some(e) = db::meal_plan::entry_get(tx, id, false).await? else { continue };
+        if let Some(m) = e.leftover_of {
+            let meal = db::meal_plan::entry_get(tx, m, false).await?;
+            if meal.as_ref().is_some_and(|x| x.removed_at.is_none()) {
+                mp::leftover_meal(meal, &m.to_string()).map_err(|err| at(id, err))?;
+                mp::check_leftover_day(tx, &e, e.day).await.map_err(|err| at(id, err))?;
+            }
+        }
+        mp::check_meal_day(tx, &e, e.day).await.map_err(|err| at(id, err))?;
+        if days.insert(e.day) {
+            mp::check_day_room(tx, e.day).await.map_err(|err| at(id, err))?;
+        }
+    }
+    Ok(rep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,12 +979,13 @@ mod tests {
         let doc = |v: u64| json!({ "format": EXPORT_FORMAT, "version": v });
         assert_eq!(check_import(&doc(3)).unwrap(), 0);
         assert_eq!(check_import(&doc(4)).unwrap(), 0);
+        assert_eq!(check_import(&doc(5)).unwrap(), 0);
         let mut old = doc(1);
         old["user_preferences"] = json!([{ "uid": "a", "prefs": { "palette": "plum" } }, { "uid": "b", "prefs": {} }]);
         assert_eq!(check_import(&old).unwrap(), 2);
         old["user_preferences"] = json!("x");
         assert_eq!(check_import(&old).unwrap_err().code(), "bad_request");
-        assert_eq!(check_import(&doc(5)).unwrap_err().code(), "bad_request");
+        assert_eq!(check_import(&doc(6)).unwrap_err().code(), "bad_request");
         assert_eq!(check_import(&json!({ "format": "other", "version": 3 })).unwrap_err().code(), "bad_request");
         assert_eq!(check_import(&json!([])).unwrap_err().code(), "bad_request");
     }
@@ -602,7 +995,7 @@ mod tests {
         let doc = |s: Value| json!({ "format": EXPORT_FORMAT, "version": 4, "shopping": s });
         assert!(check_import_shopping(&json!({ "format": EXPORT_FORMAT, "version": 3 })).unwrap().is_none());
         let rows = check_import_shopping(&doc(json!({}))).unwrap().unwrap();
-        assert_eq!(rows.len(), sx::TABLES.len());
+        assert_eq!(rows.rows.len(), sx::TABLES.len());
         assert!(check_import_shopping(&doc(json!([]))).is_err());
         assert!(check_import_shopping(&doc(json!({ "lists": {} }))).is_err());
         let list = |id: &str, default: bool| json!({ "id": id, "name": "L", "is_default": default, "created_by": "a", "revision": 1 });
@@ -616,5 +1009,53 @@ mod tests {
         assert!(check_import_shopping(&doc(json!({ "outbox": "anything", "sync_link": 4 }))).is_ok());
         assert!(shopping_is_empty(&json!({ "lists": [], "items": [] })));
         assert!(!shopping_is_empty(&json!({ "lists": [], "settings": [{ "key": "k", "value": "v" }] })));
+    }
+
+    #[test]
+    fn version_5_values_are_read_only_from_version_5() {
+        let (l, e) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        let entry = json!({ "id": e, "list_id": l, "recipe_id": "r", "recipe_title": "R", "recipe_revision": "x", "added_by": "a", "plan_day": "2026-12-21", "plan_factor": 2.0 });
+        let shopping = json!({ "list_recipes": [entry], "plan_declined": [{ "list_id": l, "plan_entry_id": e, "why": "emptied", "at": "2026-12-20T10:00:00Z" }] });
+        let plan = json!({ "entries": [{ "id": e, "day": "2026-12-21", "kind": "recipe", "recipe_id": "r", "added_by": "a" }] });
+        let doc = |v: u64| json!({ "format": EXPORT_FORMAT, "version": v, "shopping": shopping, "meal_plan": plan });
+        let old = check_import_shopping(&doc(4)).unwrap().unwrap();
+        assert_eq!((old.list_recipes.cols.len(), old.rows[index_of(&sx::LIST_RECIPES)][0].len()), (sx::LIST_RECIPES_V4.cols.len(), sx::LIST_RECIPES_V4.cols.len()));
+        assert!(old.rows[index_of(&sx::PLAN_DECLINED)].is_empty());
+        assert!(check_import_meal_plan(&doc(4), false).unwrap().is_none());
+        let new = check_import_shopping(&doc(5)).unwrap().unwrap();
+        assert_eq!(new.rows[index_of(&sx::LIST_RECIPES)][0][sx::LIST_RECIPES.col("plan_factor")], Val::Real(Some(2.0)));
+        assert_eq!(new.rows[index_of(&sx::PLAN_DECLINED)].len(), 1);
+        assert_eq!(check_import_meal_plan(&doc(5), false).unwrap().unwrap().len(), 1);
+        // values the tables refuse are refused before anything is written
+        let mut wrong = doc(5);
+        wrong["shopping"]["plan_declined"][0]["why"] = json!("bored");
+        assert!(check_import_shopping(&wrong).unwrap_err().to_string().contains("shopping.plan_declined[0].why"));
+        for (k, v, says) in [("kind", json!("snack"), "kind"), ("meal", json!("brunch"), "meal"), ("scale_factor", json!(0), "scale_factor"), ("revision", json!(0), "revision")] {
+            let mut wrong = doc(5);
+            wrong["meal_plan"]["entries"][0][k] = v;
+            let e = check_import_meal_plan(&wrong, false).unwrap_err().to_string();
+            assert!(e.contains(&format!("meal_plan.entries[0].{says}")), "{e}");
+        }
+        assert!(check_import_meal_plan(&json!({ "format": EXPORT_FORMAT, "version": 5, "meal_plan": [] }), false).is_err());
+    }
+
+    #[test]
+    fn the_version_follows_the_plan_data() {
+        let lr = |day: Value| json!({ "id": "x", "plan_entry_id": null, "plan_day": day, "plan_factor": null });
+        let mut doc = json!({ "version": 0, "shopping": { "list_recipes": [lr(Value::Null)], "plan_declined": [] } });
+        set_version(&mut doc);
+        assert_eq!(doc, json!({ "version": 4, "shopping": { "list_recipes": [{ "id": "x", "plan_entry_id": null }] } }), "version 4, without the keys of version 5");
+        let mut doc = json!({ "version": 0, "shopping": { "list_recipes": [lr(json!("2026-12-21"))], "plan_declined": [] } });
+        set_version(&mut doc);
+        assert_eq!((doc["version"].as_u64(), doc["shopping"]["plan_declined"].is_array()), (Some(5), true));
+        let mut doc = json!({ "version": 0, "shopping": { "plan_declined": [{ "why": "removed" }] } });
+        set_version(&mut doc);
+        assert_eq!(doc["version"], 5);
+        let mut doc = json!({ "version": 0, "accounts": [], "meal_plan": { "entries": [{}] } });
+        set_version(&mut doc);
+        assert_eq!(doc["version"], 5);
+        let mut doc = json!({ "version": 0, "accounts": [] });
+        set_version(&mut doc);
+        assert_eq!(doc["version"], 4);
     }
 }

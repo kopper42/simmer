@@ -443,12 +443,15 @@ fn is_true_value(v: &Value) -> bool {
 pub fn pictures_of(recipe: &Recipe) -> RecipePictures {
     let mut p = RecipePictures::default();
     let key = |want: &str| recipe.metadata.iter().find(|(k, _)| crate::metadata_edit::norm_key(k) == want).map(|(_, v)| v);
-    let push_gallery = |p: &mut RecipePictures, v: String| {
+    // a set beside each list keeps the de-duplication linear (first-seen order is the list's)
+    let (mut in_gallery, mut in_external, mut in_sources, mut in_sources_other) = (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
+    let mut push_gallery = |p: &mut RecipePictures, v: String| {
+        crate::cooklang::work::PICTURE_DEDUP.add(1);
         if is_picture_ref(&v) {
-            if p.main.as_deref() != Some(v.as_str()) && !p.gallery.contains(&v) {
+            if p.main.as_deref() != Some(v.as_str()) && in_gallery.insert(v.clone()) {
                 p.gallery.push(v);
             }
-        } else if !p.external.contains(&v) {
+        } else if in_external.insert(v.clone()) {
             p.external.push(v);
         }
     };
@@ -469,11 +472,12 @@ pub fn pictures_of(recipe: &Recipe) -> RecipePictures {
     p.main_generated = p.main.is_some() && key(GENERATED_KEY).is_some_and(is_true_value);
     if let Some(v) = key(SOURCES_KEY) {
         for s in meta_values(v, true) {
+            crate::cooklang::work::PICTURE_DEDUP.add(1);
             if is_picture_ref(&s) {
-                if !p.sources.contains(&s) {
+                if in_sources.insert(s.clone()) {
                     p.sources.push(s);
                 }
-            } else if !p.sources_other.contains(&s) {
+            } else if in_sources_other.insert(s.clone()) {
                 p.sources_other.push(s);
             }
         }
@@ -541,20 +545,107 @@ pub fn lint_pictures(src: &str, recipe: &Recipe) -> Vec<(usize, String)> {
         let at = tokens.last().map(|t| t.0).unwrap_or(body_start);
         out.push((at, format!("{} picture token(s) after the last step belong to no step and are ignored; move them into a step", pics.orphans.len())));
     }
-    for v in &pics.external {
-        if v.starts_with("images/") || v.starts_with("/images/") {
-            let at = src.find(v.as_str()).unwrap_or(0);
-            out.push((at, format!("front matter picture {}", bad_path(v))));
-        }
+    // where each value is first written in the text, all found in one pass
+    let looks_like_path = |v: &&String| v.starts_with("images/") || v.starts_with("/images/");
+    let external: Vec<&String> = pics.external.iter().filter(looks_like_path).collect();
+    let sources_other: Vec<&String> = pics.sources_other.iter().filter(looks_like_path).collect();
+    let patterns: Vec<&str> = external.iter().chain(sources_other.iter()).map(|v| v.as_str()).collect();
+    let found = first_occurrences(src, &patterns);
+    for (k, v) in external.iter().enumerate() {
+        out.push((found[k].unwrap_or(0), format!("front matter picture {}", bad_path(v))));
     }
-    for v in &pics.sources_other {
-        if v.starts_with("images/") || v.starts_with("/images/") {
-            let at = src.find(v.as_str()).unwrap_or(0);
-            out.push((at, format!("original picture (source_images) {}", bad_path(v))));
-        }
+    for (k, v) in sources_other.iter().enumerate() {
+        out.push((found[external.len() + k].unwrap_or(0), format!("original picture (source_images) {}", bad_path(v))));
     }
     out.sort_by_key(|x| x.0);
     out
+}
+
+/// The byte offset where each of `patterns` (none empty) first occurs in `text`, as
+/// `text.find(pattern)` gives it, for all of them in one pass over the text (Aho-Corasick):
+/// linear in the text plus the patterns, where a `find` per pattern would multiply them.
+fn first_occurrences(text: &str, patterns: &[&str]) -> Vec<Option<usize>> {
+    use std::collections::HashMap;
+    use std::collections::VecDeque;
+    let mut found: Vec<Option<usize>> = vec![None; patterns.len()];
+    if patterns.is_empty() {
+        return found;
+    }
+    // the trie: edges in one map, per node the pattern that ends there (repeats share it)
+    let mut edges: HashMap<(u32, u8), u32> = HashMap::new();
+    let mut ends: Vec<Option<usize>> = vec![None];
+    let mut depth: Vec<usize> = vec![0];
+    let mut same_as: Vec<usize> = (0..patterns.len()).collect();
+    for (k, p) in patterns.iter().enumerate() {
+        let mut node = 0u32;
+        for &b in p.as_bytes() {
+            let next = ends.len() as u32;
+            node = *edges.entry((node, b)).or_insert_with(|| {
+                ends.push(None);
+                depth.push(depth[node as usize] + 1);
+                next
+            });
+        }
+        match ends[node as usize] {
+            Some(first) => same_as[k] = first,
+            None => ends[node as usize] = Some(k),
+        }
+    }
+    let n = ends.len();
+    // failure links (longest proper suffix in the trie) and output links (nearest suffix that
+    // ends a pattern), breadth first
+    let mut children: Vec<Vec<(u8, u32)>> = vec![vec![]; n];
+    for (&(from, b), &to) in &edges {
+        children[from as usize].push((b, to));
+    }
+    let mut fail = vec![0u32; n];
+    let mut out_link: Vec<Option<u32>> = vec![None; n];
+    let mut queue: VecDeque<u32> = children[0].iter().map(|&(_, c)| c).collect();
+    while let Some(u) = queue.pop_front() {
+        for &(b, v) in &children[u as usize] {
+            let mut f = fail[u as usize];
+            let target = loop {
+                if let Some(&t) = edges.get(&(f, b)) {
+                    break t;
+                }
+                if f == 0 {
+                    break 0;
+                }
+                f = fail[f as usize];
+            };
+            fail[v as usize] = target;
+            out_link[v as usize] = if ends[target as usize].is_some() { Some(target) } else { out_link[target as usize] };
+            queue.push_back(v);
+        }
+    }
+    // the scan: a pattern seen once is done, and so is every pattern that is a suffix of it
+    // (it ended at the same place), so the output walk stops at the first one already found
+    let mut node = 0u32;
+    for (i, &b) in text.as_bytes().iter().enumerate() {
+        node = loop {
+            if let Some(&t) = edges.get(&(node, b)) {
+                break t;
+            }
+            if node == 0 {
+                break 0;
+            }
+            node = fail[node as usize];
+        };
+        let mut m = if ends[node as usize].is_some() { Some(node) } else { out_link[node as usize] };
+        while let Some(at) = m {
+            let k = ends[at as usize].expect("an output node ends a pattern");
+            if found[k].is_some() {
+                break;
+            }
+            found[k] = Some(i + 1 - depth[at as usize]);
+            m = out_link[at as usize];
+        }
+        crate::cooklang::work::LINT_SCAN.add(1);
+    }
+    for k in 0..patterns.len() {
+        found[k] = found[same_as[k]];
+    }
+    found
 }
 
 // ----- the pending area -----------------------------------------------------------------------

@@ -7,7 +7,8 @@
 //! `GET .../changes` (polling) is not a tool.
 //!
 //! The preview of an add needs `shopping_write`, not `shopping_read`: it reads recipes and is
-//! only of use to someone who may add them.
+//! only of use to someone who may add them. With `plan` in the body (a list built from the meal
+//! plan), the preview and its commit also need `meal_plan_read` ([`plan_gate`]).
 
 use axum::extract::{Extension, Path, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -17,7 +18,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{caller_of, ep, header_str, Endpoint, State, SMALL_BODY_LIMIT};
+use super::{caller_of, ep, header_str, Endpoint, Granted, State, SMALL_BODY_LIMIT};
 use crate::access::{Group, Rule};
 use crate::auth::Actor;
 use crate::error::AppResult;
@@ -33,6 +34,19 @@ const WRITE: Rule = Rule::Group(Group::ShoppingWrite);
 const ADD_BODY_LIMIT: usize = 256 * 1024;
 
 type Actor_ = Option<Extension<Actor>>;
+type Granted_ = Option<Extension<Granted>>;
+
+/// A body with `plan` builds the list from the meal plan, so it also needs `meal_plan_read`.
+/// The route's rule cannot look at the body, so the group is asked here (as the scale route
+/// asks for `ai`); a body without `plan` answers as before, whatever that group's level. The
+/// plan's switch is checked by the service. Without the gate (tests through `api_router`)
+/// nobody is known and nothing is asked.
+fn plan_gate(b: &AddRequest, granted: &Granted_) -> Result<(), Response> {
+    match (&b.plan, granted) {
+        (Some(_), Some(Extension(g))) => g.require(Group::MealPlanRead),
+        _ => Ok(()),
+    }
+}
 
 fn key(h: &HeaderMap) -> AppResult<Option<String>> {
     Ok(header_str(h, "idempotency-key")?.map(str::to_string))
@@ -147,14 +161,26 @@ pub(super) fn routes() -> Vec<(Endpoint, MethodRouter<Live>)> {
         ),
         // ----- recipes on a list
         (
-            ep(WRITE, "Shopping lists: preview adding recipes", "POST", "/api/shopping/lists/{list}/preview", "shopping_lists_preview_add", "AddRequest {recipes: [{recipe, servings | factor, if_present, expand}], skip_staples}; writes nothing; Preview with preview_token (15 minutes), each line's aisle and effect (new, merge, extra, removed), questions, skipped staples and what the AI proposed (learned); needs shopping_write"),
-            post(|State(s): State<AppService>, actor: Actor_, Path(list): Path<String>, Json(b): Json<AddRequest>| async move { svc(s, &actor).shopping_preview(&list, &b).await.map(Json) })
-                .layer(small()),
+            ep(WRITE, "Shopping lists: preview adding recipes", "POST", "/api/shopping/lists/{list}/preview", "shopping_lists_preview_add", "AddRequest {recipes: [{recipe, servings | factor, if_present, expand}], skip_staples} or {plan: {from, to, restore}, skip_staples}; writes nothing; Preview with preview_token (15 minutes), each line's aisle and effect (new, merge, extra, removed), questions, skipped staples and what the AI proposed (learned), with plan also what the build does with each entry; needs shopping_write, with plan also meal_plan_read"),
+            post(|State(s): State<AppService>, actor: Actor_, granted: Granted_, Path(list): Path<String>, Json(b): Json<AddRequest>| async move {
+                if let Err(refusal) = plan_gate(&b, &granted) {
+                    return refusal;
+                }
+                svc(s, &actor).shopping_preview(&list, &b).await.map(Json).into_response()
+            })
+            .layer(small()),
         ),
         (
-            ep(WRITE, "Shopping lists: add recipes (commit a preview)", "POST", "/api/shopping/lists/{list}/recipes", "shopping_lists_add_recipes", "the AddRequest of the preview plus preview_token, answers, exclude, include, learned; {detail: ListDetail, added, raised, skipped, change}; 409 preview_expired with a fresh preview; Idempotency-Key"),
-            post(|State(s): State<AppService>, actor: Actor_, h: HeaderMap, Path(list): Path<String>, Json(b): Json<AddRequest>| async move {
-                svc(s, &actor).shopping_recipes_add(&list, &b, key(&h)?.as_deref()).await.map(Json)
+            ep(WRITE, "Shopping lists: add recipes (commit a preview)", "POST", "/api/shopping/lists/{list}/recipes", "shopping_lists_add_recipes", "the AddRequest of the preview plus preview_token, answers, exclude, include, learned; {detail: ListDetail, added, raised, skipped, change}, with plan also removed and rescaled; 409 preview_expired with a fresh preview; Idempotency-Key; with plan also meal_plan_read"),
+            post(|State(s): State<AppService>, actor: Actor_, granted: Granted_, h: HeaderMap, Path(list): Path<String>, Json(b): Json<AddRequest>| async move {
+                if let Err(refusal) = plan_gate(&b, &granted) {
+                    return refusal;
+                }
+                let key = match key(&h) {
+                    Ok(k) => k,
+                    Err(e) => return e.into_response(),
+                };
+                svc(s, &actor).shopping_recipes_add(&list, &b, key.as_deref()).await.map(Json).into_response()
             })
             .layer(DefaultBodyLimit::max(ADD_BODY_LIMIT)),
         ),

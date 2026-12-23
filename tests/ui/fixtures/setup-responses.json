@@ -136,6 +136,19 @@
        "editable": true,
        "applies": "live",
        "help": "More host names the server answers to when server.public_origin is set, besides that address (a host name alone matches any port, host:port only that port)."
+      },
+      "server.frame_origins": {
+       "key": "server.frame_origins",
+       "kind": "list",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Sites that may show Simmer inside a frame of their own pages, for example a dashboard: each one as scheme://host[:port], such as https://dashboard.example.org (no path, no `*`; at most 20). Empty: no site may, and browsers show Simmer only on its own. A listed site can put its own content over or around Simmer's page and so lead people into clicks they did not mean: list only sites you control, and be careful on a server where people who are not logged in may change things. A login carries into the frame only when both pages are on the same site (browsers keep the login cookie away from frames of other sites); otherwise the frame shows what a visitor without a login may see. Changed in Settings without a restart."
       }
      }
     },
@@ -2132,6 +2145,19 @@
        "editable": true,
        "applies": "live",
        "help": "More host names the server answers to when server.public_origin is set, besides that address (a host name alone matches any port, host:port only that port)."
+      },
+      "server.frame_origins": {
+       "key": "server.frame_origins",
+       "kind": "list",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Sites that may show Simmer inside a frame of their own pages, for example a dashboard: each one as scheme://host[:port], such as https://dashboard.example.org (no path, no `*`; at most 20). Empty: no site may, and browsers show Simmer only on its own. A listed site can put its own content over or around Simmer's page and so lead people into clicks they did not mean: list only sites you control, and be careful on a server where people who are not logged in may change things. A login carries into the frame only when both pages are on the same site (browsers keep the login cookie away from frames of other sites); otherwise the frame shows what a visitor without a login may see. Changed in Settings without a restart."
       }
      }
     },
@@ -4328,6 +4354,19 @@
        "editable": true,
        "applies": "live",
        "help": "More host names the server answers to when server.public_origin is set, besides that address (a host name alone matches any port, host:port only that port)."
+      },
+      "server.frame_origins": {
+       "key": "server.frame_origins",
+       "kind": "list",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Sites that may show Simmer inside a frame of their own pages, for example a dashboard: each one as scheme://host[:port], such as https://dashboard.example.org (no path, no `*`; at most 20). Empty: no site may, and browsers show Simmer only on its own. A listed site can put its own content over or around Simmer's page and so lead people into clicks they did not mean: list only sites you control, and be careful on a server where people who are not logged in may change things. A login carries into the frame only when both pages are on the same site (browsers keep the login cookie away from frames of other sites); otherwise the frame shows what a visitor without a login may see. Changed in Settings without a restart."
       }
      }
     },
@@ -5443,6 +5482,19 @@
        "editable": true,
        "applies": "live",
        "help": "More host names the server answers to when server.public_origin is set, besides that address (a host name alone matches any port, host:port only that port)."
+      },
+      "server.frame_origins": {
+       "key": "server.frame_origins",
+       "kind": "list",
+       "secret": false,
+       "set": false,
+       "value": null,
+       "source": "default",
+       "fixed": false,
+       "variable": null,
+       "editable": true,
+       "applies": "live",
+       "help": "Sites that may show Simmer inside a frame of their own pages, for example a dashboard: each one as scheme://host[:port], such as https://dashboard.example.org (no path, no `*`; at most 20). Empty: no site may, and browsers show Simmer only on its own. A listed site can put its own content over or around Simmer's page and so lead people into clicks they did not mean: list only sites you control, and be careful on a server where people who are not logged in may change things. A login carries into the frame only when both pages are on the same site (browsers keep the login cookie away from frames of other sites); otherwise the frame shows what a visitor without a login may see. Changed in Settings without a restart."
       }
      }
     },

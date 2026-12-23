@@ -9,6 +9,9 @@ Simmer and Home Assistant can work together in two ways, which are set up separa
   destination, set under Settings, "Shopping lists":
   [SHOPPING_DESTINATIONS.md](SHOPPING_DESTINATIONS.md#home-assistant).
 
+Simmer can also be shown as a panel of a dashboard:
+[Simmer in a dashboard panel](#simmer-in-a-dashboard-panel), below.
+
 ## What you need
 
 Home Assistant's "Model Context Protocol" integration connects to a server by signing in. It
@@ -198,6 +201,44 @@ problem is earlier, at Home Assistant or the provider.
 | The entry is made, but Simmer shows "refused" or "no rights" | The token's audience, type or groups | The reason is in the line; [MCP.md, Troubleshooting](MCP.md#troubleshooting) has each case |
 | Home Assistant asks to sign in again every few minutes | No refresh token | Put `offline_access` into "Scopes assistants ask for" and allow it on the client |
 | Home Assistant asks to sign in again after it was switched off for a while | The refresh token ran out | Sign in again; lengthen the refresh-token lifetime at the provider |
+
+## Simmer in a dashboard panel
+
+Browsers show Simmer only on its own: its page tells them that no other page may show it inside
+a frame. To show it in a dashboard (Home Assistant's Webpage card or Webpage dashboard, or any
+other page that puts it in an `<iframe>`), name the dashboard's site in **Settings, "How this
+server is reached", `server.frame_origins`**, as `scheme://host[:port]` and exactly as the
+browser's address bar shows it when the dashboard is open. It applies at once, without a restart.
+In the config file:
+
+```toml
+[server]
+frame_origins = ["https://ha.example.org", "http://homeassistant.local:8123"]
+```
+
+and in Home Assistant, a Webpage card:
+
+```yaml
+type: iframe
+url: https://recipes.example.org/
+aspect_ratio: 100%
+```
+
+- **List only sites you control.** A listed site can put its own content over or around
+  Simmer's page and so lead people into clicks they did not mean. Be careful on a server where
+  people who are not logged in may change things (the log warns at start).
+- **Logging in.** The login cookie is `SameSite=Strict`, so a login carries into the frame
+  only when the dashboard and Simmer are on the same site: the same scheme and the same domain
+  under the public suffix, such as `https://ha.example.org` and `https://recipes.example.org`.
+  Otherwise (another domain, a plain IP address, `http` beside `https`) the frame shows what a
+  visitor without a login may see, as the access settings say ([ACCESS.md](ACCESS.md)).
+- **HTTPS.** A dashboard opened over `https://` cannot frame an `http://` Simmer: the browser
+  blocks it as mixed content.
+- If the frame stays empty, the browser's console names the address it refused: add exactly that
+  origin.
+
+Only the page itself may be framed; every other answer of the server still refuses it. Not tried
+yet in a real browser inside a real Home Assistant dashboard.
 
 ## What was tried
 

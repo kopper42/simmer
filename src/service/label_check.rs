@@ -84,7 +84,8 @@ impl AppService {
             .collect();
         // every spelling other recipes use of the labels that can be these, with its count,
         // and every definition among them
-        let rows = db::label_spellings(&self.pool, &own_paths, own_id, &|kind, name| may_be_wanted(&wanted, kind, name)).await;
+        let odd = odd_kinds(&wanted);
+        let rows = db::label_spellings(&self.pool, &own_paths, own_id, &|kind, name| may_be_wanted_in(&wanted, &odd, kind, name)).await;
         let Ok(rows) = rows else { return vec![] };
 
         let mut known: HashMap<(String, String), Known> = HashMap::new();
@@ -113,11 +114,13 @@ impl AppService {
 
         let mut out = vec![];
         for (kind, names, keys) in [("tag", &d.tags, TAG_KEYS), ("category", &d.categories, CATEGORY_KEYS)] {
+            // the places of the list items, found once for all the names of this kind
+            let mut places: Option<Places> = None;
             for name in names {
                 let Some(k) = known.get(&(kind.to_string(), label_key(name))) else { continue };
                 let Some((want, defined)) = k.suggestion(name) else { continue };
                 let how = if defined { "defined as" } else { "already used as" };
-                let (line, column) = match src.and_then(|s| locate(s, keys, name)) {
+                let (line, column) = match src.and_then(|s| places.get_or_insert_with(|| Places::new(s, keys)).locate(name)) {
                     Some((l, c)) => (Some(l), Some(c)),
                     None => (None, None),
                 };
@@ -184,9 +187,97 @@ impl AppService {
 /// So the row is read when its name has a wanted key, when its name is not ASCII, or when a
 /// wanted key of its kind is not ASCII (then every row of the kind). This only decides what
 /// is read: the rows are compared by [`label_key`] afterwards, exactly as before.
+#[cfg(feature = "testing")]
 fn may_be_wanted(wanted: &BTreeSet<(String, String)>, kind: &str, name: &str) -> bool {
+    may_be_wanted_in(wanted, &odd_kinds(wanted), kind, name)
+}
+
+/// The kinds that have a wanted key outside ASCII (read once, not once per row).
+fn odd_kinds(wanted: &BTreeSet<(String, String)>) -> BTreeSet<String> {
+    wanted.iter().filter(|(_, w)| !w.is_ascii()).map(|(k, _)| k.clone()).collect()
+}
+
+/// [`may_be_wanted`] with [`odd_kinds`] worked out.
+fn may_be_wanted_in(wanted: &BTreeSet<(String, String)>, odd: &BTreeSet<String>, kind: &str, name: &str) -> bool {
     let key = (kind.to_string(), label_key(name));
-    wanted.contains(&key) || !name.is_ascii() || wanted.iter().any(|(k, w)| k == kind && !w.is_ascii())
+    wanted.contains(&key) || !name.is_ascii() || odd.contains(kind)
+}
+
+/// Characters that may stand right before a list item (with spaces between).
+const ITEM_BEFORE: &[char] = &[':', '[', ',', '"', '\'', '\u{feff}'];
+/// Characters that may stand right after a list item (with spaces between).
+const ITEM_AFTER: &[char] = &[',', ']', '"', '\'', '#'];
+
+/// Where each list item of the entries with some keys first stands: what [`locate`] answers
+/// for every name, found in one pass over those lines (a [`locate`] per name went over all of
+/// them again, for every warning).
+struct Places<'a> {
+    src: &'a str,
+    keys: &'a [&'a str],
+    first: HashMap<&'a str, (usize, usize)>,
+    /// names [`locate`] was asked about because they hold a delimiter (see [`Places::locate`])
+    scanned: usize,
+}
+
+impl<'a> Places<'a> {
+    fn new(src: &'a str, keys: &'a [&'a str]) -> Self {
+        let mut first: HashMap<&'a str, (usize, usize)> = HashMap::new();
+        let lines: Vec<&str> = src.split('\n').collect();
+        for (a, b) in crate::metadata_edit::entry_line_spans(src, keys) {
+            for i in a..=b.min(lines.len().saturating_sub(1)) {
+                let line = lines[i];
+                let lead_boms = line.chars().take_while(|c| *c == '\u{feff}').count();
+                // (byte, char index) of the start of the current segment, and what stood before it
+                let mut seg = (0usize, 0usize);
+                let mut before: Option<char> = None;
+                let record = |from: (usize, usize), to: usize, before: Option<char>, after_ok: bool, first: &mut HashMap<&'a str, (usize, usize)>| {
+                    if !after_ok || !before.is_none_or(|c| ITEM_BEFORE.contains(&c)) {
+                        return;
+                    }
+                    let text = &line[from.0..to];
+                    let lead = text.len() - text.trim_start().len();
+                    let name = text.trim();
+                    if name.is_empty() {
+                        return;
+                    }
+                    let chars_before = from.1 + text[..lead].chars().count();
+                    let col = chars_before - chars_before.min(lead_boms) + 1;
+                    first.entry(name).or_insert((i + 1, col));
+                    // `-` as a YAML list item marker at the start of the line
+                    if before.is_none() {
+                        if let Some(rest) = name.strip_prefix('-') {
+                            let item = rest.trim_start();
+                            if !item.is_empty() {
+                                let at = from.0 + lead + 1 + (rest.len() - item.len());
+                                let chars_before = from.1 + line[from.0..at].chars().count();
+                                first.entry(item).or_insert((i + 1, chars_before - chars_before.min(lead_boms) + 1));
+                            }
+                        }
+                    }
+                };
+                for (ci, (j, c)) in line.char_indices().enumerate() {
+                    if ITEM_BEFORE.contains(&c) || ITEM_AFTER.contains(&c) {
+                        record(seg, j, before, ITEM_AFTER.contains(&c), &mut first);
+                        before = Some(c);
+                        seg = (j + c.len_utf8(), ci + 1);
+                    }
+                }
+                record(seg, line.len(), before, true, &mut first);
+            }
+        }
+        Places { src, keys, first, scanned: 0 }
+    }
+
+    /// [`locate`] of `name`. A name that holds one of the delimiters is not one segment
+    /// between two of them: [`locate`] itself looks for it, for the first
+    /// [`super::warnings::MAX_WARNINGS`] such names (more could not be reported anyway).
+    fn locate(&mut self, name: &str) -> Option<(usize, usize)> {
+        if name.contains(|c: char| ITEM_BEFORE.contains(&c) || ITEM_AFTER.contains(&c)) || name.trim() != name {
+            self.scanned += 1;
+            return (self.scanned <= super::warnings::MAX_WARNINGS).then(|| locate(self.src, self.keys, name)).flatten();
+        }
+        self.first.get(name).copied()
+    }
 }
 
 /// 1-based line and column of `name` as an item of a metadata entry with one of `keys`
@@ -242,6 +333,25 @@ mod tests {
         // unless its only such letters are Kelvin signs
         let odd: Vec<char> = (0x80..=0x10FFFFu32).filter_map(char::from_u32).filter(|c| c.to_lowercase().all(|l| l.is_ascii())).collect();
         assert_eq!(odd, ['\u{212A}']);
+    }
+
+    #[test]
+    fn places_answer_as_locate() {
+        let docs = [
+            "---\ntitle: X\ntags: [quick, pasta maker, pasta]\ncategory:\n  - Main Course\n---\n>> tags: make ahead\nStep.\n",
+            "---\ntags: no-bake, bake\n---\nS\n",
+            "\u{feff}---\ntags: [ 'a b' , \"c\",d#e, f ] # g\ncategories:\n  -x\n  - y # z\n  -  - w\n---\n>> tags:  h ,i,\u{feff}j\r\n>> tag: [k]\n",
+            "---\ntags:\n  - pasta\n  - pasta maker\n  - Pasta\n---\n>> tags: pasta, PASTA\n",
+        ];
+        let names = ["quick", "pasta", "pasta maker", "Main Course", "make ahead", "bake", "no-bake", "a b", "c", "d", "e", "f", "g", "x", "y", "w", "- w", "h", "i", "j", "k", "Pasta", "PASTA", "missing", "-x"];
+        for src in docs {
+            for keys in [TAG_KEYS, CATEGORY_KEYS] {
+                let mut p = Places::new(src, keys);
+                for name in names {
+                    assert_eq!(p.locate(name), locate(src, keys, name), "{name:?} in {src:?}");
+                }
+            }
+        }
     }
 
     #[test]

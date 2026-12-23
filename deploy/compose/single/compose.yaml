@@ -20,7 +20,7 @@
 # built yourself with `scripts/build-image.sh -t simmer:local`.
 services:
   simmer:
-    image: ${SIMMER_IMAGE:-ghcr.io/kopper42/simmer:0.1.0-rc.9}
+    image: ${SIMMER_IMAGE:-ghcr.io/kopper42/simmer:0.1.0-rc.10}
     restart: unless-stopped
     # The image carries this check already; it is repeated here because Podman forgets
     # the check of an image stored in OCI format. `docker compose ps` shows "healthy".
@@ -30,6 +30,17 @@ services:
       timeout: 5s
       start_period: 60s
       retries: 3
+    # Hardening: the root file system is read-only (the server writes only /data and /tmp;
+    # /tmp holds yt-dlp's and deno's caches and a video's files while it is read, and is
+    # emptied at each start), no Linux capabilities, and no way to gain privileges (setuid).
+    # scripts/image-test.sh checks that the image runs like this.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       # Reachable from this computer only. To open it to your home network, put
       # SIMMER_LISTEN_ADDRESS=0.0.0.0 in .env; others then use http://<this computer>:8080.
@@ -53,11 +64,6 @@ services:
     #   environment:
     #     SIMMER_GIT_AUTHOR_NAME: "Our kitchen"     # the name on the recipe history
     #     TZ: Europe/Berlin
-    #
-    # Optional hardening: nothing but /data and /tmp is written.
-    #   read_only: true
-    #   tmpfs:
-    #     - /tmp
 
 volumes:
   simmer-data:

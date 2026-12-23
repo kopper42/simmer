@@ -49,6 +49,12 @@
 // its removed lines with no other source go for good). Stores: the seed's
 // `stores: [{ id, name, aisles: [names] }]` adds stores after the first;
 // `PATCH`/`DELETE /api/shopping/stores/{id}` refuse as the server does.
+//
+// From the meal plan: a preview or commit with `plan` in place of `recipes` builds the list from
+// the recipe entries of stub-meal-plan.cjs (see "from the meal plan" below). A list's recipes in
+// the seed may give `plan_entry_id`, `plan_day` and `plan_factor`, and the list `declined: {
+// "<entry id>": "removed" | "emptied" }`; every recipe of the detail carries `plan_entry_id` and
+// `plan_day`. "Remove recipe" of a plan's recipe and a recipe that leaves by itself are declined.
 
 const err = (status, code, message, extra = {}) => ({ status, body: { error: { code, message, ...extra } } });
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -69,6 +75,7 @@ function state(stub) {
       items: new Map(),
       recipes: new Map(),   // list id -> [ListRecipe]
       skipped: new Map(),   // list id -> [skipped staple]
+      declined: new Map(),  // list id -> Map(plan entry id -> 'removed' | 'emptied')
       staples: [
         { food_key: 'kosher salt', name: 'kosher salt', synonyms: ['salt'], running_low: false },
         { food_key: 'black pepper', name: 'black pepper', synonyms: [], running_low: false },
@@ -160,7 +167,9 @@ function seed(stub, data) {
       id: r.id || nextId(s, 'lr'), recipe_id: r.recipe_id || 'garlic-pasta', recipe_title: r.recipe_title || 'Garlic Pasta', recipe_exists: r.recipe_exists !== false,
       recipe_changed: !!r.recipe_changed, servings: r.servings ?? 4, base_servings: r.base_servings ?? 4, scale_factor: r.scale_factor ?? 1,
       parent_id: r.parent_id ?? null, item_ids: clone(r.item_ids || []), added_by: r.added_by || 'alice', added_at: r.added_at || AT,
+      plan_entry_id: r.plan_entry_id ?? null, plan_day: r.plan_day ?? null, plan_factor: r.plan_factor ?? (r.plan_entry_id ? r.scale_factor ?? 1 : null),
     })));
+    s.declined.set(list.id, new Map(Object.entries(lp.declined || {})));
     s.skipped.set(list.id, clone(lp.skipped_staples || []));
     list.change = ++s.change;
   }
@@ -193,7 +202,8 @@ function detail(s, list) {
     list: summary(s, list),
     aisles: s.aisles.filter((a) => a.store_id === list.store_id).sort((a, b) => a.position - b.position).map((a) => ({ id: a.id, name: a.name, position: a.position })),
     items: itemsOf(s, list).map(itemOut),
-    recipes: clone(s.recipes.get(list.id) || []),
+    // the plan's last factor is the server's own; it is not answered
+    recipes: clone(s.recipes.get(list.id) || []).map((r) => { delete r.plan_factor; return r; }),
     skipped_staples: clone(s.skipped.get(list.id) || []),
   };
 }
@@ -523,7 +533,7 @@ function buildPreview(stub, s, list, body, asked = false) {
       if (t && !q.suggestion) q.suggestion = { text: t, source: 'ai' };
     }
   }
-  const shape = JSON.stringify({ recipes: body.recipes, skip_staples: body.skip_staples });
+  const shape = shapeOf(body);
   // the staples and the skip setting in force are part of the digest, as on the server
   const staples = stapleDigest(s, skip);
   const token = 'sp1.' + Buffer.from(JSON.stringify({ n: ++s.previews, list: list.id, touched, shape, learned, staples })).toString('base64url');
@@ -535,6 +545,9 @@ function buildPreview(stub, s, list, body, asked = false) {
   } };
 }
 
+/** What of a request the token covers: its recipes or plan, and `skip_staples`. */
+const shapeOf = (body) => JSON.stringify({ recipes: body.recipes, plan: body.plan, skip_staples: body.skip_staples });
+
 /** The preview as sent: without the stub-only fields. */
 function previewOut(p) {
   const o = JSON.parse(JSON.stringify(p, (k, v) => (k.startsWith('_') ? undefined : v)));
@@ -545,12 +558,13 @@ function previewOut(p) {
  * Has something the preview showed changed since (or does the stub's switch say it expired)? A
  * tick does not spoil a token; a change to a line it touched, the request or `learned` does.
  */
-function expired(s, list, token, body) {
+function expired(s, list, token, body, plan = undefined) {
   if (s.expire > 0) { s.expire -= 1; return true; }
   let t;
   try { t = JSON.parse(Buffer.from(String(token || '').replace(/^sp1\./, ''), 'base64url').toString()); } catch { return true; }
   if (!t || t.list !== list.id) return true;
-  if (t.shape !== JSON.stringify({ recipes: body.recipes, skip_staples: body.skip_staples })) return true;
+  if (t.shape !== shapeOf(body)) return true;
+  if (t.plan !== plan) return true;
   if (JSON.stringify(t.learned) !== JSON.stringify(body.learned || { aisles: [], conversions: [] })) return true;
   if (t.staples !== stapleDigest(s, body.skip_staples === undefined ? s.skip_staples : !!body.skip_staples)) return true;
   return Object.entries(t.touched || {}).some(([id, rev]) => { const it = s.items.get(id); return !it || it.gone || it.revision !== rev; });
@@ -672,6 +686,16 @@ function commitAdd(stub, s, list, body, actor) {
   // what the preview learned (an aisle the AI gave) is stored with the commit
   for (const a of (body.learned && body.learned.aisles) || []) { s.foodAisles.set(a.food_key, a.aisle); s.foodSource.set(a.food_key, 'ai'); }
   stub.shopCommits = (stub.shopCommits || 0) + 1;
+  const { added, raised, skipped } = applyAdds(s, list, p, body, actor);
+  list.revision += 1;
+  return { status: 200, body: { detail: detail(s, list), added, raised, skipped, change: touch(s, list) } };
+}
+
+/**
+ * Write the entries of a preview (`p.recipes`): a raise rescales the entry there, an add makes a
+ * new one with its chosen lines. `mark(entry, lr)` may add to a new entry (the plan's fields).
+ */
+function applyAdds(s, list, p, body, actor, mark = null) {
   const added = [], raised = [], skipped = [], made = [];
   for (const entry of p.recipes) {
     if (entry.action === 'raise') {
@@ -684,15 +708,16 @@ function commitAdd(stub, s, list, body, actor) {
     }
     const lr = { id: nextId(s, 'lr'), recipe_id: entry.recipe_id, recipe_title: entry.title, recipe_exists: true, recipe_changed: false,
       servings: entry.servings, base_servings: entry.base_servings, scale_factor: entry.factor,
-      parent_id: entry.parent != null ? made[entry.parent].id : null, item_ids: [], added_by: actor || 'alice', added_at: AT };
+      parent_id: entry.parent != null ? made[entry.parent].id : null, item_ids: [], added_by: actor || 'alice', added_at: AT,
+      plan_entry_id: null, plan_day: null, plan_factor: null };
+    if (mark) mark(entry, lr);
     if (!s.recipes.has(list.id)) s.recipes.set(list.id, []);
     s.recipes.get(list.id).push(lr);
     made[entry.index] = lr;
     added.push(lr.id);
     skipped.push(...applyLines(s, list, entry, lr, { exclude: body.exclude, include: body.include, answers: body.answers || {}, questions: p.questions, actor }));
   }
-  list.revision += 1;
-  return { status: 200, body: { detail: detail(s, list), added, raised, skipped, change: touch(s, list) } };
+  return { added, raised, skipped };
 }
 
 /** Give an entry a new factor; its sub-recipes follow by the same ratio, and every line it has a share in. */
@@ -740,6 +765,8 @@ function pruneRecipes(s, list) {
     if (!family.some(owns)) gone.push(...family);
   }
   if (!gone.length) return [];
+  // a recipe of the plan that leaves this way stays off at the next Update (MEAL_PLAN.md section 5)
+  for (const x of all) if (gone.includes(x.id) && !x.parent_id && x.plan_entry_id) declinedOf(s, list).set(x.plan_entry_id, 'emptied');
   for (const it of s.items.values()) {
     if (it.list_id !== list.id || !it.removed || it.gone || !it.sources.some((src) => gone.includes(src.list_recipe_id))) continue;
     it.sources = it.sources.filter((src) => !gone.includes(src.list_recipe_id));
@@ -758,6 +785,8 @@ function removeRecipe(s, list, lr, u) {
   dropShares(s, list, ids);
   s.recipes.set(list.id, all.filter((x) => !ids.includes(x.id)));
   s.skipped.set(list.id, (s.skipped.get(list.id) || []).filter((x) => !ids.includes(x.list_recipe_id)));
+  // a recipe of the plan taken off by a person stays off at the next Update
+  if (!lr.parent_id && lr.plan_entry_id) declinedOf(s, list).set(lr.plan_entry_id, 'removed');
   list.revision += 1;
   return { status: 200, body: { detail: detail(s, list), removed: ids, change: touch(s, list) } };
 }
@@ -778,6 +807,189 @@ function refreshRecipe(stub, s, list, lr, body, actor) {
   lr.recipe_title = d.title;
   list.revision += 1;
   return { status: 200, body: { detail: detail(s, list), skipped, change: touch(s, list) } };
+}
+
+// ---- from the meal plan (docs/SHOPPING_API.md "From the meal plan") -----------------------------
+//
+// The body has `plan: { from, to, restore }` in place of `recipes`. The recipe entries of the days
+// come from stub-meal-plan.cjs (`stub.planState()`); each list remembers which of its recipes
+// belong to which entry (`plan_entry_id`, `plan_day`, `plan_factor`) and which entries stay off
+// (`declined`: 'removed' by "Remove recipe", 'emptied' when the recipe left the list by itself).
+// What Update does follows the table of that section; the preview is the add of the arriving
+// entries computed on a copy of the list after the removals and rescales, with `plan.entries`
+// and `plan.removes`. Simpler than the server: `removes` compares each touched line's text before
+// and after; the digest covers the plan's entries, the recipes on the list it looks at, the
+// declined entries and the lines it touches, but not the revisions of the recipes.
+
+const PLAN_DAYS = 31;
+const PLAN_RECIPES = 60;
+const dayOk = (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && new Date(d + 'T00:00:00Z').toISOString().slice(0, 10) === d;
+const declinedOf = (s, list) => s.declined.get(list.id) || s.declined.set(list.id, new Map()).get(list.id);
+const planOrder = (a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0) || a.position - b.position || String(a.added_at).localeCompare(String(b.added_at)) || a.id.localeCompare(b.id);
+const sameFactor = (a, b) => Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b), 1);
+
+/** Does a live line of this recipe on the list (or of its sub-recipes) stand ticked? */
+function hasTicked(s, list, lr) {
+  const ids = [lr.id, ...listRecipes(s, list).filter((x) => x.parent_id === lr.id).map((x) => x.id)];
+  return itemsOf(s, list).some((i) => i.checked && i.sources.some((src) => ids.includes(src.list_recipe_id)));
+}
+
+/** A copy of the shopping state a preview may change (lines and recipes; the rest is shared). */
+function scratch(s) {
+  const c = { ...s, items: new Map(), recipes: new Map(), skipped: new Map() };
+  for (const [k, v] of s.items) c.items.set(k, { ...clone(v), sources: v.sources.map((x) => ({ ...x })) });
+  for (const [k, v] of s.recipes) c.recipes.set(k, v.map((x) => ({ ...clone(x) })));
+  for (const [k, v] of s.skipped) c.skipped.set(k, clone(v));
+  return c;
+}
+
+/**
+ * Work out an Update from the plan (`asked`: for POST …/preview). Returns `{ out, net, digest }`
+ * or `{ error }`; `out` carries stub-only fields the commit uses.
+ */
+function planBuild(stub, s, list, body, asked = false) {
+  const plan = body.plan;
+  if (body.recipes !== undefined) return { error: err(400, 'bad_request', 'send `plan` or `recipes`, not both') };
+  if (!plan || typeof plan !== 'object') return { error: err(400, 'bad_request', '`plan` must be an object') };
+  if (!dayOk(plan.from)) return { error: err(400, 'bad_request', '`plan.from` must be a day (YYYY-MM-DD)') };
+  if (!dayOk(plan.to)) return { error: err(400, 'bad_request', '`plan.to` must be a day (YYYY-MM-DD)') };
+  if (plan.to < plan.from) return { error: err(400, 'bad_request', '`plan.to` is before `plan.from`') };
+  const days = Math.round((Date.parse(plan.to) - Date.parse(plan.from)) / 86400000) + 1;
+  if (days > PLAN_DAYS) return { error: err(400, 'bad_request', `a shopping list is built from at most ${PLAN_DAYS} days of the plan; this range has ${days}`, { reason: 'too_many_days', days, limit: PLAN_DAYS }) };
+  if (!stub.mealPlan().enabled) return { error: err(403, 'feature_off', 'this feature is switched off on this server: the meal plan (setting meal_plan.enabled)', { feature: 'meal_plan' }) };
+  const P = stub.planState();
+  const all = [...P.entries.values()];
+  const wanted = all.filter((e) => !e.removed_at && e.kind === 'recipe' && e.day >= plan.from && e.day <= plan.to).sort(planOrder);
+  if (wanted.length > PLAN_RECIPES) return { error: err(400, 'bad_request', `a shopping list is built from at most ${PLAN_RECIPES} planned recipes; these days hold ${wanted.length}`, { reason: 'too_many_recipes', recipes: wanted.length, limit: PLAN_RECIPES }) };
+  const restore = new Set((plan.restore || []).map(String));
+  const declined = declinedOf(s, list);
+  const managed = listRecipes(s, list).filter((r) => !r.parent_id && r.plan_entry_id);
+  const byHand = new Set(listRecipes(s, list).filter((r) => !r.parent_id && !r.plan_entry_id).map((r) => r.recipe_id));
+  const live = (id) => { const d = stub.resolve(id); return d && !stub.hidden.has(d.id) ? d : null; };
+  const net = { rows: [], removes: [], rescales: [], marks: [], adds: [], restored: [] };
+  for (const e of wanted) {
+    const d = live(e.recipe_id);
+    const row = { entry: e.id, day: e.day, recipe: e.recipe_id, title: d ? d.title : e.recipe_title, servings: e.servings, factor: e.factor,
+      action: '', why: null, index: null, list_recipe_id: null, recipe_deleted: !d, recipe_changed: false, also_by_hand: byHand.has(e.recipe_id) };
+    const lr = managed.find((r) => r.plan_entry_id === e.id);
+    if (lr) {
+      row.list_recipe_id = lr.id; row.title = lr.recipe_title;
+      row.recipe_deleted = !live(lr.recipe_id); row.recipe_changed = !!lr.recipe_changed;
+      const last = lr.plan_factor ?? lr.scale_factor;
+      if (sameFactor(e.factor, last)) {
+        row.action = 'keep';
+        if (lr.plan_day !== e.day) net.marks.push({ lr: lr.id, day: e.day, factor: e.factor });
+      } else {
+        row.action = 'rescale';
+        net.rescales.push({ lr: lr.id, factor: Math.min(20, Math.max(0.05, lr.scale_factor + (e.factor - last))), plan: e.factor });
+        net.marks.push({ lr: lr.id, day: e.day, factor: e.factor });
+      }
+    } else if (declined.has(e.id) && !restore.has(e.id)) {
+      row.action = 'declined'; row.why = declined.get(e.id);
+    } else if (!d) {
+      row.action = 'skipped'; row.why = 'deleted';
+    } else {
+      row.action = 'add'; row.index = net.adds.length;
+      net.adds.push(e);
+      if (declined.has(e.id)) net.restored.push(e.id);
+    }
+    net.rows.push(row);
+  }
+  // the recipes on the list whose entry left these days
+  const ids = new Set(wanted.map((e) => e.id));
+  const left = managed.filter((r) => !ids.has(r.plan_entry_id) && r.plan_day && r.plan_day >= plan.from && r.plan_day <= plan.to)
+    .sort((a, b) => (a.plan_day < b.plan_day ? -1 : a.plan_day > b.plan_day ? 1 : 0) || String(a.added_at).localeCompare(String(b.added_at)) || a.id.localeCompare(b.id));
+  for (const lr of left) {
+    const o = P.entries.get(lr.plan_entry_id);
+    const other = o && !o.removed_at && o.kind === 'recipe' ? o : null;
+    const row = { entry: lr.plan_entry_id, day: other ? other.day : null, recipe: lr.recipe_id, title: lr.recipe_title, servings: lr.servings, factor: lr.scale_factor,
+      action: 'remove', why: null, index: null, list_recipe_id: lr.id, recipe_deleted: !live(lr.recipe_id), recipe_changed: !!lr.recipe_changed, also_by_hand: false };
+    if (other && hasTicked(s, list, lr)) { row.action = 'keep'; row.why = 'partly_bought'; net.marks.push({ lr: lr.id, day: other.day, factor: lr.plan_factor ?? lr.scale_factor }); }
+    else { row.why = other ? 'moved' : 'not_planned'; net.removes.push(lr.id); }
+    net.rows.push(row);
+  }
+  // the list after the removals and rescales, and the add of the arriving entries on it
+  const after = scratch(s);
+  const gone = net.removes.flatMap((id) => [id, ...listRecipes(after, list).filter((x) => x.parent_id === id).map((x) => x.id)]);
+  const moved = [...gone, ...net.rescales.map((x) => x.lr)];
+  const touchedIds = itemsOf(s, list).filter((i) => i.sources.some((src) => moved.includes(src.list_recipe_id))).map((i) => i.id);
+  dropShares(after, list, gone);
+  after.recipes.set(list.id, listRecipes(after, list).filter((x) => !gone.includes(x.id)));
+  after.skipped.set(list.id, (after.skipped.get(list.id) || []).filter((x) => !gone.includes(x.list_recipe_id)));
+  for (const r of net.rescales) scaleEntry(after, list, listRecipes(after, list).find((x) => x.id === r.lr), r.factor);
+  const req = { recipes: net.adds.map((e) => (e.servings != null && e.base_servings ? { recipe: e.recipe_id, servings: e.servings, if_present: 'again' } : { recipe: e.recipe_id, factor: e.factor, if_present: 'again' })) };
+  if (body.skip_staples !== undefined) req.skip_staples = body.skip_staples;
+  let out;
+  if (req.recipes.length) {
+    const built = buildPreview(stub, after, list, req, asked);
+    if (built.error) return built;
+    out = built.out;
+  } else {
+    // nothing arrives: an empty add, with what every preview carries
+    out = { preview_token: '', expires_at: '2026-12-12T09:15:00Z', list: { id: list.id, name: list.name, revision: list.revision }, recipes: [], questions: [], skipped_staples: [],
+      learned: { aisles: [], conversions: [] }, suggesting: false, skip_staples_default: s.skip_staples };
+  }
+  for (const r of out.recipes) r.present = null;
+  const joined = new Set(out.recipes.flatMap((r) => r.lines).filter((l) => l.selected && l.effect === 'merge').map((l) => l.item_id));
+  const removes = [];
+  for (const id of touchedIds) {
+    if (joined.has(id)) continue;
+    const was = s.items.get(id), now = after.items.get(id);
+    const nowText = !now || now.gone || now.removed ? null : now.display_text;
+    if (nowText !== was.display_text) removes.push({ item: id, name: was.name, before: was.display_text, after: nowText });
+  }
+  out.plan = { from: plan.from, to: plan.to, entries: net.rows, removes };
+  // the token: the add's lines (their revisions on the list as it is), the request and the plan's part
+  const touched = {};
+  for (const l of out.recipes.flatMap((r) => r.lines)) if (l.item_id && s.items.has(l.item_id)) touched[l.item_id] = s.items.get(l.item_id).revision;
+  for (const id of touchedIds) touched[id] = s.items.get(id).revision;
+  const digest = JSON.stringify({
+    wanted: wanted.map((e) => [e.id, e.revision, e.day, e.recipe_id, e.factor, !!live(e.recipe_id)]),
+    present: managed.filter((r) => net.rows.some((x) => x.list_recipe_id === r.id)).map((r) => [r.id, r.plan_day, r.plan_factor, r.scale_factor, hasTicked(s, list, r)]),
+    declined: [...declined.entries()].sort(),
+  });
+  const skip = body.skip_staples === undefined ? s.skip_staples : !!body.skip_staples;
+  out.preview_token = 'sp1.' + Buffer.from(JSON.stringify({ n: ++s.previews, list: list.id, touched, shape: shapeOf(body), plan: digest, learned: out.learned, staples: stapleDigest(s, skip) })).toString('base64url');
+  return { out, net, digest };
+}
+
+/** The commit of an Update from the plan: one net change, written once (nothing when it changes nothing). */
+function planCommit(stub, s, list, body, actor) {
+  if (!body.preview_token) return err(400, 'bad_request', 'send the preview_token of a preview');
+  const built = planBuild(stub, s, list, body);
+  if (built.error) return built.error;
+  if (expired(s, list, body.preview_token, body, built.digest)) {
+    return err(409, 'preview_expired', 'the list, the plan, a recipe or the staples changed since the preview; check the fresh preview and commit again', { reason: 'changed', preview: previewOut(built.out) });
+  }
+  const p = built.out, net = built.net;
+  const known = new Set(p.recipes.flatMap((r) => r.lines.map((l) => l.id)));
+  for (const id of [...(body.exclude || []), ...(body.include || [])]) if (!known.has(id)) return err(400, 'bad_request', `${JSON.stringify(id)} is not a line of the preview`);
+  for (const k of Object.keys(body.answers || {})) if (!p.questions.some((q) => q.id === k)) return err(400, 'bad_request', `the preview asked no question ${JSON.stringify(k)}`);
+  stub.shopCommits = (stub.shopCommits || 0) + 1;
+  if (!net.removes.length && !net.rescales.length && !net.marks.length && !net.adds.length && !net.restored.length) {
+    return { status: 200, body: { detail: detail(s, list), added: [], raised: [], removed: [], rescaled: [], skipped: [], change: list.change } };
+  }
+  for (const a of (body.learned && body.learned.aisles) || []) { s.foodAisles.set(a.food_key, a.aisle); s.foodSource.set(a.food_key, 'ai'); }
+  // 1. the recipes that leave (not declined: the plan took them off)
+  const all = listRecipes(s, list);
+  const removed = net.removes.flatMap((id) => [id, ...all.filter((x) => x.parent_id === id).map((x) => x.id)]);
+  dropShares(s, list, removed);
+  s.recipes.set(list.id, all.filter((x) => !removed.includes(x.id)));
+  s.skipped.set(list.id, (s.skipped.get(list.id) || []).filter((x) => !removed.includes(x.list_recipe_id)));
+  // 2. the rescales, and the day and factor of the recipes that stay
+  const rescaled = [];
+  for (const r of net.rescales) rescaled.push(...scaleEntry(s, list, listRecipes(s, list).find((x) => x.id === r.lr), r.factor));
+  for (const m of net.marks) { const lr = listRecipes(s, list).find((x) => x.id === m.lr); lr.plan_day = m.day; lr.plan_factor = m.factor; }
+  // 3. the recipes that arrive
+  const byIndex = new Map(net.rows.filter((r) => r.action === 'add').map((r) => [r.index, r]));
+  const { added, skipped } = applyAdds(s, list, p, body, actor, (entry, lr) => {
+    const row = byIndex.get(entry.index);
+    const e = net.adds[entry.index];
+    lr.plan_entry_id = row.entry; lr.plan_day = row.day; lr.plan_factor = e.factor;
+  });
+  for (const id of net.restored) declinedOf(s, list).delete(id);
+  list.revision += 1;
+  return { status: 200, body: { detail: detail(s, list), added, raised: [], removed, rescaled, skipped, change: touch(s, list) } };
 }
 
 /** GET /api/shopping/foods: every food with a learned aisle, by name. */
@@ -905,6 +1117,11 @@ function handle(stub, s, method, p, u, body, actor) {
       // a tick to the state a line has changes nothing: the list's newest change
       return { status: 200, body: { applied: applied.map(itemOut), ambiguous, not_found: notFound, change: s.dirty ? touch(s, list) : list.change } };
     }
+    if (sub === '/preview' && method === 'POST' && body.plan !== undefined) {
+      const built = planBuild(stub, s, list, body, true);
+      return built.error || { status: 200, body: previewOut(built.out) };
+    }
+    if (sub === '/recipes' && method === 'POST' && body.plan !== undefined) return planCommit(stub, s, list, body, actor);
     if (sub === '/preview' && method === 'POST') {
       const built = buildPreview(stub, s, list, body, true);
       return built.error || { status: 200, body: previewOut(built.out) };

@@ -40,6 +40,7 @@ Contents:
 19. [Recipes in a local repository](#19-recipes-in-a-local-repository)
 20. [Settings: data directory, config file, variables](#20-settings-data-directory-config-file-variables)
 21. [Command line](#21-command-line)
+22. [Limits and overload](#22-limits-and-overload)
 
 ---
 
@@ -202,7 +203,7 @@ What a rebuild of the database costs, and when it is fully safe:
 
 
 - **Every web user is logged out.** Session revocation epochs live in Postgres (`session_epochs`, migration 0003). The rebuild creates a new random global epoch, so every existing cookie stops working (deliberately: per-user revocations must not be forgotten). Users log in again.
-- **Operational state kept in Postgres is reset.** Besides `session_epochs`: the `operations` cache (harmless: replays and `GET /api/operations/{id}` are answered from the commit trailers in Git) and the index marker (rebuilt). The login rate limiter is in memory and resets on every restart anyway.
+- **Operational state kept in Postgres is reset.** Besides `session_epochs`: the `operations` cache (harmless: replays and `GET /api/operations/{id}` are answered from the commit trailers in Git) and the index marker (rebuilt). The login rate limiter's counts are in memory and reset on every restart anyway; the places each name has logged in from (`user_state.login_known_address`, migration 0021) are kept.
 - **The accounts and the shopping lists are kept.** The local accounts and the shopping lists live in their own schema, `user_state` (migrations 0011 and 0017), not in `public`, so the rebuild does not touch them; nothing in it depends on `public`. Because `_sqlx_migrations` is in `public`, the migrations that touch that schema run again after the rebuild against what is there; they are written with `IF NOT EXISTS` and `IF EXISTS` throughout, so that changes nothing. `rebuild-index.sh` counts the accounts, the shopping lists and their lines before and after and exits 1 if they differ. The application's database role must be allowed to create schemas in the database (it owns it in the standard setup, which `rebuild-index.sh` needs anyway).
 - **The older binary must be able to read the repository as it is now.** Rebuilding with an old binary indexes today's files. Before rolling back across several releases, run the restore drill (section 11) with the **older** binary against a disposable database and the current repository.
 
@@ -230,7 +231,7 @@ For a host where `simmer` was installed by hand (`/usr/local/bin/simmer` is a pl
 
 The service is a **single-writer deployment**. Its in-process mutex coordinates writers inside one process only. Do not add replicas or a second server process without designing cross-process ownership first.
 
-`/usr/local/bin/simmer-mcp-stdio` starts a **second `simmer` process** (`simmer mcp-stdio`, as the service user). It opens the same clone (`/var/lib/simmer/repo`) and database directly. It is not a client of the running service. Writers and the sync path in both processes take one cross-process lock (`flock` on `<repo_dir>.lock`, next to the clone), so concurrent writes are serialised. Its commits carry `Recipe-Server-Caller: <SIMMER_MCP_STDIO_ACTOR>` (default `stdio:<unix user>`); CLI subcommands that write (`import-dir`) carry `cli:<unix user>`.
+`/usr/local/bin/simmer-mcp-stdio` starts a **second `simmer` process** (`simmer mcp-stdio`, as the service user). It finds that user the way it finds the environment: the unit's `User=` as `systemctl show -p User simmer` reports it (drop-ins count), else the `User=` line of the unit file beside the wrapper; `SIMMER_USER=<name>` overrides both, and with none of them it stops with a message instead of guessing. It opens the same clone (`/var/lib/simmer/repo`) and database directly. It is not a client of the running service. Writers and the sync path in both processes take one cross-process lock (`flock` on `<repo_dir>.lock`, next to the clone), so concurrent writes are serialised. Its commits carry `Recipe-Server-Caller: <SIMMER_MCP_STDIO_ACTOR>` (default `stdio:<unix user>`); CLI subcommands that write (`import-dir`) carry `cli:<unix user>`.
 
 **Stale Git lock files.** A `git` process killed mid-operation (OOM, `kill -9`, power loss) can leave `index.lock`, `HEAD.lock` or a ref `.lock` behind, after which every Git command in the clone fails with "File exists". Because every application Git command runs under the cross-process lock above, no Git process of the application can be running when that lock is acquired. So each time the lock is taken, the server removes leftover lock files with known names (`index.lock`, `HEAD.lock`, `ORIG_HEAD.lock`, `FETCH_HEAD.lock`, `config.lock`, `packed-refs.lock`, `shallow.lock`, and `*.lock` under `.git/refs`) and logs a warning for each one. Nothing else is touched. Read-only commands by hand (`status`, `log`, section 13) are fine. Do not run commands that write in the clone (`commit`, `reset`, `checkout`, `gc`) while the service runs: their lock file could be removed under them.
 
@@ -339,7 +340,7 @@ What the server keeps beside the recipes is the local accounts ([LOGIN.md](LOGIN
 umask 077; rs_cli export-user-state > /root/simmer-user-state-$(date +%F).json
 ```
 
-Schedule it next to the other backups, for example a root cron job `23 3 * * * umask 077; f=/var/backups/simmer-user-state.json; /usr/local/bin/simmer-mcp-stdio export-user-state > "$f.new" && mv "$f.new" "$f"` (written to a new file and renamed only on success, so a failed export never empties the last good copy), and copy the file off the server with your usual backups. Restore with `rs_cli import-user-state FILE` (or `-` for stdin): every account in the file replaces the stored account of the same name, and every shopping row (a list, a line, a staple, an aisle, ...) the stored row of the same key; what the file does not have is kept, and a file with any invalid row changes nothing (accounts and lists are written in one transaction). Import runs the migrations first, so it works on a brand-new database. The accounts' format is described in [LOGIN.md](LOGIN.md#7-backup), the shopping lists' and the merge rules in [BACKUP.md](BACKUP.md#the-shopping-part). The file has version 4 since the shopping lists; older files still import and leave the lists alone. Export and import work while shopping lists are switched off (`[shopping] enabled`): the lists are kept then, and so is their backup. The restore drill exercises it (`--user-state`, section 11). Neither command touches the clone, so they do not need to run as the clone's owner.
+Schedule it next to the other backups, for example a root cron job `23 3 * * * umask 077; f=/var/backups/simmer-user-state.json; /usr/local/bin/simmer-mcp-stdio export-user-state > "$f.new" && mv "$f.new" "$f"` (written to a new file and renamed only on success, so a failed export never empties the last good copy), and copy the file off the server with your usual backups. Restore with `rs_cli import-user-state FILE` (or `-` for stdin): every account in the file replaces the stored account of the same name, and every shopping row (a list, a line, a staple, an aisle, ...) the stored row of the same key; what the file does not have is kept, and a file with any invalid row changes nothing (accounts and lists are written in one transaction). Import runs the migrations first, so it works on a brand-new database. The accounts' format is described in [LOGIN.md](LOGIN.md#7-backup), the shopping lists' and the merge rules in [BACKUP.md](BACKUP.md#the-shopping-part). The file has version 4 since the shopping lists, and version 5 when it holds meal plan data ([BACKUP.md](BACKUP.md#versions)); older files still import and leave the lists and the plan alone. Export and import work while shopping lists are switched off (`[shopping] enabled`): the lists are kept then, and so is their backup. The restore drill exercises it (`--user-state`, section 11). Neither command touches the clone, so they do not need to run as the clone's owner.
 
 Never print secrets into logs, chat, tickets or a repository. When making a new one, write the value straight into the file, for example `umask 077; openssl rand -hex 32 > /etc/simmer/session-secret`, and keep it out of shell history and output.
 
@@ -454,7 +455,7 @@ While degraded:
 
 - reads work and serve the last fetched recipes;
 - every write fails cleanly before anything is changed: `502 not_saved`. The client sees the fixed message "not saved: the recipe repository did not accept the change; nothing was written, and retrying is safe" with an `error_id`; the journal line with that id carries the detail ("cannot reach the recipe repository, nothing was saved; the server keeps serving the last known recipes ..."). Retrying later with the same idempotency key is safe;
-- `/ready` answers **200** with `"ready": true`, `"status": "degraded"`, `"degraded": true`, `checks.remote` `{ok: false, error, unreachable_since}` and `startup` `{state, attempts, next_retry_secs}`; `/api/sync/status` adds `remote_reachable`, `remote_error`, `remote_unreachable_since`.
+- `/ready` answers **200** with `"ready": true`, `"status": "degraded"`, `"degraded": true`, `checks.remote` `{ok: false, error, unreachable_since}` and `startup` `{state, attempts, next_retry_secs}`; `/api/sync/status` adds `remote_reachable`, `remote_error`, `remote_unreachable_since`. Both endpoints are open to everyone, so `error` and `remote_error` are a fixed text ("cannot reach the recipe repository"). git's own message, which names the remote's host, user and paths, is in the journal: a `cannot reach the recipe repository` warning, logged when the remote becomes unreachable and again when the message changes (`journalctl -u simmer | grep 'cannot reach the recipe repository'`).
 
 `/ready` `status` values: `ready`, `degraded`, `indexing` (503: the first full index is running), `not_ready` (503: no usable clone or index yet), `database_unavailable` (503). `install-release.sh` waits through `indexing` and treats `degraded` as ready (section 5).
 
@@ -686,3 +687,100 @@ simmer --version               version, commit and build time
 ```
 
 Commands that touch the clone refuse to run as a user other than the clone's owner, so the clone never gets files of another user; with a SQLite database the same holds for the database file. Under systemd run them through the wrapper (section 8, "Running CLI commands"). Every command reads the same settings as the server.
+
+## 22. Limits and overload
+
+Simmer protects itself against a visitor who sends many requests, or slow ones, so that one
+person cannot stall the server, its database or its disk for the others. The numbers are
+named constants in `src/overload.rs` (provisional, chosen for a household server on a small
+machine); none is a setting. Errors have the usual shape, `{"error": {"code", "message"}}`.
+
+### Limits
+
+| What | Limit | What a client sees |
+|---|---|---|
+| Time to send a request head (HTTP/1.1), and how long an idle keep-alive connection stays open | 10 seconds | the connection is closed. A client that sends nothing at all, or only part of the HTTP/2 preface, is closed after the same time |
+| Open connections | 1024 | further connections are not accepted; they wait in the system's listen queue until one closes (the client's own connect timeout applies) |
+| Requests served at once | 256 | 503 `overloaded`, `Retry-After: 2`, at once (nothing queues) |
+| Of those, requests without a session | 64 | 503 `overloaded`, `Retry-After: 2`. Logged-in users, the administrator and assistants with the shared token are still served |
+| Time until the head of an answer, ordinary routes | 30 seconds | 503 `timed_out`. A read is stopped. A change is not stopped: it runs to its end, and the answer says it may still be saved (reload before sending it again) |
+| Time until the head of an answer, long routes | none | (the AI, pictures, imports, exports, the sync, collection-wide changes, tests of settings, yt-dlp, the shopping destination, `/mcp`; the list is `LONG_ROUTES` in `src/overload.rs`) |
+| A streamed answer (a picture file, an export, an event stream of `/mcp`) | keeps its request's slots until it ends, 30 seconds at most | nothing; after that the download goes on outside the count |
+| History reads (a recipe's versions, one version, a diff; also over MCP) | 2 at once; a further one waits up to 3 seconds | 503 `overloaded`, `Retry-After: 2` |
+| Body of `POST /api/webhooks/forgejo` | 1 MiB | 413 `payload_too_large`. Without a webhook secret on the server, or without a signature header, the answer is 401 before the body is read |
+| Body of `POST /mcp` | the largest tool input plus 64 KiB: the largest of the draft body limit (`DRAFT_MAX_IMAGES` pictures of `DRAFT_MAX_IMAGE_BYTES` in base64, about 32 MiB by default), the picture upload limit and the 25 MiB of `POST /api/import` | 413 `payload_too_large` |
+| Search text (`q` on `GET /api/recipes`, `GET /api/facets`, the `recipes_search` tool) | 256 characters, 32 terms, 8 alternatives joined with `or` (`src/db/fts.rs`) | 400 `bad_request` that names the limit |
+| Exports of the collection (all five routes, [BACKUP.md](BACKUP.md#limits-of-the-export)) | 4 at once, of which 2 without a session; no progress for 30 seconds or 15 minutes in all ends the download (`src/export_lane.rs`) | 503 `unavailable`, `Retry-After: 30`, at once; a download that is ended stops short of its length |
+| Recipes named in `POST /api/backup/export` | 500 | 400 `bad_request` |
+| Decoded picture ([IMAGES.md](IMAGES.md)) | 40 megapixels (16384 pixels a side), at most 320 MiB for all decoding at once; a picture estimated over 80 MiB is decoded alone (`src/imagegen.rs`) | over the limit: no thumbnail, `make-thumbnails` reason `too_large`, a warning on a picture draft, 502 for an AI picture. Storing and serving are not affected |
+| Login attempts (`POST /api/login`, `PUT /api/me/password`), per client address: an IPv4 address, or the /64 network of an IPv6 address | 30 in 5 minutes; none for loopback or an unknown address (`src/auth.rs`) | 429 `busy` at once, `Retry-After` the seconds until the window ends ([LOGIN.md](LOGIN.md#too-many-attempts)) |
+| Login attempts per client address and name | 8 in 5 minutes | 429 `busy`, `Retry-After` as above |
+| Login attempts per name, from places the name has not logged in from before | 20 in 15 minutes (at most 1,920 a day); a place it logged in from (the last 32, for 180 days) is not counted | 429 `busy`, `Retry-After` at most 15 minutes. From a new place during an attack: log in from home or wait; `simmer set-admin-password` changes the password but does not lift this limit |
+| Counts of the login limits | 10,000 (`LOGIN_RATE_MAX_ENTRIES`) | ended windows are dropped, then the oldest count below its limit. When every count is at its limit, an attempt that needs a new count gets 429 `busy` until the first window ends |
+| Changes without a login (open editing), per client address: an IPv4 address or an IPv6 /64 | `access.open_write_limit` (60) per `access.open_write_window_secs` (60 seconds); 10,000 addresses, then the oldest is forgotten (`src/access.rs`) | 429 `busy` with `Retry-After` ([ACCESS.md](ACCESS.md)) |
+| Wrong setup codes, per client address (setup mode only) | 10 in 60 seconds; 4,096 addresses, then new ones share one count (`src/setup/mod.rs`) | a wrong code gets 429 `too_many_attempts` with `Retry-After`; the right code is always accepted ([SETUP_API.md](SETUP_API.md)) |
+| Wrong bearer tokens at `/mcp`, per client address: an IPv4 address or an IPv6 /64 | 10 in 60 seconds; 4,096 addresses, then new ones share one count (`src/mcp_token.rs`, provisional) | a wrong token gets 429 `too_many_attempts` with `Retry-After`; the right token (shared or sign-in) is always accepted; a request without a bearer token is not counted ([MCP.md](MCP.md)) |
+| Meal plan: entries on one day | 40 (`src/service/meal_plan.rs`) | 400 `bad_request`, reason `day_full`. A day already over it stays readable; only adding is refused |
+| Meal plan: days of one read | 92 | 400 `bad_request` |
+| Meal plan: entries of one import | 10,000 for ordinary users, 40 on one day for everyone, 16 MiB per archive plan part | the meal plan part of the import is refused with a message; the rest is taken |
+| Meal plan: accepted days | 1900-01-01 to 9999-12-31 | 400 `bad_request` |
+| An answer of the shopping destination (CalDAV server, Home Assistant, also a WebSocket message of Home Assistant) | 8 MiB; of an error answer only the first 64 KiB are read (`MAX_ANSWER`, `MAX_ERROR_ANSWER` in `src/shopping_sync/mod.rs`) | the sync fails with "the answer of ... is larger than 8 MiB" as the destination's last error; a `Content-Length` over the limit is refused before reading. Addresses from a CalDAV answer are asked only on the configured server ([SHOPPING_DESTINATIONS.md](SHOPPING_DESTINATIONS.md#caldav)) |
+| The live preview, scaling and the weight conversion | share the computation lane (two at a time) with the bulk operations | a busy lane makes them wait, not fail |
+| Body of every other route without a limit of its own | 25 MiB | 413 |
+
+`/health` and `/ready` are outside both counts of requests in flight, so the container's
+health check and a proxy's keep working while the server is full.
+
+**Without a session** means: no session cookie with a valid signature that has not expired,
+and on `/mcp` not the shared token. This is decided before any handler runs and without the
+database. A cookie that passes this check but whose session was ended counts as a session
+here and is still refused by the login check. A sign-in token (OIDC) on `/mcp` counts as
+without a session until it has been checked; once accepted, its request leaves the anonymous
+count. So during a flood of anonymous requests an assistant that signs in may be told 503
+before its token is looked at; one with the shared token is not.
+
+**Changes that take longer than 30 seconds** (waiting for the repository behind another long
+write, a slow git server) are answered 503 `timed_out` while they go on. They keep their
+request's slots until they end. A client should reload, or ask `GET /api/operations/{id}`
+when it sent an `Idempotency-Key`, before sending the change again.
+
+### What the reverse proxy should add
+
+Simmer's own limits are per server, not per client address. A proxy in front of it can limit
+each address, and should close slow clients before they reach Simmer:
+
+- **Caddy** (the examples in `deploy/` set the first two): `servers { timeouts { read_header 10s
+  idle 5m } }` in the global options. Leave `read_body` and `write` unset, or long enough for
+  an upload of a draft with pictures and for an export on a slow line. Caddy has no limit per
+  address of its own; a rate limit needs a plugin (for example `caddy-ratelimit`).
+- **Any proxy that keeps connections to Simmer open for reuse** must give up an idle one
+  before Simmer closes it after 10 seconds; otherwise a request sent at that moment can fail
+  with 502. Caddy keeps them for 2 minutes by default: set `keepalive 5s` in the
+  `transport http` block of `reverse_proxy` (the examples in `deploy/` do). nginx opens a new
+  connection for each request unless an `upstream` block with `keepalive` says otherwise; if
+  yours does, set `keepalive_timeout 5s` in that block.
+- **nginx**: `client_header_timeout 10s; keepalive_timeout 75s; client_max_body_size 40m;` and
+  per address `limit_conn_zone $binary_remote_addr zone=simmer_conn:10m; limit_conn
+  simmer_conn 32;` (a rate limit with `limit_req_zone` / `limit_req` as wanted). In the
+  `location` that proxies to Simmer, raise `proxy_read_timeout` (default 60 seconds) to 600
+  seconds or more: AI drafts and imports can take minutes before their answer starts, and
+  `/mcp` event streams stay open. Turn off `proxy_buffering` for `/mcp`.
+
+Simmer sends its own browser security headers (`Content-Security-Policy`, `nosniff`,
+`Referrer-Policy`, `X-Frame-Options`; [HTTPS_ROLLOUT.md](HTTPS_ROLLOUT.md#1-what-the-server-does)).
+A proxy adds `Strict-Transport-Security` once HTTPS works, and none of the others. To let a
+dashboard show Simmer in a frame, list the dashboard's site in `server.frame_origins` (Settings,
+"How this server is reached"); do not remove the headers in the proxy
+([HOME_ASSISTANT.md](HOME_ASSISTANT.md#simmer-in-a-dashboard-panel)).
+
+A server without a proxy has Simmer's limits alone: the 10 seconds for a request head and the
+1024 connections hold, but one address can still take every anonymous slot. Put a proxy in
+front of a server that is reachable from the internet.
+
+### Not limited yet
+
+- A request body sent slowly to a long route (an upload, an import) is not timed: its slots
+  are held while it arrives. The proxy's body timeout is the limit there.
+- HTTP/2 has no header timeout: once its preface has arrived, a connection stays open as long as the client keeps it (still within the 1024 connections).
+- Setup mode (`simmer serve` before setup is finished) has the connection limits but not the
+  limits on requests in flight or the request timeout.

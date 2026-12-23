@@ -39,7 +39,7 @@
 //! Every setup call but `GET /api/setup/state` without a code needs the **setup code** in
 //! the header `X-Setup-Code`. The code is made from the system's random source at each
 //! start, printed in the log, kept in memory only, compared in constant time, and wrong
-//! codes are limited per client address and in total. It is thrown away when setup is
+//! codes are limited per client address (the right code is always let in). It is thrown away when setup is
 //! finished, and a restart before that makes a new one.
 //!
 //! # Finishing
@@ -70,6 +70,7 @@ use serde_json::{json, Map, Value};
 use crate::config::load::{Options, Resolved};
 use crate::config::Config;
 use crate::error::AppError;
+use crate::fixed_window::{Bucket, FixedWindow, WhenFull};
 use crate::service::live::{Boot, DirectoryFactory, Live};
 
 pub mod change;
@@ -318,41 +319,27 @@ fn normal_code(s: &str) -> String {
 
 /// Wrong codes one client address may send per window.
 pub const CODE_TRIES_PER_ADDRESS: u32 = 10;
-/// Wrong codes from all addresses together per window.
-pub const CODE_TRIES_TOTAL: u32 = 50;
 /// Length of the window in seconds.
 pub const CODE_WINDOW_SECS: u64 = 60;
 const CODE_MAX_ADDRESSES: usize = 4096;
+const CODE_BUCKET: Bucket = Bucket { limit: CODE_TRIES_PER_ADDRESS, window: CODE_WINDOW_SECS };
 
-#[derive(Default)]
-struct Attempts {
-    /// (window start, wrong codes) of all addresses together
-    total: (u64, u32),
-    /// address -> (window start, wrong codes)
-    by_address: HashMap<String, (u64, u32)>,
+/// Wrong setup codes per address key ([`crate::auth::login_addr_key`]). Addresses that find
+/// no room in a full table share one count ([`WhenFull::Shared`]). Only answers are slowed
+/// down: the right code is always let in, so a stranger sending wrong codes cannot lock the
+/// owner out, and guessing 16 random characters is hopeless anyway.
+struct Attempts(FixedWindow);
+
+impl Default for Attempts {
+    fn default() -> Self {
+        Self(FixedWindow::new(CODE_MAX_ADDRESSES, WhenFull::Shared))
+    }
 }
 
 impl Attempts {
-    /// Seconds to wait when this address (or everyone) is over the limit.
-    fn blocked(&mut self, now: u64, addr: &str) -> Option<u64> {
-        let left = |(start, n): (u64, u32), max: u32| (now.saturating_sub(start) < CODE_WINDOW_SECS && n >= max).then(|| (start + CODE_WINDOW_SECS).saturating_sub(now).max(1));
-        left(self.total, CODE_TRIES_TOTAL).or_else(|| self.by_address.get(addr).and_then(|e| left(*e, CODE_TRIES_PER_ADDRESS)))
-    }
-
-    fn wrong(&mut self, now: u64, addr: &str) {
-        let bump = |e: &mut (u64, u32)| {
-            if now.saturating_sub(e.0) >= CODE_WINDOW_SECS {
-                *e = (now, 0);
-            }
-            e.1 += 1;
-        };
-        bump(&mut self.total);
-        if self.by_address.len() >= CODE_MAX_ADDRESSES && !self.by_address.contains_key(addr) {
-            self.by_address.retain(|_, (start, _)| now.saturating_sub(*start) < CODE_WINDOW_SECS);
-        }
-        if self.by_address.len() < CODE_MAX_ADDRESSES || self.by_address.contains_key(addr) {
-            bump(self.by_address.entry(addr.chars().take(64).collect()).or_insert((now, 0)));
-        }
+    /// Count a wrong code from `addr`: `Err(seconds)` when the address is over its limit.
+    fn wrong(&mut self, now: u64, addr: &str) -> Result<(), u64> {
+        self.0.hit(now, &crate::auth::login_addr_key(addr), CODE_BUCKET)
     }
 }
 
@@ -416,16 +403,10 @@ impl SetupState {
         eprint!("{}", announcement(addr, &code));
     }
 
-    /// Is `presented` the setup code? Wrong codes are counted per address and in total;
-    /// over the limit every attempt is refused without being compared.
+    /// Is `presented` the setup code? The code is compared first: the right one is always let
+    /// in. Wrong codes are counted per address; past the limit they are answered 429 instead
+    /// of 401, so a guesser learns nothing new and the owner is never blocked.
     pub fn check_code(&self, presented: Option<&str>, addr: &str) -> Result<(), ApiError> {
-        let now = (self.clock)();
-        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(wait) = attempts.blocked(now, addr) {
-            let mut e = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", format!("too many wrong setup codes; try again in {wait} seconds"));
-            e.retry_after = Some(wait);
-            return Err(e);
-        }
         let Some(code) = self.code() else {
             return Err(setup_finished());
         };
@@ -435,8 +416,14 @@ impl SetupState {
         if crate::auth::ct_eq(normal_code(&code).as_bytes(), presented.as_bytes()) {
             return Ok(());
         }
-        attempts.wrong(now, addr);
+        let now = (self.clock)();
+        let counted = self.attempts.lock().unwrap_or_else(|e| e.into_inner()).wrong(now, addr);
         tracing::warn!(target: "simmer::setup", client = addr, "wrong setup code");
+        if let Err(wait) = counted {
+            let mut e = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_attempts", format!("too many wrong setup codes; try again in {wait} seconds"));
+            e.retry_after = Some(wait);
+            return Err(e);
+        }
         Err(ApiError::new(StatusCode::UNAUTHORIZED, "setup_code_invalid", "that is not the setup code; it is in the server's log, printed at start"))
     }
 
@@ -530,7 +517,7 @@ fn addr_key(peer: Option<IpAddr>) -> String {
 
 /// The guard of the setup API: the code, and the limit on wrong ones. Forwarded headers are
 /// not believed here (no proxy is trusted yet), so behind a proxy every visitor shares the
-/// proxy's count; the limit over all addresses holds either way.
+/// proxy's count of wrong codes. That count never blocks the right code.
 async fn require_code(State(state): State<Shared>, req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_canonical());
     let presented = req.headers().get(CODE_HEADER).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -803,6 +790,7 @@ impl SetupState {
             "access": { "preset": cfg.access.preset.name(), "levels": cfg.access.levels() },
             "mcp": { "mode": cfg.mcp.mode.as_str(), "token_generated": token_generated },
             "shopping": { "enabled": cfg.shopping.enabled },
+            "meal_plan": { "enabled": cfg.meal_plan.enabled },
             "restart_pending": restart,
             "warnings": change::notes(&cfg, &loaded.resolved, named),
         });
@@ -869,7 +857,7 @@ pub fn router(state: Arc<SetupState>) -> Router {
         .route("/api/setup/finish", post(finish))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_code));
     Router::new()
-        .route("/", get(|headers: HeaderMap| async move { crate::assets::respond_index(&headers) }))
+        .route("/", get(|headers: HeaderMap| async move { crate::assets::respond_index(&headers, &[]) }))
         // a browser that kept the page for offline use on an earlier installation is cleaned
         .route("/sw.js", get(|headers: HeaderMap| async move { crate::assets::respond_sw(false, &headers) }))
         .route("/assets/{*path}", get(|axum::extract::Path(path): axum::extract::Path<String>, headers: HeaderMap| async move { crate::assets::respond(&path, &headers) }))
@@ -879,6 +867,7 @@ pub fn router(state: Arc<SetupState>) -> Router {
         .merge(guarded)
         .fallback(|| async { setup_required() })
         .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(middleware::from_fn(crate::security_headers::layer))
         .with_state(state)
 }
 
@@ -910,25 +899,34 @@ mod tests {
         let mut a = Attempts::default();
         let t = 1_000;
         for _ in 0..CODE_TRIES_PER_ADDRESS {
-            assert_eq!(a.blocked(t, "10.0.0.1"), None);
-            a.wrong(t, "10.0.0.1");
+            assert_eq!(a.wrong(t, "192.0.2.1"), Ok(()));
         }
-        assert_eq!(a.blocked(t, "10.0.0.1"), Some(CODE_WINDOW_SECS));
-        assert_eq!(a.blocked(t + 20, "10.0.0.1"), Some(CODE_WINDOW_SECS - 20), "the wait counts down");
-        assert_eq!(a.blocked(t, "10.0.0.2"), None, "another address is free");
+        assert_eq!(a.wrong(t, "192.0.2.1"), Err(CODE_WINDOW_SECS));
+        assert_eq!(a.wrong(t + 20, "192.0.2.1"), Err(CODE_WINDOW_SECS - 20), "the wait counts down");
+        assert_eq!(a.wrong(t, "::ffff:192.0.2.1"), Err(CODE_WINDOW_SECS), "an IPv4-mapped address is the same address");
+        assert_eq!(a.wrong(t, "192.0.2.2"), Ok(()), "another address is free");
         // the window ends: the address may try again, and its count starts over
-        assert_eq!(a.blocked(t + CODE_WINDOW_SECS, "10.0.0.1"), None);
-        a.wrong(t + CODE_WINDOW_SECS, "10.0.0.1");
-        assert_eq!(a.blocked(t + CODE_WINDOW_SECS, "10.0.0.1"), None);
+        assert_eq!(a.wrong(t + CODE_WINDOW_SECS, "192.0.2.1"), Ok(()));
 
-        // all addresses together
+        // fresh addresses of one IPv6 /64 share a count
         let mut a = Attempts::default();
-        for n in 0..CODE_TRIES_TOTAL {
-            assert_eq!(a.blocked(t, "x"), None, "{n}");
-            a.wrong(t, &format!("10.9.0.{n}"));
+        for n in 0..CODE_TRIES_PER_ADDRESS {
+            assert_eq!(a.wrong(t, &format!("2001:db8:1:2::{:x}", n + 1)), Ok(()));
         }
-        assert!(a.blocked(t, "never seen").is_some());
-        assert_eq!(a.blocked(t + CODE_WINDOW_SECS, "never seen"), None);
+        assert!(a.wrong(t, "2001:db8:1:2::ffff").is_err());
+        assert!(a.wrong(t, "2001:db8:1:3::1").is_ok());
+
+        // a full table: addresses without room share one count
+        let mut a = Attempts::default();
+        for n in 0..CODE_MAX_ADDRESSES {
+            assert!(a.wrong(t, &format!("10.0.{}.{}", n / 256, n % 256)).is_ok());
+        }
+        for n in 0..CODE_TRIES_PER_ADDRESS {
+            assert!(a.wrong(t, &format!("10.9.0.{n}")).is_ok(), "{n}");
+        }
+        assert!(a.wrong(t, "10.9.1.1").is_err(), "the shared count is full");
+        assert!(a.wrong(t, "10.0.0.1").is_ok(), "an address in the table keeps its own count");
+        assert!(a.wrong(t + CODE_WINDOW_SECS, "10.9.1.1").is_ok(), "expired entries make room");
     }
 
     #[test]

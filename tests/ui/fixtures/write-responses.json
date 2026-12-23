@@ -361,7 +361,7 @@
       "path": null,
       "id": null,
       "revision": null,
-      "message": "the recipe repository cannot be reached to check this operation: git: git fetch --prune origin main: fatal: '/tmp/.tmpZ2pWT4/remote.git' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
+      "message": "the recipe repository cannot be reached to check this operation; try again later (error id 0123456789ab; the details are in the server log)"
     }
   },
   "operation_saved_indexed": {

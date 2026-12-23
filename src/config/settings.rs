@@ -142,6 +142,7 @@ pub const TABLES: &[(&str, &str)] = &[
     ("recipes", "Recipe size limits and the write contract"),
     ("shopping", "Shopping lists"),
     ("shopping.destination", "Where shopping lists go: another list app"),
+    ("meal_plan", "Meal plan"),
 ];
 
 /// Every setting, in the order of [`TABLES`].
@@ -205,6 +206,17 @@ pub const SETTINGS: &[Setting] = &[
         "",
         "More host names the server answers to when server.public_origin is set, besides that address (a host name alone matches any port, host:port only that port).",
     ),
+    new(s(
+        "server.frame_origins",
+        "FRAME_ORIGINS",
+        List,
+        "",
+        "Sites that may show Simmer inside a frame of their own pages, for example a dashboard: each one as scheme://host[:port], such as \
+         https://dashboard.example.org (no path, no `*`; at most 20). Empty: no site may, and browsers show Simmer only on its own. A listed site can put \
+         its own content over or around Simmer's page and so lead people into clicks they did not mean: list only sites you control, and be careful on a \
+         server where people who are not logged in may change things. A login carries into the frame only when both pages are on the same site (browsers keep \
+         the login cookie away from frames of other sites); otherwise the frame shows what a visitor without a login may see. Changed in Settings without a restart.",
+    )),
     // ----- [database] --------------------------------------------------------------------------
     silent(secret(
         "database.url",
@@ -251,8 +263,8 @@ pub const SETTINGS: &[Setting] = &[
         "",
         "owner/name of the repository as the git server reports it in push webhooks. Unset: every webhook is ignored (the server still polls).",
     ),
-    s("storage.ssh_key", "GIT_SSH_KEY", Path, "", "Private SSH key for the git server. Unset: ssh's own default keys."),
-    s("storage.known_hosts", "GIT_KNOWN_HOSTS", Path, "", "known_hosts file with the git server's host key. Unset: ssh's own default file. Host keys are always checked."),
+    s("storage.ssh_key", "GIT_SSH_KEY", Path, "", "Private SSH key for the git server. A plain path: no white space, %, ${, quotes or backslashes, and not starting with ~ or -. Unset: ssh's own default keys. No ssh configuration file (~/.ssh/config, /etc/ssh/ssh_config) is read."),
+    s("storage.known_hosts", "GIT_KNOWN_HOSTS", Path, "", "known_hosts file with the git server's host key. A plain path, as for storage.ssh_key. Unset: ssh's own default file. Host keys are always checked."),
     s("storage.recipes_subdir", "RECIPES_SUBDIR", Text, "", "Directory inside the repository where new recipes are written. Unset: the repository root."),
     s("storage.sync_interval_secs", "SYNC_INTERVAL_SECS", Int, "300", "How often the server fetches the repository, in seconds (at least 10 is used)."),
     s("storage.author_name", "GIT_AUTHOR_NAME", Text, "Simmer", "Name on the server's commits."),
@@ -393,6 +405,22 @@ pub const SETTINGS: &[Setting] = &[
         Text,
         "<from the preset>",
         "Who may change the shopping lists: their lines, ticks, the recipes on them, the staples and the aisles. anyone, user, admin or off. \
+         Default: from the preset (kiosk: off; shared and private: user). anyone gets the same checks as other changes without a login.",
+    )),
+    new(s(
+        "access.meal_plan_read",
+        "ACCESS_MEAL_PLAN_READ",
+        Text,
+        "<from the preset>",
+        "Who may see the meal plan, when it is on (meal_plan.enabled). anyone, user, admin or off. \
+         Default: from the preset (kiosk: off; shared and private: user). No preset makes it anyone, also where reading recipes is open.",
+    )),
+    new(s(
+        "access.meal_plan_write",
+        "ACCESS_MEAL_PLAN_WRITE",
+        Text,
+        "<from the preset>",
+        "Who may change the meal plan: add, change, move and remove its entries. anyone, user, admin or off. \
          Default: from the preset (kiosk: off; shared and private: user). anyone gets the same checks as other changes without a login.",
     )),
     new(s(
@@ -874,6 +902,22 @@ pub const SETTINGS: &[Setting] = &[
         Path,
         "",
         "CA certificate (PEM) that signed the destination's certificate, for one from a private CA. Unset: the system's trusted certificates.",
+    )),
+    // ----- [meal_plan] -------------------------------------------------------------------------
+    new(s(
+        "meal_plan.enabled",
+        "MEAL_PLAN_ENABLED",
+        Bool,
+        "false",
+        "The meal plan (docs/MEAL_PLAN.md): which recipes are cooked on which day. false: the page, the API and the MCP tools of the plan are not offered; \
+         the entries that exist are kept. Who may see and change it is access.meal_plan_read and access.meal_plan_write. Changed in Settings without a restart.",
+    )),
+    new(s(
+        "meal_plan.week_start",
+        "MEAL_PLAN_WEEK_START",
+        Text,
+        "monday",
+        "The first day of a week on the meal plan's page: monday, sunday or saturday.",
     )),
 ];
 

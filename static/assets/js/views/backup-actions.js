@@ -4,9 +4,10 @@
 // - "Export backup" is a plain link to GET /api/backup/export: the browser streams the archive to
 //   a file, so a large collection is never held in the page's memory. Everyone who may read.
 //   The archive also holds the shopping lists for a visitor who may see them (`shopping_read`, or
-//   an administrator; the server decides, this only says so).
-// - "Export with accounts" (GET /api/backup/export/full) is shown to
-//   administrators only, with what that file holds and that it should be kept private.
+//   the administrator role; the server decides, this only says so).
+// - "Export with accounts" (GET /api/backup/export/full) is shown to administrators only (the
+//   role, also where `access.admin = "user"` gives every user the admin group; and not while
+//   that group is off), with what that file holds and that it should be kept private.
 // - "Import" leads to #/import, for everyone who may add.
 
 import { el } from '../core/dom.js';
@@ -22,12 +23,12 @@ import { button } from '../core/ui.js';
 export function backupActions() {
   const out = [];
   if (state.can('read')) {
-    const lists = state.can('shopping_read') || state.can('admin') ? ' It also holds the shopping lists, with their staples and aisles.' : '';
+    const lists = state.can('shopping_read') || state.isAdmin() ? ' It also holds the shopping lists, with their staples and aisles.' : '';
     out.push(el('div', { class: 'backup-block backup-export' },
       el('h3', {}, 'Export backup'),
       el('p', { class: 'muted' }, 'One .zip file with every recipe, the pictures they use, and the tag and category definitions. Unpacked, it is a plain folder of Cooklang files.' + lists + ' It does not hold the change history or the server’s settings.'),
       el('div', { class: 'btn-row' }, button({ label: 'Export backup', icon: 'download', variant: 'primary', href: '/api/backup/export', attrs: { download: '' } }))));
-    if (state.can('admin')) {
+    if (state.isAdmin() && state.can('admin')) {
       out.push(el('div', { class: 'backup-block backup-export-full' },
         el('h3', {}, 'Export with accounts'),
         el('p', { class: 'muted', id: 'backup-full-note' }, 'The same backup, and also every account’s name, role and password hash, and people’s colour themes. Keep this file as private as a password file.'),

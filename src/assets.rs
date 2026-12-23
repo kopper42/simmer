@@ -24,7 +24,8 @@
 //!   (`withModule` in core/ui.js, the router's "could not be loaded" banner).
 //! * The page itself (`GET /`) has an `ETag` per representation and `Cache-Control: no-cache`,
 //!   so a browser always revalidates it and never runs an old page that names files of a build
-//!   that is gone; a matching `If-None-Match` gets `304`.
+//!   that is gone; a matching `If-None-Match` gets `304`. It carries the page's
+//!   `Content-Security-Policy` (src/security_headers.rs), on the `304` too, as does the worker.
 //!
 //! **The service worker** (`GET /sw.js`, [`respond_sw`]). While `[shopping] offline` is on, the
 //! answer is the worker build.rs made from `static/sw.js`: it keeps `/` and every address in
@@ -266,7 +267,19 @@ pub fn negotiate(headers: &HeaderMap, gzip: bool, br: bool) -> Coding {
 /// The negotiated representation of `asset` with `extra` headers, or `304` when
 /// `If-None-Match` matches its `ETag`.
 fn answer(asset: &'static Asset, headers: &HeaderMap, extra: &[(header::HeaderName, HeaderValue)]) -> Response {
+    answer_tagged(asset, headers, extra, "")
+}
+
+/// [`answer`] with `suffix` added inside the quotes of each `ETag` (empty: the tag as built).
+fn answer_tagged(asset: &'static Asset, headers: &HeaderMap, extra: &[(header::HeaderName, HeaderValue)], suffix: &str) -> Response {
     let (coding, bytes, tag) = asset.select(headers);
+    let tagged;
+    let tag = if suffix.is_empty() {
+        tag
+    } else {
+        tagged = format!("{}-{suffix}\"", tag.trim_end_matches('"'));
+        tagged.as_str()
+    };
     let mut h = HeaderMap::new();
     for (k, v) in extra {
         h.insert(k.clone(), v.clone());
@@ -315,8 +328,32 @@ pub fn respond(path: &str, headers: &HeaderMap) -> Response {
 
 /// Answer `GET`/`HEAD /`: the web UI's page in the negotiated coding, with its `ETag` and
 /// `Cache-Control: no-cache` (revalidated on every load), `304` on a matching `If-None-Match`.
-pub fn respond_index(headers: &HeaderMap) -> Response {
-    answer(index(), headers, &[(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))])
+///
+/// `frame_origins` (`server.frame_origins`; setup mode passes none) are the sites that may
+/// frame the page: its policy is then [`crate::security_headers::page_csp`] of them, and the
+/// security layer adds no `X-Frame-Options`. They are also folded into the `ETag`
+/// (`"<digest>[-gz|-br]-f<hash>"`): a browser that kept the page from before the setting
+/// changed gets a full `200` with the current headers, not a `304`. A `304` replaces only the
+/// headers it carries in what the browser kept, so a `304` would leave a kept
+/// `X-Frame-Options: DENY` in place (browsers ignore it next to a `frame-ancestors`, by the
+/// HTML standard, but the new tag does not rely on that). With no origins the tag and the
+/// headers are exactly those of before.
+pub fn respond_index(headers: &HeaderMap, frame_origins: &[String]) -> Response {
+    let csp = (header::CONTENT_SECURITY_POLICY, crate::security_headers::page_csp(frame_origins));
+    let suffix = frame_tag(frame_origins);
+    answer_tagged(index(), headers, &[(header::CACHE_CONTROL, HeaderValue::from_static("no-cache")), csp], &suffix)
+}
+
+/// The `ETag` suffix of the page for these frame origins: empty for none, else `f` and the first
+/// 16 hex digits of the SHA-256 of the origins, one per line.
+fn frame_tag(frame_origins: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    if frame_origins.is_empty() {
+        return String::new();
+    }
+    let digest = Sha256::digest(frame_origins.join("\n").as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("f{hex}")
 }
 
 /// Answer `GET`/`HEAD /sw.js`: this build's service worker when `offline` (the setting
@@ -325,5 +362,13 @@ pub fn respond_index(headers: &HeaderMap) -> Response {
 /// `If-None-Match`; see the module comment.
 pub fn respond_sw(offline: bool, headers: &HeaderMap) -> Response {
     let worker = if offline { sw() } else { sw_off() };
-    answer(worker, headers, &[(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")), (header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))])
+    answer(worker, headers, &[(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")), (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")), page_csp()])
+}
+
+/// The page's `Content-Security-Policy` ([`crate::security_headers::PAGE_CSP`]), sent with the
+/// worker on `200` and `304` alike (and with the page when no site may frame it, through
+/// [`crate::security_headers::page_csp`]): a browser copies the headers of a `304` into
+/// the copy it keeps, so a `304` without it would leave the kept page with another policy.
+fn page_csp() -> (header::HeaderName, HeaderValue) {
+    (header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(crate::security_headers::PAGE_CSP))
 }

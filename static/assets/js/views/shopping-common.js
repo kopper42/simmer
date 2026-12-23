@@ -83,20 +83,34 @@ export function sourceWords(item) {
 export const recipeIdsOf = (item) => [...new Set((item.sources || []).filter((s) => s.kind === 'recipe' && s.list_recipe_id).map((s) => s.list_recipe_id))];
 
 /**
+ * The recipes of a list in the order the page shows them: the recipes that came from the meal
+ * plan by their day (`plan_day`), within a day in the order they were added; then the others, in
+ * the order they were added.
+ * @param {object[]} recipes ListDetail `recipes`, in the order added
+ * @returns {object[]}
+ */
+export function byPlanDay(recipes) {
+  const planned = recipes.filter((r) => r.plan_day).map((r, i) => [r, i]);
+  planned.sort(([a, i], [b, j]) => (a.plan_day < b.plan_day ? -1 : a.plan_day > b.plan_day ? 1 : i - j));
+  return [...planned.map(([r]) => r), ...recipes.filter((r) => !r.plan_day)];
+}
+
+/**
  * The open lines grouped as the page shows them.
  * - `aisle`: one group per aisle, in the store's order (`detail.aisles`); a line whose aisle the
  *   list does not know goes into a group of its own name at the end.
- * - `recipe`: one group per recipe on the list (lines of that recipe only), then "From several
- *   recipes", then "Added by hand" (everything else).
+ * - `recipe`: one group per recipe on the list (lines of that recipe only; a recipe from the meal
+ *   plan carries its `day`, and they come first, by day: byPlanDay), then "From several recipes"
+ *   (no day), then "Added by hand" (everything else).
  * @param {object} detail ListDetail
  * @param {'aisle'|'recipe'} by
- * @returns {Array<{ key: string, title: string, items: object[] }>}
+ * @returns {Array<{ key: string, title: string, day?: string|null, items: object[] }>}
  */
 export function groupLines(detail, by) {
   const open = detail.items.filter((i) => !i.checked);
   const groups = [];
   if (by === 'recipe') {
-    const byId = new Map(detail.recipes.map((r) => [r.id, { key: 'r:' + r.id, title: r.recipe_title, items: [] }]));
+    const byId = new Map(byPlanDay(detail.recipes).map((r) => [r.id, { key: 'r:' + r.id, title: r.recipe_title, day: r.plan_day || null, items: [] }]));
     const several = { key: 'several', title: 'From several recipes', items: [] };
     const hand = { key: 'hand', title: 'Added by hand', items: [] };
     for (const it of open) {

@@ -14,6 +14,7 @@ OUT="$W/out"
 cat > "$W/systemctl" <<EOF
 #!/usr/bin/env bash
 [ "\$1" = show ] || exit 1
+if [ "\$3" = User ]; then printf '%s\n' "\${FAKE_UNIT_USER-svcuser}"; exit 0; fi
 printf '%s\n' 'HOME=$W/home BIND=0.0.0.0:8080 "SPACED=a b c" RUST_LOG=info REPO_DIR=/var/lib/simmer/repo SESSION_SECRET_FILE=/etc/simmer/session-secret LLM_MODEL=from-unit SIMMER_LDAP_BIND_PASSWORD_FILE=/etc/simmer/ldap-bind-password SIMMER_REPO_BRANCH=main'
 EOF
 cat > "$W/runuser" <<EOF
@@ -57,7 +58,7 @@ val() { sed -n "s/^$1=//p" "$W/bin.env"; }
 t_begin "environment from the unit and the env file"
 run_wrapper "$W/systemctl" /nonexistent
 assert_eq 0 "$RC" "wrapper runs"
-assert_eq "-u recipes -m -- $W/simmer mcp-stdio" "$(cat "$W/runuser.argv")" "runuser -m as recipes, nothing else on the command line"
+assert_eq "-u svcuser -m -- $W/simmer mcp-stdio" "$(cat "$W/runuser.argv")" "runuser -m as the User= systemd reports, nothing else on the command line"
 assert_eq "mcp-stdio" "$(cat "$W/bin.argv")" "the binary's argv is only the subcommand"
 assert_eq "postgres://recipes:S3cretPassw0rd@127.0.0.1:5432/recipes" "$(val DATABASE_URL)" "DATABASE_URL from the env file"
 assert_eq "/var/lib/simmer/repo" "$(val REPO_DIR)" "REPO_DIR from the unit"
@@ -92,12 +93,31 @@ done
 t_begin "fallback to the unit file when systemd cannot answer"
 run_wrapper false "$REPO_ROOT/deploy/simmer.service"
 assert_eq 0 "$RC" "wrapper runs"
+assert_eq "-u simmer -m -- $W/simmer mcp-stdio" "$(cat "$W/runuser.argv")" "the user from the unit file's User= line"
 assert_eq "/var/lib/simmer" "$(val HOME)" "unit values read from the file"
 assert_eq "" "$(val SIMMER_LDAP_URL)" "the unit names no site: nothing of a directory server"
 assert_eq "" "$(val SIMMER_REPO_URL)" "the unit names no site: no repository address"
 assert_eq "/var/lib/simmer" "$(val SIMMER_DATA_DIR)" "the data directory from the unit file"
 assert_eq "" "$(val SIMMER_SESSION_SECRET_FILE)" "SIMMER_SESSION_SECRET_FILE still removed"
 assert_eq "postgres://recipes:S3cretPassw0rd@127.0.0.1:5432/recipes" "$(val DATABASE_URL)" "DATABASE_URL from the env file"
+
+t_begin "the service's user"
+run_capture "$OUT" env SIMMER_ENV_FILE="$W/env" SIMMER_BIN="$W/simmer" SYSTEMCTL="$W/systemctl" RUNUSER="$W/runuser" \
+  SIMMER_USER=override "$WRAPPER"
+assert_eq 0 "$RC" "wrapper runs"
+assert_eq "-u override -m -- $W/simmer mcp-stdio" "$(cat "$W/runuser.argv")" "SIMMER_USER wins over systemd"
+printf '[Service]\n#User=commented\nUser=fromfile\nEnvironment=HOME=%s\n' "$W/home" > "$W/unit"
+run_capture "$OUT" env FAKE_UNIT_USER= SIMMER_ENV_FILE="$W/env" SIMMER_BIN="$W/simmer" SYSTEMCTL="$W/systemctl" RUNUSER="$W/runuser" \
+  SIMMER_UNIT_FILE="$W/unit" "$WRAPPER"
+assert_eq 0 "$RC" "wrapper runs"
+assert_eq "-u fromfile -m -- $W/simmer mcp-stdio" "$(cat "$W/runuser.argv")" "systemd knows no User=: the unit file's line, not a commented one"
+rm -f "$W/runuser.argv"
+printf '[Service]\n#User=commented\n' > "$W/unit"
+run_capture "$OUT" env FAKE_UNIT_USER= SIMMER_ENV_FILE="$W/env" SIMMER_BIN="$W/simmer" SYSTEMCTL="$W/systemctl" RUNUSER="$W/runuser" \
+  SIMMER_UNIT_FILE="$W/unit" "$WRAPPER"
+assert_eq 1 "$RC" "no user anywhere: refuses"
+assert_contains "$OUT" "SIMMER_USER" "says how to name the user"
+assert_false "and runs nothing" test -e "$W/runuser.argv"
 
 t_begin "a CLI subcommand with the same environment"
 run_capture "$OUT" env SIMMER_ENV_FILE="$W/env" SIMMER_BIN="$W/simmer" SYSTEMCTL="$W/systemctl" RUNUSER="$W/runuser" "$WRAPPER" assign-ids --dry-run

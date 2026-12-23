@@ -48,7 +48,8 @@
 //!
 //! `--shopping` switches shopping lists on (`[shopping] enabled`); without it they are off. The
 //! shopping tables are emptied at every start either way. `--offline` (with `--shopping`) also
-//! switches `[shopping] offline` on, so `GET /sw.js` is the real service worker.
+//! switches `[shopping] offline` on, so `GET /sw.js` is the real service worker. `--meal-plan`
+//! switches the meal plan on (`[meal_plan] enabled`); its entries are emptied at every start.
 //!
 //! The text model is not reachable (`LLM_*` points at 127.0.0.1:1), so the template prompt is used.
 //!
@@ -407,6 +408,8 @@ struct Opts {
     shopping: bool,
     /// `--offline`: the lists without a connection (`[shopping] offline`).
     offline: bool,
+    /// `--meal-plan`: the meal plan on (`[meal_plan] enabled`).
+    meal_plan: bool,
 }
 
 async fn setup(port: u16, opts: &Opts) -> anyhow::Result<(tempfile::TempDir, Env)> {
@@ -432,6 +435,7 @@ async fn setup(port: u16, opts: &Opts) -> anyhow::Result<(tempfile::TempDir, Env
     cfg.drafts.url_allow_private = true;
     cfg.shopping.enabled = opts.shopping;
     cfg.shopping.offline = opts.offline;
+    cfg.meal_plan.enabled = opts.meal_plan;
     if let Some((model, timeout)) = &opts.image_gen {
         cfg.image_gen.base_url = Some(format!("http://127.0.0.1:{port}/__imagestub/v1"));
         cfg.image_gen.model = Some(model.clone());
@@ -454,6 +458,8 @@ async fn setup(port: u16, opts: &Opts) -> anyhow::Result<(tempfile::TempDir, Env
     .map(|n| format!("user_state.shopping_{n}"))
     .collect();
     simmer::db::testing::truncate(&svc.pool, &shopping.iter().map(String::as_str).collect::<Vec<_>>(), "CASCADE").await;
+    // the meal plan of an earlier run (its counter row stays: the migration makes it once)
+    simmer::db::testing::truncate(&svc.pool, &["user_state.meal_plan_entry", "user_state.shopping_list_plan_declined"], "CASCADE").await;
     svc.init_repo().await?;
     let env = Env { svc, relay: Default::default(), pages: Default::default(), moved: root.join("remote.moved"), root, bare, helper, clone, secret };
     Ok((tmp, env))
@@ -571,6 +577,7 @@ async fn main() -> anyhow::Result<()> {
         image_gen: arg("--image-gen").map(|m| (m, arg("--image-gen-timeout").and_then(|t| t.parse().ok()).unwrap_or(120))),
         shopping: args.iter().any(|a| a == "--shopping"),
         offline: args.iter().any(|a| a == "--offline"),
+        meal_plan: args.iter().any(|a| a == "--meal-plan"),
     };
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
     let port = listener.local_addr()?.port();

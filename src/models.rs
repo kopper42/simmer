@@ -656,7 +656,8 @@ pub struct RevisionQuery {
 pub struct ListQuery {
     /// Full-text search over title, description, ingredients, tags and steps: a word of the
     /// collection matches as a whole word, any other word as a word prefix, `word*` always as a
-    /// prefix; `"phrases"`, `-word`, `or`.
+    /// prefix; `"phrases"`, `-word`, `or`. At most 256 characters, 32 terms (words and phrases)
+    /// and 8 alternatives; a longer search is refused (400), not cut short.
     pub q: Option<String>,
     /// Only recipes with this tag.
     pub tag: Option<String>,
