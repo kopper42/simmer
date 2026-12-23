@@ -10,6 +10,18 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+### Security
+
+- **The release pipeline: an approval, pinned images, and the dependency check.** Publishing
+  an image now waits for a reviewer in the GitHub environment `release`, and the job fails
+  when that environment asks nobody; before, a pushed `v*` tag was enough. The images the
+  build, the tests and the release run in are named by digest, not by tag alone, with
+  `scripts/ci/pin-images.sh` to check, compare and refresh them and a weekly run that reports
+  a digest that fell behind ([docs/CI.md](docs/CI.md#pinned-images)). The release job checks
+  the Rust dependencies for known vulnerabilities before it builds, and refuses a
+  `Cargo.lock` with a source other than crates.io. Who it concerns: whoever publishes
+  releases; an installation is not affected.
+
 ## [0.1.0-rc.10] - 2026-12-23
 
 A release candidate for 0.1.0: what changed since 0.1.0-rc.9. It is a security release: every

@@ -21,5 +21,12 @@ else
   assert_false "the GitHub copy does not use the Forgejo runner label" grep -qE '^ *runs-on: docker$' "$g"
 fi
 
+t_begin "pinned images"
+# no network: every image the build, the tests and the release run in carries a digest
+assert_true "each image is named with one digest (scripts/ci/pin-images.sh --check)" \
+  bash "$REPO_ROOT/scripts/ci/pin-images.sh" --check
+assert_true "the release job waits for the release environment" \
+  grep -qE '^    environment: release$' "$REPO_ROOT/.github/workflows/release.yml"
+
 echo "workflows.test.sh: $T_PASS passed, $T_FAIL failed"
 [ "$T_FAIL" = 0 ]

@@ -34,7 +34,7 @@
 #   SOURCE_DATE_EPOCH  if set, used as the build time (reproducible timestamps)
 set -euo pipefail
 
-BUILD_IMAGE="${BUILD_IMAGE:-rust:1.100.1-trixie}"
+BUILD_IMAGE="${BUILD_IMAGE:-rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f}"
 DOCKER="${DOCKER:-docker}"
 CARGO_CACHE="${CARGO_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/recipe-dev/cargo}"
 TARGET_TRIPLE=x86_64-unknown-linux-gnu
@@ -82,7 +82,8 @@ name="simmer-${release_id}"
 
 work="$out/.build"
 src="$work/src"
-target="$work/target-$(echo "$BUILD_IMAGE" | tr -c 'A-Za-z0-9._-' '_')"
+# the cache is named after the tag alone, so a refreshed digest keeps it
+target="$work/target-$(echo "${BUILD_IMAGE%@*}" | tr -c 'A-Za-z0-9._-' '_')"
 stage="$work/stage/$name"
 rm -rf "$src" "$work/stage"
 mkdir -p "$src" "$target" "$stage" "$CARGO_CACHE"

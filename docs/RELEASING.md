@@ -85,6 +85,8 @@ database change, and a tag that crosses one silently would undo the point of pin
    - the test workflow is green on it (Rust on PostgreSQL and on SQLite, UI, scripts, image);
    - `scripts/ci/audit.sh deps` and `scripts/ci/audit.sh image IMAGE` (the image built from it) pass, or each finding
      is accepted with its reason ([CI.md](CI.md#vulnerability-checks));
+   - `scripts/ci/pin-images.sh --outdated` passes: the pinned base and CI images are the ones
+     their tags name today ([CI.md](CI.md#pinned-images)). If not, refresh them first;
    - the upgrade drill from the previous release passes on both databases:
      `scripts/compose-drill.py --scenario upgrade --backend sqlite|postgres
      --image <new image> --baseline-image <image of the previous release>`. It reads from the
@@ -140,14 +142,29 @@ git push origin main
 git tag -a vX.Y.Z -m "Simmer X.Y.Z" && git push origin vX.Y.Z
 ```
 
-The tag starts `release.yml`. It checks that every place names `X.Y.Z`, refuses an exact image
-tag that exists (without a login: the package is public), builds the image once and records its
+The tag starts `release.yml`, which **waits for a reviewer's approval** before its first step
+(Actions, the waiting run, Review deployments; see below). Then it checks that every place
+names `X.Y.Z`, refuses an exact image tag that exists (without a login: the package is public),
+checks the Rust dependencies for known vulnerabilities, builds the image once and records its
 image id, runs `scripts/image-test.sh`, the compose drills, the journey tests (packages from
 `npm ci`) and the image scan on that very image, checking after each that the tag still names
 that id. Only then does it log in to ghcr.io, push that id as `ghcr.io/kopper42/simmer:X.Y.Z`,
 pull it back and compare image ids, and drafts the GitHub release with the compose files, the
 image digest and `SHA256SUMS`. If it fails before the push, fix the cause in the development
 repository and release the next patch (or the next `-rc.N`); a tag is never moved.
+
+#### The release environment
+
+The publishing job runs in a GitHub environment named `release`. It is set up once, on GitHub
+(Settings, Environments, `release`):
+
+- **Required reviewers:** the people who may let a release through. GitHub then holds the job
+  until one of them approves it, so pushing a tag is not enough to publish an image.
+- **Deployment branches and tags:** "Selected branches and tags", with the tag rule `v*`.
+
+GitHub creates a missing environment by itself, with no rule at all. So the job's first step
+reads the environment and fails when it has no required reviewers. To check that the gate
+works, push a release-candidate tag and see that the run waits and names you as reviewer.
 
 ### 5. Check from outside, then publish and promote
 

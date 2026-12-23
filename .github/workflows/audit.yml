@@ -33,6 +33,12 @@ jobs:
       - name: Rust dependencies (cargo audit)
         run: bash scripts/ci/audit.sh deps
 
+      # A base or CI image whose tag now names a newer digest (scripts/ci/pin-images.sh):
+      # refresh the digests, run the tests, commit.
+      - name: Pinned images are current
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci/pin-images.sh --outdated
+
       - name: The image (Trivy)
         if: ${{ !cancelled() }}
         run: |

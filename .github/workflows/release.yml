@@ -6,12 +6,16 @@
 #      same version (scripts/release-version.sh) and that CHANGELOG.md has its entry;
 #   2. refuses when ghcr.io/<owner>/simmer:X.Y.Z exists already: an exact tag never changes
 #      (asked without a login: the package is public);
-#   3. builds the image once and records its image id at once (TESTED_ID), tests that very
+#   3. checks the Rust dependencies against the advisory database (scripts/ci/audit.sh deps);
+#   4. builds the image once and records its image id at once (TESTED_ID), tests that very
 #      image (scripts/image-test.sh, the compose drills, the journey tests, the Trivy scan)
 #      and checks after each test that the tag still names that id; only then logs in to
 #      ghcr.io, pushes that id under the exact version only, pulls it back and checks that
 #      the registry holds the image that was tested (same image id), and logs out;
-#   4. drafts the GitHub release with the compose files, the image digest and SHA256SUMS.
+#   5. drafts the GitHub release with the compose files, the image digest and SHA256SUMS.
+# The job runs in the environment "release", which is set up on GitHub to ask a reviewer
+# before it starts (docs/RELEASING.md, "The release environment"). The first step fails when
+# that environment asks nobody, so a tag alone never publishes.
 # It never moves X.Y or latest: that is promote.yml, run by hand once the release is checked.
 # Publishing the drafted release is done by hand too.
 name: release
@@ -23,6 +27,7 @@ on:
 permissions:
   contents: write    # the draft release and its files
   packages: write    # the image on ghcr.io
+  actions: read      # to read the rules of the release environment
 
 concurrency:
   group: release
@@ -32,7 +37,22 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    environment: release
     steps:
+      # GitHub creates a missing environment silently and without any rule. This step turns
+      # "nobody is asked" into a failure rather than an unreviewed publication.
+      - name: The release environment asks a reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          rules="$(gh api "repos/$GITHUB_REPOSITORY/environments/release" --jq '[.protection_rules[].type] | join(" ")')" \
+            || { echo "cannot read the environment 'release'"; exit 1; }
+          case " $rules " in
+            *" required_reviewers "*) echo "the release environment has required reviewers" ;;
+            *) echo "the environment 'release' has no required reviewers (rules: ${rules:-none}); see docs/RELEASING.md"; exit 1 ;;
+          esac
+
       - name: Check out the tag
         env:
           CI_TOKEN: ${{ github.token }}
@@ -73,6 +93,9 @@ jobs:
             *"manifest unknown"*) echo "$IMAGE:$VERSION does not exist yet" ;;
             *) echo "cannot tell whether $IMAGE:$VERSION exists: $out"; exit 1 ;;
           esac
+
+      - name: Known vulnerabilities in the Rust dependencies
+        run: bash scripts/ci/audit.sh deps
 
       - name: Build once
         run: |

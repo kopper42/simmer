@@ -231,11 +231,44 @@ image mounted read-only and gets no docker socket, so it cannot change the image
 
 - **They do not block pull requests.** A new advisory appears without any change to the code,
   and should not stop unrelated work. `audit.yml` runs both weekly and by hand.
-- **A release needs a passing run** of both on the release commit: `release.yml` scans the image
-  it is about to publish and stops on a finding, and RELEASING.md asks for a green `audit.yml`.
+- **A release needs a passing run** of both on the release commit: `release.yml` runs
+  `audit.sh deps` before it builds and scans the image it is about to publish, and stops on a
+  finding in either; RELEASING.md also asks for a green `audit.yml` before the tag.
+- **Only crates.io.** `audit.sh deps` refuses a `Cargo.lock` that names any other source (a
+  git repository, another registry): no advisory database covers such code.
+- **`cargo deny` is not used.** Of its four checks, advisories are `cargo audit`, licences are
+  `scripts/third-party-notices.py` (it fails on a licence it does not know), and sources is the
+  check above. Its fourth, banning duplicate or named crates, has no rule here to enforce.
 - **Accepted findings** go into `.cargo/audit.toml` (crates) or `.trivyignore` (image), each
   with a comment that gives the reason and the date. Remove the entry once the fix is in.
 - A clean result says that no published advisory matches. It is not a security review.
+
+## Pinned images
+
+The images the build, the tests and the release run in are named by tag and digest
+(`rust:1.100.1-trixie@sha256:…`): the two base images of the `Dockerfile` and of
+`scripts/build-release.sh`, the job and service images of the test and image workflows, the
+Trivy image, and the `postgres` image the journey test borrows `psql` from. A tag can be moved
+at the registry; a digest cannot, so what builds and tests a release is what was looked at.
+The tag stays in the name for the reader. Docker uses the digest.
+
+`scripts/ci/pin-images.sh` keeps them in order:
+
+| Mode | Needs | What it does |
+|---|---|---|
+| `--check` | nothing | every image in those files has a digest, and one image has one digest everywhere. Part of `scripts/test-scripts.sh` |
+| `--outdated` | docker with buildx, network | fails when a tag now names a newer digest. `audit.yml` runs it weekly |
+| `--refresh` | the same | writes the digests the tags name today |
+
+**The routine.** A pinned image gets no patches by itself, so the pin is refreshed on a
+schedule and not left alone: when the weekly audit run reports an image as behind (and before
+every release), run `scripts/ci/pin-images.sh --refresh`, then the tests and
+`scripts/build-image.sh && scripts/image-test.sh`, and commit. The published image does not
+depend on this for its Debian security updates: its last build stage runs `apt-get upgrade`.
+
+Not pinned, on purpose: the images of the compose examples (`postgres:16.16-alpine`,
+`caddy:2.11-alpine`), because an installation should follow its tag for patches, and the
+development helpers under `dev/`.
 
 ## How the code is checked out
 

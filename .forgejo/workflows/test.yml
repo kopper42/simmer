@@ -31,25 +31,25 @@ jobs:
         include:
           # The Rust release toolchain: the same image as the Dockerfile's build stage.
           - suite: rust
-            image: rust:1.100.1-trixie
+            image: rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
           # The whole Rust suite once more on SQLite, the default database. Tests that are about
           # Postgres itself say "skipped on SQLite" and pass.
           - suite: rust
             name: rust-sqlite
-            image: rust:1.100.1-trixie
+            image: rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
             database_url: sqlite:/tmp/ci-sqlite.db
           # The tag is the Playwright version pinned in tests/ui/package.json; change both together.
           - suite: ui
-            image: mcr.microsoft.com/playwright:v1.65.1-noble
+            image: mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
           # Debian 13 like dev/tools.Dockerfile, with cargo to build the program for the database tests.
           - suite: script
-            image: rust:1.100.1-trixie
+            image: rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
     container:
       image: ${{ matrix.image }}
     services:
       # Reached from the job container as host "postgres". Each suite gets its own, empty one.
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
         env:
           POSTGRES_USER: ci
           POSTGRES_PASSWORD: ci
@@ -97,7 +97,7 @@ jobs:
     if: ${{ vars.CI_IMAGE_BUILD != 'off' }}
     runs-on: docker
     container:
-      image: docker:29-cli
+      image: docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439
     steps:
       - name: Tools the docker image lacks
         run: apk add --no-cache bash git

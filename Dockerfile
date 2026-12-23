@@ -18,8 +18,8 @@
 
 # The Rust and Debian releases are those of the systemd release build
 # (scripts/build-release.sh, BUILD_IMAGE): change them together.
-ARG RUST_IMAGE=rust:1.100.1-trixie
-ARG DEBIAN_IMAGE=debian:trixie-slim
+ARG RUST_IMAGE=rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # ----- stage 1: programs that are downloaded, checked against a pinned checksum -----------
 FROM --platform=$BUILDPLATFORM ${DEBIAN_IMAGE} AS downloads

@@ -85,7 +85,7 @@ psql_run() {   # psql_run URL SQL: run one statement on the server of URL
     command -v "$DOCKER" >/dev/null 2>&1 || die "neither psql nor $DOCKER found: one is needed to make the test database"
     local net=(--network host)
     [ -n "${JOURNEY_DOCKER_NETWORK:-}" ] && [ "$JOURNEY_DOCKER_NETWORK" != host ] && net=(--network "$JOURNEY_DOCKER_NETWORK")
-    "$DOCKER" run --rm "${net[@]}" --label "simmer-journey=$run_id" postgres:16-alpine psql -X -q -v ON_ERROR_STOP=1 "$1" -c "$2"
+    "$DOCKER" run --rm "${net[@]}" --label "simmer-journey=$run_id" postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 psql -X -q -v ON_ERROR_STOP=1 "$1" -c "$2"
   fi
 }
 cleanup() {
