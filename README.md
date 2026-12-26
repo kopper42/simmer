@@ -43,13 +43,13 @@ answers questions as you cook.**
 
 ## Quick start
 
-Simmer runs in Docker or directly on Linux as one program. This is release **0.1.0-rc.10**.
+Simmer runs in Docker or directly on Linux as one program. This is release **0.1.0-rc.11**.
 
 **With Docker** (or Podman), with compose, on an amd64 machine:
 
 ```bash
 mkdir simmer && cd simmer
-curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.10/deploy/compose/single/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.11/deploy/compose/single/compose.yaml
 docker compose up -d
 docker compose logs simmer | grep 'setup code'
 ```
@@ -58,7 +58,7 @@ docker compose logs simmer | grep 'setup code'
 `pkg-config`, the OpenSSL headers and `git`; no root is needed to build or to run it:
 
 ```bash
-git clone --branch v0.1.0-rc.10 https://github.com/kopper42/simmer.git simmer && cd simmer
+git clone --branch v0.1.0-rc.11 https://github.com/kopper42/simmer.git simmer && cd simmer
 cargo build --release          # a few minutes
 SIMMER_BIND=127.0.0.1:8080 target/release/simmer
 ```

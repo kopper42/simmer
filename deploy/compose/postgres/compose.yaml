@@ -47,7 +47,7 @@
 #   docker compose exec -T db pg_dump -U simmer -Fc simmer > simmer-before-upgrade.dump
 services:
   simmer:
-    image: ${SIMMER_IMAGE:-ghcr.io/kopper42/simmer:0.1.0-rc.10}
+    image: ${SIMMER_IMAGE:-ghcr.io/kopper42/simmer:0.1.0-rc.11}
     restart: unless-stopped
     # The image carries this check already; it is repeated here because Podman forgets
     # the check of an image stored in OCI format. `docker compose ps` shows "healthy".

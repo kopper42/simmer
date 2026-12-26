@@ -1,7 +1,7 @@
 # Installing Simmer: instructions for an AI assistant
 
 You are an AI assistant, and a person has asked you to install Simmer on a computer. This file
-is the whole procedure for release **0.1.0-rc.10**; every command in it is meant to be run as
+is the whole procedure for release **0.1.0-rc.11**; every command in it is meant to be run as
 written. Follow one of the two paths. Do not improvise steps that are not here: if something
 fails in a way this file does not cover, stop and tell the person what you saw.
 
@@ -49,11 +49,11 @@ Facts that hold for both paths:
 
 ```bash
 mkdir simmer && cd simmer
-curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.10/deploy/compose/single/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.11/deploy/compose/single/compose.yaml
 ```
 
 On Windows PowerShell the download is
-`Invoke-WebRequest https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.10/deploy/compose/single/compose.yaml -OutFile compose.yaml`.
+`Invoke-WebRequest https://raw.githubusercontent.com/kopper42/simmer/v0.1.0-rc.11/deploy/compose/single/compose.yaml -OutFile compose.yaml`.
 
 Choices go into a file `.env` in the same directory, never into `compose.yaml`:
 
@@ -90,7 +90,7 @@ If you are root already (a new container or virtual machine with no other user),
 on four cores.
 
 ```bash
-git clone --branch v0.1.0-rc.10 https://github.com/kopper42/simmer.git simmer && cd simmer
+git clone --branch v0.1.0-rc.11 https://github.com/kopper42/simmer.git simmer && cd simmer
 cargo build --release                                 # a few minutes; the result is target/release/simmer
 ```
 

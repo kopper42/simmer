@@ -10,6 +10,13 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+## [0.1.0-rc.11] - 2026-12-26
+
+A release candidate for 0.1.0: what changed since 0.1.0-rc.10. The meal plan has its second
+version, and the rest of the security review is in (see **Security**). The database changes,
+and a recipe repository reached over `https://` with a password or token needs a setting
+before the upgrade (see **Upgrading**).
+
 ### Fixed
 
 - **The first change after linking a shopping list on a new installation is sent.** When a
@@ -915,7 +922,7 @@ A release candidate for 0.1.0: what changed since 0.1.0-rc.7. The database is un
 - **An eighth and a sixteenth of a spoon are shown as fractions** (1/8 tsp, 1/16 tsp), not as
   0.13 and 0.06.
 
-## [0.1.0] - not released yet (release candidates 0.1.0-rc.7 to 0.1.0-rc.10)
+## [0.1.0] - not released yet (release candidates 0.1.0-rc.7 to 0.1.0-rc.11)
 
 The first public release. This entry summarises what exists.
 
