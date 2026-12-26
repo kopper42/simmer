@@ -253,7 +253,7 @@ async fn git(dir: &Path, args: &[&str]) -> AppResult<(bool, Vec<u8>)> {
     crate::git::note_git_spawn(dir, args.iter().find(|a| !a.starts_with('-')).copied().unwrap_or(""));
     let out = tokio::time::timeout(
         Duration::from_secs(60),
-        tokio::process::Command::new("git").arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").kill_on_drop(true).output(),
+        crate::git::command(Some(dir)).args(args).output(),
     )
     .await
     .map_err(|_| AppError::Git("git timed out reading the definitions file".into()))?

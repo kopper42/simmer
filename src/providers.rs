@@ -39,6 +39,11 @@ pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The most entries the override file may have.
 pub const MAX_ENTRIES: usize = 100;
 
+/// The most headers a preset may add to the request for the list of models.
+pub const MAX_HEADERS: usize = 8;
+/// Headers a preset may not set: the key goes in `authorization`, the rest is the HTTP client's.
+const RESERVED_HEADERS: &[&str] = &["authorization", "host", "cookie", "content-length", "transfer-encoding", "connection", "proxy-authorization"];
+
 /// Where an OpenAI-compatible endpoint makes pictures, below its address.
 pub const PICTURE_PATH: &str = "images/generations";
 /// Where an OpenAI-compatible endpoint lists its models, below its address.
@@ -68,6 +73,9 @@ pub struct Provider {
     /// A path below the address that answers 2xx only with a valid key (OpenRouter: `key`).
     /// `None`: the key cannot be checked without making something.
     pub key_check_path: Option<String>,
+    /// Headers sent with the request for the list of models, besides the key (Anthropic lists
+    /// its models only with `anthropic-version`). Names in lowercase.
+    pub models_headers: Vec<(String, String)>,
     pub quirks: Quirks,
     /// Fields of the picture request the provider refuses; only used when `pictures` is set.
     pub picture_quirks: PictureQuirks,
@@ -159,9 +167,16 @@ impl Provider {
             picture_path: None,
             picture_models_path: None,
             key_check_path: None,
+            models_headers: vec![],
             quirks: Quirks::default(),
             picture_quirks: PictureQuirks::default(),
         }
+    }
+
+    /// A built-in whose models refuse some fields of the text request.
+    fn with_quirks(mut self, q: Quirks) -> Self {
+        self.quirks = q;
+        self
     }
 
     /// A built-in whose picture models refuse some fields of the picture request.
@@ -183,6 +198,12 @@ impl Provider {
         self
     }
 
+    /// A built-in that lists its models only with a header besides the key.
+    fn with_models_header(mut self, name: &str, value: &str) -> Self {
+        self.models_headers.push((name.into(), value.into()));
+        self
+    }
+
     /// The preset as the settings API shows it.
     pub fn to_json(&self) -> Value {
         json!({
@@ -198,20 +219,29 @@ impl Provider {
             "picture_path": self.picture_path,
             "picture_models_path": self.picture_models_path,
             "key_check_path": self.key_check_path,
+            "models_headers": self.models_headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>(),
             "quirks": self.quirks.names(),
             "picture_quirks": self.picture_quirks.names(),
         })
     }
 }
 
-/// The presets compiled into the program, by name. None has model names (they go stale)
-/// or text quirks (none has been tried against the real provider yet). A key check is set only
+/// The presets compiled into the program, by name. None has model names (they go stale).
+/// Text quirks are set only where the provider was seen to refuse the field: Anthropic's
+/// models refuse `temperature` and a `response_format` of `json_object` (tried on 2026-12-25
+/// with `claude-sonnet-5-6` and `claude-haiku-5-5`). A key check is set only
 /// where it was tried against the provider. Two have a picture quirk, because each was seen to
 /// refuse that field: xAI refuses `size` (tried on 2026-12-16), and OpenAI's picture models
 /// refuse `response_format` (tried with `gpt-image-2`, and so OpenAI's API reference says).
 pub fn builtins() -> Vec<Provider> {
     vec![
-        Provider::builtin("anthropic", "Anthropic", "https://api.anthropic.com/v1", "https://console.anthropic.com/settings/keys", false),
+        // with only the key the list of models answers 400 "anthropic-version: header is
+        // required"; with the header it lists (tried with a real key on 2026-12-25). The chat
+        // requests need no such header, but answer 400 to `temperature` ("deprecated for this
+        // model") and to `response_format` ("Input should be 'json_schema'")
+        Provider::builtin("anthropic", "Anthropic", "https://api.anthropic.com/v1", "https://console.anthropic.com/settings/keys", false)
+            .with_models_header("anthropic-version", "2023-06-01")
+            .with_quirks(Quirks { no_temperature: true, no_response_format: true }),
         Provider::builtin("google", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "https://aistudio.google.com/apikey", true),
         Provider::builtin("mistral", "Mistral", "https://api.mistral.ai/v1", "https://console.mistral.ai/api-keys", false),
         // the gpt-image models always answer in base64 and refuse `response_format`; the older
@@ -298,6 +328,7 @@ const FIELDS: &[&str] = &[
     "picture_path",
     "picture_models_path",
     "key_check_path",
+    "models_headers",
     "no_temperature",
     "no_response_format",
     "picture_no_size",
@@ -370,6 +401,7 @@ pub fn apply(mut list: Vec<Provider>, text: &str) -> Result<Vec<Provider>, Strin
             picture_path,
             picture_models_path,
             key_check_path,
+            models_headers: e.headers("models_headers")?,
             quirks: Quirks { no_temperature: e.bool("no_temperature")?.unwrap_or(false), no_response_format: e.bool("no_response_format")?.unwrap_or(false) },
             picture_quirks: PictureQuirks {
                 no_size: e.bool("picture_no_size")?.unwrap_or(false),
@@ -413,6 +445,43 @@ impl Entry<'_> {
         } else {
             Err(format!("{}: \"{k}\" must be a path below the address, such as images/generations (letters, digits, - _ . : and /, no / at either end): {p}", self.at))
         }
+    }
+
+    /// A table of request headers, `{ anthropic-version = "2023-06-01" }`: at most
+    /// [`MAX_HEADERS`], names in any case (kept in lowercase), and none that carries the key or
+    /// that the HTTP client sets itself.
+    fn headers(&self, k: &str) -> Result<Vec<(String, String)>, String> {
+        let t = match self.t.get(k) {
+            None => return Ok(vec![]),
+            Some(toml::Value::Table(t)) => t,
+            Some(_) => return Err(format!("{}: \"{k}\" must be a table of header names and values, such as {{ anthropic-version = \"2023-06-01\" }}", self.at)),
+        };
+        if t.len() > MAX_HEADERS {
+            return Err(format!("{}: \"{k}\" has {} headers; the limit is {MAX_HEADERS}", self.at, t.len()));
+        }
+        let mut out = vec![];
+        for (name, value) in t {
+            let name = name.trim().to_ascii_lowercase();
+            let name_ok = !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+            if !name_ok {
+                return Err(format!("{}: \"{k}\": a header name may only have letters, digits, - and _: {name}", self.at));
+            }
+            if RESERVED_HEADERS.contains(&name.as_str()) {
+                return Err(format!("{}: \"{k}\": the header {name} is set by Simmer and cannot be given here", self.at));
+            }
+            let toml::Value::String(value) = value else {
+                return Err(format!("{}: \"{k}\": the value of {name} must be text", self.at));
+            };
+            let value = value.trim();
+            if value.is_empty() || value.len() > 200 || !value.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+                return Err(format!("{}: \"{k}\": the value of {name} must be 1 to 200 plain ASCII characters", self.at));
+            }
+            if out.iter().any(|(n, _): &(String, String)| *n == name) {
+                return Err(format!("{}: \"{k}\": the header {name} is given twice", self.at));
+            }
+            out.push((name, value.to_string()));
+        }
+        Ok(out)
     }
 
     fn bool(&self, k: &str) -> Result<Option<bool>, String> {
@@ -489,6 +558,12 @@ pub fn picture_quirks_for(list: &[Provider], base_url: &str) -> PictureQuirks {
     list.iter().find(|p| p.pictures && !want.is_empty() && normalize(&p.base_url) == want).map(|p| p.picture_quirks).unwrap_or_default()
 }
 
+/// The headers to send with the request for the list of models of the endpoint with the address
+/// `base_url`: those of the preset with that address, none when no preset has it.
+pub fn models_headers_for(list: &[Provider], base_url: &str) -> Vec<(String, String)> {
+    list.iter().find(|p| same_address(&p.base_url, base_url)).map(|p| p.models_headers.clone()).unwrap_or_default()
+}
+
 /// Where the key of the endpoint with the address `base_url` can be checked: the name of the
 /// preset with that address that has a key check, and the path below the address.
 pub fn key_check_for(list: &[Provider], base_url: &str) -> Option<(String, String)> {
@@ -522,7 +597,7 @@ mod tests {
             assert!(p.base_url.starts_with("https://") && !p.base_url.ends_with('/'));
             check_url(p.key_url.as_deref().unwrap()).unwrap();
             assert!(p.needs_key);
-            assert_eq!(p.quirks, Quirks::default(), "no text quirk is set until it is tried against the provider");
+            assert!(p.id == "anthropic" || p.quirks == Quirks::default(), "no text quirk is set until it is tried against the provider: {}", p.id);
             assert!(p.model.is_none() && p.vision_model.is_none() && p.picture_model.is_none());
         }
         let pictures: Vec<&str> = list.iter().filter(|p| p.pictures).map(|p| p.id.as_str()).collect();
@@ -551,6 +626,10 @@ mod tests {
         assert_eq!(picture_quirks_for(&list, "http://192.0.2.7:8080/v1"), PictureQuirks::default(), "an address of one's own");
         assert_eq!(picture_quirks_for(&list, ""), PictureQuirks::default());
         // the picture quirks do not reach the text client
+        // text quirks: only where a provider was seen to refuse the field
+        let tq: Vec<(&str, Vec<&str>)> = list.iter().filter(|p| p.quirks != Quirks::default()).map(|p| (p.id.as_str(), p.quirks.names())).collect();
+        assert_eq!(tq, [("anthropic", vec!["no_temperature", "no_response_format"])]);
+        assert_eq!(quirks_for(&list, "https://API.anthropic.com/v1/").omitted_fields(), ["temperature", "response_format"]);
         assert_eq!(quirks_for(&list, "https://api.openai.com/v1"), Quirks::default());
         assert_eq!(quirks_for(&list, "https://api.x.ai/v1"), Quirks::default());
     }
@@ -574,7 +653,7 @@ mod tests {
             json!({ "id": "openrouter", "name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
                     "needs_key": true, "key_url": "https://openrouter.ai/keys",
                     "model": null, "vision_model": null, "pictures": true, "picture_model": null,
-                    "picture_path": "images", "picture_models_path": "images/models", "key_check_path": "key", "quirks": [],
+                    "picture_path": "images", "picture_models_path": "images/models", "key_check_path": "key", "models_headers": {}, "quirks": [],
                     "picture_quirks": [] })
         );
         assert_eq!(builtins()[5].to_json()["picture_quirks"], json!(["no_size"]));
@@ -586,6 +665,33 @@ mod tests {
         let q = Quirks { no_temperature: true, no_response_format: true };
         assert_eq!(q.names(), ["no_temperature", "no_response_format"]);
         assert_eq!(q.omitted_fields(), ["temperature", "response_format"]);
+    }
+
+    #[test]
+    fn a_preset_can_name_headers_for_the_list_of_models() {
+        let list = builtins();
+        let anthropic = [("anthropic-version".to_string(), "2023-06-01".to_string())];
+        assert_eq!(models_headers_for(&list, "https://API.anthropic.com/v1/"), anthropic);
+        assert!(models_headers_for(&list, "https://api.openai.com/v1").is_empty());
+        assert!(models_headers_for(&list, "http://192.0.2.7:8080/v1").is_empty(), "an address of one's own");
+        assert_eq!(list[0].to_json()["models_headers"], json!({ "anthropic-version": "2023-06-01" }));
+
+        let entry = |headers: &str| format!("[[provider]]\nid = \"p\"\nname = \"P\"\nbase_url = \"http://192.0.2.10/v1\"\nmodels_headers = {headers}\n");
+        let list = apply(builtins(), &entry("{ X-Api-Version = \" 7 \", other = \"a b\" }")).unwrap();
+        assert_eq!(list.last().unwrap().models_headers, [("x-api-version".to_string(), "7".to_string()), ("other".to_string(), "a b".to_string())]);
+        for (bad, why) in [
+            ("\"x: 1\"", "must be a table"),
+            ("{ Authorization = \"Bearer k\" }", "is set by Simmer"),
+            ("{ \"a b\" = \"1\" }", "a header name may only have"),
+            ("{ a = 1 }", "must be text"),
+            ("{ a = \"\" }", "plain ASCII"),
+            ("{ a = \"line\\nbreak\" }", "plain ASCII"),
+            ("{ a = \"1\", A = \"2\" }", "given twice"),
+            ("{ a = \"1\", b = \"1\", c = \"1\", d = \"1\", e = \"1\", f = \"1\", g = \"1\", h = \"1\", i = \"1\" }", "the limit is 8"),
+        ] {
+            let e = apply(builtins(), &entry(bad)).unwrap_err();
+            assert!(e.contains(why) && e.contains("entry 1 (id \"p\")"), "{bad}: {e}");
+        }
     }
 
     #[test]

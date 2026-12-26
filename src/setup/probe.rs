@@ -187,6 +187,8 @@ pub struct Store {
     pub branch: String,
     pub ssh_key: Option<PathBuf>,
     pub known_hosts: Option<PathBuf>,
+    /// The store's https token (`storage.https_token_file`), tied to the server of `storage.repo_url`.
+    pub https: Option<crate::git::HttpsToken>,
 }
 
 /// The store a test is about: what the request names, else what the server is set to use.
@@ -219,7 +221,7 @@ pub fn store_of(req: &StoreTest, cfg: &Config) -> Result<Store, ApiError> {
         }
         Ok::<_, ApiError>(p)
     };
-    Ok(Store { url, branch, ssh_key: file("ssh_key", &req.ssh_key, &cfg.git_ssh_key)?, known_hosts: file("known_hosts", &req.known_hosts, &cfg.git_known_hosts)? })
+    Ok(Store { url, branch, ssh_key: file("ssh_key", &req.ssh_key, &cfg.git_ssh_key)?, known_hosts: file("known_hosts", &req.known_hosts, &cfg.git_known_hosts)?, https: cfg.git_https.clone() })
 }
 
 /// How long one git command of a test may take.
@@ -228,30 +230,29 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Run git for a test: no prompts, the SSH key and known-hosts file of the store, host keys
 /// always checked (as the server itself runs git), and only the plain transports.
 async fn git(store: &Store, dir: Option<&Path>, args: &[&str]) -> Result<std::process::Output, String> {
-    let mut c = tokio::process::Command::new("git");
+    let mut c = crate::git::command(None);
     if let Some(d) = dir {
         c.current_dir(d);
     }
-    c.args(["-c", "core.quotepath=off", "-c", "commit.gpgsign=false", "-c", "credential.helper="]);
+    c.args(["-c", "core.quotepath=off", "-c", "commit.gpgsign=false"]);
+    // as the server's own git: no stored credentials but the store's token, which only the
+    // server of `storage.repo_url` gets, whatever address is tested
+    match &store.https {
+        Some(t) => t.apply(&mut c),
+        None => {
+            c.args(["-c", "credential.helper="]);
+        }
+    }
     c.args(args);
-    // the paths travel in the environment, never in the command text (`crate::git::apply_ssh`);
-    // neither the service account's git nor its ssh configuration applies to a test
-    crate::git::apply_ssh(
-        &mut c,
-        store.ssh_key.as_deref(),
-        store.known_hosts.as_deref(),
-        crate::git::SshOptions { connect_timeout_secs: Some(10), ignore_global_git_config: true },
-    );
-    c.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ALLOW_PROTOCOL", "ssh:file:https:http")
+    // the paths travel in the environment, never in the command text (`crate::git::apply_ssh`)
+    crate::git::apply_ssh(&mut c, store.ssh_key.as_deref(), store.known_hosts.as_deref(), crate::git::SshOptions { connect_timeout_secs: Some(10) });
+    c.env("GIT_ALLOW_PROTOCOL", "ssh:file:https:http")
         .env("GIT_AUTHOR_NAME", "Simmer")
         .env("GIT_AUTHOR_EMAIL", crate::config::DEFAULT_AUTHOR_EMAIL)
         .env("GIT_COMMITTER_NAME", "Simmer")
         .env("GIT_COMMITTER_EMAIL", crate::config::DEFAULT_AUTHOR_EMAIL)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     match tokio::time::timeout(GIT_TIMEOUT, c.output()).await {
         Err(_) => Err(format!("no answer within {} seconds", GIT_TIMEOUT.as_secs())),
         Ok(Err(e)) => Err(format!("cannot run git: {e}")),
@@ -602,6 +603,9 @@ pub struct AiTarget {
     /// Where the models are listed, below the address: `models`, or for a picture endpoint
     /// the path of the provider preset with this address.
     pub models_path: String,
+    /// Headers sent with the request for the list, besides the key: those of the provider
+    /// preset with this address ([`crate::providers::models_headers_for`]).
+    pub models_headers: Vec<(String, String)>,
     /// Only the list of models is asked for: no model and no key is checked.
     pub list_only: bool,
     /// Make one picture (picture endpoint only).
@@ -717,6 +721,7 @@ pub fn ai_target(req: &AiTest, cfg: &Config) -> Result<AiTarget, ApiError> {
     };
     let presets = crate::providers::load(&cfg.data_dir).list;
     let models_path = if pictures { crate::providers::picture_paths_for(&presets, &base_url).1 } else { crate::providers::MODELS_PATH.to_string() };
+    let models_headers = crate::providers::models_headers_for(&presets, &base_url);
     let key_check = crate::providers::key_check_for(&presets, &base_url);
     Ok(AiTarget {
         base_url,
@@ -729,6 +734,7 @@ pub fn ai_target(req: &AiTest, cfg: &Config) -> Result<AiTarget, ApiError> {
         pictures,
         part,
         models_path,
+        models_headers,
         list_only: req.list_only,
         make_picture: req.make_picture,
         key_check,
@@ -746,6 +752,8 @@ const AI_TIMEOUT: Duration = Duration::from_secs(8);
 const AI_MAX_BYTES: usize = 1024 * 1024;
 /// The most model names passed on (a hosted provider can list several hundred).
 const AI_MAX_MODELS: usize = 2000;
+/// The most further pages of a list of models that are read.
+const AI_MAX_PAGES: usize = 10;
 
 async fn limited_body(resp: reqwest::Response) -> Option<Vec<u8>> {
     let mut resp = resp;
@@ -854,6 +862,19 @@ fn read_list(v: &Value) -> Option<Vec<Listed>> {
             })
             .collect(),
     )
+}
+
+/// The id to ask the next page of a list after, when the list says it has more
+/// (`has_more` and `last_id`, as Anthropic answers).
+fn next_page(v: &Value) -> Option<String> {
+    v.get("has_more").and_then(Value::as_bool).filter(|more| *more)?;
+    v.get("last_id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string)
+}
+
+/// What an endpoint's error answer says: `error.message`, `error` or `message`.
+fn error_said(v: &Value) -> Option<String> {
+    let e = v.get("error");
+    e.and_then(|e| e.get("message")).or(e).or_else(|| v.get("message")).and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty()).map(str::to_string)
 }
 
 /// Seconds in words: "0.4 s", "12 s".
@@ -1053,7 +1074,12 @@ pub async fn test_ai(t: &AiTarget) -> Report {
         Some(k) => b.bearer_auth(k),
         None => b,
     };
-    let resp = match auth(http.get(format!("{}/{}", t.base_url, t.models_path))).send().await {
+    let list_url = format!("{}/{}", t.base_url, t.models_path);
+    let get_list = |url: String| {
+        let b = auth(http.get(url));
+        t.models_headers.iter().fold(b, |b, (k, v)| b.header(k.as_str(), v.as_str())).send()
+    };
+    let resp = match get_list(list_url.clone()).await {
         Ok(resp) => resp,
         Err(e) => {
             r.fail("endpoint", http_failure(&e));
@@ -1072,11 +1098,29 @@ pub async fn test_ai(t: &AiTarget) -> Report {
         r.fail("endpoint", format!("the endpoint answered with a redirect{to} ({status}); Simmer does not follow redirects, set the address it points to"));
         return r;
     }
-    let listed: Option<Vec<Listed>> = if status.is_success() {
-        limited_body(resp).await.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| read_list(&v))
-    } else {
-        None
-    };
+    let body: Option<Value> = limited_body(resp).await.and_then(|b| serde_json::from_slice(&b).ok());
+    let mut listed: Option<Vec<Listed>> = body.as_ref().filter(|_| status.is_success()).and_then(read_list);
+    // a list in pages (Anthropic: 20 models a page): read the pages that follow
+    if let Some(models) = &mut listed {
+        let mut after = body.as_ref().and_then(next_page);
+        for _ in 0..AI_MAX_PAGES {
+            let Some(id) = after.take() else { break };
+            let mut url = reqwest::Url::parse(&list_url).ok();
+            if let Some(u) = &mut url {
+                u.query_pairs_mut().append_pair("limit", "1000").append_pair("after_id", &id);
+            }
+            let Some(url) = url else { break };
+            let page: Option<Value> = match get_list(url.into()).await {
+                Ok(resp) if resp.status().is_success() => limited_body(resp).await.and_then(|b| serde_json::from_slice(&b).ok()),
+                _ => None,
+            };
+            let Some(more) = page.as_ref().and_then(read_list).filter(|m| !m.is_empty()) else { break };
+            models.extend(more);
+            after = page.as_ref().and_then(next_page);
+        }
+    }
+    // what the endpoint said instead of a list, for the message
+    let no_list = format!("the endpoint answered {} and no list of models{}", status.as_u16(), body.as_ref().and_then(error_said).map(|m| format!(" (it said: {})", quoted(&m))).unwrap_or_default());
     if let Some(models) = &listed {
         r.pass("endpoint", format!("the endpoint answers and lists {} models", models.len()));
         r.detail("models", json!(models.iter().take(AI_MAX_MODELS).map(|m| &m.id).collect::<Vec<_>>()));
@@ -1099,12 +1143,12 @@ pub async fn test_ai(t: &AiTarget) -> Report {
     let find = |name: &str| listed.as_ref().and_then(|l| l.iter().find(|m| m.id == name));
     if t.list_only {
         if listed.is_none() {
-            r.fail("endpoint", format!("the endpoint answered {} and no list of models; is the address the one of the OpenAI-compatible API (it usually ends in /v1)?", status.as_u16()));
+            r.fail("endpoint", format!("{no_list}; is the address the one of the OpenAI-compatible API (it usually ends in /v1)?"));
         }
         return r;
     }
     if t.pictures {
-        return test_pictures(r, t, &http, status, listed.as_deref()).await;
+        return test_pictures(r, t, &http, &no_list, listed.as_deref()).await;
     }
 
     // ----- the text endpoint: real requests
@@ -1113,7 +1157,7 @@ pub async fn test_ai(t: &AiTarget) -> Report {
     let text_model = t.model.as_deref().filter(|_| wants_text);
     let vision_model = t.vision_model.as_deref().filter(|_| wants_vision);
     if listed.is_none() && text_model.is_none() && vision_model.is_none() {
-        r.fail("endpoint", format!("the endpoint answered {} and no list of models; is the address the one of the OpenAI-compatible API (it usually ends in /v1)?", status.as_u16()));
+        r.fail("endpoint", format!("{no_list}; is the address the one of the OpenAI-compatible API (it usually ends in /v1)?"));
         return r;
     }
     if let Some((provider, path)) = &t.key_check {
@@ -1213,7 +1257,7 @@ pub async fn test_ai(t: &AiTarget) -> Report {
 
 /// The picture endpoint: the model name against the list, the key, and with `make_picture`
 /// one picture.
-async fn test_pictures(mut r: Report, t: &AiTarget, http: &reqwest::Client, status: reqwest::StatusCode, listed: Option<&[Listed]>) -> Report {
+async fn test_pictures(mut r: Report, t: &AiTarget, http: &reqwest::Client, no_list: &str, listed: Option<&[Listed]>) -> Report {
     match (listed, &t.model) {
         (Some(models), Some(m)) => match models.iter().find(|x| &x.id == m) {
             Some(l) if !l.kinds.is_empty() && !l.kinds.contains(&"pictures") => {
@@ -1227,10 +1271,10 @@ async fn test_pictures(mut r: Report, t: &AiTarget, http: &reqwest::Client, stat
         (Some(_), None) => {}
         (None, Some(model)) if !t.make_picture => {
             // a picture model takes no chat request, so without a list there is nothing to ask
-            r.fail("endpoint", format!("the endpoint answered {} and no list of models, so the model {model} cannot be checked", status.as_u16()));
+            r.fail("endpoint", format!("{no_list}, so the model {model} cannot be checked"));
         }
         (None, Some(_)) => {}
-        (None, None) => r.fail("endpoint", format!("the endpoint answered {} and no list of models; is the address the one of the OpenAI-compatible API (it usually ends in /v1)?", status.as_u16())),
+        (None, None) => r.fail("endpoint", format!("{no_list}; is the address the one of the OpenAI-compatible API (it usually ends in /v1)?")),
     }
     match &t.key_check {
         Some((provider, path)) => check_key(&mut r, http, t, provider, path).await,
@@ -1526,7 +1570,7 @@ mod tests {
         let root = tmp.path();
         let (bare, seed) = (root.join("remote.git"), root.join("seed"));
         sh(root, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
-        let store = |branch: &str| Store { url: format!("file://{}", bare.display()), branch: branch.into(), ssh_key: None, known_hosts: None };
+        let store = |branch: &str| Store { url: format!("file://{}", bare.display()), branch: branch.into(), ssh_key: None, known_hosts: None, https: None };
 
         // an empty repository: reachable, but there is nothing to index yet
         let r = test_remote_store(Report::default(), &store("main")).await;
@@ -1551,7 +1595,7 @@ mod tests {
         assert!(check(&r, "branch").message.contains("main"), "it names the branches there are");
 
         // nothing there
-        let gone = Store { url: format!("file://{}", root.join("nowhere.git").display()), branch: "main".into(), ssh_key: None, known_hosts: None };
+        let gone = Store { url: format!("file://{}", root.join("nowhere.git").display()), branch: "main".into(), ssh_key: None, known_hosts: None, https: None };
         let r = test_remote_store(Report::default(), &gone).await;
         assert!(!r.ok() && !check(&r, "reach").ok, "{:?}", r.checks);
         assert_eq!(r.checks.len(), 1, "nothing more is tried");

@@ -31,6 +31,12 @@
 //! [`VERSION`] and refuses a newer one; a version 1 archive has no shopping part, so nothing
 //! happens to the lists, and an archive older than version 3 leaves the plan alone.
 //!
+//! Version 4 is written when a part is a user-state document of version 6: the plan has an
+//! entry on the shelf or a tick, or a list holds a recipe built from the shelf
+//! (docs/MEAL_PLAN.md section 14.9). Without them the archive is written as version 3 or 2, as
+//! before, so the release before reads it. The parts and the manifest are the same as in
+//! version 3.
+//!
 //! # Reading an upload
 //!
 //! An upload is one or more files: `.cook` files, zip archives of them, a backup archive, or
@@ -67,9 +73,11 @@ use crate::taxonomy::{self, Definitions, TagGroup, DEFINITIONS_PATH};
 
 /// `format` of the manifest.
 pub const FORMAT: &str = "simmer-backup";
-/// `version` of the manifest this server writes when the archive holds anything of the meal
-/// plan, and the newest it reads.
-pub const VERSION: u64 = 3;
+/// `version` of the manifest this server writes when the archive holds the shelf or a tick of
+/// the meal plan (a part of user-state version 6), and the newest it reads.
+pub const VERSION: u64 = 4;
+/// `version` of an archive that holds the meal plan but no shelf entry and no tick.
+pub const VERSION_WITHOUT_SHELF: u64 = 3;
 /// `version` of an archive that holds nothing of the meal plan.
 pub const VERSION_WITHOUT_PLAN: u64 = 2;
 /// The manifest's name in the archive.
@@ -140,6 +148,8 @@ pub struct ArchiveWriter<W: Write + Seek> {
     accounts: bool,
     shopping: bool,
     meal_plan: bool,
+    /// A part is a user-state document of version 6 (the shelf, a tick).
+    shelf: bool,
     /// The shopping part is a user-state document of version 5 (it has plan values).
     shopping_plan: bool,
 }
@@ -200,6 +210,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             shopping: false,
             meal_plan: false,
             shopping_plan: false,
+            shelf: false,
         }
     }
 
@@ -242,6 +253,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let text = serde_json::to_vec_pretty(doc).map_err(|e| AppError::Internal(format!("shopping lists: {e}")))?;
         self.shopping = true;
         self.shopping_plan = doc["version"].as_u64().is_some_and(|v| v > crate::user_state::EXPORT_VERSION_WITHOUT_PLAN);
+        self.shelf |= doc["version"].as_u64().is_some_and(|v| v > crate::user_state::EXPORT_VERSION_WITHOUT_SHELF);
         self.put(SHOPPING_PATH, &text, true)
     }
 
@@ -253,6 +265,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             return Err(AppError::BadRequest("the meal plan exceeds the 16 MiB backup part limit. Use simmer export-user-state and import-user-state for this plan".into()));
         }
         self.meal_plan = true;
+        self.shelf |= doc["version"].as_u64().is_some_and(|v| v > crate::user_state::EXPORT_VERSION_WITHOUT_SHELF);
         self.put(MEAL_PLAN_PATH, &text, true)
     }
 
@@ -260,7 +273,13 @@ impl<W: Write + Seek> ArchiveWriter<W> {
     pub fn finish(mut self, recipes_subdir: &str) -> AppResult<(Manifest, W)> {
         let manifest = Manifest {
             format: FORMAT.into(),
-            version: if self.meal_plan || self.shopping_plan { VERSION } else { VERSION_WITHOUT_PLAN },
+            version: if self.shelf {
+                VERSION
+            } else if self.meal_plan || self.shopping_plan {
+                VERSION_WITHOUT_SHELF
+            } else {
+                VERSION_WITHOUT_PLAN
+            },
             created_at: Utc::now(),
             simmer_version: env!("CARGO_PKG_VERSION").into(),
             recipes_subdir: recipes_subdir.into(),
@@ -1554,6 +1573,14 @@ impl Stager<'_> {
         let Some(mt) = images::sniff(&bytes) else {
             c.notes.push("The picture is not a JPEG, PNG or WebP picture; it was left out.".into());
             return Ok(None);
+        };
+        // like an upload: stored without its hidden data, named after the cleaned file
+        let bytes = match images::without_hidden_data(bytes, "picture") {
+            Ok(b) => b,
+            Err(_) => {
+                c.notes.push("The picture's hidden data cannot be removed; it was left out.".into());
+                return Ok(None);
+            }
         };
         let hash = images::content_hash(&bytes);
         let path = PicturePath::full(&hash, mt).repo_path();

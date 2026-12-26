@@ -61,7 +61,7 @@ fn facet_key(name: &str) -> String {
 }
 pub mod duplicates;
 pub mod ref_check;
-pub use backup_source::{CloneHooks, GitSource, ImportSource, SourceRules};
+pub use backup_source::{CloneHooks, GitImports, GitSource, ImportSource, SourceRules, GIT_IMPORTS_BUSY, GIT_IMPORTS_PER_USER, GIT_IMPORTS_TOTAL, GIT_IMPORT_RUNNING, NO_ROOM_FOR_CLONE};
 pub use import_urls::{UrlItem, UrlProgress};
 pub use backup::{AccountsReport, ImportReport as BackupImportReport, ImportRequest as BackupImportRequest, ImportRights};
 pub use bulk::rename_ingredient_tokens;
@@ -92,6 +92,79 @@ struct SyncMeta {
     startup_next_retry_secs: Option<u64>,
 }
 
+/// The answer of a full sync asked for while one runs (409).
+pub const FULL_SYNC_RUNNING: &str = "a full sync is already running; wait for it to finish (GET /api/sync/status shows when it is done)";
+/// The answer of a webhook delivery that arrives while a webhook sync runs: it is not started
+/// again, the running one is followed by one more.
+pub const WEBHOOK_QUEUED: &str = "queued: a sync is running; one more follows it";
+
+/// What keeps syncs from piling up, shared by every snapshot of the service:
+///
+/// * **One full sync at a time** (`POST /api/sync` with `full`, MCP `repo_sync`): a second one
+///   is refused with 409 ([`FULL_SYNC_RUNNING`]) while one runs. The command line
+///   (`simmer sync`) and the start-up sync do not take part.
+/// * **Webhook deliveries coalesce**: at most one webhook sync runs and at most one more is
+///   due. A delivery while one runs only marks "once more" and is answered at once
+///   ([`WEBHOOK_QUEUED`]); any number of deliveries during one run give exactly one further run,
+///   which fetches whatever was pushed meanwhile.
+///
+/// Every sync, of whatever kind, still waits for the repository lock to plan, so a webhook run,
+/// a full sync, the sync button and the poll never index at the same moment.
+#[derive(Default)]
+pub struct SyncRuns {
+    full: tokio::sync::Mutex<()>,
+    webhook: Mutex<WebhookState>,
+    /// Webhook syncs started since the process started (tests count them).
+    webhook_runs: std::sync::atomic::AtomicUsize,
+    webhook_idle: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct WebhookState {
+    running: bool,
+    again: bool,
+}
+
+impl SyncRuns {
+    /// A delivery: `true` when the caller must start the runner, `false` when one runs (it
+    /// now runs once more).
+    fn webhook_wanted(&self) -> bool {
+        let mut w = self.webhook.lock().unwrap_or_else(|e| e.into_inner());
+        if w.running {
+            w.again = true;
+            false
+        } else {
+            w.running = true;
+            true
+        }
+    }
+
+    /// A run ended: `true` when one more is due (and is taken now), `false` when the runner stops.
+    fn webhook_done(&self) -> bool {
+        let mut w = self.webhook.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut w.again) {
+            return true;
+        }
+        w.running = false;
+        self.webhook_idle.notify_waiters();
+        false
+    }
+}
+
+/// Ends the webhook runner's turn however its task ends (a panic included), so a later
+/// delivery starts a new one.
+struct WebhookTurn(Arc<SyncRuns>, bool);
+
+impl Drop for WebhookTurn {
+    fn drop(&mut self) {
+        if !self.1 {
+            let mut w = self.0.webhook.lock().unwrap_or_else(|e| e.into_inner());
+            *w = WebhookState::default();
+            self.0.webhook_idle.notify_waiters();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppService {
     pub pool: db::Pool,
@@ -113,6 +186,9 @@ pub struct AppService {
     /// The pictures being made by AI for `POST /api/images/generate`, and the finished ones
     /// not yet forgotten (service/picture_jobs.rs).
     pub picture_jobs: Arc<picture_jobs::PictureJobs>,
+    /// The suggestions for the meal plan being made, and the finished ones not yet forgotten
+    /// (service/meal_plan/suggest.rs).
+    pub plan_suggest_jobs: Arc<meal_plan::SuggestJobs>,
     /// The live access token of `/mcp` (configured, or generated in the dialog).
     pub mcp_tokens: Arc<crate::mcp_token::McpTokenStore>,
     /// The OIDC token validator of `/mcp` and its key cache, built from `cfg.mcp_oidc`: a
@@ -141,6 +217,12 @@ pub struct AppService {
     /// The slots and byte reservations of the exports (src/export_lane.rs), kept across
     /// settings changes. Tests replace it to set their own limits.
     pub export_lane: Arc<crate::export_lane::ExportLane>,
+    /// One full sync at a time, and the webhook's coalescing ([`SyncRuns`]); kept across
+    /// settings changes.
+    pub syncs: Arc<SyncRuns>,
+    /// The imports from a git repository that run now, per user and in all
+    /// ([`backup_source::GitImports`]); kept across settings changes.
+    pub git_imports: Arc<backup_source::GitImports>,
 }
 
 /// File name stem for a new recipe: lowercase ASCII letters and digits, other runs become
@@ -1208,6 +1290,7 @@ const GENERAL_ASK_SYSTEM: &str = "You are the assistant of Simmer, the recipe co
 2. How to use Simmer: where to find something, how a feature works, what a button does. Answer these from the guide below and nothing else. Name buttons and menus exactly as the guide does. If the guide does not cover it, say that you do not know rather than guess, and do not invent buttons, menus, settings or features. A feature that is not in the guide is not offered on this server (it may be switched off or not exist). Some controls show only to people allowed to use them, and Settings only to administrators: say so when it matters.\n\n\
 If the question is about neither, say so briefly. You cannot see the recipes in the collection: if the question is about a particular recipe from it, say that you cannot see it here and that the Ask button on that recipe's page answers questions about it.\n\n\
 Answer in plain language or simple markdown (bold, italics, lists). Keep it short and practical. Do not wrap the whole answer in a code fence.\n\n\
+When asked for a recipe, write it in full: a title, how many it serves, the ingredients as a list with amounts, and the method as numbered steps. When asked to change a recipe you wrote earlier in the conversation, write the whole recipe again with the change.\n\n\
 # Guide to Simmer\n\n";
 
 impl AppService {
@@ -1225,6 +1308,8 @@ impl AppService {
         let oidc = Arc::new(crate::oidc::Validator::new(cfg.mcp_oidc.clone()));
         let blobs = Arc::new(blobs::BlobPool::new(&cfg.repo_dir, cfg.images.readers, cfg.images.cache_bytes));
         let ytdlp = Arc::new(crate::ytdlp::YtdlpManager::open(&cfg.data_dir, cfg.drafts.video_ytdlp_updates));
+        // the operator's additional release key: without this line only the built-in key is trusted
+        ytdlp.set_extra_key(cfg.drafts.video_ytdlp_extra_key.clone());
         Self {
             pool,
             git: Arc::new(GitRepo::new(cfg.clone())),
@@ -1238,6 +1323,7 @@ impl AppService {
             video_cache,
             url_jobs: Arc::default(),
             picture_jobs: Arc::default(),
+            plan_suggest_jobs: Arc::default(),
             mcp_tokens,
             oidc,
             ai_timing: Arc::new(crate::ai_timing::AiTiming::new()),
@@ -1247,6 +1333,8 @@ impl AppService {
             shopping_dest: Arc::default(),
             shopping_suggestions: Arc::default(),
             export_lane: Arc::default(),
+            syncs: Arc::default(),
+            git_imports: Arc::default(),
         }
     }
 
@@ -1864,7 +1952,8 @@ impl AppService {
             .collect();
         shas.sort();
         shas.dedup();
-        let blobs = read_blobs(&self.cfg.repo_dir, &shas).await?;
+        // the tree listing's sizes were checked above; the cap holds git to them
+        let blobs = read_blobs_capped(&self.cfg.repo_dir, &shas, max, OverCap::Fail).await?;
         // picture files at the planned commit (docs/IMAGES.md); headers of new blobs only
         let pictures = match &plan.pictures {
             None => None,
@@ -2185,8 +2274,14 @@ impl AppService {
 
     // ----- sync --------------------------------------------------------------------
 
+    /// `POST /api/sync` and MCP `repo_sync`. A full sync runs only when no other full sync
+    /// runs ([`SyncRuns`]); who may ask for one is the transport's decision.
     pub async fn sync(&self, req: SyncRequest) -> AppResult<SyncReport> {
-        self.sync_inner(req.full, "api").await
+        if !req.full {
+            return self.sync_inner(false, "api").await;
+        }
+        let _one = self.syncs.full.try_lock().map_err(|_| AppError::Conflict(FULL_SYNC_RUNNING.into()))?;
+        self.sync_inner(true, "api").await
     }
 
     /// Fetch, then index. The repository lock is held only to reset the clone to the
@@ -2410,7 +2505,9 @@ impl AppService {
 
     /// Fail fast, before anything is parsed, when a create or update request carries more
     /// recipe text than `MAX_RECIPE_BYTES` (400, like the other size limits of create and
-    /// update). Transports call it before handing the request to the write path.
+    /// update). The write path calls it first ([`Self::create_recipe_opts`],
+    /// [`Self::update_recipe_labelled`]), so every way in gets the same answer; a draft's check
+    /// uses it too.
     pub fn check_recipe_input(&self, input: &RecipeInput) -> AppResult<()> {
         let max = self.cfg.security.max_recipe_bytes;
         let size = recipe_input_bytes(input);
@@ -2670,11 +2767,23 @@ impl AppService {
     /// A question that is not about one recipe (the home screen's Ask): cooking, or how to use the
     /// app (the model gets the guide of [`crate::app_help`]). The model gets no recipe and does not
     /// see the collection; same validation and limits as [`Self::ask_recipe`].
-    pub async fn ask_general(&self, req: AskRequest) -> AppResult<AskResponse> {
+    ///
+    /// `sees_plan`: the caller may see the meal plan (`meal_plan_read`), decided by the route
+    /// before this runs. Then, with the plan on and the asker's day in `req.today`, the plan
+    /// follows the guide (`service/meal_plan/ask.rs`, docs/MEAL_PLAN.md 14.6).
+    pub async fn ask_general(&self, req: AskRequest, sees_plan: bool) -> AppResult<AskResponse> {
         self.require_feature(crate::features::Feature::Ask)?;
         let messages = crate::llm::ask_messages(&self.llm.limits, &req.question, &req.history)?;
+        let plan = match sees_plan {
+            true => self.meal_plan_ask_context(req.today.as_deref()).await?,
+            false => None,
+        };
         let timing = self.ai_start(Task::Ask, &self.llm.model);
-        let system = format!("{GENERAL_ASK_SYSTEM}{}", crate::app_help::guide(&crate::app_help::Switches::of(self)));
+        let mut system = format!("{GENERAL_ASK_SYSTEM}{}", crate::app_help::guide(&crate::app_help::Switches::of(self)));
+        if let Some(plan) = plan {
+            system.push_str("\n\n");
+            system.push_str(&plan);
+        }
         let answer = self.llm.chat_text(&system, &messages).await?;
         self.ai_timing.finish(timing);
         Ok(AskResponse { answer, model: self.llm.model.clone() })
@@ -3184,13 +3293,54 @@ impl AppService {
         if own || (!after.is_empty() && indexed.as_deref() == Some(after)) {
             return Ok("ignored: own push or already indexed");
         }
+        // coalesced ([`SyncRuns`]): a delivery while a webhook sync runs only asks for one more
+        if !self.syncs.webhook_wanted() {
+            return Ok(WEBHOOK_QUEUED);
+        }
         let svc = self.clone();
-        tokio::spawn(async move {
-            if let Err(e) = svc.sync_inner(false, "webhook").await {
+        tokio::spawn(async move { svc.run_webhook_syncs().await });
+        Ok("accepted: sync started")
+    }
+
+    /// The webhook's runner: one sync, then one more as long as deliveries came during the last.
+    async fn run_webhook_syncs(self) {
+        let mut turn = WebhookTurn(self.syncs.clone(), false);
+        loop {
+            self.syncs.webhook_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Err(e) = self.sync_inner(false, "webhook").await {
                 tracing::error!(error = %e, "webhook sync failed");
             }
-        });
-        Ok("accepted: sync started")
+            if !self.syncs.webhook_done() {
+                turn.1 = true;
+                return;
+            }
+        }
+    }
+
+    /// Is a full sync running now (`POST /api/sync` or MCP with `full`)?
+    #[doc(hidden)]
+    pub fn full_sync_running(&self) -> bool {
+        self.syncs.full.try_lock().is_err()
+    }
+
+    /// Webhook syncs started since the process started.
+    #[doc(hidden)]
+    pub fn webhook_sync_runs(&self) -> usize {
+        self.syncs.webhook_runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until no webhook sync runs or is due (for tests).
+    #[doc(hidden)]
+    pub async fn webhook_syncs_idle(&self) {
+        loop {
+            let idle = self.syncs.webhook_idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if !self.syncs.webhook.lock().unwrap_or_else(|e| e.into_inner()).running {
+                return;
+            }
+            idle.await;
+        }
     }
 }
 
@@ -3443,7 +3593,7 @@ async fn git_output(dir: &Path, args: &[&str]) -> AppResult<(bool, Vec<u8>)> {
     crate::git::note_git_spawn(dir, args.iter().find(|a| !a.starts_with('-')).copied().unwrap_or(""));
     let out = tokio::time::timeout(
         Duration::from_secs(60),
-        tokio::process::Command::new("git").arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").kill_on_drop(true).output(),
+        crate::git::command(Some(dir)).args(args).output(),
     )
     .await
     .map_err(|_| AppError::Git(format!("git {} timed out", args.first().unwrap_or(&""))))?
@@ -3485,52 +3635,83 @@ async fn is_ancestor(dir: &Path, ancestor: &str, rev: &str) -> AppResult<bool> {
     Ok(git_output(dir, &["merge-base", "--is-ancestor", ancestor, rev]).await?.0)
 }
 
-/// Read blobs by sha with one `git cat-file --batch`.
-async fn read_blobs(dir: &Path, shas: &[String]) -> AppResult<HashMap<String, Vec<u8>>> {
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+/// The most bytes [`read_blobs`] reads into memory for one object when its caller names no
+/// cap of its own: far above any recipe text (`INDEX_MAX_FILE_BYTES`, default 4 MB) or picture
+/// (`IMAGE_MAX_BYTES`, default 3 MB) the server writes, so an ordinary repository reads as it
+/// always did, but a repository cannot make the server allocate whatever size git reports.
+pub const READ_BLOB_DEFAULT_CAP: u64 = 64 * 1024 * 1024;
 
+/// What [`read_blobs_capped`] does with an object larger than its cap. Its content is never
+/// read into memory either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverCap {
+    /// Stop: the whole read fails with a fixed message ([`blob_too_large`]).
+    Fail,
+    /// Leave it out of the answer (a warning in the log) and read the others.
+    Skip,
+}
+
+/// Objects larger than their cap that [`read_blobs_capped`] met since the process started
+/// (skipped or failed), for tests and the log.
+pub static BLOBS_OVER_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The answer when a read of the repository meets an object larger than it may read (422):
+/// a fixed text that names the limit, never the object or a path.
+pub fn blob_too_large(cap: u64) -> AppError {
+    AppError::Unprocessable {
+        message: format!("a file in the recipe repository is larger than {cap} bytes, the most this server reads of one file; nothing was changed"),
+        reason: "file_too_large",
+        path: None,
+    }
+}
+
+/// Read blobs by sha with one `git cat-file --batch` session, at most
+/// [`READ_BLOB_DEFAULT_CAP`] bytes each ([`read_blobs_capped`] with [`OverCap::Fail`]).
+async fn read_blobs(dir: &Path, shas: &[String]) -> AppResult<HashMap<String, Vec<u8>>> {
+    read_blobs_capped(dir, shas, READ_BLOB_DEFAULT_CAP, OverCap::Fail).await
+}
+
+/// Read blobs by sha with one [`blobs::CatFile`] session. The size in git's header is checked
+/// against `cap` before any content is read, so an object over it is never allocated: with
+/// [`OverCap::Fail`] the read stops ([`blob_too_large`]); with [`OverCap::Skip`] it is left out
+/// of the answer (drained when small, else the session is replaced) and the others are read.
+/// A sha that is missing or not a blob is an error, as it always was.
+#[doc(hidden)]
+pub async fn read_blobs_capped(dir: &Path, shas: &[String], cap: u64, over: OverCap) -> AppResult<HashMap<String, Vec<u8>>> {
     let mut map = HashMap::new();
     if shas.is_empty() {
         return Ok(map);
     }
     crate::git::note_git_spawn(dir, "cat-file --batch");
     let work = async {
-        let mut child = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| AppError::Git(format!("cannot run git: {e}")))?;
-        let mut stdin = child.stdin.take().ok_or_else(|| AppError::Git("no stdin for git cat-file".into()))?;
-        let input: Vec<u8> = shas.iter().flat_map(|s| format!("{s}\n").into_bytes()).collect();
-        let writer = tokio::spawn(async move {
-            let r = stdin.write_all(&input).await;
-            drop(stdin);
-            r
-        });
-        let mut out = BufReader::new(child.stdout.take().ok_or_else(|| AppError::Git("no stdout for git cat-file".into()))?);
+        let mut cat = blobs::CatFile::start(dir)?;
         for sha in shas {
-            let mut header = String::new();
-            if out.read_line(&mut header).await? == 0 {
-                return Err(AppError::Git("git cat-file ended early".into()));
+            match cat.header(sha).await? {
+                blobs::Header::Object { kind, size } if kind == "blob" => {
+                    if size > cap {
+                        BLOBS_OVER_CAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if over == OverCap::Fail {
+                            tracing::warn!(blob = %sha, size, cap, "a blob in the repository is larger than this read allows; the operation stops");
+                            return Err(blob_too_large(cap));
+                        }
+                        tracing::warn!(blob = %sha, size, cap, "a blob in the repository is larger than this read allows; it is left out");
+                        if size <= blobs::DRAIN_MAX {
+                            cat.finish(size).await?;
+                        } else {
+                            // reading it through would take as long as reading it: a new session instead
+                            std::mem::replace(&mut cat, blobs::CatFile::start(dir)?).close().await;
+                        }
+                        continue;
+                    }
+                    let mut buf = Vec::with_capacity(size as usize);
+                    cat.read_into(size, &mut buf).await?;
+                    cat.finish(0).await?;
+                    map.insert(sha.clone(), buf);
+                }
+                _ => return Err(AppError::Git(format!("blob {sha} is not readable from the clone"))),
             }
-            let parts: Vec<&str> = header.split_whitespace().collect();
-            if parts.len() != 3 || parts[1] != "blob" {
-                return Err(AppError::Git(format!("blob {sha} is not readable from the clone: {}", header.trim())));
-            }
-            let size: usize = parts[2].parse().map_err(|_| AppError::Git(format!("bad git cat-file header: {}", header.trim())))?;
-            let mut buf = vec![0u8; size + 1]; // content plus the trailing newline
-            out.read_exact(&mut buf).await?;
-            buf.pop();
-            map.insert(sha.clone(), buf);
         }
-        writer.await.map_err(|e| AppError::Git(format!("git cat-file writer: {e}")))??;
-        child.wait().await?;
+        cat.close().await;
         Ok::<_, AppError>(())
     };
     tokio::time::timeout(Duration::from_secs(120), work).await.map_err(|_| AppError::Git("git cat-file timed out".into()))??;

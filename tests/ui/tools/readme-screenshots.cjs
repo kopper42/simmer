@@ -7,7 +7,11 @@
 //
 // It logs in as the administrator, saves the sample recipes of tests/ui/fixtures/demo/ with
 // the pictures of tests/ui/fixtures/demo/pictures/ (a line `picture: <name>` in a sample names
-// one), then opens the pages as a visitor who is not logged in and writes the PNG files.
+// one), plans a week of them and builds the shopping list from that plan, then writes the
+// JPEG files: Home, a recipe and the cooking view as a visitor who is not logged in, the meal
+// plan and the shopping list as the administrator. The server must have the shopping lists
+// and the meal plan switched on (SIMMER_SHOPPING_ENABLED, SIMMER_MEAL_PLAN_ENABLED); the
+// plan starts at the day the script runs.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -53,14 +57,40 @@ async function seed() {
     ] }),
   });
   if (!put.ok) throw new Error('/api/tag-groups: ' + put.status + ' ' + await put.text());
+
+  // the meal plan: a week from today, two recipes on the shelf, then the shopping list from it
+  const day = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((v) => String(v).padStart(2, '0')).join('-'); };
+  const plan = async (entry) => (await call('/api/meal-plan/entries', entry, auth)).entry;
+  const chicken = await plan({ day: day(0), recipe: 'butter-chicken', servings: 6 });
+  await plan({ day: day(1), recipe: 'garlic-spaghetti' });
+  await plan({ day: day(2), leftover_of: chicken.id });
+  await plan({ day: day(2), recipe: 'soft-dinner-rolls' });
+  await plan({ day: day(3), recipe: 'red-lentil-curry' });
+  await plan({ day: day(4), note: 'Dinner at the neighbours' });
+  await plan({ day: day(4), recipe: 'apple-pie' });
+  await plan({ day: day(5), recipe: 'weeknight-chili' });
+  await plan({ day: day(6), recipe: 'buttermilk-pancakes' });
+  await plan({ day: null, recipe: 'crumb-coffee-cake' });
+  await plan({ day: null, recipe: 'whole-wheat-bread' });
+  const request = { plan: { from: day(0), to: day(6) } };
+  const preview = await call('/api/shopping/lists/default/preview', request, auth);
+  const { detail } = await call('/api/shopping/lists/default/recipes', { ...request, preview_token: preview.preview_token }, auth);
+  await call('/api/shopping/lists/default/items', { lines: ['dish soap', '2 lemons', 'coffee beans'] }, auth);
+  // a few lines are in the cart already
+  const names = (detail.items || detail.open || []).slice(0, 3).map((i) => i.name);
+  if (names.length) await call('/api/shopping/lists/default/check', { names, checked: true }, auth);
 }
 
 (async () => {
   if (!process.argv.includes('--no-seed')) await seed();
   fs.mkdirSync(out, { recursive: true });
   const browser = await chromium.launch({ headless: true });
-  const shot = async (name, route, { width, height, theme = 'dark', prepare = null }) => {
+  const shot = async (name, route, { width, height, theme = 'dark', prepare = null, login = false }) => {
     const ctx = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme });
+    if (login) {
+      const r = await ctx.request.post(url + '/api/login', { data: { uid: 'admin', password } });
+      if (!r.ok()) throw new Error('/api/login: ' + r.status());
+    }
     const page = await ctx.newPage();
     await page.goto(url + '/' + route, { waitUntil: 'networkidle' });
     if (prepare) await prepare(page);
@@ -77,6 +107,8 @@ async function seed() {
     await shot('home', '#/', { width: 1280, height: 800 });
     await shot('recipe', recipe, { width: 1280, height: 860 });
     await shot('cook-phone', recipe + '/cook', { width: 390, height: 800 });
+    await shot('plan', '#/plan', { width: 1280, height: 860, login: true });
+    await shot('shopping-phone', '#/shopping', { width: 390, height: 800, login: true });
   } finally {
     await browser.close();
   }

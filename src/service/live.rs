@@ -11,7 +11,9 @@
 //! * shared and kept: the database pool, the repository and its lock, the sync state, the
 //!   login rate limit, the video cache, the MCP token store, the session epochs, the yt-dlp
 //!   copies and a running yt-dlp update;
-//! * rebuilt only when their own settings changed: the text-model client, the picture-model
+//! * rebuilt only when their own settings changed: the text-model client (not for
+//!   `ai.draft_reasoning`, which each draft reads from the settings, so the one inference
+//!   slot stays the same), the picture-model
 //!   client, the login state (directory, policy, method, local accounts on or off; its
 //!   cache of authorization decisions starts empty, so every open session is checked again
 //!   with the new settings on its next request), and the OIDC validator of `/mcp` (when

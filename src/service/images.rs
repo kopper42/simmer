@@ -1,7 +1,7 @@
 //! Recipe pictures (docs/IMAGES.md): upload into the pending area, serving, the picture part
 //! of a recipe save (pending pictures committed with the recipe, unreferenced files removed in
-//! the same commit), the `image_files` projection, the `gc-images` clean-up and the
-//! `make-thumbnails` pass.
+//! the same commit), the `image_files` projection, the `gc-images` clean-up, the
+//! `make-thumbnails` pass and the `strip-picture-metadata` pass.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -132,6 +132,53 @@ pub struct ThumbnailSkipped {
     /// `unreadable`: it cannot be decoded (damaged, not what its name says) or read. `changed`:
     /// the repository changed while the thumbnails were made (the picture is gone or has a
     /// thumbnail now). `why` says more.
+    pub reason: &'static str,
+    pub why: String,
+}
+
+/// What `strip-picture-metadata` found and removed (on a dry run: would remove).
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct MetadataReport {
+    pub dry_run: bool,
+    /// Pictures at the remote head: each full picture with its thumbnail counts once (a
+    /// thumbnail whose picture is not there counts on its own).
+    pub pictures: usize,
+    /// Of these, how many carry hidden data (in the picture or its thumbnail): EXIF beyond the
+    /// orientation, XMP, IPTC, comments, text chunks, data after the end of the image.
+    pub with_hidden_data: usize,
+    /// Of these, how many say where they were taken (EXIF GPS, GPS fields in XMP or text).
+    pub with_location: usize,
+    /// Pictures cleaned (on a dry run: that would be), in path order.
+    pub cleaned: Vec<MetadataCleaned>,
+    /// Recipe files whose picture references were changed to the cleaned pictures' new names.
+    pub recipes_updated: Vec<String>,
+    /// Pictures left exactly as they are, with the reason, in path order.
+    pub skipped: Vec<MetadataSkipped>,
+    /// The commit (not on a dry run, or when nothing was cleaned).
+    pub commit: Option<String>,
+}
+
+/// One picture `strip-picture-metadata` cleaned.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MetadataCleaned {
+    /// The picture's path before (its thumbnail's, for a thumbnail without its picture).
+    pub path: String,
+    /// Its path after: a full picture is named by its content, so a cleaned one gets a new
+    /// name (and its thumbnail with it); a thumbnail cleaned alone keeps its name.
+    pub new_path: String,
+    /// The removed data said where the picture was taken.
+    pub location: bool,
+}
+
+/// One picture `strip-picture-metadata` left as it is.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MetadataSkipped {
+    pub path: String,
+    /// `unreadable`: larger than the server reads, or it cannot be read from the repository.
+    /// `damaged`: its structure cannot be followed (or it is not what its name says), so
+    /// nothing can be removed safely. `references`: a recipe mentions it in a way that cannot
+    /// be changed safely (not as a picture path, not UTF-8 text, or too large to check).
+    /// `changed`: the repository changed while the pictures were read. `why` says more.
     pub reason: &'static str,
     pub why: String,
 }
@@ -945,6 +992,309 @@ impl AppService {
         Ok(report)
     }
 
+    /// `simmer strip-picture-metadata`: remove the hidden data ([`crate::picture_metadata`]:
+    /// EXIF beyond the orientation, with the place a photo was taken; XMP, IPTC, comments, text
+    /// chunks, data after the end of the image) from every picture file at the remote head, in
+    /// one commit (trailer `Op-Type: strip_picture_metadata`); the one-time pass for pictures
+    /// stored before uploads were cleaned, or pushed to the git server by hand. The pixel data
+    /// is copied, never decoded, so no picture is refused for its size and none loses quality.
+    /// With `dry_run` nothing is written, and the report says what a run would do.
+    ///
+    /// A full picture is named by the SHA-256 of its content, so a cleaned one gets a new name:
+    /// its thumbnail moves with it (cleaned too), and every `.cook` file that mentions the old
+    /// name is changed to the new one in the same commit. A thumbnail of a picture that has
+    /// nothing to remove is cleaned under its own name. The old files stay in the repository's
+    /// history (docs/IMAGES.md).
+    ///
+    /// Nothing is risked: a picture whose file is not what its name says, cannot be read, or
+    /// whose structure cannot be followed is left as it is (`skipped`), and so is one a recipe
+    /// mentions other than by its picture path, or in a file that is not UTF-8 text. A second
+    /// run finds nothing to do and commits nothing.
+    ///
+    /// As `make-thumbnails`: the lock is held to fetch and list, then released while the
+    /// pictures are read and cleaned one at a time on the blocking pool (cleaned files wait in
+    /// a private temporary directory under the data directory), and held again to check that
+    /// every file is unchanged, find the references, write, commit, push and index.
+    pub async fn strip_picture_metadata(&self, dry_run: bool) -> AppResult<MetadataReport> {
+        let op_id = format!("op-{}", uuid::Uuid::new_v4());
+        let mut report = MetadataReport { dry_run, ..Default::default() };
+        // 1. under the lock: the picture files at the fetched head, by hash
+        let units = {
+            let repo = self.git.lock().await?;
+            self.prepare_clone(&repo, Some(&op_id)).await?;
+            let base = repo.remote_head().await?;
+            picture_units(&repo.ls_tree_pictures(&base).await?)
+        };
+        report.pictures = units.len();
+        let tmp = if dry_run || units.is_empty() {
+            None
+        } else {
+            let data_dir = self.cfg.data_dir.clone();
+            Some(
+                crate::blocking::unbounded(move || -> std::io::Result<tempfile::TempDir> {
+                    std::fs::create_dir_all(&data_dir)?;
+                    tempfile::Builder::new().prefix(".strip-metadata-").tempdir_in(&data_dir)
+                })
+                .await??,
+            )
+        };
+        // 2. without the lock: read and clean every file of each picture
+        let mut plans: Vec<StripPlan> = vec![];
+        let mut n_file = 0usize;
+        'units: for unit in units {
+            let label = unit.label().to_string();
+            let skip = |reason: &'static str, why: String| MetadataSkipped { path: label.clone(), reason, why };
+            if let Some(twin) = &unit.twin {
+                report.skipped.push(skip("damaged", format!("{twin} has the same hash in its name as another picture file")));
+                continue;
+            }
+            let mut files: Vec<PlannedFile> = vec![];
+            let (mut changed, mut location) = (false, false);
+            for (path, pp, entry) in unit.files() {
+                let size = entry.size.unwrap_or(0);
+                if size > images::MAX_PICTURE_BLOB_BYTES {
+                    report.skipped.push(skip("unreadable", format!("{path} is larger than {} bytes; it is never read", images::MAX_PICTURE_BLOB_BYTES)));
+                    continue 'units;
+                }
+                let bytes = match self.blobs.read(&entry.sha, images::MAX_PICTURE_BLOB_BYTES, false).await {
+                    Ok(Some(b)) => b,
+                    other => {
+                        if let Err(e) = other {
+                            tracing::warn!(path = %path, error = %e, "strip-picture-metadata: reading the picture failed");
+                        }
+                        report.skipped.push(skip("unreadable", format!("{path} cannot be read from the repository")));
+                        continue 'units;
+                    }
+                };
+                n_file += 1;
+                let dest = tmp.as_ref().map(|t| t.path().join(format!("f{n_file}")));
+                let (expected, name_hash, thumb) = (pp.media_type, pp.hash.clone(), pp.thumb);
+                let p2 = path.clone();
+                let cleaned = crate::blocking::run(&crate::blocking::PICTURE, move || -> std::io::Result<Result<(bool, bool, Option<String>), String>> {
+                    if images::sniff(&bytes) != Some(expected) {
+                        return Ok(Err(format!("{p2} is not a {} picture", expected.ext())));
+                    }
+                    if !thumb && images::content_hash(&bytes) != name_hash {
+                        return Ok(Err(format!("{p2}: its content does not match the hash in its name")));
+                    }
+                    let s = match crate::picture_metadata::strip(&bytes) {
+                        Ok(s) => s,
+                        Err(e) => return Ok(Err(format!("{p2}: {e}"))),
+                    };
+                    let (changed, location) = (s.changed(), s.location);
+                    let out: &[u8] = s.bytes.as_deref().unwrap_or(&bytes);
+                    let new_hash = (!thumb).then(|| images::content_hash(out));
+                    // every file of a picture that changes is kept: a thumbnail with nothing to
+                    // remove still moves to the picture's new name
+                    if let Some(dest) = dest {
+                        std::fs::write(dest, out)?;
+                    }
+                    Ok(Ok((changed, location, new_hash)))
+                })
+                .await??;
+                match cleaned {
+                    Ok((c, l, new_hash)) => {
+                        changed |= c;
+                        location |= l;
+                        files.push(PlannedFile { path: path.clone(), pp: pp.clone(), sha: entry.sha.clone(), changed: c, tmp: tmp.as_ref().map(|t| t.path().join(format!("f{n_file}"))), new_hash });
+                    }
+                    Err(why) => {
+                        tracing::info!(why = %why, "strip-picture-metadata: picture left as it is");
+                        report.skipped.push(skip("damaged", why));
+                        continue 'units;
+                    }
+                }
+            }
+            if !changed {
+                continue;
+            }
+            report.with_hidden_data += 1;
+            report.with_location += usize::from(location);
+            plans.push(StripPlan { hash: unit.hash.clone(), label, location, files });
+        }
+        // 3. under the lock again: check, find the references, write, commit
+        let repo = self.git.lock().await?;
+        self.prepare_clone(&repo, Some(&op_id)).await?;
+        let head = repo.remote_head().await?;
+        let tree = repo.ls_tree_pictures(&head).await?;
+        let now = picture_units(&tree);
+        let now_by_hash: HashMap<&str, &PictureUnit> = now.iter().map(|u| (u.hash.as_str(), u)).collect();
+        plans.retain(|p| {
+            let same = now_by_hash.get(p.hash.as_str()).is_some_and(|u| {
+                let mut a: Vec<(&str, &str)> = u.files().iter().map(|(path, _, e)| (path.as_str(), e.sha.as_str())).collect();
+                let mut b: Vec<(&str, &str)> = p.files.iter().map(|f| (f.path.as_str(), f.sha.as_str())).collect();
+                a.sort();
+                b.sort();
+                a == b
+            });
+            if !same {
+                report.skipped.push(MetadataSkipped { path: p.label.clone(), reason: "changed", why: "the repository changed meanwhile: the picture's files are not the ones that were read".into() });
+            }
+            same
+        });
+        // the recipe files that mention a picture that gets a new name
+        let renamed: HashMap<String, String> = plans.iter().filter_map(|p| p.new_full_hash().filter(|n| *n != p.hash).map(|n| (p.hash.clone(), n.to_string()))).collect();
+        let mut new_texts: Vec<(String, String)> = vec![];
+        if !renamed.is_empty() {
+            let mut blocked: HashMap<String, String> = HashMap::new();
+            match self.mentioning_recipes(&repo, &head, renamed.keys().map(String::as_str).collect()).await? {
+                Err(why) => {
+                    for h in renamed.keys() {
+                        blocked.insert(h.clone(), why.to_string());
+                    }
+                }
+                Ok(files) => {
+                    for (path, bytes) in &files {
+                        let Ok(text) = std::str::from_utf8(bytes) else {
+                            for h in renamed.keys().filter(|h| bytes.windows(h.len()).any(|w| w == h.as_bytes())) {
+                                blocked.insert(h.clone(), format!("{path} mentions it and is not UTF-8 text"));
+                            }
+                            continue;
+                        };
+                        for (old, new) in &renamed {
+                            if text.contains(old.as_str()) && text.replace(&hash_seg(old), &hash_seg(new)).contains(old.as_str()) {
+                                blocked.insert(old.clone(), format!("{path} mentions it other than by its picture path"));
+                            }
+                        }
+                    }
+                    for (path, bytes) in files {
+                        let Ok(text) = String::from_utf8(bytes) else { continue };
+                        let mut t = text.clone();
+                        for (old, new) in renamed.iter().filter(|(o, _)| !blocked.contains_key(*o)) {
+                            t = t.replace(&hash_seg(old), &hash_seg(new));
+                        }
+                        if t != text {
+                            new_texts.push((path, t));
+                        }
+                    }
+                }
+            }
+            plans.retain(|p| match blocked.get(&p.hash) {
+                Some(why) if renamed.contains_key(&p.hash) => {
+                    report.skipped.push(MetadataSkipped { path: p.label.clone(), reason: "references", why: why.clone() });
+                    false
+                }
+                _ => true,
+            });
+        }
+        new_texts.sort();
+        report.recipes_updated = new_texts.iter().map(|(p, _)| p.clone()).collect();
+        // what each picture becomes: its new name; a name another file already has is used as it is
+        let mut taken: HashSet<String> = tree.iter().filter(|(_, e)| e.is_regular_file()).map(|(p, _)| p.clone()).collect();
+        let mut writes: Vec<(String, std::path::PathBuf)> = vec![];
+        let mut removes: Vec<String> = vec![];
+        for p in &plans {
+            let new_hash = p.new_full_hash().unwrap_or(&p.hash).to_string();
+            let renamed_here = new_hash != p.hash;
+            let new_has_thumb = |taken: &HashSet<String>| MediaType::ALL.iter().any(|mt| taken.contains(&PicturePath::thumbnail(&new_hash, *mt).repo_path()));
+            let thumb_there = renamed_here && new_has_thumb(&taken);
+            let mut new_label = p.label.clone();
+            for f in &p.files {
+                let target = if f.pp.thumb { PicturePath::thumbnail(&new_hash, f.pp.media_type) } else { PicturePath::full(&new_hash, f.pp.media_type) };
+                let target = target.repo_path();
+                if f.path == p.label {
+                    new_label = target.clone();
+                }
+                if !renamed_here {
+                    // a thumbnail cleaned under its own name
+                    if f.changed {
+                        writes.push((target, f.tmp.clone().unwrap_or_default()));
+                    }
+                    continue;
+                }
+                removes.push(f.path.clone());
+                if (f.pp.thumb && thumb_there) || taken.contains(&target) {
+                    continue; // the cleaned picture (or a thumbnail of it) is there already
+                }
+                taken.insert(target.clone());
+                writes.push((target, f.tmp.clone().unwrap_or_default()));
+            }
+            report.cleaned.push(MetadataCleaned { path: p.label.clone(), new_path: new_label, location: p.location });
+        }
+        report.cleaned.sort_by(|a, b| a.path.cmp(&b.path));
+        report.skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        if dry_run || report.cleaned.is_empty() {
+            return Ok(report);
+        }
+        let tmp = tmp.ok_or_else(|| AppError::Internal("strip-picture-metadata: no temporary directory".into()))?;
+        for (target, file) in &writes {
+            let bytes = tokio::fs::read(file).await?;
+            repo.write_picture(target, &bytes).await?;
+        }
+        let written: HashSet<&String> = writes.iter().map(|(t, _)| t).collect();
+        for r in removes.iter().filter(|r| !written.contains(r)) {
+            repo.remove_picture(r).await?;
+        }
+        for (path, text) in &new_texts {
+            repo.write_file(path, text).await?;
+        }
+        let _ = crate::blocking::unbounded(move || drop(tmp)).await;
+        let caller = self.caller.clone();
+        let trailers = OpTrailers { op_id: op_id.clone(), caller: caller.principal.clone(), op_type: "strip_picture_metadata".into(), request_hash: String::new() };
+        let message = format!("Remove hidden data from {} picture(s)", report.cleaned.len());
+        let Some(local) = repo.commit(&message, caller.uid.as_deref(), Some(&trailers)).await? else {
+            return Ok(report);
+        };
+        match self.bulk_push(&repo, &local, &op_id).await? {
+            Some(c) => {
+                report.commit = Some(c);
+                let _ = self.index_after_push(&repo).await;
+            }
+            None => {
+                return Err(AppError::stale(
+                    "the recipe repository changed while removing hidden data from the pictures; nothing was changed, run it again",
+                    crate::error::ConflictDetails { reason: "remote_busy".into(), operation_id: Some(op_id), ..Default::default() },
+                ));
+            }
+        }
+        Ok(report)
+    }
+
+    /// The `.cook` files at `rev` (regular files) that mention any of `hashes`, with their
+    /// content; `Err(reason)` when that cannot be told (a recipe file too large to read, or the
+    /// search failed), as for [`Self::hashes_mentioned`].
+    async fn mentioning_recipes(&self, repo: &LockedRepo<'_>, rev: &str, hashes: Vec<&str>) -> AppResult<Result<Vec<(String, Vec<u8>)>, &'static str>> {
+        const TOO_LARGE: &str = "a recipe file is too large to check for picture references";
+        const FAILED: &str = "the check for picture references failed";
+        let max = self.cfg.security.index_max_file_bytes;
+        let mut readable: HashMap<String, String> = HashMap::new();
+        for (path, e) in repo.ls_tree_entries(rev).await? {
+            if !e.is_regular_file() {
+                continue;
+            }
+            match e.size {
+                Some(n) if n <= max => {
+                    readable.insert(path, e.sha);
+                }
+                _ => return Ok(Err(TOO_LARGE)),
+            }
+        }
+        if readable.is_empty() || hashes.is_empty() {
+            return Ok(Ok(vec![]));
+        }
+        let listed = match grep_files(repo.dir(), rev, &hashes, None).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "strip-picture-metadata: searching the recipe files for picture references failed");
+                return Ok(Err(FAILED));
+            }
+        };
+        let wanted: Vec<(String, String)> = listed.into_iter().filter_map(|p| readable.get(&p).map(|s| (p, s.clone()))).collect();
+        let mut shas: Vec<String> = wanted.iter().map(|(_, s)| s.clone()).collect();
+        shas.sort();
+        shas.dedup();
+        let blobs = match read_blobs(repo.dir(), &shas).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "strip-picture-metadata: reading the recipe files that mention a picture failed");
+                return Ok(Err(FAILED));
+            }
+        };
+        let mut out: Vec<(String, Vec<u8>)> = wanted.into_iter().filter_map(|(p, s)| blobs.get(&s).map(|b| (p, b.clone()))).collect();
+        out.sort();
+        Ok(Ok(out))
+    }
+
     /// Picture files to include in an export: every picture in `refs` (the references of the
     /// exported texts) present at the indexed commit, and every thumbnail of the same hashes,
     /// as (repository path, blob sha), in path order.
@@ -976,6 +1326,85 @@ fn without_thumbnail(tree: &HashMap<String, TreeEntry>) -> Vec<(String, PictureP
     out
 }
 
+/// The picture files of one hash: the full picture (if there) and its thumbnails.
+struct PictureUnit {
+    hash: String,
+    full: Option<(String, PicturePath, TreeEntry)>,
+    thumbs: Vec<(String, PicturePath, TreeEntry)>,
+    /// A second full picture of the same hash (another extension): not what names promise.
+    twin: Option<String>,
+}
+
+impl PictureUnit {
+    /// The path the reports name it by: the full picture, else its first thumbnail.
+    fn label(&self) -> &str {
+        self.full.as_ref().map(|f| f.0.as_str()).or_else(|| self.thumbs.first().map(|t| t.0.as_str())).unwrap_or_default()
+    }
+
+    fn files(&self) -> Vec<&(String, PicturePath, TreeEntry)> {
+        self.full.iter().chain(self.thumbs.iter()).collect()
+    }
+}
+
+/// The regular picture files of `tree` grouped by hash, in hash order.
+fn picture_units(tree: &HashMap<String, TreeEntry>) -> Vec<PictureUnit> {
+    let mut by_hash: std::collections::BTreeMap<String, PictureUnit> = std::collections::BTreeMap::new();
+    for (p, e) in tree.iter().filter(|(_, e)| e.is_regular_file()) {
+        let Some(pp) = PicturePath::parse(p) else { continue };
+        let u = by_hash.entry(pp.hash.clone()).or_insert_with(|| PictureUnit { hash: pp.hash.clone(), full: None, thumbs: vec![], twin: None });
+        let thumb = pp.thumb;
+        let item = (p.clone(), pp, e.clone());
+        if thumb {
+            u.thumbs.push(item);
+        } else if u.full.is_none() {
+            u.full = Some(item);
+        } else {
+            // the same hash with two extensions: at most one of them can be named by its content
+            u.twin = Some(item.0);
+        }
+    }
+    let mut out: Vec<PictureUnit> = by_hash.into_values().collect();
+    for u in &mut out {
+        u.thumbs.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    out
+}
+
+/// One file of a picture `strip-picture-metadata` changes.
+struct PlannedFile {
+    path: String,
+    pp: PicturePath,
+    /// Its blob at the head that was read.
+    sha: String,
+    /// Something was removed from it.
+    changed: bool,
+    /// The cleaned (or unchanged) bytes, waiting in the temporary directory (not on a dry run).
+    tmp: Option<std::path::PathBuf>,
+    /// A full picture: the SHA-256 of the cleaned bytes.
+    new_hash: Option<String>,
+}
+
+/// A picture `strip-picture-metadata` changes: every file of its hash.
+struct StripPlan {
+    hash: String,
+    label: String,
+    location: bool,
+    files: Vec<PlannedFile>,
+}
+
+impl StripPlan {
+    /// The new name of the full picture, when there is one.
+    fn new_full_hash(&self) -> Option<&str> {
+        self.files.iter().find(|f| !f.pp.thumb).and_then(|f| f.new_hash.as_deref())
+    }
+}
+
+/// `<hh>/<hash>`: how a picture's hash appears in its path (`images/<hh>/<hash>.<ext>`), its
+/// thumbnail's path and its address.
+fn hash_seg(hash: &str) -> String {
+    format!("{}/{hash}", &hash[..2])
+}
+
 /// The `.cook` files at `rev` (not `exclude`) whose content contains any of `patterns` as a
 /// fixed string, binary files included: `git grep -a -F -l -z -f - <rev> -- <pathspecs>`.
 /// `Err` for anything but exit status 0 (matches) or 1 (no match).
@@ -984,8 +1413,8 @@ async fn grep_files(dir: &std::path::Path, rev: &str, patterns: &[&str], exclude
     use tokio::io::AsyncWriteExt;
 
     crate::git::note_git_spawn(dir, "grep");
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(dir).args(["grep", "-a", "-F", "-l", "-z", "--no-color", "--no-recurse-submodules", "-f", "-", rev, "--", ":(glob)**/*.cook"]);
+    let mut cmd = crate::git::command(Some(dir));
+    cmd.args(["grep", "-a", "-F", "-l", "-z", "--no-color", "--no-recurse-submodules", "-f", "-", rev, "--", ":(glob)**/*.cook"]);
     if let Some(p) = exclude {
         cmd.arg(format!(":(exclude,literal){p}"));
     }
@@ -993,7 +1422,7 @@ async fn grep_files(dir: &std::path::Path, rev: &str, patterns: &[&str], exclude
     for v in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
         cmd.env_remove(v);
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let work = async {
         let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
         let mut stdin = child.stdin.take().ok_or("no stdin for git grep")?;

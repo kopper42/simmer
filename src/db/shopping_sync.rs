@@ -132,15 +132,17 @@ pub async fn dest_by_remote(conn: &mut Conn, remote_list: &str) -> AppResult<Opt
     Ok(on_conn!(conn, |c| sqlx::query(q).bind(remote_list).fetch_optional(&mut *c).await?.as_ref().map(dest_row)))
 }
 
-/// Map a list. `dirty_change` is the list's newest outbox id, so the first push happens at the
-/// next step. False when the list or the remote list is mapped already (nothing changed).
+/// Map a list. `dirty_change` is the list's newest outbox id (0 when it has none) and
+/// `pushed_change` one less, so the first push happens at the next step and every later outbox
+/// row, the very first of the database (id 1) included, counts as a change not yet sent.
+/// False when the list or the remote list is mapped already (nothing changed).
 pub async fn dest_insert(conn: &mut Conn, list_id: Uuid, remote_list: &str, remote_name: Option<&str>, dirty_change: i64) -> AppResult<bool> {
     let q = sql(
         conn.backend(),
         "INSERT INTO {list_destination} (list_id, remote_list, remote_name, failures, dirty_change, pushed_change, pull_now) \
-         VALUES ($1::uuid, $2, $3, 0, $4, 0, true) ON CONFLICT DO NOTHING",
+         VALUES ($1::uuid, $2, $3, 0, $4, $4 - 1, true) ON CONFLICT DO NOTHING",
     );
-    Ok(on_conn!(conn, |c| sqlx::query(q).bind(list_id.to_string()).bind(remote_list).bind(remote_name).bind(dirty_change.max(1)).execute(&mut *c).await?.rows_affected()) == 1)
+    Ok(on_conn!(conn, |c| sqlx::query(q).bind(list_id.to_string()).bind(remote_list).bind(remote_name).bind(dirty_change.max(0)).execute(&mut *c).await?.rows_affected()) == 1)
 }
 
 /// Unmap a list. Its remote list, when it was mapped.

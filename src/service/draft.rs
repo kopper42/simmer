@@ -35,11 +35,115 @@ const PICK_TITLE_MAX: usize = 200;
 /// The warning on every AI draft made from a video.
 const VIDEO_WARNING: &str = "Drafted from a video's spoken words and description; check the amounts.";
 
-/// The note on a video draft whose title is not the video's own title (docs/DRAFTS.md): the
-/// model named the dish itself, so the owner can compare it with `video_title`.
-fn video_title_note(video_title: &str) -> String {
-    format!("The model wrote this title. The video is titled “{video_title}”.")
+/// The title note of an AI draft of video `r` (docs/DRAFTS.md): when the draft's title is not
+/// the video's own (ignoring case and punctuation), the model named the dish itself, so the
+/// owner can compare the two. None for a video without a title, and for TikTok, Instagram and
+/// Facebook, whose "title" is the caption's first line.
+fn title_note(r: &VideoRef, video_title: &str, draft_title: &str) -> Option<String> {
+    let video_title = crate::draft::one_line(video_title);
+    (r.has_own_title() && !video_title.is_empty() && title_key(draft_title) != title_key(&video_title))
+        .then(|| format!("The model wrote this title. The video is titled “{video_title}”."))
 }
+
+/// The first warning of an AI draft from a video that holds only part of a recipe ([`is_fragment`]).
+const FRAGMENT_WARNING: &str = "The video gives only part of a recipe (few ingredients or no amounts); treat this draft as a starting point.";
+/// Fewer different ingredients than this make a draft a fragment.
+const FRAGMENT_MIN_INGREDIENTS: usize = 3;
+
+/// Does the draft's body, read as Cooklang, have fewer than [`FRAGMENT_MIN_INGREDIENTS`]
+/// different ingredients (by name, ignoring case), or no ingredient with an amount?
+fn is_fragment(body: &str) -> bool {
+    let ingredients = crate::cooklang::parse(body).ingredients();
+    let mut names: Vec<String> = ingredients.iter().map(|i| i.name.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
+    names.sort();
+    names.dedup();
+    let amounts = ingredients.iter().any(|i| i.quantity.as_deref().is_some_and(|q| !q.trim().is_empty()));
+    names.len() < FRAGMENT_MIN_INGREDIENTS || !amounts
+}
+
+/// Most links named when no recipe is found in a video.
+const ELSEWHERE_MAX_LINKS: usize = 2;
+
+/// The sentence added to "no recognisable recipe was found" for a video (docs/DRAFTS.md):
+/// the links that gave no draft (`missed`, then the link hubs of the caption,
+/// `other`), at most [`ELSEWHERE_MAX_LINKS`], shown without query strings; else, when the
+/// caption says so, that the recipe is elsewhere. Only http(s) links that pass
+/// [`fetch::check_url`] are named.
+fn elsewhere_note(missed: &[Url], other: &[String], caption: &[&str]) -> Option<String> {
+    let mut shown: Vec<String> = vec![];
+    let candidates = missed.iter().map(|u| u.as_str()).chain(other.iter().map(String::as_str));
+    for raw in candidates {
+        let Ok(u) = fetch::check_url(raw) else { continue };
+        let s = fetch::loggable(&u);
+        if !shown.contains(&s) {
+            shown.push(s);
+        }
+        if shown.len() == ELSEWHERE_MAX_LINKS {
+            break;
+        }
+    }
+    match shown.as_slice() {
+        [one] => Some(format!("The caption links to {one}; the recipe may be on that page: add it by its address.")),
+        [a, b, ..] => Some(format!("The caption links to {a} and {b}; the recipe may be on one of those pages: add it by its address.")),
+        [] if video::says_recipe_elsewhere(caption) => {
+            Some("The caption says the recipe is elsewhere (in the creator's profile, in the comments, or sent on request), where this server cannot read it.".to_string())
+        }
+        [] => None,
+    }
+}
+
+/// What becomes of a link from a video's description once the server tried to read it
+/// ([`link_fate`]).
+#[derive(Debug, PartialEq, Eq)]
+enum LinkFate {
+    /// The page was read: its recipe data is looked for.
+    Read,
+    /// No recipe page, but named when no recipe is found.
+    Named,
+    /// Neither read as a recipe page nor ever named.
+    Dropped,
+}
+
+/// The fate of a link: `reached` is the address finally asked (after redirects; `None` when
+/// the link itself was refused), `error` why the page was not read. Never named: an address
+/// the server does not fetch (so nothing private is named either), and one that ends on a
+/// video or social site, a shop or a shortener (also one that serves a page itself, and one
+/// whose destination did not load). A link hub is named, never read as a recipe page.
+fn link_fate(reached: Option<&Url>, error: Option<&AppError>) -> LinkFate {
+    let Some(url) = reached else { return LinkFate::Dropped };
+    if matches!(error, Some(AppError::UrlNotAllowed(_))) {
+        return LinkFate::Dropped;
+    }
+    match url.host_str().and_then(video::skipped_host) {
+        Some(video::SkippedHost::Hub) => LinkFate::Named,
+        Some(_) => LinkFate::Dropped,
+        None if error.is_some() => LinkFate::Named,
+        None => LinkFate::Read,
+    }
+}
+
+/// The links fetched to look for recipe pages, at most [`MAX_LINKED_PAGES`], each with its
+/// place in `links`: shortener and affiliate links come after all others, since most of them
+/// lead to shops and would use up the pages before the recipe's own link is reached.
+fn links_to_fetch(links: &[String]) -> Vec<(usize, &String)> {
+    let shortener = |l: &str| Url::parse(l).ok().is_some_and(|u| u.host_str().and_then(video::skipped_host).is_some());
+    let (short, direct): (Vec<_>, Vec<_>) = links.iter().enumerate().partition(|(_, l)| shortener(l));
+    direct.into_iter().chain(short).take(MAX_LINKED_PAGES).collect()
+}
+
+/// Who a video credits: its channel (one line, capped), for a draft without an author.
+fn channel_of(v: &Video) -> Option<String> {
+    v.channel.as_deref().map(crate::draft::one_line).filter(|c| !c.is_empty()).map(|c| crate::draft::cap_chars(&c, crate::draft::AUTHOR_MAX))
+}
+
+/// The first warning of a draft taken from a recipe page a video links to.
+fn linked_page_note(page: &Url) -> String {
+    format!("Taken from the recipe page linked in the video description: {page}.")
+}
+
+/// What a draft of a page gets from the video that links to it: its first warning
+/// ([`linked_page_note`]) and the author when the page names none ([`channel_of`]).
+type VideoCredit = (String, Option<String>);
 
 /// `s` with its first character in uppercase when it is a lowercase letter (a video draft's
 /// title, docs/DRAFTS.md); the rest is untouched.
@@ -54,11 +158,20 @@ fn capitalize_first(s: &str) -> String {
 /// Longest title of a variation (as for every AI draft, see `ai::interpret`).
 const VARIATION_TITLE_MAX: usize = 200;
 
-/// Videos read recently, by canonical address (oldest first; at most [`VIDEO_CACHE_MAX`]), and the
-/// limit of yt-dlp runs at the same time (`DRAFT_VIDEO_MAX_CONCURRENT`).
+/// How long YouTube videos are not read after YouTube refused the server ([`video::YOUTUBE_REFUSAL`]).
+const YOUTUBE_PAUSE: Duration = Duration::from_secs(15 * 60);
+
+/// Videos read recently, by canonical address (oldest first; at most [`VIDEO_CACHE_MAX`]), the
+/// limit of yt-dlp runs at the same time (`DRAFT_VIDEO_MAX_CONCURRENT`), and the pause of YouTube
+/// after a refusal (in memory only).
 pub(crate) struct VideoCache {
     entries: Mutex<VecDeque<(String, Instant, Arc<Video>)>>,
+    /// The recipe pages offered as choices for a video, by its canonical address (as long as
+    /// the video is in `entries`): a pick of one of them is credited like a single linked page.
+    offered: Mutex<Vec<(String, Vec<Url>)>>,
     runs: tokio::sync::Semaphore,
+    /// Until when YouTube videos are answered with [`video::YOUTUBE_REFUSAL`] without running yt-dlp.
+    youtube_paused_until: Mutex<Option<Instant>>,
 }
 
 impl Default for VideoCache {
@@ -69,13 +182,43 @@ impl Default for VideoCache {
 
 impl VideoCache {
     pub(crate) fn new(max_runs: usize) -> Self {
-        Self { entries: Mutex::default(), runs: tokio::sync::Semaphore::new(max_runs.max(1)) }
+        Self { entries: Mutex::default(), offered: Mutex::default(), runs: tokio::sync::Semaphore::new(max_runs.max(1)), youtube_paused_until: Mutex::default() }
+    }
+
+    /// Start the pause of YouTube at `now`, for [`YOUTUBE_PAUSE`]; true when it started now
+    /// (a pause that is still running is neither extended nor started again).
+    fn pause_youtube_at(&self, now: Instant) -> bool {
+        let mut until = self.youtube_paused_until.lock().unwrap_or_else(|p| p.into_inner());
+        if until.is_some_and(|u| now < u) {
+            return false;
+        }
+        *until = Some(now + YOUTUBE_PAUSE);
+        true
+    }
+
+    /// Is YouTube paused at `now`?
+    fn youtube_paused_at(&self, now: Instant) -> bool {
+        self.youtube_paused_until.lock().unwrap_or_else(|p| p.into_inner()).is_some_and(|until| now < until)
     }
 
     fn get(&self, id: &str) -> Option<Arc<Video>> {
         let mut e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         e.retain(|(_, at, _)| at.elapsed() < VIDEO_CACHE_TTL);
         e.iter().find(|(k, _, _)| k == id).map(|(_, _, v)| v.clone())
+    }
+
+    /// Remember the recipe pages offered as the choices for video `id`.
+    fn offer(&self, id: &str, pages: Vec<Url>) {
+        let mut o = self.offered.lock().unwrap_or_else(|p| p.into_inner());
+        o.retain(|(k, _)| k != id);
+        o.push((id.to_string(), pages));
+    }
+
+    /// The video `id` when it is still in the cache and `page` was offered as one of its choices.
+    fn offered(&self, id: &str, page: &Url) -> Option<Arc<Video>> {
+        let v = self.get(id)?;
+        let o = self.offered.lock().unwrap_or_else(|p| p.into_inner());
+        o.iter().any(|(k, pages)| k == id && pages.contains(page)).then_some(v)
     }
 
     fn put(&self, id: &str, v: Arc<Video>) {
@@ -85,6 +228,7 @@ impl VideoCache {
             e.pop_front();
         }
         e.push_back((id.to_string(), Instant::now(), v));
+        self.offered.lock().unwrap_or_else(|p| p.into_inner()).retain(|(k, _)| e.iter().any(|(c, _, _)| c == k));
     }
 }
 
@@ -274,6 +418,12 @@ impl AppService {
         if req.source.trim() == "variation" {
             return self.variation_source(req).await;
         }
+        if req.source.trim() == "dish" {
+            return self.dish_source(req).await;
+        }
+        if req.dish.is_some() {
+            return Err(AppError::BadRequest("`dish` is only for source=dish".into()));
+        }
         // the variation fields mean nothing to the other sources: a request that sends them is a
         // mistake, not material
         for (name, set) in [
@@ -295,7 +445,19 @@ impl AppService {
         // a linked recipe page: drafted like `source: "url"` for that page; the request's own
         // material is not read
         if let Some(u) = req.pick.as_ref().and_then(|p| p.url.as_deref()) {
-            return self.url_source(u, None, None, &ask, &fetch).await;
+            let page = fetch::check_url(u)?;
+            if video::video_ref(&page).is_some() {
+                return self.url_source(u, None, None, &ask, &fetch).await;
+            }
+            // one of the pages offered for the request's video (still in the cache): credited
+            // like a single linked page; any other address is drafted as a page of its own
+            let credit = (req.source.trim() == "url")
+                .then(|| req.url.as_deref().and_then(|v| Url::parse(v.trim()).ok()))
+                .flatten()
+                .and_then(|v| video::video_ref(&v))
+                .and_then(|r| self.video_cache.offered(&r.canonical_url(), &page))
+                .map(|v| (linked_page_note(&page), channel_of(&v)));
+            return self.page_source(u, &ask, &fetch, credit).await;
         }
         match req.source.trim() {
             "url" => {
@@ -364,8 +526,8 @@ impl AppService {
                     AiOutcome::Listed(list, warnings) => self.choose("ai", Some(model), listed_choices(list, false), warnings, None).await,
                 }
             }
-            "" => Err(AppError::BadRequest("`source` is required: url, text, image or variation".into())),
-            _ => Err(AppError::BadRequest("unknown `source`; use url, text, image or variation".into())),
+            "" => Err(AppError::BadRequest("`source` is required: url, text, image, variation or dish".into())),
+            _ => Err(AppError::BadRequest("unknown `source`; use url, text, image, variation or dish".into())),
         }
     }
 
@@ -385,6 +547,7 @@ impl AppService {
             ("choices", req.choices),
             ("pick", req.pick.is_some()),
             ("combine", req.combine),
+            ("dish", req.dish.is_some()),
         ] {
             if set {
                 return Err(AppError::BadRequest(format!("`{name}` cannot be used with source=variation")));
@@ -489,6 +652,101 @@ impl AppService {
         self.respond(draft, "ai", Some(model), warnings).await
     }
 
+    /// `source: "dish"`: a dish that is not in the collection, as a meal plan suggestion named
+    /// it (docs/MEAL_PLAN.md 14.6): the model writes a new recipe for it from its name, its
+    /// description, the servings and the household's wishes. The draft has the dish's name as its
+    /// title, the servings when they were given, no source, author or picture, and suggested
+    /// labels from the existing ones only. Needs the Drafts feature.
+    async fn dish_source(&self, req: DraftRequest) -> AppResult<DraftAnswer> {
+        // everything about the request is checked before the model is asked
+        for (name, set) in [
+            ("url", req.url.is_some()),
+            ("text", req.text.is_some()),
+            ("images", !req.images.is_empty()),
+            ("choices", req.choices),
+            ("pick", req.pick.is_some()),
+            ("combine", req.combine),
+            ("recipe", req.recipe.is_some()),
+            ("instruction", req.instruction.is_some()),
+            ("context", req.context.is_some()),
+            ("copy_image", req.copy_image),
+        ] {
+            if set {
+                return Err(AppError::BadRequest(format!("`{name}` cannot be used with source=dish")));
+            }
+        }
+        let Some(dish) = req.dish.as_ref() else {
+            return Err(AppError::BadRequest("source=dish needs `dish`: {title, description, servings, wishes}".into()));
+        };
+        let title = crate::draft::one_line(&dish.title);
+        let n = title.chars().count();
+        if n == 0 {
+            return Err(AppError::BadRequest("source=dish needs `dish.title`: the name of the dish".into()));
+        }
+        if n > crate::draft::DISH_TITLE_MAX {
+            return Err(AppError::BadRequest(format!("`dish.title` is too long ({n} characters; the limit is {})", crate::draft::DISH_TITLE_MAX)));
+        }
+        let description = dish.description.as_deref().map(crate::draft::one_line).filter(|d| !d.is_empty());
+        if let Some(d) = &description {
+            let n = d.chars().count();
+            if n > crate::draft::DISH_DESCRIPTION_MAX {
+                return Err(AppError::BadRequest(format!("`dish.description` is too long ({n} characters; the limit is {})", crate::draft::DISH_DESCRIPTION_MAX)));
+            }
+        }
+        let wishes = dish.wishes.as_deref().map(str::trim).filter(|w| !w.is_empty());
+        if let Some(w) = wishes {
+            let n = w.chars().count();
+            if n > crate::draft::DISH_WISHES_MAX {
+                return Err(AppError::BadRequest(format!("`dish.wishes` is too long ({n} characters; the limit is {})", crate::draft::DISH_WISHES_MAX)));
+            }
+        }
+        if let Some(s) = dish.servings {
+            if !(1..=crate::draft::DISH_SERVINGS_MAX).contains(&s) {
+                return Err(AppError::BadRequest(format!("`dish.servings` must be a whole number from 1 to {}", crate::draft::DISH_SERVINGS_MAX)));
+            }
+        }
+        if [dish.title.as_str(), dish.description.as_deref().unwrap_or(""), dish.wishes.as_deref().unwrap_or("")].iter().any(|t| t.contains('\0')) {
+            return Err(AppError::BadRequest("the dish contains a NUL character".into()));
+        }
+        if !self.feature_ready(Feature::Drafts)? {
+            return Err(AppError::Unavailable("no AI model is configured (LLM_MODEL), so no recipe can be written for the dish".into()));
+        }
+        // the person's words are never logged, only their size
+        tracing::info!(chars = n, description = description.is_some(), wishes = wishes.is_some(), servings = dish.servings.is_some(), "draft: a dish that is not in the collection");
+        let material = Material::Dish { title: &title, description: description.as_deref(), servings: dish.servings, wishes };
+        let ask = Ask { choices: false, pick: None, combine: true };
+        let model = self.llm.model.clone();
+        let labels = self.existing_labels().await.unwrap_or_default();
+        let AiOutcome::Draft(mut draft, model_warnings) = self.ai_answer_with(&material, &ask, &model, None, "dish", &labels).await? else {
+            return Err(AppError::BadGateway("the model answered with a list of recipes when asked for one".into()));
+        };
+        // not the model's to choose: the name the person kept, where the recipe comes from, its
+        // picture and its labels (only suggestions of existing ones)
+        draft.title = title.clone();
+        draft.source = None;
+        draft.author = None;
+        draft.image = None;
+        draft.image_generated = false;
+        draft.source_images = vec![];
+        draft.adapted_from = None;
+        draft.tags = vec![];
+        draft.categories = vec![];
+        if let Some(s) = dish.servings {
+            draft.servings = i32::try_from(s).ok();
+            draft.servings_text = None;
+        }
+        let (mut draft, more) = self
+            .check_draft(draft)
+            .map_err(|_| AppError::BadGateway("the recipe for the dish could not be turned into a valid recipe; try again".into()))?;
+        labels.ai(&mut draft);
+        let mut warnings = vec![format!(
+            "Written by AI from the name of a dish, \"{title}\"; it does not come from a cookbook or a web page. Check the amounts, times and steps before you save."
+        )];
+        warnings.extend(model_warnings);
+        warnings.extend(more);
+        self.respond(draft, "ai", Some(model), warnings).await
+    }
+
     /// `source: "url"`: a video address ([`video::video_ref`]) goes to [`Self::video_source`], anything else is a web page.
     async fn url_source(&self, raw: &str, span: Option<(u32, Option<u32>)>, t: Option<u32>, ask: &Ask<'_>, fetch: &FetchSettings) -> AppResult<DraftAnswer> {
         // syntax first, so a bad URL is a 400/422 before anything else
@@ -496,11 +754,14 @@ impl AppService {
         if let Some(r) = video::video_ref(&parsed) {
             return self.video_source(&r, span, t, ask, fetch).await;
         }
-        self.page_source(raw, ask, fetch).await
+        self.page_source(raw, ask, fetch, None).await
     }
 
     /// A web page: its schema.org Recipe without AI when it has one, else its text to the model.
-    async fn page_source(&self, url: &str, ask: &Ask<'_>, fetch: &FetchSettings) -> AppResult<DraftAnswer> {
+    /// `credit`: for a page picked among those a video links to ([`VideoCredit`]).
+    async fn page_source(&self, url: &str, ask: &Ask<'_>, fetch: &FetchSettings, credit: Option<VideoCredit>) -> AppResult<DraftAnswer> {
+        let (note, author) = credit.unzip();
+        let author = author.flatten();
         let limits = &self.cfg.drafts;
         let page = fetch::fetch_page(url, fetch).await?;
         let page_url = page.url.to_string();
@@ -518,7 +779,7 @@ impl AppService {
         {
             let steps = r.instructions.iter().any(|i| matches!(i, jsonld::Instruction::Step(_)));
             if steps || !ai {
-                if let Some(answer) = self.structured_answer(Linked { url: page.url.clone(), ld: r, conv: c }, fetch, None).await? {
+                if let Some(answer) = self.structured_answer(Linked { url: page.url.clone(), ld: r, conv: c }, fetch, note.clone(), author.clone()).await? {
                     return Ok(answer);
                 }
                 if !ai {
@@ -552,6 +813,10 @@ impl AppService {
         let model = self.llm.model.clone();
         match self.ai_answer(&Material::Page { url: &page_url, text: &text }, ask, &model, Some(&page_url), "page").await? {
             AiOutcome::Draft(mut draft, mut warnings) => {
+                warnings.splice(0..0, note);
+                if draft.author.is_none() {
+                    draft.author = author;
+                }
                 self.attach_picture(&mut draft, &mut warnings, picture.as_deref(), &page.url, fetch, PictureOf::Page).await;
                 let missing = ai::quantities_not_in(&draft.body, &text);
                 if !missing.is_empty() {
@@ -564,8 +829,9 @@ impl AppService {
     }
 
     /// The draft of a page's structured recipe data (no AI), checked like a create; `None`
-    /// when it does not pass the checks. `note` is put first in the warnings.
-    async fn structured_answer(&self, page: Linked, fetch: &FetchSettings, note: Option<String>) -> AppResult<Option<DraftAnswer>> {
+    /// when it does not pass the checks. `note` is put first in the warnings; `author` is the
+    /// draft's author when the page names none (a video's channel, for a page linked from it).
+    async fn structured_answer(&self, page: Linked, fetch: &FetchSettings, note: Option<String>, author: Option<String>) -> AppResult<Option<DraftAnswer>> {
         let Linked { url, ld, conv } = page;
         // the recipe card's notes never cost the import: should they make the draft fail a
         // check, the draft without them is checked instead
@@ -578,6 +844,9 @@ impl AppService {
                 // no AI: suggestions from the page's own labels and the title, existing labels only
                 let labels = self.existing_labels().await.unwrap_or_default();
                 labels.structured(&mut draft);
+                if draft.author.is_none() {
+                    draft.author = author;
+                }
                 let mut warnings: Vec<String> = note.into_iter().collect();
                 warnings.extend(conv.warnings);
                 warnings.append(&mut more);
@@ -607,6 +876,11 @@ impl AppService {
                 v
             }
             None => {
+                // YouTube refused the server a moment ago: another try now would only prolong it
+                if r.is_youtube() && self.video_cache.youtube_paused_at(Instant::now()) {
+                    tracing::info!(video = %r, "draft: YouTube is paused after refusing the server; yt-dlp not run");
+                    return Err(AppError::FetchFailed(video::YOUTUBE_REFUSAL.to_string()));
+                }
                 // a yt-dlp run takes a slot; none free is 429 `busy` (with Retry-After), never a queue
                 let _run = self.video_cache.runs.try_acquire().map_err(|_| {
                     tracing::info!(video = %r, "draft: every video reader is busy");
@@ -621,6 +895,19 @@ impl AppService {
                 drop(lease);
                 let v = match fetched {
                     Ok(v) => Arc::new(v),
+                    // YouTube wants a sign-in to prove the server is not a bot: no YouTube video
+                    // is read for a while, and no newer yt-dlp would help
+                    Err(AppError::FetchFailed(m)) if m == video::YOUTUBE_REFUSAL => {
+                        if self.video_cache.pause_youtube_at(Instant::now()) {
+                            tracing::warn!(
+                                video = %r,
+                                minutes = YOUTUBE_PAUSE.as_secs() / 60,
+                                "draft: YouTube asks the server to sign in (bot check); YouTube videos are not read for a while"
+                            );
+                        }
+                        return Err(AppError::FetchFailed(m));
+                    }
+                    Err(AppError::FetchFailed(m)) if video::is_plain_failure(&m) => return Err(AppError::FetchFailed(m)),
                     // an old yt-dlp is the usual reason: say so when the last check found a
                     // newer release (recorded; nobody is asked now)
                     Err(AppError::FetchFailed(m)) => {
@@ -644,18 +931,26 @@ impl AppService {
                 v
             }
         };
+        // the channel is who the video credits (one line, capped), for a draft without an author
+        let channel = channel_of(&v);
+        // linked pages that gave no draft: named when the model finds no recipe either
+        let mut missed: Vec<Url> = vec![];
         if ask.pick.is_none() && !ask.combine {
-            let linked = self.linked_recipe_pages(&v.links, fetch).await;
+            let (linked, not_drafted) = self.linked_recipe_pages(&v.links, fetch).await;
+            missed = not_drafted;
             if linked.len() == 1 && video::recipe_like_chapters(&v) < 2 {
                 let page = linked.into_iter().next().expect("one page");
-                let note = format!("Taken from the recipe page linked in the video description: {}.", page.url);
-                if let Some(answer) = self.structured_answer(page, fetch, Some(note)).await? {
+                let page_url = page.url.clone();
+                let note = linked_page_note(&page.url);
+                if let Some(answer) = self.structured_answer(page, fetch, Some(note), channel.clone()).await? {
                     return Ok(answer);
                 }
+                missed.insert(0, page_url);
             } else if linked.len() >= 2 && ask.choices {
+                let linked: Vec<Linked> = linked.into_iter().take(ai::MAX_CHOICES).collect();
+                self.video_cache.offer(&canonical, linked.iter().map(|l| l.url.clone()).collect());
                 let choices = linked
                     .into_iter()
-                    .take(ai::MAX_CHOICES)
                     .map(|l| DraftChoice {
                         title: crate::draft::cap_chars(&crate::draft::one_line(l.ld.name.as_deref().unwrap_or("")), PICK_TITLE_MAX),
                         hint: l.url.host_str().map(str::to_string),
@@ -666,6 +961,10 @@ impl AppService {
                     })
                     .collect();
                 return self.choose("links", None, choices, vec![], None).await;
+            } else {
+                // recipe pages that are not used (one beside a video of several recipes, or
+                // several without `choices`): named first when the model finds no recipe
+                missed.splice(0..0, linked.into_iter().map(|l| l.url));
             }
         }
         if !self.feature_ready(Feature::Drafts)? {
@@ -692,25 +991,41 @@ impl AppService {
         tracing::info!(video = %r, chars = text.chars().count(), span = span.is_some(), "draft: asking the model about a video");
         let model = self.llm.model.clone();
         let labels = self.existing_labels().await.unwrap_or_default();
-        match self.ai_answer_with(&Material::Video { url: &canonical, text: &text }, ask, &model, Some(&source), "video", &labels).await? {
+        let caption = [v.title.as_str(), v.description.as_str(), v.pinned_comment.as_deref().unwrap_or("")];
+        let outcome = match self.ai_answer_with(&Material::Video { url: &canonical, text: &text }, ask, &model, Some(&source), "video", &labels).await {
+            // say where the recipe may be instead, when the caption tells
+            Err(AppError::NoRecipeFound(m)) => {
+                return Err(AppError::NoRecipeFound(match elsewhere_note(&missed, &v.other_links, &caption) {
+                    Some(note) => format!("{}. {note}", m.trim_end_matches(['.', ' '])),
+                    None => m,
+                }));
+            }
+            r => r?,
+        };
+        match outcome {
             AiOutcome::Draft(mut draft, warnings) => {
                 labels.ai(&mut draft);
                 // the caption's hashtags: those that name an existing label are applied, the
                 // others are not labels (docs/DRAFTS.md)
-                let caption = [v.title.as_str(), v.description.as_str(), v.pinned_comment.as_deref().unwrap_or("")];
                 self.with_group_tags(labels).await.hashtags(&mut draft, &caption, MAX_TAGS);
                 draft.title = capitalize_first(&draft.title);
                 // a title the model wrote itself is named next to the video's (a picked title
-                // was chosen by the user), before the model's own warnings
-                let video_title = crate::draft::one_line(&v.title);
-                if ask.pick.is_none() && !video_title.is_empty() && title_key(&draft.title) != title_key(&video_title) {
-                    first.push(video_title_note(&video_title));
+                // was chosen by the user; TikTok, Instagram and Facebook have no titles), before
+                // the model's own warnings
+                if ask.pick.is_none()
+                    && let Some(note) = title_note(r, &v.title, &draft.title)
+                {
+                    first.push(note);
+                }
+                // only part of a recipe: said before anything else
+                if is_fragment(&draft.body) {
+                    first.insert(0, FRAGMENT_WARNING.to_string());
                 }
                 first.extend(warnings);
                 let mut warnings = first;
                 // the channel is who the video credits, unless the model read another author
                 if draft.author.is_none() {
-                    draft.author = v.channel.as_deref().map(crate::draft::one_line).filter(|c| !c.is_empty()).map(|c| crate::draft::cap_chars(&c, crate::draft::AUTHOR_MAX));
+                    draft.author = channel;
                 }
                 if let Some(thumb) = v.thumbnail.as_deref()
                     && let Ok(page) = Url::parse(&canonical)
@@ -731,36 +1046,61 @@ impl AppService {
         }
     }
 
-    /// The first [`MAX_LINKED_PAGES`] links, fetched concurrently through the safe fetcher;
-    /// those whose structured data converts into a draft, in the links' order. Failures are
-    /// logged (without query strings) and ignored.
-    async fn linked_recipe_pages(&self, links: &[String], fetch: &FetchSettings) -> Vec<Linked> {
+    /// At most [`MAX_LINKED_PAGES`] of the links ([`links_to_fetch`]), fetched concurrently
+    /// through the safe fetcher (a shortener link like any other: the fetcher follows its
+    /// redirects). First: the pages whose structured data converts into a draft, in the links'
+    /// order, each final address once. Second, in the same order: the links to name when no
+    /// recipe is found ([`link_fate`]), as the address finally asked. Failures are logged
+    /// (without query strings).
+    async fn linked_recipe_pages(&self, links: &[String], fetch: &FetchSettings) -> (Vec<Linked>, Vec<Url>) {
+        enum Read {
+            Page(Linked),
+            Missed(Url),
+        }
         let mut set = tokio::task::JoinSet::new();
-        for (i, link) in links.iter().take(MAX_LINKED_PAGES).enumerate() {
+        for (i, link) in links_to_fetch(links) {
             let (link, fetch) = (link.clone(), fetch.clone());
             set.spawn(async move {
-                let shown = Url::parse(&link).map(|u| fetch::loggable(&u)).unwrap_or_else(|_| "(not a URL)".into());
-                let page = match async { fetch::check_url(&link)?; fetch::fetch_page(&link, &fetch).await }.await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::info!(url = %shown, code = e.code(), "draft: a page linked from the video was not read");
+                let (page, reached, error) = match fetch::fetch_page_or_reached(&link, &fetch).await {
+                    Ok(p) => (Some(p.html), Some(p.url), None),
+                    Err((e, reached)) => (None, reached, Some(e)),
+                };
+                let shown = reached.as_ref().map(fetch::loggable).unwrap_or_default();
+                if let Some(e) = &error {
+                    tracing::info!(url = %shown, code = e.code(), "draft: a page linked from the video was not read");
+                }
+                let (url, page_html) = match (link_fate(reached.as_ref(), error.as_ref()), reached, page) {
+                    (LinkFate::Read, Some(url), Some(html)) => (url, html),
+                    (LinkFate::Named, Some(url), _) => return Some((i, Read::Missed(url))),
+                    _ => {
+                        tracing::info!(url = %shown, "draft: a link from the video is neither read as a recipe page nor named");
                         return None;
                     }
                 };
-                let page_html = page.html;
-                let ld = crate::blocking::run(&crate::blocking::COMPUTE, move || jsonld::find_recipe(&page_html)).await.ok().flatten()?;
-                let conv = convert::structured_draft(&ld, page.url.as_str())?;
-                Some((i, Linked { url: page.url, ld, conv }))
+                let ld = crate::blocking::run(&crate::blocking::COMPUTE, move || jsonld::find_recipe(&page_html)).await.ok().flatten();
+                match ld.and_then(|ld| convert::structured_draft(&ld, url.as_str()).map(|conv| (ld, conv))) {
+                    Some((ld, conv)) => Some((i, Read::Page(Linked { url, ld, conv }))),
+                    None => Some((i, Read::Missed(url))),
+                }
             });
         }
-        let mut found = vec![];
+        let mut read = vec![];
         while let Some(r) = set.join_next().await {
             if let Ok(Some(x)) = r {
-                found.push(x);
+                read.push(x);
             }
         }
-        found.sort_by_key(|x| x.0);
-        found.into_iter().map(|x| x.1).collect()
+        read.sort_by_key(|x| x.0);
+        let (mut found, mut missed): (Vec<Linked>, Vec<Url>) = (vec![], vec![]);
+        for (_, r) in read {
+            match r {
+                // two links to one page (a shortener and the page's own address) are one recipe
+                Read::Page(l) if found.iter().any(|f| f.url == l.url) => {}
+                Read::Page(l) => found.push(l),
+                Read::Missed(u) => missed.push(u),
+            }
+        }
+        (found, missed)
     }
 
     /// A `choose` answer, with `existing` filled in where a saved recipe probably is the
@@ -913,7 +1253,7 @@ impl AppService {
         let list_allowed = mode == Mode::AllowList;
         let res = self
             .llm
-            .chat_json_repair_held(slot, model, material.system(), content, 1, |answer| match ai::interpret(answer, forced_source, list_allowed)? {
+            .draft_json_held(slot, self.cfg.llm_draft_reasoning, model, material.system(), content, 1, |answer| match ai::interpret(answer, forced_source, list_allowed)? {
                 Answer::NoRecipe => Ok(None),
                 Answer::Recipe { draft, mut warnings } => {
                     let (draft, mut more) = self.check_draft(draft).map_err(|p| p.join("; "))?;
@@ -930,6 +1270,7 @@ impl AppService {
                 "page" => "no recognisable recipe was found in the page's text".to_string(),
                 "video" => "no recognisable recipe was found in the video's description or transcript".to_string(),
                 "variation" => "the model did not make this variation of the recipe; word the change differently and try again".to_string(),
+                "dish" => "the model did not write a recipe for this dish; try again, or keep another suggestion".to_string(),
                 _ => "no recognisable recipe was found in the text".to_string(),
             })),
             Err(problems) => {
@@ -1145,7 +1486,126 @@ mod tests {
         for same in ["Beef stew", "3-bean chili", "", "¡hola"] {
             assert_eq!(capitalize_first(same), same);
         }
-        assert_eq!(video_title_note("Soup!"), "The model wrote this title. The video is titled “Soup!”.");
+    }
+
+    #[test]
+    fn youtube_pauses_after_a_refusal_and_resumes_by_itself() {
+        let c = VideoCache::new(1);
+        let t0 = Instant::now();
+        assert!(!c.youtube_paused_at(t0), "no pause at first");
+        assert!(c.pause_youtube_at(t0), "the pause starts");
+        assert!(c.youtube_paused_at(t0 + Duration::from_secs(60)));
+        // a second refusal while it runs neither extends it nor starts it again (no second log)
+        assert!(!c.pause_youtube_at(t0 + Duration::from_secs(600)));
+        // asking does not extend it either
+        for m in [1, 5, 10, 14] {
+            assert!(c.youtube_paused_at(t0 + Duration::from_secs(m * 60)), "{m} min");
+        }
+        assert!(c.youtube_paused_at(t0 + YOUTUBE_PAUSE - Duration::from_millis(1)));
+        assert!(!c.youtube_paused_at(t0 + YOUTUBE_PAUSE), "ends after 15 minutes");
+        assert!(!c.youtube_paused_at(t0 + YOUTUBE_PAUSE + Duration::from_secs(1)));
+        // a refusal after the pause starts a new one
+        let t1 = t0 + YOUTUBE_PAUSE + Duration::from_secs(2);
+        assert!(c.pause_youtube_at(t1));
+        assert!(c.youtube_paused_at(t1 + Duration::from_secs(1)));
+        assert_eq!(YOUTUBE_PAUSE, Duration::from_secs(900));
+    }
+
+    #[test]
+    fn the_title_note_only_for_sites_with_titles() {
+        let r = |u: &str| video::video_ref(&Url::parse(u).unwrap()).unwrap();
+        let yt = r("https://youtu.be/dQw4w9WgXcQ");
+        assert_eq!(title_note(&yt, "Soup!", "Tomato soup").as_deref(), Some("The model wrote this title. The video is titled “Soup!”."));
+        assert_eq!(title_note(&yt, "Tomato  Soup!", "tomato soup"), None, "the same apart from case and punctuation");
+        assert_eq!(title_note(&yt, " ", "Tomato soup"), None, "a video without a title");
+        for u in ["https://vimeo.com/76979871", "https://dai.ly/xa50n0q"] {
+            assert!(title_note(&r(u), "Soup!", "Tomato soup").is_some(), "{u}");
+        }
+        for u in [
+            "https://www.tiktok.com/@a/video/7716282466570407190",
+            "https://vm.tiktok.com/ZMabc12Xy/",
+            "https://www.instagram.com/reel/DaSCSoWCdAx/",
+            "https://www.facebook.com/reel/1834574887663460",
+            "https://www.facebook.com/share/r/1AbC_d-9xZ/",
+            "https://fb.watch/qR5tUv-W_x/",
+        ] {
+            assert_eq!(title_note(&r(u), "Best soup ever 🍅 #soup #easy so good", "Tomato soup"), None, "{u}");
+        }
+    }
+
+    #[test]
+    fn fragments_have_few_ingredients_or_no_amounts() {
+        assert!(!is_fragment("Peel @garlic{3%heads}, cover with @olive oil{300%ml} and add @salt.\n"));
+        assert!(is_fragment("Peel @garlic{3%heads} and cover with @olive oil{300%ml}.\n"), "two ingredients");
+        assert!(is_fragment("Mix @flour{}, @sugar and @butter{}.\n"), "no amounts");
+        assert!(is_fragment("Fry @egg{1}, then another @Egg{1} and @egg{2}.\n"), "one ingredient named three times");
+        assert!(is_fragment("Just cook it.\n"));
+        assert!(!is_fragment("== Dough ==\n\nMix @flour{500%g} and @water{300%ml}.\n\n== Topping ==\n\nAdd @cheese{}.\n"));
+    }
+
+    #[test]
+    fn no_recipe_says_where_it_may_be() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let none: [&str; 0] = [];
+        assert_eq!(
+            elsewhere_note(&[u("https://cook.example/r/1?token=x&utm_source=y")], &[], &none).as_deref(),
+            Some("The caption links to https://cook.example/r/1; the recipe may be on that page: add it by its address.")
+        );
+        // two at most, linked pages first, then the link hubs; the same address once
+        let missed = [u("https://cook.example/a?x=1"), u("https://cook.example/a?x=2")];
+        let other = ["https://linktr.ee/cook".to_string(), "https://beacons.ai/cook".to_string()];
+        assert_eq!(
+            elsewhere_note(&missed, &other, &["link in bio"]).as_deref(),
+            Some("The caption links to https://cook.example/a and https://linktr.ee/cook; the recipe may be on one of those pages: add it by its address.")
+        );
+        // only http(s) links that pass the URL check
+        let bad = ["ftp://cook.example/x".to_string(), "not a link".to_string()];
+        assert_eq!(elsewhere_note(&[], &bad, &none), None);
+        // no link: the caption's own words
+        assert_eq!(
+            elsewhere_note(&[], &bad, &["Garlic confit", "Comment RECIPE and I'll DM you"]).as_deref(),
+            Some("The caption says the recipe is elsewhere (in the creator's profile, in the comments, or sent on request), where this server cannot read it.")
+        );
+        assert_eq!(elsewhere_note(&[], &[], &["Garlic confit", "Great video!"]), None);
+    }
+
+    #[test]
+    fn a_link_is_read_named_or_dropped_by_where_it_ends() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let failed = AppError::FetchFailed("the page answered HTTP 403".into());
+        let fate = |reached: &str, error: Option<&AppError>| link_fate(Some(&u(reached)), error);
+        // a page that was read is looked at; one that was not is named
+        assert_eq!(fate("https://cook.example/r", None), LinkFate::Read);
+        assert_eq!(fate("https://cook.example/r", Some(&failed)), LinkFate::Named);
+        // a link hub is named, read or not, never taken as a recipe page
+        assert_eq!(fate("https://linktr.ee/cook", None), LinkFate::Named);
+        assert_eq!(fate("https://linktr.ee/cook", Some(&failed)), LinkFate::Named);
+        // a shortener whose destination did not load, one that serves a page itself, and a
+        // link that ends at a shop, a payment page or a social site, read or not
+        for end in ["https://bit.ly/3xYzAbc", "https://kit.co/cook/gear", "https://www.amazon.com/dp/B00X", "https://www.paypal.com/donate", "https://www.instagram.com/cook/", "https://dai.ly/xa50n0q"] {
+            assert_eq!(fate(end, None), LinkFate::Dropped, "{end}");
+            assert_eq!(fate(end, Some(&failed)), LinkFate::Dropped, "{end}");
+        }
+        // an address the server does not fetch, and a link that is none
+        let refused = AppError::UrlNotAllowed("127.0.0.1 resolves to a private address".into());
+        assert_eq!(fate("http://127.0.0.1/admin", Some(&refused)), LinkFate::Dropped);
+        assert_eq!(fate("http://nas.example/recipes", Some(&refused)), LinkFate::Dropped);
+        assert_eq!(link_fate(None, Some(&failed)), LinkFate::Dropped);
+    }
+
+    #[test]
+    fn shortener_links_do_not_use_up_the_pages_before_the_other_links() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let places = |links: &[String]| links_to_fetch(links).into_iter().map(|(i, _)| i).collect::<Vec<_>>();
+        // five gear links ahead of the recipe: the recipe's link is still fetched
+        let gear = l(&["https://geni.us/a", "https://bit.ly/b", "https://geni.us/c", "https://kit.co/d", "https://tinyurl.com/e", "https://cook.example/recipe"]);
+        assert_eq!(places(&gear), [5, 0, 1, 2, 3]);
+        assert_eq!(links_to_fetch(&gear)[0].1, "https://cook.example/recipe");
+        // no shortener: the first five, in their order
+        let plain = l(&["https://a.example/1", "https://b.example/2", "https://c.example/3", "https://d.example/4", "https://e.example/5", "https://f.example/6"]);
+        assert_eq!(places(&plain), [0, 1, 2, 3, 4]);
+        assert_eq!(places(&l(&["https://bit.ly/b", "not a link", "https://a.example/1"])), [1, 2, 0]);
+        assert_eq!(MAX_LINKED_PAGES, 5);
     }
 
     #[test]

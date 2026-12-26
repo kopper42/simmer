@@ -330,9 +330,20 @@ impl ExportLane {
         &self.space
     }
 
-    /// Bytes reserved by exports now.
+    /// Bytes reserved by exports now (and by uploads and clones in progress, which reserve in
+    /// the same budget: [`Self::reserve_incoming`]).
     pub fn reserved_bytes(&self) -> u64 {
         self.space.reserved()
+    }
+
+    /// Reserve `bytes` for files an import is about to write into the staging area (an
+    /// upload being received, a repository being cloned), in the budget of the exports and
+    /// under the same rule ([`Room::limit_for`]): every reservation together within the
+    /// staging area's cap less what it holds, and [`Limits::min_free_bytes`] left free.
+    /// `None`: no room. Blocking (reads the staging directory).
+    pub fn reserve_incoming(&self, staging: &Staging, bytes: u64) -> Option<Reservation> {
+        let room = Room::new(staging.clone(), self.limits.min_free_bytes);
+        self.space.try_reserve(bytes, room.limit_for(bytes))
     }
 
     /// Free slots now: (in all, for requests without a session).

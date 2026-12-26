@@ -19,8 +19,8 @@ an installation exactly, history, settings and secrets included, see
 
 ## The archive
 
-A `.zip` file (format `simmer-backup`, version 2, or 3 when it holds anything of the meal plan;
-see [Versions](#versions)):
+A `.zip` file (format `simmer-backup`, version 2, 3 when it holds anything of the meal plan, or 4
+when the plan has a meal on the shelf or a ticked meal; see [Versions](#versions)):
 
 ```
 simmer-backup.json            the manifest
@@ -92,12 +92,14 @@ user-state document inside its parts (`version` of `recipe-server-user-state`, a
 | archive 1 | the recipe part and the accounts part |
 | archive 2, document 4 | the shopping part (`shopping`) |
 | archive 3, document 5 | the meal plan part (`meal_plan`); in the shopping part, the day and factor a recipe was built with from the plan, and the plan entries a list declined |
+| archive 4, document 6 | meals on the shelf (`day` is `null`) and the tick of a cooked meal (`done_at`) |
 
 The newer numbers are written only when the file holds something of the meal plan: the plan
 part, a recipe on a list with a `plan_day` or `plan_factor`, or a declined entry. A file without
 them is written with the older numbers and without those keys, exactly as the release before
 the meal plan wrote it, so a household that never used the plan keeps backups that the release
-before reads.
+before reads. In the same way, a plan without a shelf meal and without a tick is written as
+archive 3 and document 5, without `done_at`, as the release before the shelf wrote it.
 
 A reader refuses an archive or a document whose `version` is newer than it knows, so a backup
 that does hold a plan cannot be restored into a release before the meal plan. An older archive
@@ -105,7 +107,8 @@ still imports: version 1 has no shopping part and no `shopping` in the manifest,
 stay as they are; versions 1 and 2 have no plan part, and the plan stays as it is. An older
 document is read as before: in a document older than version 5, `meal_plan`, `plan_day`,
 `plan_factor` and `plan_declined` are not read, so the plan, and the day and factor of a recipe
-on a list, stay as they are.
+on a list, stay as they are. In a document older than version 6, `done_at` is not read and every
+entry needs a day; an entry of such a file that replaces a ticked entry takes the tick away.
 
 ## The shopping part
 
@@ -155,7 +158,9 @@ and 5; `migrations/0020_meal_plan.sql`):
 
 - each row of `list_recipes` has `plan_day` (the day of its plan entry when the list was last
   built, a day) and `plan_factor` (the factor the plan asked for then), both `null` for a recipe
-  that did not come from the plan;
+  that did not come from the plan. A recipe built from a meal on the shelf has a `plan_entry_id`
+  and a `plan_factor` and no `plan_day`; such a row is version 5 and does not make the file
+  version 6;
 - `plan_declined` holds the plan entries a list leaves off until a person adds them again:
   `{"list_id", "plan_entry_id", "why", "at"}`, `why` being `removed` (taken off the list by hand)
   or `emptied` (it left by itself after the shopping), keyed by list and entry.
@@ -227,10 +232,18 @@ repository, so the archive carries it as a part of its own, `meal-plan/user-stat
 
 **What is in it**: every entry of the plan, past days included: recipes with their servings and
 factor, leftovers with the entry they reuse, and notes, each with every column (its id, day,
-place in the day, the recipe's id and stored title, who added it and when, its revision).
+place in the day, the recipe's id and stored title, who added it and when, its revision, and
+when it was ticked as cooked). The meals on the shelf are in it too, with `day` set to `null`.
 
 **What is left out**: entries a person removed (they are kept a day for Undo, then deleted), and
-the plan's change counter, which belongs to one installation.
+the plan's change counter, which belongs to one installation, and the address of the calendar
+feed, which is a secret of one installation.
+
+**The calendar feed after a restore.** A server restored onto a new database makes a new feed
+address the first time someone opens "Calendar feed…" with the feed on. Every calendar that
+subscribed to the old address must subscribe again with the new one ([MEAL_PLAN.md](MEAL_PLAN.md)
+14.7); the old address answers 404, and printed codes stop working. An import into the server
+that still runs keeps its address.
 
 **When it is written**: an export of the whole collection has it when the plan has entries and
 the person exporting may see the plan (`meal_plan_read`, or an administrator). There is no
@@ -239,7 +252,8 @@ recipes never has it. A plan that is switched off (`[meal_plan] enabled = false`
 exported: it is kept while the feature is off.
 
 **The document** is the same as `simmer export-user-state` prints, with `meal_plan` and nothing
-else (version 5):
+else (version 5, or 6 with a shelf meal or a tick; version 6 adds `"done_at"` to every row, a
+time or `null`):
 
 ```json
 {
@@ -272,9 +286,10 @@ a file is read, `recipe_id`, `recipe_title` and `note` may be left out (empty), 
   committed. If it fails, the report says `meal_plan.status: "failed"` with the reason, nothing of
   the plan or the lists changed, and the recipes stay imported.
 - **Checks**: the part meets the rules of the web API ([MEAL_PLAN.md](MEAL_PLAN.md) section 8):
-  at most 40 entries on one day, days from 1900-01-01 to 9999-12-31, factors 0.05 to
+  at most 40 entries on one day and 40 on the shelf, only recipes on the shelf, a tick only on a
+recipe or leftovers that have a day, days from 1900-01-01 to 9999-12-31, factors 0.05 to
   20, servings above 0, notes of at most 500 characters, leftovers never before a meal that is not
-  removed, and no day over 40 after the merge. One row that fails refuses the whole plan part
+  removed, and no day and no shelf over 40 after the merge. One row that fails refuses the whole plan part
   with a message naming that row (`meal_plan.entries[N]`): the report says `meal_plan.status:
   "failed"` (already in the preview for the checks of the file), the plan is not changed, and the
   recipes, accounts and shopping lists of the same import are still taken.
@@ -684,7 +699,16 @@ Security:
   address stays open to everyone who may add. The web page offers the folder form to
   administrators only. The command line (`simmer import --git`, `simmer import-dir`) is not
   limited.
-- A clone is written to the staging area before its size is known; the time limit bounds it.
+- A clone is written to the staging area before its size is known. While git runs, the clone's
+  folder (its `.git` included) is measured every second: past `SIMMER_IMPORT_UNPACKED_MAX_BYTES`
+  the clone is stopped with `413 payload_too_large` and nothing is imported; the time limit bounds
+  it too. Room for that many bytes is reserved before the clone starts, beside the exports and
+  uploads ([Limits](#limits)); without room the answer is `503 unavailable`.
+- Imports from a git repository are limited: **one at a time per user** (per caller: a web user,
+  the MCP token, a sign-in) and **3 at a time on the server**, administrators included. The next
+  one is refused at once with `429 busy` and a fixed message; nothing is cloned. The numbers are
+  fixed in the program (src/service/backup_source.rs). A folder on the server is read in place and
+  is not counted. The command line runs in its own process and is not limited by the server's count.
 
 | Setting | Default | |
 |---|---|---|
@@ -964,6 +988,16 @@ apply. Restore a plan of more than 10,000 entries as an administrator or from th
 
 Expired uploads are removed when the next upload arrives and on every poll
 (`SIMMER_SYNC_INTERVAL_SECS`).
+
+**Room for uploads in progress.** Before an upload's first byte is read, room is reserved for
+everything it may still write: its declared `Content-Length`, or `SIMMER_IMPORT_UPLOAD_MAX_BYTES`
+when it comes without one (chunked). The reservation is made in the same count as the exports'
+temporary files (below) and under the same rule: all reservations together within the staging
+area's limit less what it holds, and 256 MiB left free on the file system. The reserved bytes are
+given back as they reach the disk (where the staging area counts them itself), and the rest when
+the upload ends, finished or not. An upload that finds no room is refused at once with `503
+unavailable` ("there is not enough room on the server for this upload right now; ..."). So
+uploads running side by side can never write more than the staging area holds.
 
 ### Limits of the export
 

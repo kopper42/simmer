@@ -21,7 +21,7 @@ export const GROUPS = Object.freeze(['read', 'add', 'modify', 'remove', 'note', 
 /** The first days of the week the meal plan knows (GET /api/me `meal_plan.week_start`). */
 export const WEEK_STARTS = Object.freeze(['monday', 'sunday', 'saturday']);
 /** The AI features of GET /api/me `ai` (docs/SETTINGS.md `[ai.features]`). */
-export const AI_FEATURES = Object.freeze(['ask', 'smart_scale', 'drafts', 'picture_gen']);
+export const AI_FEATURES = Object.freeze(['ask', 'smart_scale', 'drafts', 'picture_gen', 'plan_suggest']);
 
 const session = {
   // `local`: the session belongs to a local account (docs/LOGIN.md section 4), so "Change
@@ -37,8 +37,8 @@ const session = {
   ytdlpUpdate: null,
   // the shopping lists (GET /api/me `shopping`: { enabled, unit_hint, offline }); off until the server says
   shopping: { enabled: false, unit_hint: 'off', offline: false },
-  // the meal plan (GET /api/me `meal_plan`: { enabled, week_start }); off until the server says
-  mealPlan: { enabled: false, week_start: 'monday' },
+  // the meal plan (GET /api/me `meal_plan`: { enabled, week_start, home_today, feed_enabled }); off until the server says
+  mealPlan: { enabled: false, week_start: 'monday', home_today: false, feed_enabled: false },
   // true while the session is the one this browser saved, restored because the server gave no
   // answer (core/offline.js): it has no CSRF token, so nothing can be changed
   offline: false,
@@ -75,7 +75,7 @@ function mcpFrom(mcp, user) {
 /** `meal_plan` of /api/me; a server without it (older) has no plan. */
 function mealPlanFrom(m) {
   const o = m && typeof m === 'object' ? m : {};
-  return { enabled: o.enabled === true, week_start: WEEK_STARTS.includes(o.week_start) ? o.week_start : 'monday' };
+  return { enabled: o.enabled === true, week_start: WEEK_STARTS.includes(o.week_start) ? o.week_start : 'monday', home_today: o.home_today === true, feed_enabled: o.enabled === true && o.feed_enabled === true };
 }
 const listeners = { session: new Set(), connection: new Set(), data: new Set(), setup: new Set(), shopping: new Set() };
 let connection = 'ok';
@@ -194,9 +194,10 @@ export const shopping = () => ({ ...session.shopping });
 export const shoppingOn = () => session.shopping.enabled && can('shopping_read');
 
 /**
- * The meal plan (GET /api/me `meal_plan`): `{ enabled, week_start }`, `week_start` one of
- * WEEK_STARTS. Off when the server does not say (an older server).
- * @returns {{ enabled: boolean, week_start: 'monday'|'sunday'|'saturday' }}
+ * The meal plan (GET /api/me `meal_plan`): `{ enabled, week_start, home_today, feed_enabled }`,
+ * `week_start` one of WEEK_STARTS, `home_today` the Today line on Home, `feed_enabled` the calendar
+ * feed. Off when the server does not say (an older server).
+ * @returns {{ enabled: boolean, week_start: 'monday'|'sunday'|'saturday', home_today: boolean, feed_enabled: boolean }}
  */
 export const mealPlan = () => ({ ...session.mealPlan });
 
@@ -220,6 +221,12 @@ export const offlineSession = () => session.offline === true;
  * a new one).
  */
 export const variationsOffered = () => aiOn('drafts') && aiOn('ask') && can('add');
+
+/**
+ * May this visitor turn an answer of Home's Ask into a draft (views/recipe-ask.js "Save as a
+ * recipe")? The same rule as "From text" on the Add screen, and the visitor may add recipes.
+ */
+export const textDraftsOffered = () => aiOn('drafts') && can('add') && session.drafts.text !== false;
 
 /**
  * Can anybody log in on this server (GET /api/me `access.login`)? True while unknown.
@@ -318,13 +325,32 @@ export function setYtdlpUpdate(version) {
   emit('session', getSession());
 }
 
+/** Called with the uid of a user whose session ends (onSessionEnd()). */
+const endListeners = new Set();
+
+/**
+ * Listen for the end of a user's session: a logout (clearSession({ logout: true })) or the server
+ * ending it (a 401, clearSession({ ended: true })). `fn` gets the uid of the user who was logged
+ * in, before the session is cleared. Not called when the page only loses touch with the server.
+ * @param {(uid: string) => void} fn
+ * @returns {() => void} unsubscribe
+ */
+export function onSessionEnd(fn) {
+  endListeners.add(fn);
+  return () => endListeners.delete(fn);
+}
+
 /**
  * Forget the session (logged out, or a 401). Notifies onSession listeners. With `logout: true`
  * (the user logged out on purpose) the draft queue is dropped too; after a 401 it is only hidden
- * until the same user logs in again.
- * @param {{ logout?: boolean }} [opts]
+ * until the same user logs in again. `logout` and `ended` (the server ended the session: a 401)
+ * tell onSessionEnd listeners whose session it was.
+ * @param {{ logout?: boolean, ended?: boolean }} [opts]
  */
-export function clearSession({ logout = false } = {}) {
+export function clearSession({ logout = false, ended = false } = {}) {
+  if ((logout || ended) && session.user) {
+    for (const fn of [...endListeners]) { try { fn(session.user); } catch (e) { console.error(e); } }
+  }
   if (logout) checkQueueOwner({ logout: true });
   session.offline = false;
   if (!session.user && !session.csrf) return;
@@ -461,7 +487,9 @@ let pendingDraft = null;
  * Shape: `{ draft, method, model, warnings, sourceLabel }`, where `draft` holds the form values
  * (`title, description, servings, prep_minutes, cook_minutes, source, tags, categories, body`),
  * `method` is the server's ('ai', 'structured_data') or 'scaled' for "Save as new recipe".
- * @param {{ draft: object, method?: string, model?: string|null, warnings?: string[], sourceLabel?: string }} handoff
+ * A new dish of the meal plan's suggestions adds `dish: true` and `plan: { day, servings, title }`
+ * (day null: the shelf), which the editor plans once the recipe is saved (views/editor.js).
+ * @param {{ draft: object, method?: string, model?: string|null, warnings?: string[], sourceLabel?: string, dish?: boolean, plan?: { day: string|null, servings: number|null, title: string } }} handoff
  */
 export function setPendingDraft(handoff) {
   pendingDraft = handoff;

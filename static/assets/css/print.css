@@ -48,4 +48,24 @@
   .share-label { display: block; width: 30mm; max-width: 100%; text-align: center; break-inside: avoid; }
   .share-label .share-qr { width: 30mm; max-width: 100%; }
   .share-label .share-name { display: block; font: 600 10pt/1.2 sans-serif; color: #000; padding: 0 1.5mm 1mm; overflow-wrap: anywhere; }
+
+  /* Printing while "Calendar feed" of the meal plan is open (views/meal-plan-feed.js) gives one page:
+   * the code, the address, the two lines on subscribing and who can read it. */
+  body:has(.plan-feed-dialog[open]) > :not(.plan-feed-dialog) { display: none !important; }
+  dialog.plan-feed-dialog[open] {
+    display: block !important; position: static; inset: auto; margin: 0; padding: 0;
+    width: auto; max-width: none; max-height: none; overflow: visible;
+    border: 0; border-radius: 0; box-shadow: none; animation: none;
+  }
+  .plan-feed-dialog::backdrop { display: none; }
+  .plan-feed-dialog .dialog-head, .plan-feed-dialog .dialog-foot,
+  .plan-feed-dialog .dialog-body > :not(.plan-feed-print) { display: none !important; }
+  .plan-feed-dialog .dialog-body { display: block; padding: 0; overflow: visible; }
+  .plan-feed-print { display: block !important; max-width: 120mm; }
+  .plan-feed-print-title { font: 600 16pt/1.2 sans-serif; margin: 0 0 6mm; }
+  .plan-feed-print-code { width: 50mm; margin: 0 0 4mm; }
+  .plan-feed-print-code .share-qr { width: 50mm; height: auto; display: block; }
+  .plan-feed-print-url { font: 9pt/1.3 monospace; overflow-wrap: anywhere; margin: 0 0 4mm; }
+  .plan-feed-print p { margin: 0 0 2mm; }
+  .plan-feed-print-who { font-weight: 600; margin-top: 4mm !important; }
 }

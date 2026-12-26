@@ -36,6 +36,7 @@ pub mod metadata_edit;
 pub mod models;
 pub mod oidc;
 pub mod overload;
+pub mod picture_metadata;
 pub mod providers;
 pub mod recipe_lint;
 pub mod recipe_note;

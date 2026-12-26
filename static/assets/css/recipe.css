@@ -342,7 +342,8 @@ a.meta-pill:hover { color: var(--accent-hover, var(--accent)); text-decoration-t
 .msg-meta { padding-inline: var(--s1); }
 .ask-sheet .dialog-foot { display: block; }
 .ask-foot { display: flex; flex-direction: column; gap: var(--s2); width: 100%; }
-.ask-error:empty { display: none; }
+.ask-error:empty, .ask-cleared:empty { display: none; }
+.ask-cleared .toast { box-shadow: none; }
 .ask-form { display: flex; gap: var(--s2); align-items: stretch; }
 .ask-form .input { flex: 1 1 auto; min-width: 0; }
 /* a substitute question (openAsk with `about`): the ingredient as a pill above the box, chips that

@@ -36,6 +36,7 @@ import * as offline from './core/offline.js';
 import * as shopCount from './core/shop-count.js';
 // loaded with the page, so the browser's `beforeinstallprompt` event is not missed
 import * as install from './core/install.js';
+import * as once from './core/once.js';
 
 // The menu's dialogs are loaded when they are opened: few visits use them, and "Open on phone"
 // brings a 57 KB encoder (core/ui.js withModule tells the visitor when one cannot be loaded).
@@ -153,6 +154,8 @@ export function initShell() {
   parts = { topbar, footer, banners, account, addBtn, planLink, shopLink, shopBadge, timerBtn, q, mainEl, form, searchToggle };
   watchBack(mainEl, topbar, backBtn);
   initTheme();
+  // a user's temporary variations leave this browser with their session
+  once.followSession();
   renderMenu();
   let couldRead = state.can('read');
   state.onSession(() => {

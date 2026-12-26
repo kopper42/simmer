@@ -67,6 +67,17 @@ examples, download `postgres/compose.yaml` or `https-proxy/compose.yaml` the sam
 the comment at its top before the first start: `postgres/` needs two secret files that you
 make, `https-proxy/` also needs `Caddyfile` and `.env.example` from its directory.
 
+**A PostgreSQL server on another computer.** The database address can point at any
+PostgreSQL server (`postgres://user:password@host/database`). Add `sslmode` to it: an address
+without it means `prefer`, which **never guarantees encryption** (it falls back to a plain
+connection when the server offers no TLS, and sends the password in clear text then). Use
+`?sslmode=require` (always encrypted, the server's certificate not checked) or, better,
+`?sslmode=verify-full&sslrootcert=/path/to/ca.crt` (encrypted, and the certificate and the
+host name are checked; `sslrootcert` can be left out when the system already trusts the
+authority that signed it). Between the two containers of `postgres/` the connection stays
+on their own network and is not encrypted. More in
+[OPERATIONS.md](OPERATIONS.md#encrypted-connections-to-postgresql).
+
 **Run every later command from this directory, with plain `docker compose`.** Compose names
 the installation after the directory (`simmer` above): the containers are `simmer-simmer-1`
 and so on, and the volume is **`simmer_simmer-data`**. The same compose file started from
@@ -197,7 +208,9 @@ cannot use. In practice:
 - A recipe repository reached over **ssh** needs a user that has a name, because `ssh` looks
   the user up: use the image's own user (put the key and `known_hosts` in `/data/.ssh`), or
   mount a passwd file that has a line for your number. Repositories reached over `https://`
-  and the local repository work under any number.
+  and the local repository work under any number. A private repository reached over
+  `https://` takes its password or access token from `storage.https_token_file`
+  ([SETTINGS.md](SETTINGS.md)).
 
 **Read-only root file system, no capabilities.** `--read-only --tmpfs /tmp --cap-drop ALL
 --security-opt no-new-privileges` works: the server writes to `/data` and `/tmp` and nowhere

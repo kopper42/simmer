@@ -55,8 +55,8 @@ pub struct DraftImage {
     pub data: String,
 }
 
-/// Body of `POST /api/recipes/draft`: `source` is `url`, `text`, `image` or `variation`, with
-/// the matching fields.
+/// Body of `POST /api/recipes/draft`: `source` is `url`, `text`, `image`, `variation` or `dish`,
+/// with the matching fields.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct DraftRequest {
     /// `url` (a recipe web page), `text` (pasted recipe text), `image` (pictures of a recipe) or
@@ -107,6 +107,38 @@ pub struct DraftRequest {
     /// still has none, and says so in `warnings`.
     #[serde(default)]
     pub copy_image: bool,
+    /// source=dish: a dish that is not in the collection, as a meal plan suggestion named it
+    /// (docs/MEAL_PLAN.md 14.6); the AI writes a new recipe for it. Only with source=dish, which
+    /// allows none of the other material fields. Needs the Drafts feature.
+    #[serde(default)]
+    pub dish: Option<DraftDish>,
+}
+
+/// Longest title of a dish (`source: "dish"`), in characters.
+pub const DISH_TITLE_MAX: usize = 120;
+/// Longest description of a dish, in characters.
+pub const DISH_DESCRIPTION_MAX: usize = 400;
+/// Longest wishes sent with a dish, in characters (the suggestions' "What are you after?").
+pub const DISH_WISHES_MAX: usize = 2000;
+/// Most servings of a dish.
+pub const DISH_SERVINGS_MAX: i64 = 100;
+
+/// The dish of `source: "dish"`.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DraftDish {
+    /// The dish's name, 1 to 120 characters; it becomes the draft's title.
+    pub title: String,
+    /// What the dish is: its main ingredients and how it is cooked, at most 400 characters.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The servings to write it for, 1 to 100; without it the usual number for the dish.
+    #[serde(default)]
+    pub servings: Option<i64>,
+    /// The household's wishes for its meals (the suggestions' "What are you after?"), at most
+    /// 2000 characters.
+    #[serde(default)]
+    pub wishes: Option<String>,
 }
 
 /// The recipe to draft from material that holds several (one `choose` entry; other fields

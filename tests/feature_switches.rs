@@ -110,6 +110,7 @@ fn only_off(f: Feature) -> AiSwitches {
         Feature::Drafts => s.drafts = false,
         Feature::PictureGen => s.picture_gen = false,
         Feature::Shopping => s.shopping = false,
+        Feature::PlanSuggest => s.plan_suggest = false,
     }
     s
 }
@@ -135,14 +136,22 @@ async fn api(svc: &AppService, method: &str, uri: &str, body: Value) -> (StatusC
         // to the AI host has been made when this returns
         return follow_picture_job(svc, v["job"].as_str().unwrap()).await;
     }
+    if st == StatusCode::ACCEPTED && uri == "/api/meal-plan/suggest" {
+        // so are suggestions for the meal plan
+        return follow_job(svc, &format!("/api/meal-plan/suggest/{}", v["job"].as_str().unwrap())).await;
+    }
     (st, v)
 }
 
 /// `GET /api/images/generate/{job}?wait=20` until the job has ended; its last answer.
 async fn follow_picture_job(svc: &AppService, job: &str) -> (StatusCode, Value) {
+    follow_job(svc, &format!("/api/images/generate/{job}")).await
+}
+
+async fn follow_job(svc: &AppService, job: &str) -> (StatusCode, Value) {
     let start = std::time::Instant::now();
     loop {
-        let req = Request::builder().uri(format!("/api/images/generate/{job}?wait=20")).body(Body::empty()).unwrap();
+        let req = Request::builder().uri(format!("{job}?wait=20")).body(Body::empty()).unwrap();
         let resp = routes::api_router(svc.clone()).oneshot(req).await.unwrap();
         let st = resp.status();
         let v: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null);
@@ -175,6 +184,8 @@ fn rest_requests(host: &AiHost) -> Vec<(&'static str, Feature, &'static str, Str
         ("draft from a picture", Feature::Drafts, "POST", "/api/recipes/draft".to_string(), json!({"source": "image", "images": img})),
         ("draft from a page without recipe data", Feature::Drafts, "POST", "/api/recipes/draft".to_string(), json!({"source": "url", "url": format!("{}/plain", host.origin)})),
         ("picture", Feature::PictureGen, "POST", "/api/images/generate".to_string(), json!({"draft": {"title": "Leek soup"}})),
+        // days no other test plans on, so the model is asked
+        ("meal plan suggestions", Feature::PlanSuggest, "POST", "/api/meal-plan/suggest".to_string(), json!({"from": "2031-03-03", "to": "2031-03-09", "days": ["2031-03-09"], "skip_recent": false})),
     ]
 }
 
@@ -203,20 +214,20 @@ async fn me_reports_each_feature_and_keeps_the_fields_the_ui_reads() {
     };
     // everything on and configured
     let v = me(AiSwitches::default(), |_| {}).await;
-    assert_eq!(v["ai"], json!({"ask": true, "smart_scale": true, "drafts": true, "picture_gen": true, "shopping": true}));
+    assert_eq!(v["ai"], json!({"ask": true, "smart_scale": true, "drafts": true, "picture_gen": true, "shopping": true, "plan_suggest": true}));
     // shopping lists are a switch of their own, off unless set
     assert_eq!(v["shopping"], json!({"enabled": false, "unit_hint": "off", "offline": false}));
     // so is the meal plan, with the first day of its week
-    assert_eq!(v["meal_plan"], json!({"enabled": false, "week_start": "monday"}));
+    assert_eq!(v["meal_plan"], json!({"enabled": false, "week_start": "monday", "home_today": false, "feed_enabled": false}));
     // the fields from before the switches are all still there
     assert_eq!(v["drafts"], json!({"url": true, "text": true, "image": true, "video": false, "max_images": 4, "max_image_bytes": 6291456, "max_text_chars": 60000}));
     assert_eq!(v["images"]["generate"], true);
     assert_eq!(v["images"]["max_bytes"], 3_145_728);
     assert_eq!((v["uid"].clone(), v["csrf"].clone(), v["admin"].clone()), (Value::Null, Value::Null, json!(false)));
 
-    // the master switch turns all five off, and the draft sources and picture generation with them
+    // the master switch turns all six off, and the draft sources and picture generation with them
     let v = me(AiSwitches { enabled: false, ..Default::default() }, |_| {}).await;
-    assert_eq!(v["ai"], json!({"ask": false, "smart_scale": false, "drafts": false, "picture_gen": false, "shopping": false}));
+    assert_eq!(v["ai"], json!({"ask": false, "smart_scale": false, "drafts": false, "picture_gen": false, "shopping": false, "plan_suggest": false}));
     assert_eq!((v["drafts"]["url"].clone(), v["drafts"]["text"].clone(), v["drafts"]["image"].clone(), v["drafts"]["video"].clone()), (json!(true), json!(false), json!(false), json!(false)));
     assert_eq!(v["images"]["generate"], false);
 
@@ -239,23 +250,43 @@ async fn me_reports_each_feature_and_keeps_the_fields_the_ui_reads() {
         c.image_gen = ImageGenConfig::default();
     })
     .await;
-    assert_eq!(v["ai"], json!({"ask": false, "smart_scale": false, "drafts": false, "picture_gen": false, "shopping": false}));
+    assert_eq!(v["ai"], json!({"ask": false, "smart_scale": false, "drafts": false, "picture_gen": false, "shopping": false, "plan_suggest": false}));
     assert_eq!(host.hits(), 0, "reporting never contacts the AI host");
 }
 
 /// The meal plan's switch (`[meal_plan] enabled`): off, every route of the plan answers 403
 /// `feature_off` with `feature: "meal_plan"` before it reads anything (the database here does
-/// not exist); on, the request reaches the database.
+/// not exist); on, the request reaches the database. The calendar feed's file is the exception
+/// (docs/MEAL_PLAN.md 14.7): off it answers 404, and never says `feature_off`.
 #[tokio::test]
 async fn the_meal_plan_switched_off_answers_feature_off_on_every_route() {
-    let rows: Vec<_> = routes::table().into_iter().map(|(e, _)| e).filter(|e| e.path.starts_with("/api/meal-plan")).collect();
-    assert_eq!(rows.len(), 7, "the routes of the plan");
+    const FILE: &str = "/api/meal-plan/feed/{file}";
+    let all: Vec<_> = routes::table().into_iter().map(|(e, _)| e).filter(|e| e.path.starts_with("/api/meal-plan")).collect();
+    assert_eq!(all.len(), 15, "the routes of the plan");
+    let rows: Vec<_> = all.iter().filter(|e| e.path != FILE).cloned().collect();
+    for on in [false, true] {
+        let mut cfg = Config::for_tests("postgres://nobody:nothing@127.0.0.1:1/none");
+        cfg.meal_plan.enabled = on;
+        cfg.meal_plan.feed_enabled = true;
+        let svc = lazy_service(cfg);
+        let (st, v) = api(&svc, "GET", "/api/meal-plan/feed/aaaa.ics", Value::Null).await;
+        if on {
+            // the token is looked up: the database that does not exist answers
+            assert_ne!(st, StatusCode::OK, "{v}");
+            assert_ne!(code(&v), "feature_off", "{v}");
+        } else {
+            assert_eq!((st, code(&v)), (StatusCode::NOT_FOUND, "not_found"), "{v}");
+        }
+    }
     let body = |m: &str, p: &str| match (m, p) {
         ("POST", "/api/meal-plan/entries") => json!({"day": "2026-12-21", "note": "x"}),
+        ("POST", "/api/meal-plan/batch") => json!({"remove": []}),
+        ("POST", "/api/meal-plan/shift") => json!({"from": "2026-12-21"}),
+        ("POST", "/api/meal-plan/suggest") => json!({"from": "2026-12-21", "to": "2026-12-27", "days": ["2026-12-27"]}),
         ("PATCH", _) => json!({"note": "x"}),
         _ => Value::Null,
     };
-    let uri = |p: &str| p.replace("{id}", "11111111-2222-4333-8444-555555555555");
+    let uri = |p: &str| p.replace("{id}", "11111111-2222-4333-8444-555555555555").replace("{job}", "0123456789abcdef0123456789abcdef");
     for on in [false, true] {
         let mut cfg = Config::for_tests("postgres://nobody:nothing@127.0.0.1:1/none");
         cfg.meal_plan.enabled = on;
@@ -311,7 +342,15 @@ fn the_switches_are_settings_and_a_switch_that_is_not_set_is_on() {
 async fn a_switched_off_feature_answers_feature_off_and_sends_nothing_to_the_ai_host() {
     let _g = DB_LOCK.lock().await;
     let host = ai_host().await;
-    let Some(fx) = Fx::with(&[("leek-soup.cook", SOUP)], |c| configure(c, &host, AiSwitches::default())).await else { return };
+    let Some(fx) = Fx::with(&[("leek-soup.cook", SOUP)], |c| {
+        configure(c, &host, AiSwitches::default());
+        // for the plan's suggestions
+        c.meal_plan.enabled = true;
+    })
+    .await
+    else {
+        return;
+    };
     let with = |switches: AiSwitches| {
         let mut cfg = fx.cfg.clone();
         cfg.ai = switches;
@@ -389,8 +428,10 @@ async fn on_but_not_configured_is_unavailable_not_feature_off() {
     cfg.llm_base_url.clear();
     cfg.llm_base_url_fallback.clear();
     cfg.llm_model.clear();
+    cfg.meal_plan.enabled = true;
     let svc = lazy_service(cfg);
     for (uri, body) in [
+        ("/api/meal-plan/suggest", json!({"from": "2026-12-21", "to": "2026-12-27", "days": ["2026-12-27"]})),
         ("/api/ask", json!({"question": "How long do I boil an egg?"})),
         ("/api/recipes/x/ask", json!({"question": "Less salt?"})),
         ("/api/recipes/draft", json!({"source": "text", "text": "Soup: boil 1 onion."})),

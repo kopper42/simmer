@@ -30,6 +30,9 @@
 // is how the user likes to browse rather than what they are looking for. Switching lays out the
 // cards on screen again; it never asks the server again.
 //
+// The Today line (views/home-today.js): with the setting `[meal_plan] home_today`, today's recipes and
+// leftovers from the meal plan, between the title and the filters.
+//
 // Ask, in the toolbar, opens the general Ask panel (views/recipe-ask.js without a recipe): cooking
 // questions that are not about one recipe, and questions about using the app. It is there with an empty or failed list too.
 //
@@ -69,6 +72,7 @@ import { link, setTitle, setQuery, navigate, reload, onRoute } from '../core/rou
 import { pageHead, pill, tag, button, emptyState, errorBanner, loading, skeleton, menu, setBusy, announce, withModule } from '../core/ui.js';
 import { mins, plural } from '../core/format.js';
 import { pictureFrame } from '../core/pictures.js';
+import { todayLine } from './home-today.js';
 
 /** How many recipes a group of the list holds: the first group, and each one added at the end. */
 const LIMIT = '100';
@@ -155,6 +159,7 @@ const chosenTags = (f) => distinct([f.tag, ...(f.tags || [])].filter(Boolean));
  * @param {{ main: HTMLElement, params: object, query: { q?: string, tag?: string, category?: string }, current: () => boolean }} ctx
  */
 export async function show(ctx) {
+  started = true;
   stopMore();
   const signal = freshRequests();
   const f = filtersOf(ctx.query);
@@ -187,7 +192,8 @@ export async function show(ctx) {
   const results = el('div', { class: 'home-results' });
   const layout = readLayout();
   // data-layout is on the page before it is in the DOM: home.css widens the page for the cards
-  const page = el('div', { class: 'page home', dataset: { layout } }, pageHead({ title: 'Recipes' }), filters,
+  // today's meals from the plan, between the title and the filters (views/home-today.js)
+  const page = el('div', { class: 'page home', dataset: { layout } }, pageHead({ title: 'Recipes' }), todayLine().el, filters,
     el('div', { class: 'home-toolbar' }, status, ask, selectBtn, toggle), bar.el, results);
   view = { page, filters, status, toggle, results, layout, taxonomy: state.getTaxonomy(), facets: null, main: ctx.main, selectBtn, bar, total: 0, phone: window.matchMedia(PHONE), filtersButton: null, entry, more: null };
   watchPhone();
@@ -265,7 +271,7 @@ let shownHome = false;
  * connection is gone).
  */
 async function showCached(ctx, f, listKey, cached, tax, facets, signal, want) {
-  if (early && early.key === listKey) early = null;
+  early = null;
   view.taxonomy = state.getTaxonomy();
   const asked = revalidate('/api/recipes?' + listKey, { signal });
   paintFilters(f);
@@ -342,6 +348,13 @@ export async function update(ctx) {
 
 /** The list request started before the session was known (prefetch): `{ key, answer }`, used once. */
 let early = null;
+/**
+ * Whether show() has run since the page was loaded. The early answer is for the first showing
+ * only: when GET /api/me answers before this module is loaded, show() asks for the list itself and
+ * prefetch() comes after it. An answer kept then would be painted by a later showing (a reload
+ * after a removal, Home again after a save), without the change that led to it.
+ */
+let started = false;
 
 /**
  * Ask for the list of a home route now, before the page is shown (core/router.js preload, from
@@ -350,6 +363,7 @@ let early = null;
  * @param {{ query: object }} route
  */
 export function prefetch({ query }) {
+  if (started) return;
   const key = listParams(filtersOf(query)).toString();
   const answer = api('/api/recipes?' + key);
   answer.catch(() => { /* show() reports it */ });

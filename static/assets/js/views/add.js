@@ -16,7 +16,7 @@ import { icon } from '../core/icons.js';
 import { ensureDrafts, describeError } from '../core/api.js';
 import * as state from '../core/state.js';
 import { link, navigate, reload, setTitle } from '../core/router.js';
-import { pageHead, button, input, textarea, field, banner, errorBanner, announce, confirmDialog } from '../core/ui.js';
+import { pageHead, button, input, textarea, field, banner, errorBanner, announce, confirmDialog, disclosure } from '../core/ui.js';
 import {
   isVideoLink, sendDraft, readAnswer, sourceNoun, sourceLabelOf, chooserView, startQueue, queueView,
   resume, endEditing, confirmLeave, readyUnsaved, discard,
@@ -27,6 +27,7 @@ import { decodePicture, canvasToBlob, blobToBase64 } from '../core/pictures.js';
 
 // ---- constants -------------------------------------------------------------------------------
 const DRAFT_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const NARROW = '(max-width: 599px)';   // the phone layout of add.css
 const DRAFT_MAX_SIDE = 2000;      // longest side after downscaling, in pixels
 const DRAFT_JPEG_QUALITY = 0.85;
 const DRAFT_KEEP_BYTES = 3 * 1024 * 1024; // a supported picture at most this size and DRAFT_MAX_SIDE is sent as it is
@@ -66,6 +67,21 @@ const memory = { url: '', text: '', pics: [], textLink: '', picLink: '' };
 let inflight = null;
 /** Cleanup for the panel shown (document paste listener, timers). */
 let teardown = null;
+/** Set by draftFromText(): the text way sorts its text as soon as it is shown, once. */
+let autostart = false;
+
+/**
+ * Open "From text" with `text` filled in and sort it into a recipe at once, as if it had been
+ * pasted and the button pressed (Home's Ask, "Save as a recipe"). The draft opens in the editor;
+ * nothing is saved. Text that is too long, or a way that is not offered, is said on the page.
+ * @param {string} text
+ */
+export function draftFromText(text) {
+  memory.text = String(text);
+  memory.textLink = '';
+  autostart = true;
+  if (location.hash === link.add('text')) reload(); else navigate(link.add('text'));
+}
 
 // ---- pictures --------------------------------------------------------------------------------
 
@@ -141,9 +157,12 @@ export async function show(ctx) {
     maxTextChars: Number(drafts.max_text_chars) || state.DRAFT_DEFAULTS.max_text_chars,
   };
   const w = ctx.params.way && byWay(ctx.params.way);
+  // only the showing that draftFromText() asked for starts by itself
+  const auto = autostart && w?.id === 'text';
+  autostart = false;
   if (!w) { setKids(ctx.main, chooser(avail, state.getDraftQueue())); return; }
   setTitle(w.label);
-  setKids(ctx.main, wayPage(w, avail, limits));
+  setKids(ctx.main, wayPage(w, avail, limits, auto));
 }
 
 /**
@@ -200,7 +219,7 @@ function chooser(avail, queue) {
 }
 
 /** One draft way: heading, a focused panel, status and errors. */
-function wayPage(w, avail, limits) {
+function wayPage(w, avail, limits, auto = false) {
   const ui = {
     status: el('div', { class: 'draft-status-slot', 'aria-live': 'polite' }),
     err: el('div', { class: 'draft-err-slot' }),
@@ -223,7 +242,7 @@ function wayPage(w, avail, limits) {
     message: wayOffReason(w.id, avail.why),
     actions: [viaLogin ? logInButton() : null, button({ label: 'Type it in', icon: 'keyboard', href: link.add('type') }), button({ label: 'Other ways', variant: 'quiet', href: link.add() })].filter(Boolean),
   }) : null;
-  const ctx = { w, avail, limits, ui, panel };
+  const ctx = { w, avail, limits, ui, panel, auto };
   // a draft queue started from this way: its list takes the place of the form until it ends
   const q = state.getDraftQueue();
   if (q && q.way === w.way) {
@@ -421,6 +440,8 @@ function usedUp(kind) {
  * The optional "Link to the original" of the text and picture ways (DraftRequest `url`).
  * `read()` gives the checked address ('' when empty; https:// is added when no scheme is typed),
  * or null after showing why it is not a web address.
+ * On a narrow screen an empty field starts folded behind "Add a link to the original", so that
+ * the read button stays on a phone's screen; a field that holds a link starts open.
  * @param {'textLink'|'picLink'} key the memory slot
  * @param {boolean} disabled
  * @param {object} ui
@@ -449,7 +470,12 @@ function originalLink(key, disabled, ui) {
     return v;
   };
   f.focusBox = () => box.focus();
-  return f;
+  if (!(window.matchMedia && window.matchMedia(NARROW).matches)) return f;
+  const fold = disclosure({ summary: 'Add a link to the original', body: f, open: !!box.value.trim() });
+  fold.classList.add('draft-link-fold');
+  fold.read = f.read;
+  fold.focusBox = () => { fold.open = true; box.focus(); };
+  return fold;
 }
 
 /**
@@ -507,7 +533,7 @@ function urlPanel(ctx) {
   });
   const f = el('form', { class: 'way-form stack', novalidate: true },
     avail.video
-      ? field({ label: 'Web address of a recipe page or a video link', control: box, hint: 'For example https://example.com/pancakes or the link to a video (YouTube, Facebook, Instagram, TikTok, Vimeo, Dailymotion)' })
+      ? field({ label: 'Web address of a recipe page or a video link', control: box, hint: 'For example https://example.com/pancakes or the link to a video (YouTube, Facebook, Instagram, TikTok, Dailymotion)' })
       : field({ label: 'Web address of the recipe', control: box, hint: 'For example https://example.com/pancakes' }),
     // without the AI only a page that carries recipe data can be read: said before the attempt
     avail.why ? el('p', { class: 'way-note', id: 'way-url-no-ai' }, icon('info', { size: 'sm' }),
@@ -549,6 +575,8 @@ function textPanel(ctx) {
     origin,
     actions(btn, NOT_SAVED, ui));
   f.addEventListener('submit', (e) => { e.preventDefault(); btn.click(); });
+  // text handed over by draftFromText(): sorted once the page is in place
+  if (ctx.auto && avail.text) setTimeout(() => { if (f.isConnected) btn.click(); }, 0);
   return f;
 }
 
@@ -586,7 +614,7 @@ function picturePanel(ctx) {
     btnLabel.textContent = pics.length > 1 ? `Read the ${pics.length} pictures` : 'Read the picture';
     hint.textContent = preparing ? 'Preparing the picture…'
       : pics.length >= maxImages ? `That is the most pictures one recipe can have (${maxImages}).`
-        : pics.length ? `You can add ${pics.length === 1 ? 'another page or side' : 'more'} of the same recipe (up to ${maxImages} pictures).`
+        : pics.length ? `Up to ${maxImages} pictures of the same recipe.`
           : `Up to ${maxImages} pictures of the same recipe, for example two pages.`;
     pickBtn.disabled = !avail.image || pics.length >= maxImages || !!inflight;
     // one obvious primary action: first taking a picture, then reading it

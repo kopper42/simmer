@@ -11,7 +11,9 @@
 // it (null for a visitor who is not logged in).
 //
 // An entry is kept for LIFETIME_MS (7 days) or until it is discarded; older entries are dropped on
-// every read. At most MAX_ENTRIES are kept (the oldest goes). Like the draft queue
+// every read. When a user's session ends (they log out, or the server ends it: a 401) their
+// entries are deleted from this browser (followSession(), started by shell.js), so the next person
+// at it finds nothing of theirs; a visitor's entries stay (a visitor never logs out). At most MAX_ENTRIES are kept (the oldest goes). Like the draft queue
 // (core/state.js checkQueueOwner) an entry belongs to its owner: only the user who made it sees it,
 // and a visitor's entries only a visitor. A full or unavailable localStorage never throws: add()
 // then keeps the entry in memory for this page, so the view still opens.
@@ -136,6 +138,33 @@ export function remove(key) {
   if (left.length !== stored.length) write(left);
   // its ticks and its cook-mode step in this tab (core/render.js, views/cook-mode.js)
   try { for (const k of ['simmer-ticks:', 'simmer-cook-step:']) sessionStorage.removeItem(k + onceId(key)); } catch { /* storage unavailable */ }
+}
+
+/**
+ * Forget every entry of one user (their uid), with its ticks and cook-mode step in this tab.
+ * @param {string} owner
+ */
+export function forgetOwner(owner) {
+  if (!owner) return;
+  const gone = all().filter((e) => e.owner === owner);
+  if (!gone.length) return;
+  memory = memory.filter((e) => e.owner !== owner);
+  const stored = readStored();
+  write(stored.filter((e) => e.owner !== owner));
+  try {
+    for (const e of gone) for (const k of ['simmer-ticks:', 'simmer-cook-step:']) sessionStorage.removeItem(k + onceId(e.key));
+  } catch { /* storage unavailable */ }
+}
+
+let following = false;
+/** Delete a user's entries when their session ends (state.onSessionEnd). Called once by shell.js. */
+export function followSession() {
+  if (following) return;
+  following = true;
+  state.onSessionEnd(forgetOwner);
+  // the meal plan suggestions kept in this tab (views/meal-plan-suggest.js) were made for the
+  // user whose session ends: the next person at this tab must not be shown them
+  state.onSessionEnd(() => { try { sessionStorage.removeItem('simmer-plan-suggest'); } catch { /* storage unavailable */ } });
 }
 
 /**

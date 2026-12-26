@@ -83,16 +83,23 @@ export function sourceWords(item) {
 export const recipeIdsOf = (item) => [...new Set((item.sources || []).filter((s) => s.kind === 'recipe' && s.list_recipe_id).map((s) => s.list_recipe_id))];
 
 /**
+ * Was this recipe on the list built from a meal on the shelf of the meal plan ("Sometime")? A
+ * top-level recipe with a `plan_entry_id` and no `plan_day` (docs/MEAL_PLAN.md 14.5).
+ * @param {object} r a ListDetail recipe
+ */
+export const fromShelf = (r) => !!r.plan_entry_id && !r.plan_day && !r.parent_id;
+
+/**
  * The recipes of a list in the order the page shows them: the recipes that came from the meal
- * plan by their day (`plan_day`), within a day in the order they were added; then the others, in
- * the order they were added.
+ * plan by their day (`plan_day`), within a day in the order they were added; then those built
+ * from the plan's shelf; then the others, each in the order they were added.
  * @param {object[]} recipes ListDetail `recipes`, in the order added
  * @returns {object[]}
  */
 export function byPlanDay(recipes) {
   const planned = recipes.filter((r) => r.plan_day).map((r, i) => [r, i]);
   planned.sort(([a, i], [b, j]) => (a.plan_day < b.plan_day ? -1 : a.plan_day > b.plan_day ? 1 : i - j));
-  return [...planned.map(([r]) => r), ...recipes.filter((r) => !r.plan_day)];
+  return [...planned.map(([r]) => r), ...recipes.filter(fromShelf), ...recipes.filter((r) => !r.plan_day && !fromShelf(r))];
 }
 
 /**
@@ -100,17 +107,18 @@ export function byPlanDay(recipes) {
  * - `aisle`: one group per aisle, in the store's order (`detail.aisles`); a line whose aisle the
  *   list does not know goes into a group of its own name at the end.
  * - `recipe`: one group per recipe on the list (lines of that recipe only; a recipe from the meal
- *   plan carries its `day`, and they come first, by day: byPlanDay), then "From several recipes"
- *   (no day), then "Added by hand" (everything else).
+ *   plan carries its `day`, and they come first, by day, then those of the plan's shelf with
+ *   `shelf`: byPlanDay), then "From several recipes" (no day), then "Added by hand" (everything
+ *   else).
  * @param {object} detail ListDetail
  * @param {'aisle'|'recipe'} by
- * @returns {Array<{ key: string, title: string, day?: string|null, items: object[] }>}
+ * @returns {Array<{ key: string, title: string, day?: string|null, shelf?: boolean, items: object[] }>}
  */
 export function groupLines(detail, by) {
   const open = detail.items.filter((i) => !i.checked);
   const groups = [];
   if (by === 'recipe') {
-    const byId = new Map(byPlanDay(detail.recipes).map((r) => [r.id, { key: 'r:' + r.id, title: r.recipe_title, day: r.plan_day || null, items: [] }]));
+    const byId = new Map(byPlanDay(detail.recipes).map((r) => [r.id, { key: 'r:' + r.id, title: r.recipe_title, day: r.plan_day || null, shelf: fromShelf(r), items: [] }]));
     const several = { key: 'several', title: 'From several recipes', items: [] };
     const hand = { key: 'hand', title: 'Added by hand', items: [] };
     for (const it of open) {

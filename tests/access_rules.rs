@@ -200,6 +200,15 @@ fn expected() -> Vec<(&'static str, &'static str, Rule)> {
         ("PATCH", "/api/meal-plan/entries/{id}", g(MealPlanWrite)),
         ("DELETE", "/api/meal-plan/entries/{id}", g(MealPlanWrite)),
         ("POST", "/api/meal-plan/entries/{id}/restore", g(MealPlanWrite)),
+        ("POST", "/api/meal-plan/batch", g(MealPlanWrite)),
+        ("POST", "/api/meal-plan/shift", g(MealPlanWrite)),
+        // the calendar feed (docs/MEAL_PLAN.md 14.7): the file by its token, the address, a new one
+        ("GET", "/api/meal-plan/feed/{file}", Rule::Token),
+        ("GET", "/api/meal-plan/feed", g(MealPlanRead)),
+        ("POST", "/api/meal-plan/feed/replace", Rule::Administrator(&[])),
+        ("POST", "/api/meal-plan/suggest", Rule::AllOf(&[MealPlanRead, MealPlanWrite, Read, Ai])),
+        ("GET", "/api/meal-plan/suggest/{job}", Rule::AllOf(&[MealPlanRead, MealPlanWrite, Read, Ai])),
+        ("DELETE", "/api/meal-plan/suggest/{job}", Rule::AllOf(&[MealPlanRead, MealPlanWrite, Read, Ai])),
         ("GET", "/api/settings/logs", Rule::Account),
     ];
     // tags and categories follow modify
@@ -233,7 +242,9 @@ fn every_route_names_its_group() {
     // the fixed floors
     for (e, _) in &table {
         let open = e.rule.decide(&AccessConfig::preset(Preset::Private), Visitor::Anonymous).allowed();
-        let should = matches!(e.path, "/" | "/sw.js" | "/assets/{*path}" | "/health" | "/ready" | "/.well-known/oauth-protected-resource/mcp" | "/.well-known/oauth-protected-resource" | "/api/version" | "/api/login" | "/api/logout" | "/api/me" | "/api/webhooks/forgejo")
+        let should = matches!(e.path, "/" | "/sw.js" | "/assets/{*path}" | "/health" | "/ready" | "/.well-known/oauth-protected-resource/mcp" | "/.well-known/oauth-protected-resource" | "/api/version" | "/api/login" | "/api/logout" | "/api/me" | "/api/webhooks/forgejo"
+            // the meal plan's calendar feed: the token in the address is the credential (docs/MEAL_PLAN.md 14.7)
+            | "/api/meal-plan/feed/{file}")
             // answers the constant {"setup_required": false}: the page asks it before any login;
             // the other setup paths answer the constant 410 setup_finished
             || e.path.starts_with("/api/setup/");
@@ -359,7 +370,7 @@ fn expected_outcome(rule: &Rule, levels: &[(Group, &'static str)], visitor: Visi
     let level = |g: &Group| levels.iter().find(|(x, _)| x == g).unwrap().1;
     let of = |g: &Group| outcome(level(g), visitor);
     match rule {
-        Rule::Always | Rule::Signed => "allow",
+        Rule::Always | Rule::Signed | Rule::Token => "allow",
         Rule::Account => {
             if visitor == Visitor::Anonymous {
                 "login"
@@ -570,7 +581,7 @@ async fn me_reports_what_the_visitor_may_do_and_keeps_its_fields() {
     );
     // shopping lists are off unless switched on, and the answer says so to anyone
     assert_eq!(anon["shopping"], json!({"enabled": false, "unit_hint": "off", "offline": false}));
-    assert_eq!(anon["meal_plan"], json!({"enabled": false, "week_start": "monday"}));
+    assert_eq!(anon["meal_plan"], json!({"enabled": false, "week_start": "monday", "home_today": false, "feed_enabled": false}));
     let user = send(&e.app, "GET", "/api/me", &e.user.headers()[..1], None, PEER).await.body;
     assert_eq!((user["uid"].clone(), user["admin"].clone(), user["csrf"].clone()), (json!("bob"), json!(false), json!(e.user.csrf)));
     assert_eq!(user["can"], json!({"read": true, "add": true, "modify": true, "remove": true, "note": true, "ai": true, "admin": false, "shopping_read": true, "shopping_write": true, "meal_plan_read": true, "meal_plan_write": true}));

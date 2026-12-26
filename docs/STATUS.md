@@ -54,9 +54,11 @@ following with stand-ins only:
   (frontier) model behind an OpenAI-compatible endpoint is expected to work and has not been
   tried. The AI settings offer presets for six hosted providers
   ([MCP.md](MCP.md#provider-presets)); their addresses come from the providers' documents and
-  none has been tried for text. The presets name no quirks for text requests (fields a
-  provider refuses) yet; they get them once a provider has been tested. Until then,
-  `ai-providers.toml` can set them. Pictures are below.
+  only Anthropic's has been tried for text (2026-12-25, with `claude-sonnet-5-6`: the list of
+  models, a text request and a request with a picture, each on its own and not through
+  Simmer). Its preset names the two fields Anthropic refuses, `temperature` and
+  `response_format`. The other presets name no quirks for text requests yet; they get them
+  once a provider has been tested. Until then, `ai-providers.toml` can set them. Pictures are below.
 - **Pictures made by AI.** Four provider presets are offered for pictures (Google Gemini,
   OpenAI, OpenRouter, xAI). xAI was tried on 2026-12-16 with `grok-imagine-image`: it refuses
   `size`, the request without it made a picture. OpenAI was tried by an outside contributor

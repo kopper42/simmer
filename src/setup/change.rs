@@ -101,11 +101,13 @@ pub const GROUPS: &[GroupDef] = &[
             "LLM_MODEL",
             "LLM_VISION_MODEL",
             "LLM_API_KEY",
+            "LLM_DRAFT_REASONING",
             "AI_FEATURE_ASK",
             "AI_FEATURE_SMART_SCALE",
             "AI_FEATURE_DRAFTS",
             "AI_FEATURE_PICTURE_GEN",
             "AI_FEATURE_SHOPPING",
+            "AI_FEATURE_PLAN_SUGGEST",
             "IMAGE_GEN_BASE_URL",
             "IMAGE_GEN_MODEL",
             "IMAGE_GEN_API_KEY",
@@ -177,7 +179,7 @@ pub const GROUPS: &[GroupDef] = &[
             "SHOPPING_DESTINATION_TLS_CA",
         ],
     },
-    GroupDef { name: "meal_plan", title: "Meal plan", applies: Applies::Live, settings: &["MEAL_PLAN_ENABLED", "MEAL_PLAN_WEEK_START"] },
+    GroupDef { name: "meal_plan", title: "Meal plan", applies: Applies::Live, settings: &["MEAL_PLAN_ENABLED", "MEAL_PLAN_WEEK_START", "MEAL_PLAN_HOME_TODAY", "MEAL_PLAN_FEED_ENABLED", "MEAL_PLAN_FEED_PAST_DAYS"] },
 ];
 
 /// The group a setting is in, if any.
@@ -857,6 +859,7 @@ pub fn live_merge(running: &Config, new: &Config) -> Config {
     c.llm_model = new.llm_model.clone();
     c.llm_vision_model = new.llm_vision_model.clone();
     c.llm_api_key = new.llm_api_key.clone();
+    c.llm_draft_reasoning = new.llm_draft_reasoning;
     c.image_gen.base_url = new.image_gen.base_url.clone();
     c.image_gen.model = new.image_gen.model.clone();
     c.image_gen.api_key = new.image_gen.api_key.clone();

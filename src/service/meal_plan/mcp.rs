@@ -25,6 +25,11 @@
 //! Any refusal rolls the whole call back. Its message starts with the row (`add[2]`,
 //! `update[0]`, `remove[1]`), and an error object with details carries it as `row`.
 //!
+//! `day` of an add or an update may be `null`: a recipe on the shelf (an update that sends a
+//! meal there removes its leftovers, as the `PATCH` does). `done` of an update sets or clears
+//! the tick. Leftovers of a meal on the shelf are refused, also when the meal went there in the
+//! same call. The shelf has its limit ([`MAX_SHELF_ENTRIES`]) as a day has its own.
+//!
 //! An entry may be named once per call (in `remove` or in `update`). With an
 //! `idempotency_key`, the result is recorded like the web writes' (operation `meal_plan:set`):
 //! a retry answers the first result, its ids included, with `replayed: true`. A call that
@@ -46,9 +51,10 @@ pub const MAX_SET_ROWS: usize = 100;
 /// One entry to add.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct PlanAdd {
-    /// The day, YYYY-MM-DD.
-    #[serde(default)]
-    pub day: String,
+    /// The day, YYYY-MM-DD; `null` puts a recipe on the shelf ("Sometime": planned, no day
+    /// chosen yet). Required.
+    #[serde(default, deserialize_with = "sent", skip_serializing_if = "Option::is_none")]
+    pub day: Place,
     /// A recipe to cook: its id, slug or path. Exactly one of `recipe`, `leftover_of` and `note`.
     #[serde(default)]
     pub recipe: Option<String>,
@@ -78,9 +84,10 @@ pub struct PlanUpdate {
     /// The entry's id.
     #[serde(default)]
     pub id: String,
-    /// Move it to this day, YYYY-MM-DD.
-    #[serde(default)]
-    pub day: Option<String>,
+    /// Move it to this day, YYYY-MM-DD; `null` moves a recipe to the shelf (its leftovers are
+    /// removed and its tick is taken off). Leave it out to keep the day.
+    #[serde(default, deserialize_with = "sent", skip_serializing_if = "Option::is_none")]
+    pub day: Place,
     /// Put it in front of this entry of the (new) day. At most one of `before` and `after`;
     /// neither puts a moved entry at the end of the day.
     #[serde(default)]
@@ -97,6 +104,10 @@ pub struct PlanUpdate {
     /// New text (a note entry).
     #[serde(default)]
     pub note: Option<String>,
+    /// `true`: cooked (a recipe) or eaten (leftovers); `false` takes the tick off. Only an
+    /// entry with a day: to tick a shelf meal, send its `day` too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<bool>,
     /// The entry's `revision` as last read; if it changed since, the call is refused with a
     /// conflict.
     #[serde(default)]
@@ -148,6 +159,7 @@ fn brief(v: &EntryView) -> Value {
         "leftover_of": v.leftover_of,
         "leftover_of_day": v.leftover_of_day,
         "note": (v.kind == "note").then_some(&v.note),
+        "done": v.done_at.is_some(),
         "revision": v.revision,
     })
 }
@@ -157,15 +169,16 @@ fn weekday(d: NaiveDate) -> &'static str {
 }
 
 impl AppService {
-    /// `meal_plan_get`: `{from, to, today, change, days: [{day, weekday, entries}]}`, every day of
-    /// the range (empty ones too), each with its entries in order in the short form.
+    /// `meal_plan_get`: `{from, to, today, change, days: [{day, weekday, entries}], shelf}`, every
+    /// day of the range (empty ones too), each with its entries in order in the short form, and
+    /// the shelf's entries in order.
     pub async fn meal_plan_get(&self, from: Option<&str>, to: Option<&str>) -> AppResult<Value> {
-        let (from, to, change, entries) = self.meal_plan_read(from, to).await?;
+        let Read { from, to, change, entries, shelf } = self.meal_plan_read(from, to).await?;
         let mut days = Vec::new();
         let mut d = from;
         while d <= to {
             let text = day_text(d);
-            let of_day: Vec<Value> = entries.iter().filter(|e| e.day == text).map(brief).collect();
+            let of_day: Vec<Value> = entries.iter().filter(|e| e.day.as_deref() == Some(text.as_str())).map(brief).collect();
             days.push(json!({"day": text, "weekday": weekday(d), "entries": of_day}));
             // checked: the last day the plan takes is far from chrono's last, but no day panics
             match d.succ_opt() {
@@ -173,11 +186,14 @@ impl AppService {
                 None => break,
             }
         }
-        Ok(json!({"from": day_text(from), "to": day_text(to), "today": day_text(server_today()), "change": change, "days": days}))
+        let shelf: Vec<Value> = shelf.iter().map(brief).collect();
+        Ok(json!({"from": day_text(from), "to": day_text(to), "today": day_text(server_today()), "change": change, "days": days, "shelf": shelf}))
     }
 
     /// `meal_plan_set` (see the module documentation): `{change, added: [entry with ref],
-    /// updated: [entry], removed: [id]}`, the entries in the short form as they are after the call.
+    /// updated: [entry], removed: [id], removed_leftovers: [id]}`, the entries in the short form
+    /// as they are after the call; `removed_leftovers` are the leftovers of meals the call sent
+    /// to the shelf.
     pub async fn meal_plan_set(&self, req: &PlanSet, key: Option<&str>) -> AppResult<Value> {
         self.require_meal_plan()?;
         let rows = req.add.len() + req.update.len() + req.remove.len();
@@ -220,6 +236,8 @@ impl AppService {
                 servings: u.servings,
                 factor: u.factor,
                 note: u.note.clone(),
+                done: u.done,
+                restore_leftovers: Vec::new(),
                 expected_revision: u.expected_revision,
             };
             let wanted = check_update(&change).map_err(|e| at(&row, e))?;
@@ -258,9 +276,13 @@ impl AppService {
         let mut touched: Vec<(String, Uuid)> = Vec::new();
         // the updates that moved their entry to another day
         let mut moved: HashSet<Uuid> = HashSet::new();
+        // the leftovers of meals an update sent to the shelf
+        let mut removed_leftovers: Vec<String> = Vec::new();
         for (row, id, change, wanted) in &updates {
             let before = q::entry_get(&mut tx, *id, false).await?.map(|e| e.day);
-            let after = change_entry(&mut tx, *id, change, wanted, false).await.map_err(|e| at(row, e))?;
+            let done = change_entry(&mut tx, *id, change, wanted, false).await.map_err(|e| at(row, e))?;
+            removed_leftovers.extend(done.removed_leftovers.iter().map(Uuid::to_string));
+            let after = done.entry;
             if before != Some(after.day) {
                 moved.insert(*id);
             }
@@ -284,7 +306,7 @@ impl AppService {
             attach_meal(&mut adds[i].1, &meal);
         }
         // places in the order of the rows; the meals are written before their leftovers
-        let mut next: HashMap<NaiveDate, f64> = HashMap::new();
+        let mut next: HashMap<Option<NaiveDate>, f64> = HashMap::new();
         for (_, e, _) in adds.iter_mut() {
             let p = match next.get(&e.day) {
                 Some(p) => *p,
@@ -313,7 +335,7 @@ impl AppService {
         }
         // the day limit of every day the call put an entry on (an update that stays on its day
         // is checked too: harmless, a day over the limit from before only refuses additions)
-        let mut seen_days: HashSet<NaiveDate> = HashSet::new();
+        let mut seen_days: HashSet<Option<NaiveDate>> = HashSet::new();
         for (row, e) in &stored {
             let gained = adds.iter().any(|(_, a, _)| a.id == e.id) || moved.contains(&e.id);
             if gained && seen_days.insert(e.day) {
@@ -345,7 +367,7 @@ impl AppService {
                 b
             })
             .collect();
-        let result = json!({"change": change, "added": added, "updated": updated, "removed": removed});
+        let result = json!({"change": change, "added": added, "updated": updated, "removed": removed, "removed_leftovers": removed_leftovers});
         self.meal_plan_finish(tx, &idem, result).await
     }
 }

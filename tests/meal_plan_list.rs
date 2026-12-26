@@ -7,7 +7,11 @@
 //! two Updates, a recipe planned by factor, a week bought and cleared then one entry restored,
 //! the last line deleted here and in the linked app, ticked and deleted lines, an expired
 //! preview, one outbox row per Update with a destination receiving it, the limits, and both
-//! body forms with the plan switched off or not readable.
+//! body forms with the plan switched off or not readable. The second version (section 14.5):
+//! ticked meals, the shelf sent and not sent in both orders and its entries moving between the
+//! shelf and the days, a removed shelf entry, the limit with the shelf, the token, a list recipe
+//! built from the shelf through an export and an import, and `on_lists` of a tick (two lists,
+//! all bought, Remove then untick, Keep, a caller who may not change lists, shopping off).
 //!
 //! Needs TEST_DATABASE_URL (skips without it). The tests share the database, so each holds
 //! `DB_LOCK` and starts by emptying the shopping and plan tables.
@@ -776,6 +780,29 @@ async fn an_update_is_one_outbox_row_and_the_destination_gets_it() {
     assert_eq!(r.there(), vec!["2 onions", "500 g flour"]);
 }
 
+/// A list mapped while the outbox has never held a row: the first change is outbox row 1, and
+/// it is sent like any other (it used to count as sent already).
+#[tokio::test]
+async fn the_very_first_change_of_the_database_reaches_the_destination() {
+    let Some((r, _g)) = rig("plan-first-change").await else {
+        eprintln!("TEST_DATABASE_URL not set; skipping");
+        return;
+    };
+    let pool = &r.fx.svc.pool;
+    // the outbox numbers its rows from 1 again, as in a new database
+    testing::truncate(pool, &[t(pool, "shopping_outbox").as_str()], "RESTART IDENTITY CASCADE").await;
+    if matches!(pool, Pool::Sqlite(_)) {
+        let _ = testing::try_execute(pool, "DELETE FROM sqlite_sequence WHERE name = 'user_state_shopping_outbox'", &[]).await;
+    }
+    r.plan(MON, "leek-soup").await;
+    r.svc.shopping_destination_map("default", &MapRequest { remote_list: Some("list-1".into()), ..Default::default() }).await.expect("map");
+    r.pull().await;
+    r.build().await;
+    assert_eq!(testing::int(pool, &format!("SELECT coalesce(max(id), 0) FROM {}", t(pool, "shopping_outbox")), &[]).await, 1, "the first row of the outbox");
+    r.pull().await;
+    assert_eq!(r.there(), vec!["2 onions", "3 leeks", "30 g butter"]);
+}
+
 #[tokio::test]
 async fn the_last_line_deleted_in_the_linked_app_declines_the_entry() {
     let Some((r, _g)) = rig("plan-emptied-there").await else {
@@ -795,4 +822,352 @@ async fn the_last_line_deleted_in_the_linked_app_declines_the_entry() {
     assert_eq!(count(pool, "shopping_list_plan_declined", "why = 'emptied'").await, 1);
     let v = r.build().await;
     assert_eq!(v["detail"]["recipes"], json!([]), "the recipe stays off: {v}");
+}
+
+// ----- ticked meals (docs/MEAL_PLAN.md section 14.5, the first two rows) -----------------------
+
+#[tokio::test]
+async fn a_ticked_meal_is_not_added_and_one_on_the_list_is_kept_as_it_is() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let soup = w.plan(MON, json!({"recipe": "leek-soup"})).await;
+    let pasta = w.plan(TUE, json!({"recipe": "garlic-pasta"})).await;
+    w.patch_entry(&pasta, json!({"done": true})).await;
+
+    // ticked, not on the list: not added, and named
+    let (p, v) = w.build(MON, SUN).await;
+    assert_eq!(actions(&p), vec![a("Leek soup", "add", None), a("Garlic pasta", "skipped", Some("cooked"))]);
+    assert_eq!(recipes(&v["detail"]), vec![("Leek soup".into(), Some(MON.into()))]);
+    assert!(!has(&v["detail"], "pasta"));
+
+    // ticked, on the list: kept, lines and amounts untouched, also when its servings change
+    w.patch_entry(&soup, json!({"done": true})).await;
+    w.patch_entry(&soup, json!({"servings": 8})).await;
+    for _ in 0..2 {
+        let (p, v) = w.build(MON, SUN).await;
+        assert_eq!(actions(&p), vec![a("Leek soup", "keep", Some("cooked")), a("Garlic pasta", "skipped", Some("cooked"))]);
+        assert_eq!(p["plan"]["removes"], json!([]), "{p}");
+        assert_eq!(s(&item(&v["detail"], "butter")["display_text"]), "30 g butter", "no rescale");
+    }
+    // the tick taken off: wanted again, and rescaled by the difference
+    w.patch_entry(&soup, json!({"done": false})).await;
+    let (p, v) = w.build(MON, SUN).await;
+    assert_eq!(actions(&p)[0], a("Leek soup", "rescale", None));
+    assert_eq!(s(&item(&v["detail"], "butter")["display_text"]), "60 g butter");
+
+    // ticked and then removed from the plan: as for an unticked entry, it comes off
+    w.patch_entry(&soup, json!({"done": true})).await;
+    w.ok("DELETE", &format!("/api/meal-plan/entries/{soup}"), Value::Null).await;
+    let (p, v) = w.build(MON, SUN).await;
+    assert!(actions(&p).contains(&a("Leek soup", "remove", Some("not_planned"))), "{p}");
+    assert_eq!(v["detail"]["recipes"], json!([]));
+}
+
+#[tokio::test]
+async fn ticked_meals_do_not_count_towards_the_recipes_of_a_build() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let mut ids = Vec::new();
+    for i in 0..61 {
+        let day = if i < 40 { MON } else { TUE };
+        ids.push(w.plan(day, json!({"recipe": "flat-bread"})).await);
+    }
+    let (s1, e) = w.call("POST", "/api/shopping/lists/default/preview", json!({"plan": {"from": MON, "to": SUN, "restore": []}})).await;
+    assert_eq!(s1, StatusCode::BAD_REQUEST, "61 recipes: {e}");
+    w.patch_entry(&ids[0], json!({"done": true})).await;
+    let p = w.preview(MON, SUN, &[]).await;
+    assert_eq!(p["plan"]["entries"].as_array().unwrap().iter().filter(|e| e["why"] == "cooked").count(), 1);
+}
+
+// ----- the shelf (docs/MEAL_PLAN.md section 14.5) ----------------------------------------------
+
+impl Web {
+    /// A preview of `from` to `to` with `shelf` sent as given.
+    async fn preview_shelf(&self, from: &str, to: &str, shelf: bool) -> Value {
+        self.ok("POST", "/api/shopping/lists/default/preview", json!({"plan": {"from": from, "to": to, "restore": [], "shelf": shelf}})).await
+    }
+
+    /// Preview and commit a build of `from` to `to` with `shelf`.
+    async fn build_shelf(&self, from: &str, to: &str, shelf: bool) -> (Value, Value) {
+        let p = self.preview_shelf(from, to, shelf).await;
+        let b = json!({"plan": {"from": from, "to": to, "restore": [], "shelf": shelf}, "preview_token": p["preview_token"], "learned": p["learned"]});
+        let (st, v) = self.call("POST", "/api/shopping/lists/default/recipes", b).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        (p, v)
+    }
+
+    /// Plan a recipe on the shelf; the entry's id.
+    async fn shelve(&self, recipe: &str) -> String {
+        let v = self.ok("POST", "/api/meal-plan/entries", json!({"day": null, "recipe": recipe})).await;
+        v["entry"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// Tick an entry as cooked; the answer's `on_lists`.
+    async fn cooked(&self, id: &str) -> Value {
+        self.ok("PATCH", &format!("/api/meal-plan/entries/{id}"), json!({"done": true})).await["on_lists"].clone()
+    }
+}
+
+#[tokio::test]
+async fn the_shelf_is_built_after_the_days_only_when_sent_and_stored_without_a_day() {
+    let (fx, _g) = fixture!();
+    let pool = &fx.svc.pool;
+    let w = web(&fx.svc);
+    let soup = w.plan(MON, json!({"recipe": "leek-soup"})).await;
+    let bread = w.shelve("flat-bread").await;
+    let pasta = w.shelve("garlic-pasta").await;
+
+    // not sent: the shelf is not looked at
+    let p = w.preview(MON, SUN, &[]).await;
+    assert_eq!(actions(&p), vec![a("Leek soup", "add", None)]);
+    let p = w.preview_shelf(MON, SUN, false).await;
+    assert_eq!(actions(&p), vec![a("Leek soup", "add", None)], "shelf: false is the same as not sent");
+    // sent: after the days, in the shelf's order, without a day; line ids follow that order
+    let p = w.preview_shelf(MON, SUN, true).await;
+    assert_eq!(actions(&p), vec![a("Leek soup", "add", None), a("Flat bread", "add", None), a("Garlic pasta", "add", None)]);
+    assert_eq!((&row(&p, &bread)["day"], &row(&p, &bread)["index"]), (&Value::Null, &json!(1)));
+    assert!(p["recipes"][2]["lines"].as_array().unwrap().iter().all(|l| s(&l["id"]).starts_with("r2-")), "{p}");
+    let (_, v) = w.build_shelf(MON, SUN, true).await;
+    assert_eq!(recipes(&v["detail"]), vec![("Leek soup".into(), Some(MON.into())), ("Flat bread".into(), None), ("Garlic pasta".into(), None)]);
+    assert_eq!(recipe(&v["detail"], "Flat bread")["plan_entry_id"], json!(bread));
+    assert_eq!(count(pool, "shopping_list_recipe", &format!("plan_entry_id = '{pasta}' AND plan_day IS NULL AND plan_factor = 1")).await, 1);
+
+    // a build without the shelf leaves its recipes alone, in either order
+    for shelf in [false, true, false] {
+        let (p, v) = w.build_shelf(MON, SUN, shelf).await;
+        let want = if shelf { vec![a("Leek soup", "keep", None), a("Flat bread", "keep", None), a("Garlic pasta", "keep", None)] } else { vec![a("Leek soup", "keep", None)] };
+        assert_eq!(actions(&p), want);
+        assert_eq!(v["detail"]["recipes"].as_array().unwrap().len(), 3);
+    }
+    let _ = soup;
+}
+
+#[tokio::test]
+async fn shelf_recipes_follow_their_entries_between_the_shelf_and_the_days() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let soup = w.plan(MON, json!({"recipe": "leek-soup"})).await;
+    let stew = w.plan(TUE, json!({"recipe": "onion-stew"})).await;
+    let bread = w.shelve("flat-bread").await;
+    let pasta = w.shelve("garlic-pasta").await;
+    w.build_shelf(MON, SUN, true).await;
+
+    // the shelf's bread moves to a day of the range: kept, and it gets that day (with or without the shelf)
+    w.patch_entry(&bread, json!({"day": WED})).await;
+    let (p, v) = w.build_shelf(MON, SUN, false).await;
+    assert_eq!(s(&row(&p, &bread)["action"]), "keep");
+    assert_eq!(recipe(&v["detail"], "Flat bread")["plan_day"], json!(WED));
+    // the soup goes from a day of the range to the shelf: with the shelf it is kept, its day cleared
+    w.patch_entry(&soup, json!({"day": null})).await;
+    let (p, v) = w.build_shelf(MON, SUN, true).await;
+    assert_eq!((s(&row(&p, &soup)["action"]), &row(&p, &soup)["day"]), ("keep".into(), &Value::Null));
+    assert_eq!(recipe(&v["detail"], "Leek soup")["plan_day"], Value::Null);
+    // the stew goes to the shelf and the days are built without it: moved out, it comes off (rule 3)
+    w.patch_entry(&stew, json!({"day": null})).await;
+    let (p, v) = w.build_shelf(MON, SUN, false).await;
+    assert!(actions(&p).contains(&a("Onion stew", "remove", Some("moved"))), "{p}");
+    assert!(!recipes(&v["detail"]).iter().any(|r| r.0 == "Onion stew"));
+    // and a build with the shelf adds it again, without a day
+    let (p, v) = w.build_shelf(MON, SUN, true).await;
+    assert_eq!(s(&row(&p, &stew)["action"]), "add");
+    assert_eq!(recipe(&v["detail"], "Onion stew")["plan_day"], Value::Null);
+    // the shelf's pasta goes to a day outside the range, the shelf built: it comes off ...
+    w.patch_entry(&pasta, json!({"day": MON2})).await;
+    let (p, _) = w.build_shelf(MON, SUN, true).await;
+    assert!(actions(&p).contains(&a("Garlic pasta", "remove", Some("moved"))), "{p}");
+    // ... unless a line of it is ticked: then it stays and follows the entry's day
+    let pasta2 = w.shelve("garlic-pasta").await;
+    w.build_shelf(MON, SUN, true).await;
+    let d = w.detail().await;
+    w.tick(&s(&item(&d, "pasta")["id"])).await;
+    w.patch_entry(&pasta2, json!({"day": MON2})).await;
+    let (p, v) = w.build_shelf(MON, SUN, true).await;
+    assert!(actions(&p).contains(&a("Garlic pasta", "keep", Some("partly_bought"))), "{p}");
+    assert_eq!(recipe(&v["detail"], "Garlic pasta")["plan_day"], json!(MON2));
+    // the next week finds it by its entry and adds nothing
+    let (p, _) = w.build(MON2, SUN2).await;
+    assert_eq!((s(&row(&p, &pasta2)["action"]), s(&row(&p, &pasta)["action"])), ("keep".into(), "add".into()), "the first pasta came off, so it is added there");
+}
+
+#[tokio::test]
+async fn a_shelf_recipe_whose_entry_is_removed_comes_off_only_when_the_shelf_is_built() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let bread = w.shelve("flat-bread").await;
+    w.build_shelf(MON, SUN, true).await;
+    w.ok("DELETE", &format!("/api/meal-plan/entries/{bread}"), Value::Null).await;
+    let (p, v) = w.build_shelf(MON, SUN, false).await;
+    assert_eq!(actions(&p), vec![]);
+    assert_eq!(recipes(&v["detail"]), vec![("Flat bread".into(), None)], "untouched, like a plan recipe of another range");
+    let (p, v) = w.build_shelf(MON, SUN, true).await;
+    assert_eq!(actions(&p), vec![a("Flat bread", "remove", Some("not_planned"))]);
+    assert_eq!(v["detail"]["recipes"], json!([]));
+    assert!(!has(&v["detail"], "yeast"));
+}
+
+#[tokio::test]
+async fn the_shelf_counts_towards_the_recipes_of_a_build() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    for i in 0..55 {
+        w.plan([MON, TUE][i / 30], json!({"recipe": "flat-bread"})).await;
+    }
+    for _ in 0..6 {
+        w.shelve("flat-bread").await;
+    }
+    let p = w.preview_shelf(MON, SUN, false).await;
+    assert_eq!(p["plan"]["entries"].as_array().unwrap().len(), 55);
+    let (st, v) = w.call("POST", "/api/shopping/lists/default/preview", json!({"plan": {"from": MON, "to": SUN, "shelf": true}})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!((v["error"]["reason"].clone(), v["error"]["recipes"].clone(), v["error"]["shelf"].clone()), (json!("too_many_recipes"), json!(61), json!(true)), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("shelf"), "{v}");
+    for _ in 0..6 {
+        w.plan(MON2, json!({"recipe": "flat-bread"})).await;
+    }
+    let (_, v) = w.call("POST", "/api/shopping/lists/default/preview", json!({"plan": {"from": MON, "to": SUN2}})).await;
+    assert_eq!((v["error"]["recipes"].clone(), v["error"]["shelf"].clone()), (json!(61), json!(false)), "{v}");
+}
+
+#[tokio::test]
+async fn the_token_covers_the_shelf() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    w.plan(MON, json!({"recipe": "leek-soup"})).await;
+    let bread = w.shelve("flat-bread").await;
+    let p = w.preview_shelf(MON, SUN, true).await;
+    // the shelf's entry moves to a day of the range: nothing else changes, the token is stale
+    w.patch_entry(&bread, json!({"day": TUE})).await;
+    let body = json!({"plan": {"from": MON, "to": SUN, "restore": [], "shelf": true}, "preview_token": p["preview_token"], "learned": p["learned"]});
+    let (st, e) = w.call("POST", "/api/shopping/lists/default/recipes", body).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
+    // a token of a build without the shelf does not commit one with it
+    let p = w.preview_shelf(MON, SUN, false).await;
+    let body = json!({"plan": {"from": MON, "to": SUN, "restore": [], "shelf": true}, "preview_token": p["preview_token"], "learned": p["learned"]});
+    let (st, e) = w.call("POST", "/api/shopping/lists/default/recipes", body).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{e}");
+}
+
+#[tokio::test]
+async fn a_list_recipe_built_from_the_shelf_survives_an_export_and_an_import_as_version_5() {
+    let (fx, _g) = fixture!();
+    let pool = &fx.svc.pool;
+    let w = web(&fx.svc);
+    let bread = w.shelve("flat-bread").await;
+    w.build_shelf(MON, SUN, true).await;
+    // the entry gets a day, so the plan holds no shelf meal and no tick
+    w.patch_entry(&bread, json!({"day": TUE})).await;
+    let doc = simmer::user_state::export(pool).await.unwrap();
+    assert_eq!(doc["version"], 5, "a list recipe without plan_day does not make the file version 6");
+    let lr = doc["shopping"]["list_recipes"].as_array().unwrap().iter().find(|r| r["plan_entry_id"] == json!(bread)).cloned().unwrap();
+    assert_eq!((&lr["plan_day"], &lr["plan_factor"]), (&Value::Null, &json!(1.0)), "{lr}");
+    wipe(pool).await;
+    simmer::user_state::import(pool, &doc).await.unwrap();
+    assert_eq!(count(pool, "shopping_list_recipe", &format!("plan_entry_id = '{bread}' AND plan_day IS NULL")).await, 1);
+    // and the next build finds it by its entry
+    let (p, v) = w.build(MON, SUN).await;
+    assert_eq!(actions(&p), vec![a("Flat bread", "keep", None)]);
+    assert_eq!(recipe(&v["detail"], "Flat bread")["plan_day"], json!(TUE));
+}
+
+// ----- the question after a tick (docs/MEAL_PLAN.md section 14.5) ------------------------------
+
+#[tokio::test]
+async fn a_tick_answers_the_lists_with_lines_to_buy() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let soup = w.plan(MON, json!({"recipe": "leek-soup"})).await;
+    let pasta = w.plan(TUE, json!({"recipe": "garlic-pasta"})).await;
+    let bread = w.shelve("flat-bread").await;
+    // not on a list: nothing
+    assert_eq!(w.cooked(&soup).await, json!([]));
+    w.patch_entry(&soup, json!({"done": false})).await;
+    let (_, v) = w.build_shelf(MON, SUN, true).await;
+    let list = v["detail"]["list"].clone();
+    // a second list holds the soup too
+    let other = w.ok("POST", "/api/shopping/lists", json!({"name": "Market"})).await;
+    let other_id = s(&other["id"]);
+    let path = format!("/api/shopping/lists/{other_id}");
+    let p = w.ok("POST", &format!("{path}/preview"), json!({"plan": {"from": MON, "to": MON}})).await;
+    w.ok("POST", &format!("{path}/recipes"), json!({"plan": {"from": MON, "to": MON}, "preview_token": p["preview_token"], "learned": p["learned"]})).await;
+    let market = w.ok("GET", &path, Value::Null).await;
+
+    // two lists, the default first; the lines that are neither ticked nor removed
+    let d = w.detail().await;
+    w.tick(&s(&item(&d, "butter")["id"])).await;
+    let rev = w.detail().await["list"]["revision"].clone();
+    let lr = s(&recipe(&d, "Leek soup")["id"]);
+    let got = w.cooked(&soup).await;
+    assert_eq!(got.as_array().unwrap().len(), 2, "{got}");
+    assert_eq!(got[0], json!({"list": list["id"], "name": list["name"], "recipe": lr, "revision": rev, "open_lines": 2}));
+    assert_eq!((&got[1]["list"], &got[1]["name"], &got[1]["revision"], &got[1]["open_lines"]), (&json!(other_id), &json!("Market"), &market["list"]["revision"], &json!(3)));
+    assert_eq!(got[1]["recipe"], recipe(&market, "Leek soup")["id"]);
+    // a shelf meal ticked by "Cooked today" (PATCH with a day and done)
+    let v = w.ok("PATCH", &format!("/api/meal-plan/entries/{bread}"), json!({"day": THU, "done": true})).await;
+    assert_eq!(v["on_lists"].as_array().unwrap().iter().map(|x| x["open_lines"].clone()).collect::<Vec<_>>(), vec![json!(2)]);
+    // every line bought, the cart not cleared: not asked
+    let d = w.detail().await;
+    for food in ["pasta", "garlic"] {
+        w.tick(&s(&item(&d, food)["id"])).await;
+    }
+    assert_eq!(w.cooked(&pasta).await, json!([]));
+    // no on_lists without done: true
+    let v = w.ok("PATCH", &format!("/api/meal-plan/entries/{pasta}"), json!({"done": false})).await;
+    assert!(v.get("on_lists").is_none(), "{v}");
+    // Remove uses "Remove recipe" with the list's revision; then the soup is remembered as taken off
+    let got = w.cooked(&soup).await;
+    let x = &got[0];
+    w.ok("DELETE", &format!("/api/shopping/lists/{}/recipes/{}?expected_revision={}", s(&x["list"]), s(&x["recipe"]), x["revision"]), Value::Null).await;
+    assert_eq!(w.cooked(&soup).await.as_array().unwrap().len(), 1, "only Market now");
+    // untick, Update: it stays off
+    w.patch_entry(&soup, json!({"done": false})).await;
+    let (p, _) = w.build_shelf(MON, SUN, true).await;
+    assert_eq!((s(&row(&p, &soup)["action"]), s(&row(&p, &soup)["why"])), ("declined".into(), "removed".into()));
+}
+
+#[tokio::test]
+async fn tick_keep_and_two_updates_leave_the_recipe_as_it_is() {
+    let (fx, _g) = fixture!();
+    let w = web(&fx.svc);
+    let soup = w.plan(MON, json!({"recipe": "leek-soup"})).await;
+    w.build(MON, SUN).await;
+    assert_eq!(w.cooked(&soup).await[0]["open_lines"], json!(3));
+    // Keep writes nothing; two Updates keep it, lines and amounts untouched
+    for _ in 0..2 {
+        let (p, v) = w.build(MON, SUN).await;
+        assert_eq!(actions(&p), vec![a("Leek soup", "keep", Some("cooked"))]);
+        assert_eq!(lines(&v["detail"]).len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn on_lists_is_empty_for_a_caller_who_may_not_change_lists_and_with_shopping_off() {
+    {
+        let (fx, _g) = fixture!(|c: &mut Config| {
+            c.shopping.enabled = true;
+            c.meal_plan.enabled = true;
+            c.access = AccessConfig::default().with(Group::ShoppingWrite, Level::Admin);
+        });
+        let svc = session::offline_service(&fx.svc, &["boss"]);
+        let app = simmer::routes::app(svc.clone());
+        let boss = Web { app: app.clone(), login: session::offline_login(&svc, "boss") };
+        let user = Web { app, login: session::offline_login(&svc, session::USER) };
+        let soup = boss.plan(MON, json!({"recipe": "leek-soup"})).await;
+        boss.build(MON, SUN).await;
+        // the user may tick but not change lists: nothing is asked, the recipe stays as it is
+        assert_eq!(user.cooked(&soup).await, json!([]));
+        let (p, _) = boss.build(MON, SUN).await;
+        assert_eq!(actions(&p), vec![a("Leek soup", "keep", Some("cooked"))]);
+        boss.patch_entry(&soup, json!({"done": false})).await;
+        assert_eq!(boss.cooked(&soup).await.as_array().unwrap().len(), 1, "the administrator is asked");
+    }
+    {
+        let (fx, _g) = fixture!();
+        let w = web(&fx.svc);
+        let soup = w.plan(MON, json!({"recipe": "leek-soup"})).await;
+        w.build(MON, SUN).await;
+        let mut cfg = (*fx.svc.cfg).clone();
+        cfg.shopping.enabled = false;
+        let off = web(&fx.service_with(cfg));
+        assert_eq!(off.cooked(&soup).await, json!([]), "shopping off");
+    }
 }

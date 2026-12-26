@@ -124,8 +124,8 @@ const ALL_FIXED = { fixed: { 'database.url': { value: 'postgres://u:never-shown@
 test('setup quick: a password is all it takes; Finish sends what the steps would send with nothing changed', () =>
   withPage(SETUP, async ({ page, stub }) => {
     await openQuick(page);
-    assert.deepEqual(await quick(page).locator('.setup-part').evaluateAll((all) => all.map((p) => p.dataset.part)), ['admin', 'database', 'store']);
-    assert.deepEqual(await quick(page).getByRole('heading', { level: 2 }).allTextContents(), ['The administrator\'s password', 'Database', 'Recipe store']);
+    assert.deepEqual(await quick(page).locator('.setup-part').evaluateAll((all) => all.map((p) => p.dataset.part)), ['admin', 'database', 'store', 'features']);
+    assert.deepEqual(await quick(page).getByRole('heading', { level: 2 }).allTextContents(), ['The administrator\'s password', 'Database', 'Recipe store', 'Features']);
     // the defaults: SQLite, and the store on this server
     assert.ok(await quick(page).getByRole('radio', { name: 'SQLite (recommended)' }).isChecked());
     assert.ok(await quick(page).getByRole('radio', { name: 'On this server (recommended)' }).isChecked());
@@ -198,74 +198,114 @@ test('setup: the summary step has the same tick box as the quick screen, and a f
     assert.match(await page.locator('[data-report=samples]').textContent(), /^The sample recipes were not added: the disk is full\. .*Import page can add them later/);
   }));
 
-test('setup quick: shopping lists are a tick box, unticked; unticked sends nothing about them', () =>
+test('setup quick: "Features" has shopping lists and the meal plan, ticked, and the AI switch, unticked; Finish switches the two on', () =>
   withPage(SETUP, async ({ page, stub }) => {
     await openQuick(page);
-    const box = quick(page).getByRole('checkbox', { name: 'Shopping lists' });
-    assert.equal(await box.isChecked(), false, 'off unless ticked');
-    assert.match(await box.evaluate((b) => document.getElementById(b.getAttribute('aria-describedby')).textContent), /^A shopping list for the household: .*in Settings later\.$/);
-    // next to the sample recipes
-    assert.deepEqual(await quick(page).locator('.setup-samples, .setup-shopping').evaluateAll((all) => all.map((x) => x.dataset.part)), ['samples', 'shopping']);
+    const features = quick(page).locator('.setup-part[data-part=features]');
+    assert.deepEqual(await features.getByRole('checkbox').evaluateAll((all) => all.map((b) => [b.name, b.checked])),
+      [['shopping', true], ['meal-plan', true], ['ai.enabled', false]]);
+    const shop = features.getByRole('checkbox', { name: 'Shopping lists' });
+    assert.match(await shop.evaluate((b) => document.getElementById(b.getAttribute('aria-describedby')).textContent), /^A shopping list for the household: .*in Settings later\.$/);
+    // the features stand above the sample recipes
+    assert.deepEqual(await quick(page).locator('.setup-features, .setup-samples').evaluateAll((all) => all.map((x) => x.dataset.part)), ['features', 'samples']);
     await fillQuickAdmin(page);
     await quickFinish(page).click();
     await page.getByRole('heading', { name: 'Simmer is set up' }).waitFor();
-    assert.ok(!('shopping.enabled' in stub.finished.body.set), JSON.stringify(stub.finished.body.set));
-    assert.equal(stub.shopping().enabled, false);
-    assert.equal(await page.locator('[data-report=shopping]').count(), 0);
-  }));
-
-test('setup: ticked, shopping lists are written as shopping.enabled = true; the summary step has the same box', () =>
-  withPage(SETUP, async ({ page, stub }) => {
-    await openQuick(page);
-    await fillQuickAdmin(page);
-    await quick(page).getByRole('checkbox', { name: 'Shopping lists' }).check();
-    await page.getByRole('button', { name: 'More options' }).click();
-    await step(page).waitFor();
-    await goTo(page, 'summary');
-    const box = step(page).getByRole('checkbox', { name: 'Shopping lists' });
-    assert.equal(await box.isChecked(), true, 'what was chosen on the quick screen stays');
-    await step(page).getByRole('button', { name: 'Finish setup' }).click();
-    await page.getByRole('heading', { name: 'Simmer is set up' }).waitFor();
-    assert.equal(stub.finished.body.set['shopping.enabled'], true);
+    const set = stub.finished.body.set;
+    assert.equal(set['shopping.enabled'], true);
+    assert.equal(set['meal_plan.enabled'], true);
+    assert.equal(set['ai.enabled'], false);
     assert.equal(stub.shopping().enabled, true);
+    assert.equal(stub.mealPlan().enabled, true);
     assert.match(await page.locator('[data-report=shopping]').textContent(), /^Shopping lists are on\./);
+    assert.match(await page.locator('[data-report=meal-plan]').textContent(), /^The meal plan is on\./);
+    assert.equal(await page.locator('[data-report=ai]').textContent(), 'The AI features are off. You can switch them on in Settings, under "AI features".');
   }));
 
-test('setup: the meal plan is a third tick box, unticked; ticked, it is written as meal_plan.enabled = true', () =>
+test('setup quick: unticked, nothing about shopping lists or the meal plan is sent; the summary step has the same boxes', () =>
   withPage(SETUP, async ({ page, stub }) => {
     await openQuick(page);
-    const box = quick(page).getByRole('checkbox', { name: 'Meal plan' });
-    assert.equal(await box.isChecked(), false, 'off unless ticked');
-    assert.deepEqual(await quick(page).locator('.setup-samples, .setup-shopping, .setup-meal-plan').evaluateAll((all) => all.map((x) => x.dataset.part)), ['samples', 'shopping', 'meal-plan']);
     await fillQuickAdmin(page);
-    await box.check();
+    await quick(page).getByRole('checkbox', { name: 'Shopping lists' }).uncheck();
     await page.getByRole('button', { name: 'More options' }).click();
     await step(page).waitFor();
     await goTo(page, 'summary');
-    assert.equal(await step(page).getByRole('checkbox', { name: 'Meal plan' }).isChecked(), true, 'what was chosen on the quick screen stays');
-    await step(page).getByRole('button', { name: 'Finish setup' }).click();
+    assert.equal(await step(page).getByRole('checkbox', { name: 'Shopping lists' }).isChecked(), false, 'what was chosen on the quick screen stays');
+    const plan = step(page).getByRole('checkbox', { name: 'Meal plan' });
+    assert.equal(await plan.isChecked(), true);
+    await plan.uncheck();
+    await page.getByRole('button', { name: 'Back to quick setup' }).click();
+    assert.equal(await quick(page).getByRole('checkbox', { name: 'Meal plan' }).isChecked(), false, 'what was chosen on the summary step stays');
+    await quickFinish(page).click();
     await page.getByRole('heading', { name: 'Simmer is set up' }).waitFor();
-    assert.equal(stub.finished.body.set['meal_plan.enabled'], true);
-    assert.ok(!('shopping.enabled' in stub.finished.body.set), 'only what was ticked');
-    assert.equal(stub.mealPlan().enabled, true);
-    assert.match(await page.locator('[data-report=meal-plan]').textContent(), /^The meal plan is on\./);
+    const set = stub.finished.body.set || {};
+    assert.ok(!('shopping.enabled' in set) && !('meal_plan.enabled' in set), JSON.stringify(set));
+    assert.equal(stub.shopping().enabled, false);
+    assert.equal(stub.mealPlan().enabled, false);
+    assert.equal(await page.locator('[data-report=shopping], [data-report=meal-plan]').count(), 0);
   }));
 
-test('setup quick: unticked, nothing about the meal plan is sent', () =>
+test('setup quick: the AI switch says in one line what it is for, and "What does AI add?" opens the rest', () =>
+  withPage(SETUP, async ({ page }) => {
+    await openQuick(page);
+    const ai = quick(page).locator('.setup-ai');
+    const box = ai.getByRole('checkbox', { name: 'Use AI features' });
+    assert.equal(await box.evaluate((b) => document.getElementById(b.getAttribute('aria-describedby')).textContent),
+      'Ask about a recipe, turn photos, videos and web pages into recipes, get suggestions for the meal plan. Needs an AI service.');
+    const about = ai.locator('details.cfg-ai-about');
+    assert.equal(await about.evaluate((d) => d.open), false, 'folded away');
+    assert.equal(await ai.locator('input[name="ai.base_url"]').isVisible(), false, 'nothing to fill in while it is unticked');
+    // with the keyboard
+    await about.locator('summary').focus();
+    await page.keyboard.press('Enter');
+    assert.equal(await about.evaluate((d) => d.open), true);
+    assert.equal(await about.locator('li').count(), 5);
+    assert.match(await about.textContent(), /a hosted provider, which asks for a key and may charge, or a model you run yourself/);
+    assert.equal(await ai.locator('input[name="ai.base_url"]').isVisible(), false, 'opening the explanation switches nothing on');
+  }));
+
+test('setup quick: ticked, the AI switch opens the endpoint and the models here; Finish asks for what is missing and sends them', () =>
   withPage(SETUP, async ({ page, stub }) => {
     await openQuick(page);
     await fillQuickAdmin(page);
+    const ai = quick(page).locator('.setup-ai');
+    await ai.getByRole('checkbox', { name: 'Use AI features' }).check();
+    for (const k of ['ai.base_url', 'ai.api_key', 'ai.model', 'ai.vision_model']) assert.ok(await ai.locator(`input[name="${k}"]`).isVisible(), `${k} is asked`);
+    assert.equal(await ai.locator('.cfg-features').isVisible(), false, 'what the AI is used for is left to its step');
+    // ticked with nothing filled in: the address is asked for here, and nothing is sent
+    await quickFinish(page).click();
+    assert.match(await errorOf(ai.locator('input[name="ai.base_url"]')), /Enter the address of the AI endpoint, or switch the AI features off/);
+    assert.equal(stub.requests('POST', '/api/setup/finish').length, 0);
+    assert.ok(await quick(page).isVisible(), 'the quick screen stays');
+    await ai.locator('input[name="ai.base_url"]').fill('http://ai.example.org:8080/v1');
+    await ai.locator('input[name="ai.api_key"]').fill('sk-typed-here');
+    await ai.locator('input[name="ai.model"]').fill('my-model');
+    await ai.getByRole('button', { name: 'Test Model', exact: true }).click();
+    await ai.locator('.cfg-test-result, .cfg-field-result').locator('.banner', { hasText: 'The test passed' }).waitFor();
+    // the same panel stands on the AI step, with what was typed and with what the AI is used for
+    await page.getByRole('button', { name: 'More options' }).click();
+    await step(page).waitFor();
+    await goTo(page, 'ai');
+    assert.equal(await step(page).locator('input[name="ai.model"]').inputValue(), 'my-model');
+    assert.ok(await step(page).locator('.cfg-features').isVisible());
+    await page.getByRole('button', { name: 'Back to quick setup' }).click();
+    assert.equal(await ai.locator('input[name="ai.model"]').inputValue(), 'my-model');
     await quickFinish(page).click();
     await page.getByRole('heading', { name: 'Simmer is set up' }).waitFor();
-    assert.ok(!('meal_plan.enabled' in (stub.finished.body.set || {})), JSON.stringify(stub.finished.body.set));
-    assert.equal(stub.mealPlan().enabled, false);
-    assert.equal(await page.locator('[data-report=meal-plan]').count(), 0);
+    const sent = stub.finished.body;
+    assert.equal(sent.set['ai.enabled'], true);
+    assert.equal(sent.set['ai.base_url'], 'http://ai.example.org:8080/v1');
+    assert.equal(sent.set['ai.model'], 'my-model');
+    assert.equal(sent.secrets['ai.api_key'], 'sk-typed-here');
+    assert.equal(await page.locator('[data-report=ai]').textContent(), 'The AI features are on.');
+    assert.ok(!(await page.content()).includes('sk-typed-here'), 'the key is not left on the page');
   }));
 
 test('setup quick: shopping lists given by a variable are not offered', () =>
   withPage(withSetup({ fixed: { 'shopping.enabled': { value: true, variable: 'SIMMER_SHOPPING_ENABLED' } } }), async ({ page, stub }) => {
     await openQuick(page);
     assert.equal(await quick(page).getByRole('checkbox', { name: 'Shopping lists' }).count(), 0);
+    assert.equal(await quick(page).getByRole('checkbox', { name: 'Meal plan' }).isChecked(), true, 'the others are still offered');
     await fillQuickAdmin(page);
     await quickFinish(page).click();
     await page.getByRole('heading', { name: 'Simmer is set up' }).waitFor();
@@ -314,7 +354,7 @@ test('setup quick: PostgreSQL opens its address and Test; a git repository opens
 test('setup quick: what the environment fixes is not asked: one line says so, and only the password is left', async () => {
   await withPage(withSetup({ fixed: { 'database.url': ALL_FIXED.fixed['database.url'] } }), async ({ page, stub }) => {
     await openQuick(page);
-    assert.deepEqual(await quick(page).locator('.setup-part').evaluateAll((all) => all.map((p) => p.dataset.part)), ['admin', 'store']);
+    assert.deepEqual(await quick(page).locator('.setup-part').evaluateAll((all) => all.map((p) => p.dataset.part)), ['admin', 'store', 'features']);
     assert.equal(await quick(page).getByRole('radio', { name: 'PostgreSQL' }).count(), 0);
     assert.equal(await quick(page).getByRole('button', { name: 'Test the database' }).count(), 0);
     const line = quick(page).locator('.setup-fixed [data-fixed=database]');
@@ -329,7 +369,7 @@ test('setup quick: what the environment fixes is not asked: one line says so, an
   // the database and the store both from variables: the password, and nothing else
   await withPage(withSetup(ALL_FIXED), async ({ page, stub }) => {
     await openQuick(page);
-    assert.deepEqual(await quick(page).locator('.setup-part').evaluateAll((all) => all.map((p) => p.dataset.part)), ['admin']);
+    assert.deepEqual(await quick(page).locator('.setup-part').evaluateAll((all) => all.map((p) => p.dataset.part)), ['admin', 'features']);
     assert.equal(await quick(page).getByRole('radio').count(), 0);
     assert.deepEqual((await quick(page).locator('.setup-fixed li').allTextContents()).map((t) => t.trim()), [
       'Database: set by the environment (SIMMER_DATABASE_URL_FILE).',
@@ -345,7 +385,7 @@ test('setup quick: what the environment fixes is not asked: one line says so, an
   // no administrator to make either: nothing is asked, and no password is sent
   await withPage(withSetup({ ...ALL_FIXED, adminNeeded: false }), async ({ page, stub }) => {
     await openQuick(page);
-    assert.equal(await quick(page).locator('.setup-part').count(), 0);
+    assert.deepEqual(await quick(page).locator('.setup-part').evaluateAll((all) => all.map((p) => p.dataset.part)), ['features']);
     assert.match(await quick(page).locator('.lead').textContent(), /Nothing is left to choose/);
     await quickFinish(page).click();
     await page.getByRole('heading', { name: 'Simmer is set up' }).waitFor();
@@ -463,6 +503,8 @@ for (const colorScheme of ['light', 'dark']) {
       await openQuick(page);
       await quick(page).getByRole('radio', { name: 'PostgreSQL' }).check();
       await quick(page).getByRole('radio', { name: 'On a git server' }).check();
+      await quick(page).getByRole('checkbox', { name: 'Use AI features' }).check();
+      await quick(page).locator('details.cfg-ai-about > summary').click();
       await quickFinish(page).click();   // an error next to a field
       problems.push(...(await audit(page)).map((p) => `open: ${p}`));
       problems.push(...(await focusAudit(page)).map((p) => `open: ${p}`));
@@ -480,6 +522,8 @@ test('setup quick: 400% zoom (320px): no sideways scrolling, with everything ope
     await openQuick(page);
     await quick(page).getByRole('radio', { name: 'PostgreSQL' }).check();
     await quick(page).getByRole('radio', { name: 'On a git server' }).check();
+    await quick(page).getByRole('checkbox', { name: 'Use AI features' }).check();
+    await quick(page).locator('details.cfg-ai-about > summary').click();
     const sw = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     assert.equal(sw, 0, `scrolls sideways by ${sw}px`);
   }));

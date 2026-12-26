@@ -924,6 +924,20 @@ async fn fake_ai() -> String {
                 }
             }),
         )
+        // as Anthropic: the list only with a version header, and in pages
+        .route(
+            "/strict/v1/models",
+            get(|h: HeaderMap, q: axum::extract::RawQuery| async move {
+                if h.get("x-list-version").and_then(|v| v.to_str().ok()) != Some("7") {
+                    return (StatusCode::BAD_REQUEST, axum::Json(json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "x-list-version: header is required" } })));
+                }
+                match q.0.as_deref() {
+                    None => (StatusCode::OK, axum::Json(json!({ "data": [{ "id": "one" }, { "id": "two" }], "has_more": true, "last_id": "two" }))),
+                    Some("limit=1000&after_id=two") => (StatusCode::OK, axum::Json(json!({ "data": [{ "id": "three" }], "has_more": false, "last_id": "three" }))),
+                    Some(other) => (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": format!("unexpected query {other}") }))),
+                }
+            }),
+        )
         .route("/v1/chat/completions", post(|axum::Json(b): axum::Json<Value>| async move { small_answers(&b) }))
         .route("/bare/v1/chat/completions", post(|axum::Json(b): axum::Json<Value>| async move { small_answers(&b) }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -973,6 +987,28 @@ async fn the_ai_test_asks_the_endpoint_for_its_models_and_never_echoes_the_key()
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
         assert!(!v.to_string().contains("pw-SECRET"));
     }
+}
+
+#[tokio::test]
+async fn the_ai_test_sends_the_presets_headers_for_the_list_and_reads_every_page() {
+    let i = Install::new(&[]);
+    let ai = fake_ai().await;
+    let test = |body: Value| i.setup("POST", "/api/setup/test/ai", body);
+    let body = json!({ "base_url": format!("{ai}/strict/v1"), "list_only": true });
+
+    // no preset has the address: the endpoint refuses, and the message says what it said
+    let (s, v) = test(body.clone()).await;
+    assert_eq!((s, &v["ok"]), (StatusCode::OK, &json!(false)), "{v}");
+    assert_eq!(
+        check(&v, "endpoint")["message"],
+        "the endpoint answered 400 and no list of models (it said: \u{201c}x-list-version: header is required\u{201d}); is the address the one of the OpenAI-compatible API (it usually ends in /v1)?"
+    );
+
+    // a preset with the address names the header
+    std::fs::create_dir_all(i.data()).unwrap();
+    std::fs::write(i.data().join("ai-providers.toml"), format!("[[provider]]\nid = \"strict\"\nname = \"Strict\"\nbase_url = \"{ai}/strict/v1\"\nneeds_key = false\nmodels_headers = {{ X-List-Version = \"7\" }}\n")).unwrap();
+    let (_, v) = test(body).await;
+    assert_eq!((&v["ok"], &v["models"]), (&json!(true), &json!(["one", "two", "three"])), "{v}");
 }
 
 #[tokio::test]

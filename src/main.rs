@@ -81,6 +81,18 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Remove hidden data (EXIF beyond the orientation, with the place a photo was taken; XMP,
+    /// IPTC, comments, text chunks) from every picture file, without re-encoding, in one
+    /// commit; cleaned pictures get new names and the recipes that use them are changed with
+    /// them. The one-time pass for pictures stored before uploads were cleaned (docs/IMAGES.md).
+    /// The old files stay in the repository's history. Prints a JSON report: how many pictures
+    /// there are, how many carry hidden data and how many a location; pictures left as they
+    /// are come with a reason.
+    StripPictureMetadata {
+        /// Count and list what would be removed without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Write a backup archive (docs/BACKUP.md) to FILE: every recipe file, the pictures they
     /// use and the tag and category definitions, from the indexed state. Not in it: settings,
     /// tokens, keys and the change history.
@@ -254,7 +266,7 @@ async fn main() -> anyhow::Result<()> {
         }
         // import: the import itself syncs and indexes under the lock, then commits
         // sync: the sync below is the only reset
-        Cmd::ImportDir { .. } | Cmd::Import { .. } | Cmd::Sync { .. } | Cmd::ExportTaxonomy { .. } | Cmd::AssignIds { .. } | Cmd::GcImages { .. } | Cmd::MakeThumbnails { .. } => {
+        Cmd::ImportDir { .. } | Cmd::Import { .. } | Cmd::Sync { .. } | Cmd::ExportTaxonomy { .. } | Cmd::AssignIds { .. } | Cmd::GcImages { .. } | Cmd::MakeThumbnails { .. } | Cmd::StripPictureMetadata { .. } => {
             svc.ensure_clone().await?
         }
         // export: reads the index only; the clone is not touched
@@ -310,6 +322,11 @@ async fn main() -> anyhow::Result<()> {
         Cmd::MakeThumbnails { dry_run } => {
             let svc = svc.as_caller(simmer::models::Caller::cli());
             let r = svc.make_thumbnails(dry_run).await?;
+            println!("{}", serde_json::to_string_pretty(&r)?);
+        }
+        Cmd::StripPictureMetadata { dry_run } => {
+            let svc = svc.as_caller(simmer::models::Caller::cli());
+            let r = svc.strip_picture_metadata(dry_run).await?;
             println!("{}", serde_json::to_string_pretty(&r)?);
         }
         Cmd::ExportBackup { file, with_accounts } => {

@@ -39,6 +39,12 @@
 // fills the row; it is saved as the key like a draft's original.
 // A draft image on a variation is the original's main picture, copied when the sheet asked for it
 // (`image_generated` when the original marks the picture as made by AI).
+// A new dish of the meal plan's suggestions (views/meal-plan-suggest.js, docs/MEAL_PLAN.md 14.6):
+// the hand-off carries `dish: true` and `plan: { day, servings, title }` (day null: the shelf). The
+// target travels with the form (parked with it, taken over only from the hand-off that brings it,
+// so another draft never inherits it), is shown in a line under the notice with "Do not plan it",
+// and is planned (POST /api/meal-plan/entries) once the recipe is saved; leaving without saving
+// plans nothing.
 
 import { el, setKids, uid, on } from '../core/dom.js';
 import { icon } from '../core/icons.js';
@@ -50,6 +56,7 @@ import { renderRecipeBody, metaList, staleBanner, flattenSteps } from '../core/r
 import { picture, pictureLimits } from '../core/pictures.js';
 import { picturesSection, stepPictureToken } from './editor-pictures.js';
 import { editorQueue, endEditing } from './draft-queue.js';
+import { write as planWrite, ENTRIES as PLAN_ENTRIES, dayLong } from './meal-plan-common.js';
 import {
   button, setBusy, input, textarea, select, field, chipInput, banner, errorBanner, toast, tag,
   confirmDialog, disclosure, segmented, pageHead, spinner, announce,
@@ -344,6 +351,10 @@ function draftNotice(h, onDismiss, saveLabel = 'Save recipe') {
     kind = 'warn';
     title = `AI variation of ${what}${h.model ? ` (written by ${h.model})` : ''}.`;
     msg = 'An AI model rewrote the recipe as you asked. Check that the change does what you wanted, and the amounts, times and steps, before you save. It is saved as a new recipe; the original is not changed.';
+  } else if (h.dish) {
+    kind = 'warn';
+    title = `An AI model${h.model ? ` (${h.model})` : ''} wrote this recipe for a new dish, ${what}.`;
+    msg = 'It is written from the name of the dish only, not from a cookbook or a web page. Check the amounts, times and steps before you save.';
   } else if (h.method === 'ai') {
     kind = 'warn';
     title = `An AI model${h.model ? ` (${h.model})` : ''} read ${what} and filled in this form.`;
@@ -819,6 +830,7 @@ export async function show(ctx) {
   let variationRemoved = false;                 // the row's Remove: the original is not saved (until Put back)
   let originalOf = null;                        // a new variation's original as looked up: { id, title } or { id, gone }
   let picked = null;                            // "Mark as a variation of…": the chosen original { id, title }, not saved yet
+  let planFor = null;                           // a new dish of the plan's suggestions: { day, servings, title }, planned on save
   let markOpen = false;                         // its search is open
   let finished = false;                         // saved (or saved but pending): nothing to lose
   let keptFor = null;                           // snapshot parked for a trip to the login page
@@ -947,6 +959,7 @@ export async function show(ctx) {
         actions: qx ? [button({ label: 'Next recipe', size: 'sm', onClick: () => qx.next() })] : undefined }));
       return;
     }
+    if (planFor && !existing && !qx) { planSaved(id); return; }
     toast(existing ? 'Changes saved.' : 'Recipe saved.');
     if (qx) { qx.saved({ id, path: out.path, title: values().title }); return; }
     navigate(link.recipe(id));
@@ -1071,10 +1084,12 @@ export async function show(ctx) {
     if (!ref) return;
     const found = await pollUntilIndexed(ref, out.revision, ctx.current, existing ? revision : null);
     if (!ctx.current()) return;
+    if (found && planFor && !existing) { planSaved(found.id); return; }
     if (found) { toast(existing ? 'Changes saved.' : 'Recipe saved.'); navigate(link.recipe(found.id)); }
     else {
       paintBar('ok', 'Saved');
-      const fresh = banner({ kind: 'ok', title: 'Saved. ', message: 'Indexing is taking longer than expected. The recipe is safe in the repository; it will show up in the list once indexing catches up. Do not save it again.' });
+      const later = planFor ? ' It is not planned yet: add it to the meal plan once it appears.' : '';
+      const fresh = banner({ kind: 'ok', title: 'Saved. ', message: 'Indexing is taking longer than expected. The recipe is safe in the repository; it will show up in the list once indexing catches up. Do not save it again.' + later });
       fresh.classList.add('okbox');
       showStatus(fresh);
     }
@@ -1090,7 +1105,7 @@ export async function show(ctx) {
   function formState() {
     return {
       values: { title: title.value, description: description.value, servings: servings.value, prep: prep.value, cook: cook.value, source: source.value, author: author.value, tags: tags.values(), categories: cats.values() },
-      slug: slug.value, body: body.value, lastFill, adaptedFrom, variationRemoved, picked, notice: currentNotice, existing: existing || null,
+      slug: slug.value, body: body.value, lastFill, adaptedFrom, variationRemoved, picked, planFor, notice: currentNotice, existing: existing || null,
       labelSuggest: { tags: labelSuggest.tags.slice(), categories: labelSuggest.categories.slice() },
       pictures: pics.state(),
     };
@@ -1109,6 +1124,7 @@ export async function show(ctx) {
     variationRemoved = p.variationRemoved === true;
     picked = p.picked && typeof p.picked.id === 'string' ? { id: p.picked.id, title: String(p.picked.title || '') } : null;
     paintVariation();
+    setPlanFor(p.planFor);
   }
   /** Fill every field from a draft (POST /api/recipes/draft); nothing is saved until Save. */
   function fillForm(dr) {
@@ -1355,6 +1371,41 @@ export async function show(ctx) {
     setKids(markBox, field({ label: 'Variation of', control: q, hint: 'Find the recipe this one was adapted from.' }), note, results, cancelMark);
   }
 
+  // ---- the meal to plan when a new dish is saved ----
+  const planLine = el('div', { class: 'editor-plan-target', hidden: true });
+  /** The plan target of a hand-off or a parked form, checked; anything else is none. */
+  function setPlanFor(x) {
+    const ok = x && typeof x === 'object' && !existing && (x.day === null || (typeof x.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x.day)));
+    planFor = ok ? { day: x.day, servings: Number(x.servings) > 0 ? Number(x.servings) : null, title: String(x.title || '') } : null;
+    paintPlan();
+  }
+  const planWhere = (t) => (t.day == null ? 'on the shelf' : `for ${dayLong(t.day)}`);
+  function paintPlan() {
+    planLine.hidden = !planFor;
+    if (!planFor) { setKids(planLine); return; }
+    const servingsText = planFor.servings ? ` for ${planFor.servings} ${planFor.servings === 1 ? 'serving' : 'servings'}` : '';
+    setKids(planLine, banner({
+      kind: 'info', role: null,
+      message: `When you save this recipe, it is planned ${planWhere(planFor)}${servingsText} in the meal plan.`,
+      actions: [button({ label: 'Do not plan it', size: 'sm', variant: 'quiet', class: 'editor-plan-drop', attrs: { disabled: locked },
+        onClick: () => { setPlanFor(null); announce('The recipe will not be planned when you save it.'); title.focus(); } })],
+    }));
+  }
+  /** Plan the saved recipe as the hand-off asked, say so with a way to the plan, then open the recipe. */
+  async function planSaved(id) {
+    const t = planFor;
+    const open = { label: 'Open the plan', onClick: () => navigate(link.plan(t.day || undefined)) };
+    try {
+      await planWrite(PLAN_ENTRIES, 'POST', { day: t.day, recipe: id, ...(t.servings ? { servings: t.servings } : {}) });
+      toast(`Recipe saved and planned ${planWhere(t)}.`, { action: open });
+      announce(`Recipe saved and planned ${planWhere(t)}.`);
+    } catch (e) {
+      toast(`Recipe saved, but it could not be planned: ${e.message || 'the plan refused it'}`, { kind: 'error', action: open });
+    }
+    planFor = null;
+    if (ctx.current()) navigate(link.recipe(id));
+  }
+
   let currentNotice = null;
   function setNotice(h) {
     currentNotice = h || null;
@@ -1375,6 +1426,7 @@ export async function show(ctx) {
       staleBanner(existing),
       banner({ kind: 'info', role: null, message: 'The text below is the current file. The form fields show values from the last readable version; fields you do not change are left as they are in the file.' })) : null,
     noticeBox,
+    planLine,
     el('div', { class: 'editor-switch' }, pane),
     layout);
 
@@ -1388,7 +1440,7 @@ export async function show(ctx) {
   if (existing) baseSnap = JSON.stringify([initial, existing.slug || '', original.body, '']);
   paintVariation();
   const askReplace = handoff && parked && formHasUserText();
-  if (handoff && !askReplace) { fillForm(handoff.draft || {}); setNotice(handoff); }
+  if (handoff && !askReplace) { fillForm(handoff.draft || {}); setNotice(handoff); setPlanFor(handoff.plan); }
 
   setKids(ctx.main, page);
   // leaving the editor: the preview request is cancelled, the media query listener and the local
@@ -1426,7 +1478,7 @@ export async function show(ctx) {
         confirmLabel: 'Replace', cancelLabel: 'Keep my text',
       });
       if (!ctx.current()) return;
-      if (ok) { fillForm(handoff.draft || {}); setNotice(handoff); runPreview(); idleBar(); }
+      if (ok) { fillForm(handoff.draft || {}); setNotice(handoff); setPlanFor(handoff.plan); runPreview(); idleBar(); }
       else toast('The recipe that was read was not used; your text is unchanged.', { kind: 'info' });
     }, 0);
   }

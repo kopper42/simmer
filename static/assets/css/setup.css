@@ -72,7 +72,8 @@ html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: 
 .setup-proxy .check { align-items: flex-start; overflow-wrap: anywhere; }
 .setup-proxy .check span { min-width: 0; }
 .setup-quick-card .setup-samples { padding-top: var(--s4); border-top: 1px solid var(--line); }
-.setup-quick-card .setup-shopping { margin-top: var(--s3); }
+/* the long list of what the AI is used for is on its step, under "More options" */
+.setup-quick-card .setup-ai .cfg-features { display: none; }
 .setup-fixed { margin: 0; padding: var(--s4) 0 0 1.2em; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: var(--s1); color: var(--ink-2); overflow-wrap: anywhere; }
 @media (max-width: 599px) {
   .setup-card.card-lg { padding: var(--s5) var(--s4); }
@@ -218,7 +219,9 @@ html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: 
 .cfg-field-result { margin-top: var(--s2); }
 .cfg-field-result:empty { display: none; }
 /* whether the endpoint answered with its list of models, under the address and the key */
-.cfg-models-status { display: flex; align-items: flex-start; gap: var(--s1); margin: 0; color: var(--ink-2); }
+/* as tall without its icon as with it (18px and the icon's margin): the line keeps its room
+   while the list is read (config/models.js), and what is below it does not move */
+.cfg-models-status { display: flex; align-items: flex-start; gap: var(--s1); margin: 0; color: var(--ink-2); min-height: calc(18px + 0.2em); }
 .cfg-models-status:empty { display: none; }
 .cfg-models-status .icon { flex: none; margin-top: 0.2em; }
 .cfg-models-status[data-state="ready"] .icon { color: var(--ok); }
@@ -227,6 +230,11 @@ html[data-chrome="setup"] .topbar, html[data-chrome="setup"] .footer { display: 
 /* what the field tests say about the features, at the end of the AI section */
 .cfg-ai-summary { display: flex; flex-direction: column; gap: var(--s1); padding-top: var(--s3); border-top: 1px solid var(--line); }
 .cfg-ai-summary:empty { display: none; }
+/* "What does AI add?": a link right under the switch's own line */
+.cfg-ai-about { margin-top: calc(-1 * var(--s3)); font-size: var(--fs-sm); color: var(--ink-2); }
+.cfg-ai-about > summary { font-weight: 400; }
+.cfg-ai-about-list { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: var(--s1); }
+.cfg-ai-about p { margin: 0; }
 .cfg-ai-summary p { margin: 0; }
 .cfg-test-picture { display: block; width: 100%; max-width: 320px; height: auto; border-radius: var(--r); margin-top: var(--s1); }
 .cfg-untested { margin: 0; color: var(--ink-2); }

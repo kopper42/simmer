@@ -257,7 +257,7 @@ create `css/pantry.css` and link it from `index.html`.
 | `announce(text, { assertive })` | Says something through a live region. |
 | `markInvalid(control, message)` | Ties an error shown elsewhere (a banner) to its control: `aria-invalid` and `aria-describedby` until the control is edited. `field().setError()` does this for its own error. |
 | `toast(message, { kind, action, duration })` | A short success message (at most three on screen). |
-| `dialog({ title, body, actions, size, initialFocus, dismissible })` | A modal dialog. Returns `{ el, body, foot, close(v), closed, setTitle, isOpen }`. |
+| `dialog({ title, body, actions, headActions, size, initialFocus, dismissible })` | A modal dialog. `headActions` are icon buttons between the title and Close (Ask's "New conversation"). Returns `{ el, body, foot, close(v), closed, setTitle, isOpen }`. |
 | `sheet({ ... , side })` | A right drawer on desktop, a bottom sheet on phones. Same controller as `dialog`. |
 | `confirmDialog({ title, message, confirmLabel, danger })` (also `confirm`) | Resolves `true` or `false`. |
 | `closeAllModals()` | Closes every dialog and sheet; the router calls it on navigation. |
@@ -995,68 +995,144 @@ line of every kind. "Recipes on a list" too: preview, commit, rescale, remove, r
 the ones after bring the AI's answers; `OFFERS` and
 `ADD_SAMPLE` give Garlic Pasta a line of every kind.
 
-### Meal plan (views/meal-plan*.js, css/meal-plan.css)
+### Meal plan (views/meal-plan*.js, views/home-today.js, css/meal-plan.css)
 
-The plan of docs/MEAL_PLAN.md (sections 2.1 to 2.4) against its section 4. Everything follows
-`state.mealPlan()` (GET /api/me `meal_plan`: `enabled`, `week_start`) and the groups
-`meal_plan_read` / `meal_plan_write`: `state.mealPlanOn()` is "the switch is on and the visitor may
-read", `canWrite()` (meal-plan-common.js) "and may change". The route carries
-`needs: 'meal_plan_read'` and `feature: 'meal_plan'`: while the switch is off the router shows "Not
-available" ("The meal plan is switched off on this server…") to everyone. The shell has "Meal plan"
-(`.plan-link`, icon `calendar`, icon only, named by its tooltip) left of the cart from 600px, and an
-item of the menu above "Shopping list"; both only while `state.mealPlanOn()`.
+The plan of docs/MEAL_PLAN.md (sections 2 and 14, 14.1 to 14.4 for the page) against its sections 4
+and 14.9. Everything follows `state.mealPlan()` (GET /api/me `meal_plan`: `enabled`, `week_start`,
+`home_today`) and the groups `meal_plan_read` / `meal_plan_write`: `state.mealPlanOn()` is "the
+switch is on and the visitor may read", `canWrite()` (meal-plan-common.js) "and may change". The
+route carries `needs: 'meal_plan_read'` and `feature: 'meal_plan'`: while the switch is off the
+router shows "Not available" ("The meal plan is switched off on this server…") to everyone. The
+shell has "Meal plan" (`.plan-link`, icon `calendar`, icon only, named by its tooltip) left of the
+cart from 600px, and an item of the menu above "Shopping list"; both only while
+`state.mealPlanOn()`.
 
-- `views/meal-plan-common.js`: the paths (`rangePath`, `entryPath`), `write()` (JSON with an
-  `Idempotency-Key`), the days (`today()`, the browser's day; `weekStart()` by `week_start`;
-  `addDays`, `dayShort`, `dayLong`, …), `entryTitle`, `amountText`, and `rememberScale(entry)`,
-  which sets the scale the recipe page remembers for the tab (`simmer-scale:<id>`) to the entry's
-  servings or factor before a card opens the recipe or Cook. So the server and the recipe page need
-  nothing of their own for "open at the planned servings".
-- `views/meal-plan.js` (`#/plan`, the week of today; `#/plan/<yyyy-mm-dd>`, the week that holds that
-  day): `.page.plan-page`, wider than the other pages (1320px). `.plan-head` with the week's title
-  and dates, `.plan-nav` (Previous, Today, Next: links, the router calls `update()`) and
-  `.plan-tools`. From 900px with a fine pointer the seven days are columns (`.plan-week`); below that
-  a list of days that starts at today in the current week, with `.plan-earlier` "Earlier this week
-  (N days)" for the days before. A day is a section with `data-day="<yyyy-mm-dd>"`: `.plan-day-head`
-  (`.plan-dow`, `.plan-dom`, `.plan-today` on today; a past day is quieter), `ul.plan-cards`, and
-  with `meal_plan_write` `.plan-add` "Add" at its foot. A card is a recipe (`.plan-card-pic`,
-  `.plan-card-title`, the servings in `.plan-card-meta`), leftovers ("Leftovers", the title, "from
-  Mon"), a note (`.plan-card-note`) or a recipe that was deleted (its stored title and
-  `.plan-card-gone` "This recipe was deleted"). A recipe card is a link (`.plan-card-link`). With
-  `meal_plan_write` each card has `button.plan-card-more`, a `menu()` by the card's kind: Open
-  recipe, Cook, Change servings…, Move…, Leftovers on another day…, Remove (a recipe); Open recipe,
-  Move…, Remove (leftovers); Edit note…, Move…, Remove (a note); Move…, Remove (a deleted recipe).
-  Without `meal_plan_write` nothing that changes the plan is shown.
-- **The Move dialog** (`dialog.plan-dialog.plan-move`): the day (the card's own included; the week on
-  screen and the next one, `.plan-days-choice`) and the place among that day's cards
-  (`.plan-place`: first, after a card, last). It works with a keyboard, a mouse and a finger, and is
-  the only way on a phone and the way to change the order within a day without a mouse. Days that
-  would break the leftovers rule are not offered: leftovers never go before their meal, a meal
-  never after its earliest leftovers, and `.plan-rule` says why ("The leftovers are on Wed; move
-  them first"). Days the page does not hold are checked by the server, and its refusal is shown in
-  `.plan-dialog-msg`.
-- **Dragging** (a mouse, where the days are columns; HTML drag and drop): a card can be dropped on
-  another day or between the cards of a day, which also reorders a day. While it is dragged the
-  card stays faint where it came from (`.is-dragging`), the day under the pointer has a dashed
-  outline, and `.plan-drop-line` shows where it will land; a day the rule forbids is not marked.
-  Escape, or a drop outside the days, puts it back. Touch does not drag. A drag is never the only
-  way: the Move dialog does the same.
-- Both ways send `PATCH /api/meal-plan/entries/{id}` with `day` and `before` or `after`; the server
-  chooses the stored position. A message ("Garlic pasta moved to Thursday 17.") offers "Undo",
-  which sends the old day and neighbour. Remove answers with a message and "Undo" too (`POST
-  .../restore`, the same entry with its id).
+- `views/meal-plan-common.js`: the paths (`rangePath`, `entryPath`, `SHIFT`), `write()` (JSON with
+  an `Idempotency-Key`), the days (`today()`, the browser's day; `weekStart()` by `week_start`;
+  `addDays`, `dayShort`, `dayLong`, `rangeText`, …), `entryTitle`, `amountText`, the names of the
+  second version's answers in one block (`shelfOf`, `onShelf`, `isDone`, `removedLeftovers`,
+  `shiftAnswer`, `shiftChoice`), and `rememberScale(entry)`, which sets the scale the recipe page
+  remembers for the tab (`simmer-scale:<id>`) to the entry's servings or factor before a card opens
+  the recipe or Cook. So the server and the recipe page need nothing of their own for "open at the
+  planned servings".
+- `views/meal-plan.js`: `#/plan` opens on yesterday when yesterday holds a recipe or leftovers that
+  is not ticked, else on today (the first read takes yesterday and the seven days from today, so the
+  page is drawn once, and the row never moves by itself afterwards); `#/plan/<yyyy-mm-dd>` shows the
+  seven days from that day. `.page.plan-page` is wider than the other pages (1320px).
+- **The head** (`.plan-head`): "Meal plan" with the dates on screen and the recipes in its lead
+  ("Wed 23 – Tue 29 December · 5 recipes, 2 on the shelf"), `.plan-nav` with five stepping
+  controls (links; the router calls `update()`): previous week (`.plan-step-prev-week`, to the last
+  first day of the week before the row's first day), one day back, **Today** (`.plan-step-today`,
+  today first, always; `aria-current="date"` when the row starts today), one day on, next week (to
+  the next first day of the week). `.plan-tools` holds the page's More menu (`.plan-more`: "Shift
+  uncooked meals a day", and the items of later steps) and "Build shopping list" (`.plan-build`).
+  Below 900px the stepping controls but Today are hidden.
+- **The shelf** (`.plan-shelf`, "Sometime", above the days): recipes without a day, in their order,
+  with its own Add (the picker, recipes only) and a hint while it is empty. It wraps from 600px and
+  scrolls sideways below. A shelf card (`.plan-card.is-shelf`) shows its picture on top.
+- **The days**: from 900px a row of seven columns (`.plan-week`, `.plan-row-days`); below that one
+  list that starts on the opening day and runs on: `.plan-later` "Later" adds the next seven days,
+  `.plan-earlier` "Earlier" the seven before, read in pieces of seven, at most 91 days held (past
+  that the far end is dropped). A day is a section with `data-day="<yyyy-mm-dd>"`: `.plan-day-head`
+  (`.plan-dow`, `.plan-dom`, `.plan-today` on today; a past day `.is-past` is quieter),
+  `ul.plan-cards`, and with `meal_plan_write` "Add" at its foot (a + beside the day's name on a
+  phone).
+- **A card** (`li.plan-card`, `data-entry-id`, `data-kind`) is a recipe (`.plan-card-pic`,
+  `.plan-card-title`, the servings in `.plan-card-meta`; the picture and title are one link,
+  `.plan-card-link`), leftovers (`.is-leftover`: "Leftovers", the title, "from Mon"), a note
+  (`.is-note`, `.plan-card-note`) or a recipe that was deleted (`.is-gone`, "This recipe was
+  deleted"). With `meal_plan_write` a recipe or leftovers has the round tick `button.plan-tick`
+  ("Cooked", "Eaten", `aria-pressed`; on the shelf "Cooked today", which puts the meal on today,
+  ticked, with Undo); a ticked card (`.is-done`) is quieter, stays on its day and says ", cooked" or
+  ", eaten" to screen readers. The × (`.plan-card-x`, "Remove …") shows on the card under the
+  pointer or holding the keyboard focus. `button.plan-card-more` opens the card's menu by kind:
+  Open recipe, Cook, Change servings…, Cooked / Not cooked, Move…, To the shelf, Shift from here,
+  Leftovers on another day…, Remove (a recipe on a day); Open recipe, Cook, Change servings…,
+  Cooked today, Move…, Remove (on the shelf); Open recipe, Eaten, Move…, Shift from here, Remove
+  (leftovers); Edit note…, Move…, Remove (a note); the tick, Move…, Shift from here, Remove (a
+  deleted recipe on a day; Move…, Remove on the shelf). A ticked card does not offer "Shift from here". Without `meal_plan_write`
+  nothing that changes the plan is shown; a ticked card still shows a static tick.
+- **The Move dialog** (`dialog.plan-dialog.plan-move`): "Sometime" (for a recipe, also one on the
+  shelf) and the days (`.plan-days-choice`: the seven on screen and the fourteen after them, each
+  with what is planned on it), and the place there (`.plan-place`: first, after a card, last). It
+  works with a keyboard, a mouse and a finger, and is the only way on a phone, to reorder the shelf
+  without a mouse and to change the order within a day. Days that would break the leftovers rule
+  are not offered (leftovers never go before their meal, a meal never after its earliest leftovers),
+  and a line says why. Days the page does not hold are checked by the server, and its refusal is
+  shown in `.plan-dialog-msg`.
+- **Dragging** (a mouse from 900px; HTML drag and drop): a card can be dropped on another day, on
+  the shelf or between cards, which also reorders. The dragged card stays faint where it came from
+  (`.is-dragging`) and follows the pointer as a copy tipped by 3 degrees (`.plan-drag-picture`);
+  the place under the pointer has a dashed outline and `.plan-drop-line` shows where it will land;
+  a day the rule forbids is not marked, and the shelf is not marked for leftovers or a note. Escape,
+  or a drop outside, puts it back. Touch does not drag. A drag is never the only way.
+- All ways of moving send `PATCH /api/meal-plan/entries/{id}` with `day` (a date, or `null` for the
+  shelf) and `before` or `after`; the server chooses the stored position. A message ("Garlic pasta
+  moved to Thursday 17.") offers "Undo". A meal that goes to the shelf loses its tick and its
+  leftovers; the message names them and Undo brings everything back in one `PATCH`. Remove answers
+  with a message and "Undo" too (`POST .../restore`).
+- **Shifting**: "Shift uncooked meals a day" (from today) and "Shift from here" (from a card) send
+  `POST /api/meal-plan/shift`. When the server answers 409 `choice_needed` (a free day with meals
+  after it) a dialog asks (`.plan-shift-question`: "Thursday 31 is free. Stop there, or move the 3
+  meals after it too?") with "Stop at Thursday" and "Move everything", and the request is sent again
+  with `reach`. The message says how many meals moved and up to which day, with Undo (the answer's
+  list sent back).
 - The other dialogs: `.plan-servings` (Change servings…, the stepper of "Add to list"),
   `.plan-leftovers` (Leftovers on another day…: the meal's day and the days after), `.plan-note`.
 - Every `POLL_MS` (5 s) while the tab is visible the page asks `/api/meal-plan/changes?since=` and
-  reads the days again when the plan changed; not while a write is on its way, a dialog of the page
-  is open or a card is dragged (it reads afterwards). A 409 reads the days and says so.
-- `views/meal-plan-add.js`, loaded on first use: `openPicker({ day })`, "Add" of a day (a search over
-  the collection; before anything is typed the recipes planned lately, `GET /api/meal-plan/recent`,
-  then the newest; choosing one adds it with its own servings; "A note instead"), and
-  `openAddToPlan(recipe)`, "Add to meal plan" of the recipe page's More menu (the next 14 days
-  with what is planned on each, the servings, one button, then a message with "Open the plan").
-- The setup screen has a third tick box, "Meal plan" (unticked), and Settings a "Meal plan" section
-  (`views/settings/meal-plan.js`: the switch, the first day of the week).
+  reads its days again when the plan changed; not while a write is on its way, a dialog or menu of
+  the page is open or a card is dragged (it reads afterwards). A 409 reads again and says so.
+- `views/meal-plan-add.js`, loaded on first use: `openPicker({ day })`, "Add" of a day or of the
+  shelf (a search over the collection; before anything is typed the recipes planned lately,
+  `GET /api/meal-plan/recent`, then the newest; choosing one adds it with its own servings; "A note
+  instead" on a day), and `openAddToPlan(recipe)`, "Add to meal plan" of the recipe page's More menu
+  ("Sometime" and the next 14 days with what is planned on each, the servings, one button, then a
+  message with "Open the plan").
+- `views/meal-plan-lists.js`: `askAfterTick(title, on_lists)`, the question after a tick
+  (MEAL_PLAN.md 14.5). A `toast()` of kind `info` (`.plan-on-lists-toast`) with "Remove from the
+  list" (one per list, in `ul.plan-on-lists`, when the meal is on several) and "Keep"; nothing when
+  `on_lists` of the `PATCH` answer is empty. Remove sends the list's "Remove recipe" with the list's
+  revision, and once more with a fresh one after a 409.
+- `views/meal-plan-suggest.js` (its header comment; MEAL_PLAN.md 14.6): suggestions with AI on.
+  A suggestion is `li.plan-card.is-suggestion`, a dashed card with `.plan-suggest-why` and Keep
+  (`.plan-suggest-keep`) and Other; `.plan-suggest-foot` has Discard and Keep all. A dish that is
+  not in the collection (offered by the choice "Suggest": my recipes, also new dishes, or only new dishes; only with
+  `ai.drafts`, `can.add` and `can.modify`) is `.plan-card.is-dish`: no picture and no link (its head
+  is `div.plan-card-link.plan-card-dish`), the kind line "New dish · makes a draft", and "Make a
+  draft" (`.plan-suggest-draft`, named "Make a draft of the new dish … for …"), which opens
+  `.plan-dish-dialog` with the wait (`.plan-dish-wait`, Cancel) and then the editor. The editor
+  shows the meal it will plan in `.editor-plan-target` (an info banner with "Do not plan it") and
+  plans it after the save, with a message that has "Open the plan".
+- "Build shopping list" opens `openBuildList` of `views/shopping-add.js` (its header comment): the
+  range of the seven days on screen, from today when today is among them, and the tick box "Meals
+  on the shelf (N)" (`.shop-plan-shelf`).
+- **The Today line on Home** (`views/home-today.js`, its look in css/home.css): with
+  `home_today` and `state.mealPlanOn()`, `section.home-today` (named by its `h2` "Today") between
+  Home's hidden title and its filters, with today's recipes and leftovers (`li.home-today-meal`:
+  `.home-today-pic`, `.home-today-title`, `.home-today-meta` with the servings or "from Sunday")
+  and the link "Meal plan". A recipe is a link that calls `rememberScale()` first, as a plan card
+  does; a ticked meal (`.is-done`) is quiet and says "cooked" or "eaten"; there is no tick, no note
+  and no shelf. It reads `GET /api/meal-plan?from=<today>&to=<today>` (the browser's day) when Home
+  is shown, when the page comes back to the front (`visibilitychange`) and when the session changes;
+  on a day without a recipe or leftovers, or when the read fails, it stays `hidden` and Home looks as
+  it does without it. Below 600px the meals stack under "Today", with "Meal plan" beside it.
+- Home's Ask (views/recipe-ask.js): for a visitor with `state.mealPlanOn()` the general question
+  carries `today` (the browser's day) and the panel says "It sees the meal plan, not your recipes";
+  the server then sends the plan to the model (docs/MEAL_PLAN.md 14.6).
+- `views/meal-plan-feed.js`, loaded on first use: `openFeedDialog()`, "Calendar feed…" of the
+  page's More menu, offered while `GET /api/me` says `meal_plan.feed_enabled` (MEAL_PLAN.md
+  14.7). It reads `GET /api/meal-plan/feed` and builds the address from the page's own address
+  and the token: "Add to calendar" (the `webcal://` link), the address with Copy, the QR code of
+  the `webcal://` address (`core/qr.js`), the lines on Android and on who can read it, and Print.
+- The setup screen's quick page has a section "Features" (`.setup-features`): the tick boxes
+  "Shopping lists" and "Meal plan", both ticked, and the AI step's panel in `.setup-ai`, whose
+  switch "Use AI features" is unticked. At setup the switch has a one-line hint and the
+  disclosure "What does AI add?" (`.cfg-ai-about`, `disclosure({ plain: true })`); ticked, the
+  panel's fields open in place, without "What the AI is used for" (`.cfg-features`, hidden on
+  the quick page by `setup.css`, shown on the step). Settings have a "Meal plan" section
+  (`views/settings/meal-plan.js`: the switch, and while it is on the first day of the week,
+  "Today's meals on Home", the calendar feed's switch and past days, and "Replace the address",
+  which asks first).
 
 ### Scale sheet (views/recipe-scale.js)
 
@@ -1130,6 +1206,22 @@ the caret at the end. Nothing is sent until Ask is pressed; after it, or when th
 cleared (which empties the box), the pill and chips go. A conversation already open for the
 recipe is kept, and the question becomes its next draft. `openAsk(recipe)` and `openAsk()` are
 unchanged. Tests: `ask_swap.test.cjs`.
+
+### Save as a recipe (Home's Ask)
+
+Under an answer of the general Ask (`openAsk()` without a recipe) that reads like a recipe, a
+quiet `.msg-save` button "Save as a recipe" sits where a recipe's Ask has "Make this a
+variation". The rule is `state.textDraftsOffered()`: AI drafts on and usable, "From text"
+offered, and the visitor may add recipes. `looksLikeRecipe(text)` is a rough test on the
+generous side: at least five list lines (bullets or numbered steps), three of them with an
+amount. `recipeText(messages, i)` is what is sent: the answer itself, or, for an answer that is
+no recipe but lists something after an earlier one that is, that recipe followed by what was
+asked and answered since ("make it spicier").
+
+Pressing it closes the panel and calls `draftFromText(text)` (`views/add.js`): the text goes
+into "From text" and is sorted at once, with that page's progress, Cancel, errors and the
+choice between several recipes. An error leaves the text in the box. Nothing is saved; the
+draft opens in the editor. Tests: `ask_save.test.cjs`.
 
 ### Amounts by weight (recipe page)
 
@@ -1348,7 +1440,7 @@ No inline styles: sizes are classes, never `style`. Views size frames in their o
 so they are as wide as `--content`: 1080px, and 1760px on the home screen in the Cards layout
 (and in the List layout from 1680px).
 
-Print: `css/print.css` hides the chrome, buttons and anything with `.no-print` and sets the paper (white, black text, 11pt, hairlines); the recipe page’s own print layout (header with the picture top right, ingredient columns, method) is the `@media print` block at the end of `css/recipe.css`. "More > Print" on the recipe page and "Send > Print" on a shopping list load the QR codes, then call `window.print()` (`printWithQr()` in `core/print-links.js`, which also has `printLink()`, the captioned figure of one link, and `qrWhenIdle()`). Paper-only markup carries `.print-only` (hidden on screen by base.css); the recipe page uses it for the QR-code footer at the bottom of the last page (a flex column at least `100vh` tall, the footer on `margin-top: auto`) (`core/qr.js`, which wraps the vendored `vendor/qrcode.js`). A shopping list ends with one code of its own address and the time of printing, under its last line (`views/shopping-list.js` above). The encoder is not part of the page's modules: the recipe page and the list page load it when the browser is idle after showing the recipe or the list and draw the codes then, and "Print" waits for it (a `beforeprint` listener cannot: the browser lays out the page for paper as soon as the listeners return). Printing from the browser's own menu before that has happened prints the captions and addresses without the codes; when the encoder cannot be loaded, "Print" says so and prints without them. "Share > Save as PDF" prints the same page for someone outside the home: `printRecipe({ sharing: true })` sets `print-sharing` on `<body>` before `window.print()`, and the `@media print` rules hide the "This recipe on Simmer" code and address (`.print-link-own`), and the whole footer when there is no "Original recipe" code (`.recipe-print-links:not(.has-source)`). The class comes off on `afterprint`, and, where that event does not come, at the next tap or key on the page, a plain Print, or leaving the page. While "Open on phone" is open (`views/share.js`, `.share-dialog`), print.css prints only its `.share-label`: the code, 30mm wide, and its name under it; everything else in `<body>` is hidden, the recipe page with its own layout and codes included.
+Print: `css/print.css` hides the chrome, buttons and anything with `.no-print` and sets the paper (white, black text, 11pt, hairlines); the recipe page’s own print layout (header with the picture top right, ingredient columns, method) is the `@media print` block at the end of `css/recipe.css`. "More > Print" on the recipe page and "Send > Print" on a shopping list load the QR codes, then call `window.print()` (`printWithQr()` in `core/print-links.js`, which also has `printLink()`, the captioned figure of one link, and `qrWhenIdle()`). Paper-only markup carries `.print-only` (hidden on screen by base.css); the recipe page uses it for the QR-code footer at the bottom of the last page (a flex column at least `100vh` tall, the footer on `margin-top: auto`) (`core/qr.js`, which wraps the vendored `vendor/qrcode.js`). A shopping list ends with one code of its own address and the time of printing, under its last line (`views/shopping-list.js` above). The encoder is not part of the page's modules: the recipe page and the list page load it when the browser is idle after showing the recipe or the list and draw the codes then, and "Print" waits for it (a `beforeprint` listener cannot: the browser lays out the page for paper as soon as the listeners return). Printing from the browser's own menu before that has happened prints the captions and addresses without the codes; when the encoder cannot be loaded, "Print" says so and prints without them. "Share > Save as PDF" prints the same page for someone outside the home: `printRecipe({ sharing: true })` sets `print-sharing` on `<body>` before `window.print()`, and the `@media print` rules hide the "This recipe on Simmer" code and address (`.print-link-own`), and the whole footer when there is no "Original recipe" code (`.recipe-print-links:not(.has-source)`). The class comes off on `afterprint`, and, where that event does not come, at the next tap or key on the page, a plain Print, or leaving the page. While "Open on phone" is open (`views/share.js`, `.share-dialog`), print.css prints only its `.share-label`: the code, 30mm wide, and its name under it; everything else in `<body>` is hidden, the recipe page with its own layout and codes included. While the meal plan's "Calendar feed" dialog is open (`.plan-feed-dialog`), print.css prints only its `.plan-feed-print`, which is hidden on screen: a title, the code 50mm wide, the address, the lines on subscribing and who can read it.
 
 ## 5. Routes
 

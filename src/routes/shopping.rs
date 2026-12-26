@@ -161,7 +161,7 @@ pub(super) fn routes() -> Vec<(Endpoint, MethodRouter<Live>)> {
         ),
         // ----- recipes on a list
         (
-            ep(WRITE, "Shopping lists: preview adding recipes", "POST", "/api/shopping/lists/{list}/preview", "shopping_lists_preview_add", "AddRequest {recipes: [{recipe, servings | factor, if_present, expand}], skip_staples} or {plan: {from, to, restore}, skip_staples}; writes nothing; Preview with preview_token (15 minutes), each line's aisle and effect (new, merge, extra, removed), questions, skipped staples and what the AI proposed (learned), with plan also what the build does with each entry; needs shopping_write, with plan also meal_plan_read"),
+            ep(WRITE, "Shopping lists: preview adding recipes", "POST", "/api/shopping/lists/{list}/preview", "shopping_lists_preview_add", "AddRequest {recipes: [{recipe, servings | factor, if_present, expand}], skip_staples} or {plan: {from, to, restore, shelf}, skip_staples}; writes nothing; Preview with preview_token (15 minutes), each line's aisle and effect (new, merge, extra, removed), questions, skipped staples and what the AI proposed (learned), with plan also what the build does with each entry; needs shopping_write, with plan also meal_plan_read"),
             post(|State(s): State<AppService>, actor: Actor_, granted: Granted_, Path(list): Path<String>, Json(b): Json<AddRequest>| async move {
                 if let Err(refusal) = plan_gate(&b, &granted) {
                     return refusal;

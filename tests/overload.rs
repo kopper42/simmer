@@ -130,6 +130,7 @@ fn the_long_routes_are_routes_of_the_table_and_none_is_forgotten() {
         ("GET", "/api/meal-plan/changes"),
         ("GET", "/api/meal-plan"),
         ("PATCH", "/api/meal-plan/entries/{id}"),
+        ("POST", "/api/meal-plan/batch"),
         ("POST", "/api/webhooks/forgejo"),
         ("GET", "/api/operations/{id}"),
         ("PUT", "/api/recipes/{id}"),

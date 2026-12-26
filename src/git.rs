@@ -956,15 +956,106 @@ pub const SSH_KEY_ENV: &str = "SIMMER_SSH_KEY";
 /// The environment variable that carries the known-hosts file's path to the `GIT_SSH_COMMAND` shell.
 pub const KNOWN_HOSTS_ENV: &str = "SIMMER_KNOWN_HOSTS";
 
-/// How one caller runs ssh and git, beyond what every caller shares (see [`apply_ssh`]).
+/// Every git process of the server starts here, so that none can leave a rule out:
+/// `git [-C <dir>]` with
+/// * `GIT_CONFIG_GLOBAL=/dev/null`: the service account's own git configuration
+///   (`~/.gitconfig`, `~/.config/git/config`) never applies. In the container image the
+///   account's home is the data directory, and a configuration file there could name programs
+///   for git to run. The system's configuration (`/etc/gitconfig`) still applies;
+/// * no prompt on a terminal, no standard input, and the process is killed when its future
+///   is dropped (a timeout).
+///
+/// The caller adds its `-c` settings and then the subcommand. A test reads the source and
+/// fails when git is started anywhere else.
+pub fn command(dir: Option<&Path>) -> Command {
+    let mut c = Command::new("git");
+    if let Some(d) = dir {
+        c.arg("-C").arg(d);
+    }
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).kill_on_drop(true);
+    c
+}
+
+/// The environment variables that carry the user name and token of [`HttpsToken`] to its
+/// credential helper.
+const HTTPS_USER_ENV: &str = "SIMMER_GIT_HTTPS_USERNAME";
+const HTTPS_TOKEN_ENV: &str = "SIMMER_GIT_HTTPS_TOKEN";
+
+/// The user name `storage.https_username` stands for when neither it nor the address names one.
+pub const DEFAULT_HTTPS_USERNAME: &str = "git";
+
+/// The token for a recipe store reached over https (`storage.https_token_file`), and the one
+/// server it is for. git asks for it through a credential helper that exists only on the
+/// command line of the server's own git processes and reads the values from their
+/// environment, so the token is never in an address, an argument or a file git writes. The
+/// helper is tied to the scheme, host and port of `storage.repo_url`: another host (a
+/// redirect, an address typed into the store test) never gets it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpsToken {
+    /// `https://host[:port]`, as git matches `credential.<url>.helper`.
+    scope: String,
+    username: String,
+    token: String,
+}
+
+impl std::fmt::Debug for HttpsToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpsToken").field("scope", &self.scope).field("username", &self.username).field("token", &"***").finish()
+    }
+}
+
+impl HttpsToken {
+    /// The token for `repo_url`, or why it cannot be used there (a sentence for a warning at
+    /// start). `username`: the setting, when set; else the user name of the address, else
+    /// [`DEFAULT_HTTPS_USERNAME`]. The token is sent over https only, or over http to this
+    /// machine itself.
+    pub fn for_store(repo_url: &str, username: Option<&str>, token: &str) -> Result<Self, String> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err("the token is empty".into());
+        }
+        if token.chars().any(|c| c.is_control()) {
+            return Err("the token contains a line break or another control character".into());
+        }
+        let Ok(remote::Remote::Http { scheme, url }) = remote::parse(repo_url) else {
+            return Err("storage.repo_url is not an https:// address, so the token is not used".into());
+        };
+        let host = url.host_str().unwrap_or_default();
+        let this_machine = host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if scheme != "https" && !this_machine {
+            return Err("storage.repo_url is an http:// address: the token would cross the network unencrypted, so it is not used. Use https://".into());
+        }
+        let username = match username.map(str::trim).filter(|u| !u.is_empty()) {
+            Some(u) => u,
+            None if !url.username().is_empty() => url.username(),
+            None => DEFAULT_HTTPS_USERNAME,
+        };
+        if username.chars().any(|c| c.is_control()) {
+            return Err("storage.https_username contains a control character".into());
+        }
+        let scope = match url.port() {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None => format!("{scheme}://{host}"),
+        };
+        Ok(HttpsToken { scope, username: username.to_string(), token: token.to_string() })
+    }
+
+    /// Give `cmd` (from [`command`], before its subcommand) the helper. Every other helper,
+    /// such as one of the system's configuration, is switched off for it, so that it is this
+    /// token that is used.
+    pub fn apply(&self, cmd: &mut Command) {
+        // a constant text: the values are only in the environment of this one process
+        let helper = format!(r#"!f() {{ test "$1" = get || exit 0; printf 'username=%s\npassword=%s\n' "${HTTPS_USER_ENV}" "${HTTPS_TOKEN_ENV}"; }}; f"#);
+        cmd.args(["-c", "credential.helper=", "-c"]).arg(format!("credential.{}.helper={helper}", self.scope));
+        cmd.env(HTTPS_USER_ENV, &self.username).env(HTTPS_TOKEN_ENV, &self.token);
+    }
+}
+
+/// How one caller runs ssh, beyond what every caller shares (see [`apply_ssh`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SshOptions {
     /// `-o ConnectTimeout=<seconds>` for ssh.
     pub connect_timeout_secs: Option<u32>,
-    /// `GIT_CONFIG_GLOBAL=/dev/null`: the service account's own git configuration
-    /// (`~/.gitconfig`, `~/.config/git/config`) does not apply. Not for the server's own git,
-    /// whose https remote may be authenticated by a credential helper set there.
-    pub ignore_global_git_config: bool,
 }
 
 /// The `GIT_SSH_COMMAND` value. git runs it through `sh -c`, so it is a constant text: the
@@ -999,9 +1090,6 @@ pub fn apply_ssh(cmd: &mut Command, key: Option<&Path>, known_hosts: Option<&Pat
             Some(p) => cmd.env(name, p),
             None => cmd.env_remove(name),
         };
-    }
-    if opts.ignore_global_git_config {
-        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     }
 }
 
@@ -1076,9 +1164,10 @@ impl LockedRepo<'_> {
     }
 
     fn cmd(&self, args: &[&str], in_dir: bool) -> Command {
-        let mut c = Command::new("git");
-        if in_dir {
-            c.arg("-C").arg(&self.cfg.repo_dir);
+        let mut c = command(in_dir.then_some(self.cfg.repo_dir.as_path()));
+        // the token of an https store, for the one server the store is on
+        if let Some(t) = &self.cfg.git_https {
+            t.apply(&mut c);
         }
         // Paths are emitted raw (we also use -z everywhere) and commits are never
         // signed. (Hooks are skipped with --no-verify on commit/push; overriding
@@ -1086,16 +1175,11 @@ impl LockedRepo<'_> {
         // GIT_CONFIG_PARAMETERS.)
         c.args(["-c", "core.quotepath=off", "-c", "commit.gpgsign=false"]);
         c.args(args);
-        // the service account's git configuration still applies here: an https remote may be
-        // authenticated by a credential helper set there (see `SshOptions`)
         apply_ssh(&mut c, self.cfg.git_ssh_key.as_deref(), self.cfg.git_known_hosts.as_deref(), SshOptions::default());
-        c.env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_AUTHOR_NAME", &self.cfg.author_name)
+        c.env("GIT_AUTHOR_NAME", &self.cfg.author_name)
             .env("GIT_AUTHOR_EMAIL", &self.cfg.author_email)
             .env("GIT_COMMITTER_NAME", &self.cfg.author_name)
-            .env("GIT_COMMITTER_EMAIL", &self.cfg.author_email)
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
+            .env("GIT_COMMITTER_EMAIL", &self.cfg.author_email);
         c
     }
 
@@ -2594,9 +2678,9 @@ impl LockedRepo<'_> {
 impl HistoryReader<'_> {
     fn cmd(&self, args: &[&str]) -> Command {
         note_git_spawn(self.dir, args.iter().find(|a| !a.starts_with('-')).copied().unwrap_or(""));
-        let mut c = Command::new("git");
-        c.arg("--no-optional-locks").arg("-C").arg(self.dir).args(["-c", "core.quotepath=off"]).args(args);
-        c.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        let mut c = command(Some(self.dir));
+        c.arg("--no-optional-locks").args(["-c", "core.quotepath=off"]).args(args);
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c
     }
 
@@ -2928,6 +3012,170 @@ impl HistoryReader<'_> {
 mod tests {
     use super::*;
 
+    // ----- one way to start git (S28, D1) -----
+
+    /// Every `.rs` file under `dir`.
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                rust_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn git_is_started_in_one_place_only() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        assert!(files.len() > 50, "the source was found");
+        let needle = ["Command::new(", "\"git\")"].concat();
+        let mut starts = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            // the file's own test module (at its end) may start git as it likes
+            let code = match text.find("\n#[cfg(test)]\nmod ") {
+                Some(at) => &text[..at],
+                None => &text[..],
+            };
+            for _ in code.matches(&needle) {
+                starts.push(f.strip_prefix(&src).unwrap().display().to_string());
+            }
+        }
+        assert_eq!(starts, ["git.rs"], "start git with `crate::git::command`, which keeps the service account's git configuration out");
+    }
+
+    fn envs_of(c: &Command) -> HashMap<String, Option<String>> {
+        c.as_std().get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect()
+    }
+
+    /// A configuration file in the account's home that names a program must not get it run.
+    #[tokio::test]
+    async fn the_accounts_git_configuration_never_applies() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join("ran");
+        let config = format!("[alias]\n\tsimmerprobe = !touch '{}'\n", marker.display());
+        std::fs::write(home.path().join(".gitconfig"), &config).unwrap();
+        std::fs::create_dir_all(home.path().join(".config/git")).unwrap();
+        std::fs::write(home.path().join(".config/git/config"), &config).unwrap();
+
+        // the file works as written: a plain git reads it
+        let plain = std::process::Command::new("git").arg("simmerprobe").env("HOME", home.path()).env_remove("XDG_CONFIG_HOME").env_remove("GIT_CONFIG_GLOBAL").output().unwrap();
+        assert!(plain.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&plain.stderr));
+        std::fs::remove_file(&marker).unwrap();
+
+        for dir in [None, Some(home.path())] {
+            let mut c = command(dir);
+            let envs = envs_of(&c);
+            assert_eq!(envs["GIT_CONFIG_GLOBAL"].as_deref(), Some("/dev/null"));
+            assert_eq!(envs["GIT_TERMINAL_PROMPT"].as_deref(), Some("0"));
+            let out = c.arg("simmerprobe").env("HOME", home.path()).env_remove("XDG_CONFIG_HOME").output().await.unwrap();
+            assert!(!out.status.success(), "git knows no such command");
+            assert!(!marker.exists(), "the alias of the account's configuration ran");
+        }
+    }
+
+    #[test]
+    fn the_https_token_is_for_one_server() {
+        let scope = |url: &str, user: Option<&str>| HttpsToken::for_store(url, user, " tok\n").map(|t| (t.scope, t.username, t.token));
+        let ok = |s: &str, u: &str| Ok((s.to_string(), u.to_string(), "tok".to_string()));
+        assert_eq!(scope("https://git.example.org/me/recipes.git", None), ok("https://git.example.org", "git"));
+        assert_eq!(scope("https://git.example.org:8443/me/recipes.git", Some("me")), ok("https://git.example.org:8443", "me"));
+        assert_eq!(scope("https://me@git.example.org/r.git", None), ok("https://git.example.org", "me"));
+        assert_eq!(scope("https://me@git.example.org/r.git", Some("other")), ok("https://git.example.org", "other"));
+        assert_eq!(scope("https://[2001:db8::1]/r.git", None), ok("https://[2001:db8::1]", "git"));
+        // plain http only to this machine
+        assert_eq!(scope("http://127.0.0.1:3000/r.git", None), ok("http://127.0.0.1:3000", "git"));
+        assert_eq!(scope("http://localhost/r.git", None), ok("http://localhost", "git"));
+        assert!(scope("http://git.example.org/r.git", None).unwrap_err().contains("unencrypted"));
+        for other in ["ssh://git@git.example.org/r.git", "git@git.example.org:r.git", "file:///srv/recipes.git", "ext::sh -c id"] {
+            assert!(scope(other, None).unwrap_err().contains("not an https:// address"), "{other}");
+        }
+        assert!(HttpsToken::for_store("https://h/r.git", None, "  ").is_err());
+        assert!(HttpsToken::for_store("https://h/r.git", None, "a\nb").is_err());
+        // the token is in the environment of the process only, and not in what is printed
+        let t = HttpsToken::for_store("https://git.example.org/r.git", None, "s3cret-token").unwrap();
+        assert!(!format!("{t:?}").contains("s3cret"));
+        let mut c = command(None);
+        t.apply(&mut c);
+        let args: Vec<_> = c.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..3], ["-c", "credential.helper=", "-c"]);
+        assert!(args[3].starts_with("credential.https://git.example.org.helper=!"), "{args:?}");
+        assert!(!args.concat().contains("s3cret"), "{args:?}");
+        assert_eq!(envs_of(&c)[HTTPS_TOKEN_ENV].as_deref(), Some("s3cret-token"));
+    }
+
+    /// A web server that wants a password: it answers 401 until a request carries one, and
+    /// reports the `Authorization` header of every request.
+    fn password_server() -> (u16, std::sync::mpsc::Receiver<Option<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && s.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let auth = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.trim().to_string()));
+                let answer = match auth {
+                    None => "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"recipes\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    Some(_) => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                };
+                let _ = s.write_all(answer.as_bytes());
+                if tx.send(auth).is_err() {
+                    break;
+                }
+            }
+        });
+        (port, rx)
+    }
+
+    /// The real git, asked for a password by a server, gets the token from the helper when
+    /// the server is the store's, and nothing when it is another one.
+    #[tokio::test]
+    async fn git_sends_the_https_token_to_the_stores_server_only() {
+        use base64::Engine;
+        let (port, seen) = password_server();
+        let url = format!("http://127.0.0.1:{port}/me/recipes.git");
+        let run = |token: HttpsToken| {
+            let url = url.clone();
+            async move {
+                let mut c = command(None);
+                token.apply(&mut c);
+                c.args(["ls-remote", "--", &url]).env_remove("http_proxy").env_remove("HTTP_PROXY").env_remove("all_proxy").env_remove("ALL_PROXY").env("GIT_ASKPASS", "/bin/false");
+                tokio::time::timeout(Duration::from_secs(60), c.output()).await.unwrap().unwrap()
+            }
+        };
+        let drain = || {
+            let mut v = Vec::new();
+            while let Ok(a) = seen.recv_timeout(Duration::from_millis(300)) {
+                v.push(a);
+            }
+            v
+        };
+
+        let out = run(HttpsToken::for_store(&url, Some("cook"), "s3cret-token").unwrap()).await;
+        let requests = drain();
+        let expected = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("cook:s3cret-token"));
+        assert!(requests.iter().any(|a| a.as_deref() == Some(expected.as_str())), "{requests:?} {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("s3cret"), "the token is not in git's words");
+
+        // the same token, set for a store on another port: this server gets no password
+        let elsewhere = format!("http://127.0.0.1:{}/me/recipes.git", if port == 1 { 2 } else { 1 });
+        let out = run(HttpsToken::for_store(&elsewhere, Some("cook"), "s3cret-token").unwrap()).await;
+        assert!(!out.status.success());
+        let requests = drain();
+        assert!(!requests.is_empty() && requests.iter().all(|a| a.is_none()), "{requests:?}");
+    }
+
     // ----- the ssh command (S1) -----
 
     /// File names a recipe import can create, with what a shell would run.
@@ -2937,7 +3185,7 @@ mod tests {
     fn the_ssh_command_text_holds_no_part_of_a_path() {
         for key in [true, false] {
             for kh in [true, false] {
-                for opts in [SshOptions::default(), SshOptions { connect_timeout_secs: Some(10), ignore_global_git_config: true }] {
+                for opts in [SshOptions::default(), SshOptions { connect_timeout_secs: Some(10) }] {
                     let line = ssh_command_line(key, kh, opts);
                     // the text is fixed by what is set, whatever the paths are
                     assert!(line.starts_with("ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"), "{line}");
@@ -2960,14 +3208,12 @@ mod tests {
             assert!(!line.contains("pwned") && !line.contains(p), "{line}");
             assert_eq!(envs[SSH_KEY_ENV].as_deref(), Some(*p));
             assert_eq!(envs[KNOWN_HOSTS_ENV].as_deref(), Some(*p));
-            assert!(!envs.contains_key("GIT_CONFIG_GLOBAL"), "the server's own git keeps the account's git configuration");
         }
         // no path: the variables are removed, not inherited
         let mut c = Command::new("git");
-        apply_ssh(&mut c, None, None, SshOptions { ignore_global_git_config: true, ..Default::default() });
+        apply_ssh(&mut c, None, None, SshOptions::default());
         let envs: HashMap<_, _> = c.as_std().get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
         assert_eq!((envs[SSH_KEY_ENV].as_deref(), envs[KNOWN_HOSTS_ENV].as_deref()), (None, None));
-        assert_eq!(envs["GIT_CONFIG_GLOBAL"].as_deref(), Some("/dev/null"));
     }
 
     /// git runs `GIT_SSH_COMMAND` through `sh -c`. Run the real git with the real builder and an
@@ -2998,7 +3244,7 @@ mod tests {
             let _ = std::fs::remove_file(&args_file);
             let mut c = Command::new("git");
             c.args(["ls-remote", "--heads", "--", "ssh://git@127.0.0.1:1/me/recipes.git"]);
-            apply_ssh(&mut c, Some(Path::new(p)), Some(Path::new(p)), SshOptions { connect_timeout_secs: Some(10), ignore_global_git_config: true });
+            apply_ssh(&mut c, Some(Path::new(p)), Some(Path::new(p)), SshOptions { connect_timeout_secs: Some(10) });
             c.env("PATH", &path_var).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             let out = c.output().await.expect("git runs");
             assert!(!out.status.success());

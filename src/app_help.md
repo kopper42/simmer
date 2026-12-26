@@ -30,7 +30,15 @@ Simmer is a recipe collection that runs on the household's own server. Recipes a
 
 ## Home: Ask
 <!-- needs: ask -->
-The Ask button on Home answers general cooking questions and questions about using Simmer. It does not see the recipes in the collection. For a question about one recipe, open the recipe and use its own Ask button. Asking needs a login and the permission to use AI.
+The Ask button on Home answers general cooking questions and questions about using Simmer. For a question about one recipe, open the recipe and use its own Ask button. Asking needs a login and the permission to use AI.
+
+## Home: Ask and the meal plan
+<!-- needs: ask, meal_plan -->
+For someone who may see the meal plan, Home's Ask also sees it: "Sometime" and the days from yesterday to two weeks ahead, with servings, ticks and notes. So it can answer "What is for dinner on Thursday?". It only reads the plan. Every question asked there carries the plan to the AI service.
+
+## Home: today's meals
+<!-- needs: meal_plan, home_today -->
+A line at the top of Home shows today's recipes and leftovers from the meal plan. A recipe opens at its planned servings; "Meal plan" opens the plan. A ticked meal stays, quiet; ticking is done on the plan page. On a day without a meal the line is not there. An administrator switches it on in Settings → Meal plan ("Today's meals on Home").
 
 ## A recipe's page
 - At the top: title, description, time and servings, categories and tags. A saved variation says which recipe it was adapted from.
@@ -106,6 +114,7 @@ Nothing is saved until you press Save in the editor. A link to the original can 
 - From text: paste a recipe from anywhere and the AI turns it into a draft.
 - Web pages without recipe data are read by the AI too.
 - When the material holds several recipes, Simmer lists them: tick the ones you want. One opens in the editor; several are walked through one after another ("Save and next", Skip). "Draft as one recipe" keeps them together.
+- "Save as a recipe" under a recipe that Home's Ask wrote opens it as a draft.
 - AI drafts can be wrong: check them before saving.
 
 ## Adding from pictures
@@ -114,7 +123,7 @@ From a picture: take or upload photos of a recipe card, a cookbook page or a scr
 
 ## Adding from a video
 <!-- needs: video -->
-A link to a cooking video (YouTube, Instagram, TikTok, Facebook, Vimeo, Dailymotion) pasted into the web address field is read as a video and turned into a draft by the AI. Hashtags in the video's caption that name a category or tag the collection already has (#mealprep for "meal-prep", #soup for "Soups") are put on the draft; other hashtags are left out. A draft also opens with the category and tags the collection already has that fit the recipe, marked as suggested with a dashed outline; remove one with its ×, or all of them with "Remove all" in the notice above the form.
+A link to a cooking video (YouTube, Instagram, TikTok, Facebook, Dailymotion) pasted into the web address field is read as a video and turned into a draft by the AI. Hashtags in the video's caption that name a category or tag the collection already has (#mealprep for "meal-prep", #soup for "Soups") are put on the draft; other hashtags are left out. A draft also opens with the category and tags the collection already has that fit the recipe, marked as suggested with a dashed outline; remove one with its ×, or all of them with "Remove all" in the notice above the form.
 
 ## The editor
 "Edit" (the pencil button on a recipe's page, before the More actions menu) or a new recipe opens the editor: "About" (title, description, servings, times, source, author, categories, tags, pictures) and "Ingredients and steps" written in Cooklang, with an insert toolbar and a help disclosure that explains the notation (for example: Cook @spaghetti{200%g} in a #large pot{} for ~{9%minutes}.). A live preview shows the result (on a phone, switch between Form and Preview). "Suggestions" under the steps point out possible mistakes but never block saving. Pictures can be uploaded in the Pictures section or placed in a step with the toolbar's Picture button. Leaving with unsaved changes asks first.
@@ -158,15 +167,25 @@ When an administrator turns on offline use (Settings → Shopping lists; the ser
 
 ## Meal plan
 <!-- needs: meal_plan -->
-- The meal plan (the calendar icon in the top bar, or Meal plan in the menu) shows two weeks, this week and the next, with Previous, Next and Today (they move one week at a time). On a wide screen each week is a row of seven days; on a phone the days are one list starting at today and running through next week ("Earlier this week" shows the days before). The plan is shared by the household. The first day of the week is set in Settings → Meal plan.
-- "Add" at the foot of a day: search for a recipe (before you type it shows the recipes planned lately), or choose "A note instead" for a day without a recipe ("Eating out"). A recipe is added with its own servings.
-- From a recipe: its More menu has "Add to meal plan", with the next 14 days and the servings.
-- A card's menu: Open recipe and Cook (both at the planned servings), Change servings, Move, "Leftovers on another day", Remove. Leftovers are eaten but not bought again, and are never on a day before their meal; a meal cannot be moved past its leftovers (move the leftovers first).
-- Move: the Move dialog picks the day and the place among that day's cards (it also changes the order within a day). With a mouse on a wide screen a card can also be dragged to another day or place; Escape puts it back. After a move or a remove, Undo puts it back.
+- The meal plan (the calendar icon in the top bar, or Meal plan in the menu) shows seven days in a row, starting on any day. It opens on today, or on yesterday when yesterday has a meal or leftovers not ticked. The arrows move a day or a week (a week jumps to the first day of the week, set in Settings → Meal plan); Today puts today first. On a phone the days are one list.
+- "Sometime" (the shelf, above the days) holds meals without a day. A shelf card's menu has "Cooked today" (it goes to today, ticked), Move and Remove. A meal moved to the shelf loses its leftovers and its tick; Undo brings them back.
+- "Add" on a day or the shelf: search for a recipe, or on a day "A note instead" ("Eating out"). A recipe's More menu has "Add to meal plan", with "Sometime", the next 14 days and the servings.
+- The round tick on a card marks a meal cooked or leftovers eaten; press it again to take it away. The × in a card's corner (under the mouse or with keyboard focus) removes it.
+- A card's menu: Open recipe and Cook (both at the planned servings), Change servings, Cooked or Eaten, Move, To the shelf, "Shift from here", "Leftovers on another day", Edit note, Remove. Leftovers are eaten but not bought again and are never before their meal; a meal cannot be moved past its leftovers.
+- Shifting: "Shift uncooked meals a day" in the page's More menu moves every unticked meal from today on one day later; "Shift from here" on a card does it from that card. When a free day comes before the last meal, it asks whether to stop there or move everything. Notes and ticked meals stay. Undo puts all of it back.
+- Move picks the day (or "Sometime") and the place among its cards. With a mouse on a wide screen a card can be dragged instead; Escape puts it back.
+
+## The meal plan in a calendar app
+<!-- needs: meal_plan, meal_plan_feed -->
+"Calendar feed…" in the meal plan's More menu shows a private address that a calendar app subscribes to. Each meal, leftovers and note with a day is an all-day event; the shelf is not in it, and changing an event in the calendar changes nothing in Simmer. "Add to calendar" opens Calendar on an iPhone, an iPad or a Mac, and a phone's camera can scan the code. On Android, add the address in Google Calendar on its web page, under "From URL". Whoever has the address can read the plan without logging in. An administrator turns the feed on, sets how many past days it keeps and can replace the address (the old one stops for everyone) in Settings → Meal plan.
+
+## Meal plan suggestions by AI
+<!-- needs: meal_plan, plan_suggest -->
+"Suggest meals for free days…" in the meal plan's More menu asks an AI model to pick meals from your recipes for the free days shown (days without a meal, leftovers or a note, from today on), or for the shelf when every day is planned. The dialog has "What are you after?" ("Three quick dinners, one vegetarian."; empty means any meals that fit), "Use up" (what you have at home) and two ticks: prefer recipes that share ingredients with this week's meals, and leave out what was planned in the last 4 weeks. Cancel stops it. Each free day gets a dashed card with the reason. Nothing is planned until you keep it: Keep, Keep all (one Undo) or Discard. Other shows more ideas for the day. A day's picker has "Suggest something for Sunday" above its search. "Suggest" can add new dishes or offer only new ones; "Make a draft" opens the editor, and saving plans it.
 
 ## Shopping list from the meal plan
 <!-- needs: meal_plan, shopping_lists -->
-"Build shopping list" on the meal plan puts the recipes of the week (or of other days you choose) on a list. It shows what it will do first, as "Add to list" does. Leftovers and notes add nothing. Running it again updates the list: recipes taken off the plan come off, new ones are added, changed servings follow. A recipe removed from the list by hand, or bought and cleared, stays off unless you tick it in the dialog. On the list each such recipe shows its day.
+"Build shopping list" on the meal plan puts the recipes of the seven days shown (from today when today is among them, or other days you choose) on a list, after showing what it will do. Leftovers and notes add nothing. Running it again updates the list: recipes taken off the plan come off, new ones are added, changed servings follow. A recipe removed from the list by hand, or bought and cleared, stays off unless you tick it in the dialog. On the list each such recipe shows its day. "Meals on the shelf", ticked at first, adds the shelf's meals; they show "Sometime". Cooked meals are not added, and one already on the list stays. Ticking a meal that still has lines to buy asks: "Remove from the list" or "Keep".
 
 ## AI assistants (MCP)
 <!-- needs: mcp -->

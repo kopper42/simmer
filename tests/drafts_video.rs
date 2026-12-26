@@ -18,6 +18,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use simmer::config::Config;
 use simmer::draft::fetch::FetchSettings;
+use simmer::draft::video::{VIMEO_LOGIN, YOUTUBE_REFUSAL};
 use simmer::draft::DraftRequest;
 use simmer::routes;
 use simmer::service::AppService;
@@ -187,6 +188,9 @@ async fn page_server() -> Pages {
         .route("/ld-graph", get(html(LD_GRAPH)))
         .route("/ld-array", get(html(LD_ARRAY)))
         .route("/no-ld", get(html(NO_LD)))
+        // a second address of the recipe page, and a redirect to a page that is gone
+        .route("/moved", get(|| async { axum::response::Redirect::temporary("/ld-graph") }))
+        .route("/go", get(|| async { axum::response::Redirect::temporary("/gone") }))
         .route("/thumb.jpg", get(|| async { ([("content-type", "image/jpeg")], jpeg()) }))
         .route("/missing.jpg", get(|| async { (StatusCode::NOT_FOUND, [("content-type", "text/html")], "<p>nope</p>") }))
         .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
@@ -245,8 +249,12 @@ async fn model_server(respond: impl Fn(usize) -> Value + Send + Sync + 'static) 
 fn confit_recipe() -> Value {
     json!({"recipe": {"title": "Garlic Confit", "description": null, "servings": null, "prep_minutes": null, "cook_minutes": null,
         "source": "somewhere else", "tags": [], "categories": [],
-        "body": "Peel @garlic{3%heads} and cover with @olive oil{300%ml}.\n\nCook gently for ~{40%minutes}.\n"}, "warnings": []})
+        "body": "Peel @garlic{3%heads} and cover with @olive oil{300%ml}.\n\nCook gently for ~{40%minutes} and add @salt.\n"}, "warnings": []})
 }
+
+/// The first warning of an AI draft from a video with few ingredients or no amounts.
+const FRAGMENT_WARNING: &str = "The video gives only part of a recipe (few ingredients or no amounts); treat this draft as a starting point.";
+const NO_RECIPE: &str = "no recognisable recipe was found in the video's description or transcript";
 
 // ----- service and requests -------------------------------------------------------------------
 
@@ -661,6 +669,9 @@ async fn video_thumbnail_becomes_the_draft_picture() {
     cfg.llm_base_url_fallback = String::new();
     cfg.images.pending_dir = Some(pending.path().join("pending"));
     let svc = AppService::connect(cfg).await.expect("connect + migrate test database");
+    // a picture another test left in this database's index would count as "in the collection
+    // already" and not be kept as a pending one
+    simmer::db::testing::truncate(&svc.pool, &["image_files"], "RESTART IDENTITY CASCADE").await;
     // only the stub's own address is allowed
     let fetch = local_only();
     let req: DraftRequest = serde_json::from_value(json!({"source": "url", "url": "https://www.youtube.com/shorts/Thumb000001"})).unwrap();
@@ -771,10 +782,15 @@ async fn one_linked_recipe_page_is_used_without_the_model() {
     assert_eq!(v["model"], Value::Null);
     assert_eq!(v["draft"]["title"], "Weekend Pancakes");
     assert_eq!(v["draft"]["source"], page, "the page (without utm_ parameters) is the source");
+    assert_eq!(v["draft"]["author"], "Simmer Kitchen", "the page names no author: the video's channel");
     assert_eq!(warnings(&v)[0], format!("Taken from the recipe page linked in the video description: {page}."));
     assert!(!warnings(&v).iter().any(|w| w == VIDEO_WARNING), "not an AI draft from the video");
     assert_eq!(model.count(), 0, "no model call");
     assert_eq!((pages.hits_of("/ld-graph"), pages.hits_of("/no-ld")), (1, 1), "both candidate links were read");
+    // the same page asked for directly has no author
+    let (st, v) = draft(&svc, json!({"source": "url", "url": page})).await;
+    assert_eq!((st, v["method"].as_str()), (StatusCode::OK, Some("structured_data")), "{v}");
+    assert_eq!(v["draft"]["author"], Value::Null, "{v}");
 
     // the same without a model configured: the linked page still works
     let yt2 = FakeYtdlp::writing(&info, None);
@@ -824,15 +840,68 @@ async fn two_linked_recipe_pages_are_choices_and_a_pick_drafts_one() {
     assert_eq!((v["kind"].as_str(), v["method"].as_str()), (Some("draft"), Some("structured_data")), "{v}");
     assert_eq!(v["draft"]["title"], "Garlic Toast");
     assert_eq!(v["draft"]["source"], b);
+    // credited like a single linked page: the channel as author, and where it was taken from
+    assert_eq!(v["draft"]["author"], "Simmer Kitchen", "{v}");
+    assert_eq!(warnings(&v)[0], format!("Taken from the recipe page linked in the video description: {b}."));
     assert_eq!(yt.calls().len(), 1);
     assert_eq!(pages.hits.lock().unwrap()[before..], ["/ld-array".to_string()]);
     assert_eq!(model.count(), 0);
+    // a page that was not among the choices is drafted as a page of its own
+    let other = json!({"title": "Pancakes", "url": format!("{}/ld-graph?x=1", pages.base)});
+    let (st, o) = draft(&svc, json!({"source": "url", "url": url, "pick": other})).await;
+    assert_eq!((st, &o["draft"]["author"]), (StatusCode::OK, &Value::Null), "{o}");
+    assert!(!warnings(&o).iter().any(|w| w.starts_with("Taken from the recipe page")), "{o}");
 
     // two pages without `choices`: the model reads the video
     let (st, v) = draft(&svc, json!({"source": "url", "url": url})).await;
     assert_eq!((st, v["method"].as_str()), (StatusCode::OK, Some("ai")), "{v}");
     assert_eq!(model.count(), 1);
     assert_eq!(yt.calls().len(), 1, "from the cache");
+}
+
+#[tokio::test]
+async fn two_links_to_the_same_recipe_page_are_one_page() {
+    let pages = page_server().await;
+    let page = format!("{}/ld-graph", pages.base);
+    // a second address that leads to the same page, ahead of the page's own
+    let desc = format!("Recipe: {}/moved
+Printable: {page}", pages.base);
+    let info = info_json("Links000002", &desc, None, None, json!([]), false);
+    let yt = FakeYtdlp::writing(&info, None);
+    let model = model_server(|_| confit_recipe()).await;
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    for choices in [true, false] {
+        let (st, v) = draft(&svc, json!({"source": "url", "url": "https://youtu.be/Links000002", "choices": choices})).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!((v["kind"].as_str(), v["method"].as_str()), (Some("draft"), Some("structured_data")), "no choice between a page and itself: {v}");
+        assert_eq!(v["draft"]["source"], page);
+    }
+    assert_eq!(model.count(), 0);
+}
+
+#[tokio::test]
+async fn recipe_pages_that_are_not_used_are_named_when_the_model_finds_no_recipe() {
+    let pages = page_server().await;
+    let (a, b) = (format!("{}/ld-graph", pages.base), format!("{}/ld-array", pages.base));
+    let model = model_server(|_| json!({"recipe": null, "reason": "only a teaser"})).await;
+    // one recipe page beside a video of two recipes: the model reads the video
+    let info = info_json("Named000001", &format!("About: {}/no-ld\nPancakes: {a}", pages.base), None, None, two_chapters(), false);
+    let yt = FakeYtdlp::writing(&info, Some(&fixture_vtt()));
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (st, v) = draft(&svc, json!({"source": "url", "url": "https://youtu.be/Named000001"})).await;
+    assert_eq!((st, code(&v)), (StatusCode::UNPROCESSABLE_ENTITY, "no_recipe_found"), "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        format!("{NO_RECIPE}. The caption links to {a} and {}/no-ld; the recipe may be on one of those pages: add it by its address.", pages.base),
+        "the recipe page first"
+    );
+    // two recipe pages without `choices`
+    let info = info_json("Named000002", &format!("Pancakes: {a}\nToast: {b}"), None, None, json!([]), false);
+    let yt = FakeYtdlp::writing(&info, None);
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (st, v) = draft(&svc, json!({"source": "url", "url": "https://youtu.be/Named000002"})).await;
+    assert_eq!((st, code(&v)), (StatusCode::UNPROCESSABLE_ENTITY, "no_recipe_found"), "{v}");
+    assert_eq!(v["error"]["message"], format!("{NO_RECIPE}. The caption links to {a} and {b}; the recipe may be on one of those pages: add it by its address."));
 }
 
 // ----- 5. errors and features -----------------------------------------------------------------
@@ -858,6 +927,155 @@ async fn ytdlp_error_is_502_with_a_short_message_without_query_strings() {
     let (st, _) = draft(&svc, json!({"source": "url", "url": "https://youtu.be/Error000001"})).await;
     assert_eq!(st, StatusCode::BAD_GATEWAY);
     assert_eq!(yt.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn youtubes_bot_refusal_is_plain_and_pauses_youtube() {
+    let dir = tempfile::tempdir().unwrap();
+    let info_file = dir.path().join("info.json");
+    std::fs::write(&info_file, info_json("ignored0000", "Garlic confit: 3 heads of garlic, 300 ml olive oil.", None, None, json!([]), false).to_string()).unwrap();
+    // one video is read; every other one is refused as YouTube refuses a server it takes for a bot
+    let yt = FakeYtdlp::script_in(
+        dir,
+        &format!(
+            "case \"$id\" in Cache*) cp '{}' \"$dir/$id.info.json\"; exit 0;; esac\necho \"ERROR: [youtube] $id: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication. See https://github.com/yt-dlp/yt-dlp/wiki/FAQ?x=1 for how\" >&2\nexit 1",
+            info_file.display()
+        ),
+    );
+    let model = model_server(|_| confit_recipe()).await;
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (st, _) = draft(&svc, json!({"source": "url", "url": "https://youtu.be/Cache000001"})).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, v) = draft(&svc, json!({"source": "url", "url": "https://youtu.be/Botxx000001"})).await;
+    assert_eq!((st, code(&v)), (StatusCode::BAD_GATEWAY, "fetch_failed"), "{v}");
+    assert_eq!(v["error"]["message"], YOUTUBE_REFUSAL, "plain words, no yt-dlp text");
+    assert_eq!(yt.calls().len(), 2);
+    // the pause: another YouTube video is answered at once, without running yt-dlp
+    for url in ["https://youtu.be/Botxx000002", "https://www.youtube.com/watch?v=Botxx000001"] {
+        let (st, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+        assert_eq!((st, code(&v)), (StatusCode::BAD_GATEWAY, "fetch_failed"), "{v}");
+        assert_eq!(v["error"]["message"], YOUTUBE_REFUSAL);
+    }
+    assert_eq!(yt.calls().len(), 2, "yt-dlp is not run while YouTube is paused");
+    // a video in the cache is still answered
+    let (st, v) = draft(&svc, json!({"source": "url", "url": "https://youtu.be/Cache000001"})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // other sites are not paused (and the same words from them are not YouTube's refusal)
+    let (st, v) = draft(&svc, json!({"source": "url", "url": "https://www.facebook.com/reel/1834574887663460"})).await;
+    assert_eq!((st, code(&v)), (StatusCode::BAD_GATEWAY, "fetch_failed"), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("the video could not be read: "), "{v}");
+    assert_eq!(yt.calls().len(), 3);
+    // the pause is the service's own: a new one runs yt-dlp again
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (st, _) = draft(&svc, json!({"source": "url", "url": "https://youtu.be/Botxx000002"})).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(yt.calls().len(), 4);
+}
+
+#[tokio::test]
+async fn vimeo_asking_for_a_login_is_said_plainly() {
+    for error in [
+        "ERROR: [vimeo] 76979871: Unable to download webpage: HTTP Error 401: Unauthorized (caused by <HTTPError 401: Unauthorized>)",
+        "ERROR: [vimeo] 76979871: Cannot download embed-only video without embedding URL. Please call yt-dlp with the URL of the embedding webpage instead",
+        "ERROR: [vimeo] 76979871: The web client only works when logged-in. Use --cookies",
+    ] {
+        let yt = FakeYtdlp::script(&format!("echo '{error}' >&2\nexit 1"));
+        let svc = service(Some(&yt), None, |_| {});
+        let (st, v) = draft(&svc, json!({"source": "url", "url": "https://vimeo.com/76979871"})).await;
+        assert_eq!((st, code(&v)), (StatusCode::BAD_GATEWAY, "fetch_failed"), "{v}");
+        assert_eq!(v["error"]["message"], VIMEO_LOGIN, "{error}");
+    }
+    // another Vimeo failure keeps yt-dlp's words
+    let yt = FakeYtdlp::script("echo 'ERROR: [vimeo] 76979871: Video unavailable' >&2\nexit 1");
+    let svc = service(Some(&yt), None, |_| {});
+    let (_, v) = draft(&svc, json!({"source": "url", "url": "https://vimeo.com/76979871"})).await;
+    assert_eq!(v["error"]["message"], "the video could not be read: [vimeo] 76979871: Video unavailable");
+}
+
+#[tokio::test]
+async fn no_recipe_in_a_video_names_the_links_or_the_captions_pointer() {
+    let pages = page_server().await;
+    let model = model_server(|_| json!({"recipe": null, "reason": "only a teaser"})).await;
+    let ask = |desc: String, id: &'static str| {
+        let info = info_json(id, &desc, None, None, json!([]), false);
+        (FakeYtdlp::writing(&info, None), format!("https://youtu.be/{id}"))
+    };
+    // a page without recipe data and a link hub: both named, without the query string
+    let (yt, url) = ask(format!("Teaser! Recipe: {}/no-ld?token=SECRET123\nAll links: https://linktr.ee/simmer\nlink in bio", pages.base), "NoRcp000001");
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (st, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+    assert_eq!((st, code(&v)), (StatusCode::UNPROCESSABLE_ENTITY, "no_recipe_found"), "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        format!("{NO_RECIPE}. The caption links to {}/no-ld and https://linktr.ee/simmer; the recipe may be on one of those pages: add it by its address.", pages.base)
+    );
+    assert!(!v.to_string().contains("SECRET123"));
+    assert_eq!(pages.hits_of("/no-ld"), 1);
+    // a link that could not be fetched counts too
+    let (yt, url) = ask(format!("Recipe: {}/gone", pages.base), "NoRcp000002");
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (_, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+    assert_eq!(v["error"]["message"], format!("{NO_RECIPE}. The caption links to {}/gone; the recipe may be on that page: add it by its address.", pages.base));
+    // a link that leads on to a page that cannot be read: the address finally asked is named
+    let (yt, url) = ask(format!("Recipe: {}/go", pages.base), "NoRcp000005");
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (_, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+    assert_eq!(v["error"]["message"], format!("{NO_RECIPE}. The caption links to {}/gone; the recipe may be on that page: add it by its address.", pages.base));
+    // an address the server does not fetch is not named either (private addresses are off here)
+    let (yt, url) = ask(format!("Recipe: {}/no-ld", pages.base), "NoRcp000006");
+    let svc = service(Some(&yt), Some(&model), |c| c.drafts.url_allow_private = false);
+    let before = pages.hits.lock().unwrap().len();
+    let (st, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+    assert_eq!((st, code(&v)), (StatusCode::UNPROCESSABLE_ENTITY, "no_recipe_found"), "{v}");
+    assert_eq!(v["error"]["message"], NO_RECIPE);
+    assert_eq!(pages.hits.lock().unwrap().len(), before, "not fetched");
+    // no link, but the caption says where the recipe is
+    let (yt, url) = ask("Comment “RECIPE” and I'll send it to you! https://www.instagram.com/simmer.kitchen/".into(), "NoRcp000003");
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (st, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+    assert_eq!((st, code(&v)), (StatusCode::UNPROCESSABLE_ENTITY, "no_recipe_found"), "{v}");
+    assert_eq!(
+        v["error"]["message"],
+        format!("{NO_RECIPE}. The caption says the recipe is elsewhere (in the creator's profile, in the comments, or sent on request), where this server cannot read it.")
+    );
+    // neither: the message as before
+    let (yt, url) = ask("Just a teaser.".into(), "NoRcp000004");
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (_, v) = draft(&svc, json!({"source": "url", "url": url})).await;
+    assert_eq!(v["error"]["message"], NO_RECIPE);
+}
+
+#[tokio::test]
+async fn a_fragment_is_marked_first_and_caption_titles_get_no_note() {
+    let two = |title: &str| {
+        let mut r = confit_recipe();
+        r["recipe"]["title"] = json!(title);
+        r["recipe"]["body"] = json!("Peel @garlic{3%heads} and cover with @olive oil{300%ml}.\n");
+        r
+    };
+    let model = model_server(move |n| match n {
+        0 => two("Garlic Confit"),
+        _ => two("Slow garlic confit"),
+    })
+    .await;
+    // YouTube: the fragment warning first, then the title note
+    let info = info_json("Frag0000001", DESCRIPTION, None, None, json!([]), false);
+    let yt = FakeYtdlp::writing(&info, None);
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (st, v) = draft(&svc, json!({"source": "url", "url": "https://youtu.be/Frag0000001"})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let w = warnings(&v);
+    assert_eq!(w[..2], [FRAGMENT_WARNING.to_string(), TITLE_NOTE.to_string()], "{w:?}");
+    assert_eq!(w.last().map(String::as_str), Some(VIDEO_WARNING), "{w:?}");
+    // TikTok: its title is the caption's first line, so no note
+    let yt = facebook_ytdlp("7716282466570407190", &site_info("TikTok", "7716282466570407190", "Garlic confit, slow and so..."));
+    let svc = service(Some(&yt), Some(&model), |_| {});
+    let (st, v) = draft(&svc, json!({"source": "url", "url": "https://www.tiktok.com/@a/video/7716282466570407190"})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["draft"]["title"], "Slow garlic confit");
+    let w = warnings(&v);
+    assert_eq!(w[0], FRAGMENT_WARNING, "{w:?}");
+    assert!(!w.iter().any(|w| w.starts_with("The model wrote this title")), "{w:?}");
 }
 
 #[tokio::test]

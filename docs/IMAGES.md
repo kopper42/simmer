@@ -88,7 +88,9 @@ follows `images` when both are new. Whole-file
 1. `POST /api/images` (or the MCP tool `images_upload`) with `{media_type, data (base64), thumb?}`.
    The server checks the declared type against the magic number (JPEG, PNG, WebP only; the
    picture is never re-encoded), reads width and height from the header, enforces the
-   limits and stores the bytes in the **pending area** (`SIMMER_IMAGES_PENDING_DIR`): a flat directory,
+   limits, removes the picture's hidden data (EXIF with the place a photo was taken, XMP and
+   the like; see "Hidden data" below; the pixel data stays byte for byte) and stores the
+   cleaned bytes in the **pending area** (`SIMMER_IMAGES_PENDING_DIR`): a flat directory,
    mode 0700, files 0600 named only from the hash, written to a temporary name, fsynced and
    renamed; symbolic links are never followed. Answer `201` with `pending: true`, or `200` with
    `pending: false` when the indexed repository already has the picture. Without `thumb`, the
@@ -212,6 +214,91 @@ is still there without one (the others are reported as `changed`). So a collecti
 hundreds of large pictures does not keep saves waiting while it is decoded. The commit is
 pushed and indexed like `gc-images`' (the incremental index step reads the new thumbnails'
 headers), so `thumb_url` appears in `GET /api/recipes` at once, without a full reindex.
+
+## Hidden data
+
+A photo straight from a phone or camera carries more than its pixels: EXIF fields with the
+camera, the time and often the **place it was taken** (GPS), a small embedded preview, XMP,
+IPTC captions, comments, and sometimes a second picture or a maker's data after the end of the
+image. A picture is served to everyone who may read the recipes (with the default access, to
+anyone), so the server removes all of this **before a picture is stored**, on every way in: the
+upload (`POST /api/images`, MCP `images_upload`, the web editor), a client's thumbnail, a URL
+draft's picture, the picture of a video draft, and pictures made by AI or kept from picture
+drafts (which are re-encoded anyway and come out unchanged). A picture is named by the SHA-256
+of the **cleaned** file, and the upload answer's `bytes` is its size.
+
+The picture is not re-encoded: the file's structure (JPEG segments, PNG chunks, WebP chunks) is
+walked and the compressed picture data is copied byte for byte, so there is no loss of quality,
+the decoded pixels are identical, and a picture over the decode limits is cleaned like any other.
+What the picture needs to look the same is kept:
+
+| Format | Kept | Removed |
+| --- | --- | --- |
+| JPEG | the frame, tables and scans; JFIF (APP0); the colour profile (APP2 `ICC_PROFILE`); Adobe (APP14, it tells the decoder the colour transform); the orientation, as an EXIF block that holds only it | the rest of EXIF (GPS, camera, times, the embedded preview), XMP and extended XMP, MPF, IPTC/Photoshop (APP13), other APPn segments, comments, everything after the end-of-image marker |
+| PNG | the image chunks (`IHDR`, `PLTE`, `IDAT`, `IEND`, `tRNS`), the colour chunks (`iCCP`, `sRGB`, `gAMA`, `cHRM`, `cICP`, `sBIT`, `mDCV`, `cLLI`), `pHYs`, `sCAL`, `bKGD`, animation (`acTL`, `fcTL`, `fdAT`); `eXIf` reduced to the orientation | text (`tEXt`, `zTXt`, `iTXt`, so XMP), `tIME`, the rest of `eXIf`, any other ancillary chunk, everything after `IEND` |
+| WebP | `VP8X` (its EXIF and XMP flags set to what is left), the picture (`VP8 `, `VP8L`, `ALPH`, `ANIM`, `ANMF`), the colour profile (`ICCP`); `EXIF` reduced to the orientation | `XMP `, the rest of `EXIF`, unknown chunks, everything after the RIFF data; the RIFF size is set anew |
+
+A file with nothing to remove is stored exactly as it came. A file whose structure contradicts
+itself (a marker where none can be, a segment shorter than its own header, an impossible length,
+an unknown PNG chunk that a decoder must understand) is refused with `400` and the fixed message
+"the file's structure cannot be read, so its hidden data (such as where a photo was taken)
+cannot be removed; save the picture again in an image program and upload that", rather than
+stored with data the server could not remove. Ordinary pictures never end there. A damaged EXIF
+block inside an otherwise sound file is removed whole (the orientation with it). A file that
+simply stops early (cut short) is read as far as it goes: the cut-off end belongs to its last
+segment or chunk, which goes when it is metadata and stays when it is picture data or a table,
+as earlier versions stored such files; only when that kept end holds the signature of metadata
+(EXIF, XMP, a PNG text chunk and the like: a damaged length rather than a cut) is the file
+refused.
+
+**Pictures already in the repository.** Pictures stored by an earlier version, pushed to the git
+server by hand, or brought in by an import (a backup archive keeps each picture under the name
+its recipes use; another app's export and a batch of web addresses are not cleaned on the way
+in either) still carry their hidden data. One
+command, once after upgrading (and again after such pictures came in):
+
+```bash
+simmer strip-picture-metadata --dry-run   # JSON: how many pictures, how many with hidden data, how many with a location
+simmer strip-picture-metadata             # cleans them in one commit (trailer Op-Type strip_picture_metadata)
+```
+
+The report:
+
+```json
+{ "dry_run": false, "pictures": 93, "with_hidden_data": 41, "with_location": 17,
+  "cleaned": [ { "path": "images/3f/3f2a….jpg", "new_path": "images/c8/c871….jpg", "location": true } ],
+  "recipes_updated": [ "Soups/Leek soup.cook" ],
+  "skipped": [ { "path": "images/9a/9a07….jpg", "reason": "damaged", "why": "…: a JPEG segment runs past the end of the file" } ],
+  "commit": "5d1e…" }
+```
+
+`pictures` counts each full picture with its thumbnail once (a thumbnail whose picture is not
+there counts on its own); `with_hidden_data` and `with_location` count those that carry any
+(in the picture or its thumbnail). A full picture's name is the hash of its content, so a
+cleaned picture gets a **new name**: its thumbnail moves with it (cleaned too), the old files
+are removed, and every `.cook` file that mentions the old name (main picture, gallery, original
+pictures, step pictures, anywhere in the text) is changed to the new one **in the same
+commit**. A thumbnail of a picture that has nothing to remove is cleaned under its own name.
+Nothing is risked: a picture is left exactly as it is, and listed in `skipped`, when its file
+is larger than the server reads or cannot be read (`unreadable`), when its structure cannot be
+followed or it is not what its name says (`damaged`), when a recipe mentions it other than by
+its picture path, in a file that is not UTF-8 text, or in one too large to check
+(`references`), or when the repository changed while the command ran (`changed`). The dry run
+does the same reading and checking, so it reports what the run will do. The locking is that of
+`make-thumbnails`: the lock is held to list, released while the pictures are read and cleaned
+one at a time (kept in a private temporary directory under the data directory), and taken again
+to check that every file is unchanged, find the references, write, commit, push and index. A
+second run finds nothing to do and commits nothing.
+
+**The repository's history is not rewritten.** The command, like every change Simmer makes,
+adds a commit: the original files, with their hidden data, stay in the recipe repository's
+history, and anyone who can read the repository (clone it, browse it on the git server) can
+still get them. Restoring an older version of a recipe, or a deleted recipe, brings back the
+picture as it was then. If the recipe repository is public or shared more widely than the
+recipes are, removing the originals for good means rewriting its history (for example with a
+history-rewriting tool, then force-pushing and having every clone fetched anew) or starting a
+fresh repository from the current files; that is the operator's own step, outside Simmer, and
+Simmer's index must be rebuilt afterwards (`rebuild-index.sh`, [OPERATIONS.md](OPERATIONS.md)).
 
 ## Serving
 

@@ -19,9 +19,15 @@
 //!   built here from the checked version, never taken from the answer. Requests are HTTPS only,
 //!   with a time limit and a size cap, and follow at most [`MAX_REDIRECTS`] redirects, each to
 //!   one of [`OFFICIAL_HOSTS`].
-//! * The program is checked against the release's `SHA2-256SUMS` while it is downloaded into a
-//!   fresh private staging directory, then run once with `--version`, which must print the
-//!   release's version. Only then does it move to `versions/<version>/`.
+//! * The release's `SHA2-256SUMS` is used only after its OpenPGP signature (`SHA2-256SUMS.sig`)
+//!   verifies over its exact bytes with yt-dlp's release key, compiled into Simmer, or the key
+//!   file named by `drafts.video_ytdlp_extra_key` ([`signature`]). There is no fallback to the
+//!   checksum alone: a missing or bad signature, or a named key file that cannot be used,
+//!   refuses the update and leaves the copy in use alone.
+//! * The program is checked against that checksum while it is downloaded into a fresh private
+//!   staging directory, then run once with `--version` ([`run`]: its own process group, output
+//!   read with a cap), which must print the release's version. Only then does it move to
+//!   `versions/<version>/`.
 //! * The switch is the rename of `state.json` (written to a temporary file, synced, renamed):
 //!   a crash leaves either the old or the new state. The copy that was active stays as the
 //!   previous one, for "Restore previous version"; older copies are removed when no video is
@@ -47,7 +53,6 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -58,6 +63,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{AppError, AppResult};
+
+pub mod run;
+pub mod signature;
 
 /// The repository releases come from.
 pub const OFFICIAL_REPO: &str = "yt-dlp/yt-dlp";
@@ -242,6 +250,9 @@ pub struct Upstream {
     pub allowed_hosts: Vec<String>,
     /// Plain HTTP allowed (tests only).
     pub allow_http: bool,
+    /// The release key the checksum file must be signed with (armored), besides the additional
+    /// key of the manager: [`signature::BUILTIN_KEY`] unless a test replaces it.
+    release_key: std::borrow::Cow<'static, str>,
 }
 
 impl Upstream {
@@ -252,6 +263,7 @@ impl Upstream {
             page_base: format!("https://github.com/{OFFICIAL_REPO}/releases/tag/"),
             allowed_hosts: OFFICIAL_HOSTS.iter().map(|h| h.to_string()).collect(),
             allow_http: false,
+            release_key: signature::BUILTIN_KEY.into(),
         }
     }
 
@@ -271,7 +283,16 @@ impl Upstream {
             page_base: format!("{base}/tag/"),
             allowed_hosts: vec![host],
             allow_http: true,
+            release_key: signature::BUILTIN_KEY.into(),
         }
+    }
+
+    /// The same upstream with another key in the place of yt-dlp's release key (tests, whose
+    /// releases are signed with a test key).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_release_key(mut self, armored: &str) -> Self {
+        self.release_key = armored.to_string().into();
+        self
     }
 
     fn allowed(&self, u: &url::Url) -> bool {
@@ -362,10 +383,32 @@ impl Upstream {
         Ok(Release { version: tag.to_string(), published_at, notes: clean_notes(v["body"].as_str().unwrap_or("")), url: format!("{}{tag}", self.page_base) })
     }
 
-    /// The expected SHA-256 of [`ASSET`] in `version`.
-    async fn expected_sha256(&self, client: &reqwest::Client, version: &str) -> AppResult<String> {
+    /// The expected SHA-256 of [`ASSET`] in `version`, from a checksum file whose signature
+    /// verifies with the release key or the key file `extra` ([`signature::verify_sums`]).
+    async fn expected_sha256(&self, client: &reqwest::Client, version: &str, extra: Option<&Path>) -> AppResult<String> {
         let resp = self.get(client, &format!("{}{version}/{SUMS_ASSET}", self.download_base), "application/octet-stream").await?;
         let body = Self::read_capped(resp, SUMS_MAX, "the checksum file").await?;
+        let refused = |r: signature::Refusal| AppError::Unprocessable { message: r.message().to_string(), reason: "ytdlp_signature_refused", path: None };
+        // never the checksum alone: no signature, no update
+        let sig = match self.get(client, &format!("{}{version}/{}", self.download_base, signature::SIG_ASSET), "application/octet-stream").await {
+            Ok(resp) => Self::read_capped(resp, signature::SIG_MAX, "the signature file").await,
+            Err(e) => Err(e),
+        };
+        let sig = sig.map_err(|e| {
+            tracing::warn!(version, error = %e, "yt-dlp: the signature of the checksum file could not be downloaded");
+            refused(signature::Refusal::Missing)
+        })?;
+        let (sums, key, extra) = (body.clone(), self.release_key.to_string(), extra.map(Path::to_path_buf));
+        let verified = tokio::task::spawn_blocking(move || signature::verify_sums(&sums, &sig, &key, extra.as_deref()))
+            .await
+            .map_err(|e| AppError::Internal(format!("signature check task failed: {e}")))?;
+        match verified {
+            Ok(fp) => tracing::info!(version, key = %fp, "yt-dlp: the checksum file's signature verifies"),
+            Err(r) => {
+                tracing::warn!(version, refusal = %r, "yt-dlp: update refused");
+                return Err(refused(r));
+            }
+        }
         let text = String::from_utf8_lossy(&body);
         sha_for(&text, ASSET).ok_or_else(|| AppError::BadGateway(format!("the checksum file of {version} has no line for {ASSET}")))
     }
@@ -603,6 +646,8 @@ pub struct YtdlpManager {
     /// HTTP server calls it), then the earliest time of a scheduled check.
     schedule: Mutex<Option<DateTime<Utc>>>,
     timing: RwLock<ScheduleTiming>,
+    /// `drafts.video_ytdlp_extra_key`: a file with one more key a release may be signed with.
+    extra_key: RwLock<Option<PathBuf>>,
 }
 
 impl std::fmt::Debug for YtdlpManager {
@@ -786,7 +831,19 @@ impl YtdlpManager {
             probes: Mutex::new(BTreeMap::new()),
             schedule: Mutex::new(None),
             timing: RwLock::new(ScheduleTiming::default()),
+            extra_key: RwLock::new(None),
         }
+    }
+
+    /// The additional key file a release may be signed with (`drafts.video_ytdlp_extra_key`);
+    /// `None`: only yt-dlp's release key. Read at every update, so a file put right is used at
+    /// the next one.
+    pub fn set_extra_key(&self, path: Option<PathBuf>) {
+        *self.extra_key.write().unwrap_or_else(|e| e.into_inner()) = path;
+    }
+
+    fn extra_key(&self) -> Option<PathBuf> {
+        self.extra_key.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Why the active managed copy of `state` may not run (missing, changed, not recorded);
@@ -1286,7 +1343,7 @@ impl YtdlpManager {
     async fn download_and_install(&self, up: &Upstream, v: &str, staging: &Path) -> AppResult<String> {
         self.step(|r| r.step = Step::Downloading);
         let client = up.client(DOWNLOAD_TIMEOUT)?;
-        let expected = up.expected_sha256(&client, v).await?;
+        let expected = up.expected_sha256(&client, v, self.extra_key().as_deref()).await?;
         let mut resp = up.get(&client, &format!("{}{v}/{ASSET}", up.download_base), "application/octet-stream").await?;
         let total = resp.content_length();
         if total.is_some_and(|t| t > PROGRAM_MAX) {
@@ -1476,6 +1533,12 @@ impl YtdlpManager {
         };
         let deno = deno_info(self).await;
         let managed = self.mode == UpdateMode::Managed;
+        let extra = self.extra_key();
+        let extra_key = match extra.as_deref().map(signature::read_key_file) {
+            None => Value::Null,
+            Some(Ok(k)) => json!({ "fingerprint": signature::fingerprint(&k), "problem": null }),
+            Some(Err(r)) => json!({ "fingerprint": null, "problem": r.message() }),
+        };
         json!({
             "enabled": base.is_some(),
             "mode": self.mode.as_str(),
@@ -1493,6 +1556,7 @@ impl YtdlpManager {
             "can_update": managed && running.is_none() && base.is_some(),
             "can_restore": managed && running.is_none() && previous.is_some(),
             "deno": deno,
+            "release_keys": { "builtin": signature::BUILTIN_FINGERPRINT, "extra": extra_key },
             "limits": { "program_max_bytes": PROGRAM_MAX, "release_json_max_bytes": RELEASE_JSON_MAX, "notes_max_chars": NOTES_MAX_CHARS, "max_redirects": MAX_REDIRECTS },
         })
     }
@@ -1553,48 +1617,30 @@ pub fn program_env(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Run `path args` without a shell, stdin closed, inside `timeout`; its standard output.
+/// Most output kept of a `--version` run, each of stdout and stderr: a version is one short line.
+const VERSION_OUTPUT_MAX: usize = 4096;
+
+/// Run `path args` the way a video is read ([`run::run_capped`]: no shell, stdin closed, its own
+/// process group killed when the run ends, output read with a cap of [`VERSION_OUTPUT_MAX`]),
+/// inside `timeout`; its standard output.
 async fn program_version(path: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut cmd = tokio::process::Command::new(path);
     // never the server's own settings for a program that was just downloaded
     program_env(&mut cmd);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut tries = 0;
-    let child = loop {
-        match cmd.spawn() {
-            // the file was just written and another thread's fork may still hold it open
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
-                tries += 1;
-                tokio::time::sleep(Duration::from_millis(20 * tries)).await;
+    cmd.args(args);
+    match run::run_capped(&mut cmd, timeout, VERSION_OUTPUT_MAX).await {
+        Err(run::RunError::Spawn(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(format!("it may not be run ({e}); is the data directory mounted with noexec?")),
+        Err(run::RunError::Spawn(e)) => Err(format!("it could not be started ({e})")),
+        Err(run::RunError::TimedOut) => Err(format!("it did not answer within {} seconds", timeout.as_secs())),
+        Ok(f) => match f.status {
+            Err(e) => Err(format!("it could not be run ({e})")),
+            Ok(st) if st.success() => Ok(String::from_utf8_lossy(&f.stdout).to_string()),
+            Ok(st) => {
+                let err = String::from_utf8_lossy(&f.stderr);
+                let line = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>();
+                Err(format!("it ended with {st}{}", if line.is_empty() { String::new() } else { format!(": {line}") }))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err(format!("it may not be run ({e}); is the data directory mounted with noexec?"));
-            }
-            Err(e) => return Err(format!("it could not be started ({e})")),
-            Ok(c) => break c,
-        }
-    };
-    let pid = child.id();
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(p) = pid.and_then(|p| i32::try_from(p).ok()) {
-                // SAFETY: killpg only sends a signal to the group this child leads
-                unsafe {
-                    libc::killpg(p, libc::SIGKILL);
-                }
-            }
-            Err(format!("it did not answer within {} seconds", timeout.as_secs()))
-        }
-        Ok(Err(e)) => Err(format!("it could not be run ({e})")),
-        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(4096)]).to_string()),
-        Ok(Ok(out)) => {
-            let err = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]);
-            let line = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>();
-            Err(format!("it ended with {}{}", out.status, if line.is_empty() { String::new() } else { format!(": {line}") }))
-        }
+        },
     }
 }
 
@@ -1779,6 +1825,68 @@ mod tests {
             assert!(m.job.lock().unwrap().running.is_none());
             assert!(m.try_begin().is_ok());
         }
+    }
+
+    /// A shell script at `dir/name`, runnable.
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// Is the process gone (or a zombie nobody reaped)? Looked at up to 50 times, 50 ms apart.
+    async fn gone(pid: &str) -> bool {
+        for _ in 0..50 {
+            match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+                Err(_) => return true,
+                Ok(stat) if stat.rsplit(')').next().unwrap_or("").trim_start().starts_with(['Z', 'X']) => return true,
+                Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_version_run_that_is_given_up_leaves_no_process_behind() {
+        // the program starts a child and both hang; the caller gives up the run (as a request
+        // that is abandoned does) before the time limit
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("child.pid");
+        let prog = script(dir.path(), "hangs", &format!("sleep 300 &\necho $! > '{}'\nsleep 300", pid.display()));
+        // boxed, so that dropping it drops the run itself
+        let mut run = Box::pin(program_version(&prog, &["--version"], Duration::from_secs(300)));
+        for _ in 0..200 {
+            if std::fs::read_to_string(&pid).is_ok_and(|p| !p.trim().is_empty()) {
+                break;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(20), &mut run).await;
+        }
+        let child = std::fs::read_to_string(&pid).expect("the program started its child");
+        drop(run);
+        assert!(gone(&child).await, "the child {child} of an abandoned version run is still running");
+
+        // and on the time limit
+        let pid2 = dir.path().join("child2.pid");
+        let prog = script(dir.path(), "hangs2", &format!("sleep 300 &\necho $! > '{}'\nsleep 300", pid2.display()));
+        let e = program_version(&prog, &["--version"], Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(e, "it did not answer within 1 seconds");
+        assert!(gone(&std::fs::read_to_string(&pid2).unwrap()).await);
+    }
+
+    #[tokio::test]
+    async fn a_version_run_keeps_at_most_the_cap_of_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        // 4 MiB on stdout, more than any version line
+        let prog = script(dir.path(), "talks", "head -c 4194304 /dev/zero | tr '\\0' x");
+        let out = program_version(&prog, &["--version"], Duration::from_secs(60)).await.unwrap();
+        assert_eq!(out.len(), VERSION_OUTPUT_MAX);
+        let prog = script(dir.path(), "fails", "head -c 4194304 /dev/zero | tr '\\0' y >&2\nexit 3");
+        let e = program_version(&prog, &["--version"], Duration::from_secs(60)).await.unwrap_err();
+        assert!(e.starts_with("it ended with exit status: 3: ") && e.len() < 300, "{e}");
+        let prog = script(dir.path(), "ok", "echo 2026.12.20");
+        assert_eq!(program_version(&prog, &["--version"], Duration::from_secs(60)).await.unwrap(), "2026.12.20\n");
     }
 
     #[test]

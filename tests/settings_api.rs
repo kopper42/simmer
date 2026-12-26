@@ -323,8 +323,9 @@ async fn the_settings_carry_the_ai_provider_presets_and_read_the_file_each_time(
         json!({ "id": "openrouter", "name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
                 "needs_key": true, "key_url": "https://openrouter.ai/keys",
                 "model": null, "vision_model": null, "pictures": true, "picture_model": null,
-                "picture_path": "images", "picture_models_path": "images/models", "key_check_path": "key", "quirks": [], "picture_quirks": [] })
+                "picture_path": "images", "picture_models_path": "images/models", "key_check_path": "key", "models_headers": {}, "quirks": [], "picture_quirks": [] })
     );
+    assert_eq!(p["list"][0]["models_headers"], json!({ "anthropic-version": "2023-06-01" }), "Anthropic lists its models only with this header");
 
     // the file changes the list on the next request, without a restart
     std::fs::write(
@@ -341,7 +342,7 @@ async fn the_settings_carry_the_ai_provider_presets_and_read_the_file_each_time(
         json!({ "id": "office", "name": "Office proxy", "base_url": "http://192.0.2.10:4000/v1",
                 "needs_key": false, "key_url": null,
                 "model": "m1", "vision_model": null, "pictures": false, "picture_model": null,
-                "picture_path": null, "picture_models_path": null, "key_check_path": null, "quirks": ["no_temperature"], "picture_quirks": [] })
+                "picture_path": null, "picture_models_path": null, "key_check_path": null, "models_headers": {}, "quirks": ["no_temperature"], "picture_quirks": [] })
     );
 
     // a file that is not valid: the built-in list, and the reason in plain words
@@ -386,7 +387,7 @@ async fn the_ai_switches_and_the_endpoint_apply_with_the_next_request() {
     let s = Server::new(&[], json!({})).await;
     let ai = fake_ai().await;
     let ask = || as_user(&s.app, &s.admin, "POST", "/api/ask", json!({ "question": "what is for dinner?" }));
-    assert_eq!(s.me(&s.admin).await["ai"], json!({ "ask": false, "smart_scale": false, "drafts": false, "picture_gen": false, "shopping": false }));
+    assert_eq!(s.me(&s.admin).await["ai"], json!({ "ask": false, "smart_scale": false, "drafts": false, "picture_gen": false, "shopping": false, "plan_suggest": false }));
     let (st, v) = ask().await;
     assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, Some("feature_off")), "{v}");
 
@@ -1083,7 +1084,7 @@ async fn a_feature_that_is_on_and_cannot_work_is_saved_with_a_note() {
     assert!(!s.get().await.to_string().contains("AI is switched on"), "AI off at setup: nothing to say");
     // AI on, no endpoint
     let v = s.change(json!({ "set": { "ai.enabled": true } })).await;
-    assert_eq!(v["state"]["ai"], json!({ "enabled": true, "configured": false, "features": { "ask": false, "smart_scale": false, "drafts": false, "picture_gen": false, "shopping": false } }));
+    assert_eq!(v["state"]["ai"], json!({ "enabled": true, "configured": false, "features": { "ask": false, "smart_scale": false, "drafts": false, "picture_gen": false, "shopping": false, "plan_suggest": false } }));
     let notes = v["warnings"].to_string();
     assert!(notes.contains("AI is switched on (ai.enabled), but ai.base_url and ai.model are not set: the AI features stay off"), "{notes}");
     // an endpoint and no model
@@ -1105,6 +1106,72 @@ async fn a_feature_that_is_on_and_cannot_work_is_saved_with_a_note() {
     let v = s.change(json!({ "set": { "auth.ldap.name_pattern": "uid={name},ou=users,dc=example,dc=org" } })).await;
     assert_eq!(v["state"]["ldap"]["method"], "simple");
     assert!(!v["warnings"].to_string().contains("LDAP login is off"), "{}", v["warnings"]);
+}
+
+// ----- the reasoning of recipe drafts -----------------------------------------------------------
+
+#[tokio::test]
+async fn draft_reasoning_is_in_the_ai_group_and_changes_live() {
+    let s = Server::new(&[], json!({})).await;
+    let v = s.get().await;
+    let f = field(&v, "ai", "ai.draft_reasoning");
+    assert_eq!((&f["value"], &f["source"], &f["applies"], &f["editable"], &f["kind"]), (&json!("default"), &json!("default"), &json!("live"), &json!(true), &json!("text")), "{f}");
+    assert!(f["help"].as_str().is_some_and(|h| h.contains("enable_thinking") && h.contains("reasoning_effort")), "{f}");
+    let v = s.change(json!({ "set": { "ai.draft_reasoning": "off" } })).await;
+    assert_eq!((&v["changed"], &v["restart_pending"]), (&json!(["ai.draft_reasoning"]), &json!([])), "{v}");
+    assert!(s.config_lines().iter().any(|l| l == "draft_reasoning = \"off\""), "{:?}", s.config_lines());
+    assert_eq!(field(&s.get().await, "ai", "ai.draft_reasoning")["value"], "off");
+    // a word it does not take
+    let (st, e) = s.put(json!({ "set": { "ai.draft_reasoning": "none" } })).await;
+    assert_eq!(st, 422, "{e}");
+    assert_eq!(e["error"]["setting"], "ai.draft_reasoning", "{e}");
+    assert!(e["error"]["message"].as_str().is_some_and(|m| m.contains("default, off or low")), "{e}");
+    // back to the default
+    s.change(json!({ "unset": ["ai.draft_reasoning"] })).await;
+    assert_eq!(field(&s.get().await, "ai", "ai.draft_reasoning")["value"], "default");
+}
+
+/// The setting reaches the running server: the very next draft carries its field, and no
+/// longer after it is unset (reading the file and the settings answer would not show that).
+#[tokio::test]
+async fn draft_reasoning_is_sent_with_the_next_draft() {
+    let bodies: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let b = bodies.clone();
+    // an AI endpoint that records what it is sent and finds no recipe
+    let ai = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            b.lock().unwrap().push(body);
+            async { axum::Json(json!({ "choices": [{ "message": { "role": "assistant", "content": "{\"recipe\": null}" } }] })) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, ai).await.unwrap() });
+
+    let s = Server::new(&[], json!({})).await;
+    s.change(json!({ "set": { "ai.enabled": true, "ai.base_url": format!("http://{addr}/v1"), "ai.model": "small" } })).await;
+    // one draft, and the body of its request
+    let sent = || async {
+        let before = bodies.lock().unwrap().len();
+        let (st, v) = as_user(&s.app, &s.admin, "POST", "/api/recipes/draft", json!({ "source": "text", "text": "Pancakes: 2 cups flour, 2 eggs, milk. Whisk and fry." })).await;
+        assert_eq!((st, code(&v)), (StatusCode::UNPROCESSABLE_ENTITY, Some("no_recipe_found")), "{v}");
+        let all = bodies.lock().unwrap();
+        assert_eq!(all.len(), before + 1, "one request for the draft");
+        all[before].clone()
+    };
+    let body = sent().await;
+    assert!(body.get("chat_template_kwargs").is_none() && body.get("reasoning_effort").is_none(), "{body}");
+    s.change(json!({ "set": { "ai.draft_reasoning": "off" } })).await;
+    let body = sent().await;
+    assert_eq!(body["chat_template_kwargs"], json!({ "enable_thinking": false }), "{body}");
+    s.change(json!({ "set": { "ai.draft_reasoning": "low" } })).await;
+    let body = sent().await;
+    assert_eq!(body["reasoning_effort"], "low", "{body}");
+    assert!(body.get("chat_template_kwargs").is_none(), "{body}");
+    s.change(json!({ "unset": ["ai.draft_reasoning"] })).await;
+    let body = sent().await;
+    assert!(body.get("chat_template_kwargs").is_none() && body.get("reasoning_effort").is_none(), "{body}");
 }
 
 // ----- the scheduled yt-dlp check ---------------------------------------------------------------
@@ -1221,14 +1288,25 @@ async fn the_meal_plan_is_off_after_setup_unless_ticked_and_switches_live() {
     assert_eq!(field(&v, "meal_plan", "meal_plan.week_start")["value"], "monday");
     assert_eq!(field(&v, "access", "access.meal_plan_read")["applies"], "live");
     assert_eq!(field(&v, "access", "access.meal_plan_write")["applies"], "live");
-    assert_eq!(s.me(&s.admin).await["meal_plan"], json!({ "enabled": false, "week_start": "monday" }));
+    assert_eq!(field(&v, "meal_plan", "meal_plan.home_today")["value"], false);
+    assert_eq!(field(&v, "meal_plan", "meal_plan.home_today")["applies"], "live");
+    assert_eq!(s.me(&s.admin).await["meal_plan"], json!({ "enabled": false, "week_start": "monday", "home_today": false, "feed_enabled": false }));
     assert!(!s.config_text().contains("[meal_plan]"), "{}", s.config_text());
 
     // switched on in Settings, with another first day: in the file and in use at once
     let v = s.change(json!({ "set": { "meal_plan.enabled": true, "meal_plan.week_start": "sunday" } })).await;
     assert_eq!((&v["changed"], &v["restart_pending"]), (&json!(["meal_plan.enabled", "meal_plan.week_start"]), &json!([])), "{v}");
     assert!(s.config_lines().iter().any(|l| l == "[meal_plan]") && s.config_lines().iter().any(|l| l == "week_start = \"sunday\""), "{:?}", s.config_lines());
-    assert_eq!(s.me(&s.admin).await["meal_plan"], json!({ "enabled": true, "week_start": "sunday" }));
+    assert_eq!(s.me(&s.admin).await["meal_plan"], json!({ "enabled": true, "week_start": "sunday", "home_today": false, "feed_enabled": false }));
+    // the Today line on Home: live, in the file, and carried by GET /api/me to everyone
+    let v = s.change(json!({ "set": { "meal_plan.home_today": true } })).await;
+    assert_eq!((&v["changed"], &v["restart_pending"]), (&json!(["meal_plan.home_today"]), &json!([])), "{v}");
+    assert!(s.config_lines().iter().any(|l| l == "home_today = true"), "{:?}", s.config_lines());
+    assert_eq!(s.me(&s.admin).await["meal_plan"]["home_today"], true);
+    let (_, anon) = s.anon("GET", "/api/me").await;
+    assert_eq!(anon["meal_plan"]["home_today"], true, "{anon}");
+    let (st, e) = s.put(json!({ "set": { "meal_plan.home_today": "sometimes" } })).await;
+    assert_eq!((st, &e["error"]["setting"]), (StatusCode::BAD_REQUEST, &json!("meal_plan.home_today")), "{e}");
     // everyone sees the switch; who may use the plan is in `can`, by the preset like the lists
     let (_, anon) = s.anon("GET", "/api/me").await;
     assert_eq!((&anon["meal_plan"]["enabled"], &anon["can"]["meal_plan_read"], &anon["can"]["meal_plan_write"]), (&json!(true), &json!(false), &json!(false)), "{anon}");

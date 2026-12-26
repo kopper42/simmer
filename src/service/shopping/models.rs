@@ -277,7 +277,8 @@ pub struct AddRequest {
     #[serde(default)]
     pub recipes: Vec<AddRecipe>,
     /// Build the list from the meal plan instead of `recipes`: the recipe entries of the days
-    /// `from` to `to` (docs/MEAL_PLAN.md, section 5).
+    /// `from` to `to`, and with `shelf` those of the shelf (docs/MEAL_PLAN.md, sections 5 and
+    /// 14.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanRequest>,
     /// Leave the staples out; defaults to the household setting.
@@ -313,6 +314,10 @@ pub struct PlanRequest {
     /// the preview), to add again.
     #[serde(default)]
     pub restore: Vec<String>,
+    /// Also build the meals on the shelf (planned without a day), after the days. False when
+    /// left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shelf: bool,
 }
 
 /// `PATCH /api/shopping/lists/{list}/recipes/{list_recipe}`: `servings` or `factor`.
@@ -457,7 +462,8 @@ pub struct ListRecipeOut {
     /// The meal plan entry it was built from (null when it did not come from the plan).
     pub plan_entry_id: Option<String>,
     /// That entry's day when the list was last built from the plan, `YYYY-MM-DD`; kept when the
-    /// plan is switched off or the entry is gone.
+    /// plan is switched off or the entry is gone. Null with a `plan_entry_id`: built from the
+    /// shelf ("Sometime").
     pub plan_day: Option<String>,
     pub item_ids: Vec<String>,
     pub added_by: String,
@@ -644,8 +650,8 @@ pub struct Preview {
 pub struct PreviewPlan {
     pub from: String,
     pub to: String,
-    /// The recipe entries of the days, in order, then the recipes on the list whose entry left
-    /// the days.
+    /// The recipe entries of the days, in order, then those of the shelf when it is built, then
+    /// the recipes on the list whose entry left the days (or the shelf).
     pub entries: Vec<PreviewPlanEntry>,
     /// The lines that the recipes taken off or rescaled change and that no arriving line joins
     /// (an arriving line that joins one shows the whole change in its `after_text`).
@@ -657,7 +663,7 @@ pub struct PreviewPlan {
 pub struct PreviewPlanEntry {
     /// The plan entry's id.
     pub entry: String,
-    /// The entry's day now; null when it was removed from the plan.
+    /// The entry's day now; null when it is on the shelf or was removed from the plan.
     pub day: Option<String>,
     /// The recipe's id.
     pub recipe: String,
@@ -667,9 +673,10 @@ pub struct PreviewPlanEntry {
     /// `add`, `keep`, `rescale`, `remove`, `declined` or `skipped`.
     pub action: String,
     /// `declined`: `removed` (taken off the list by a person) or `emptied` (bought and
-    /// cleared, or its last line deleted); `skipped`: `deleted` (not in the collection) or
-    /// `bad_factor` (the entry's stored factor is outside 0.05 to 20);
-    /// `remove`: `moved` (out of the days) or `not_planned` (removed from the plan); `keep` of a
+    /// cleared, or its last line deleted); `skipped`: `deleted` (not in the collection),
+    /// `bad_factor` (the entry's stored factor is outside 0.05 to 20) or `cooked` (ticked, not
+    /// on the list); `remove`: `moved` (out of the days, or of the shelf that is built) or
+    /// `not_planned` (removed from the plan); `keep`: `cooked` (ticked, kept as it is), or of a
     /// recipe that left the days: `partly_bought`. Else null.
     pub why: Option<String>,
     /// `add`: the `index` of its recipe in the preview's `recipes`.

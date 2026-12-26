@@ -128,7 +128,7 @@ const FRI: &str = "2026-12-25";
 async fn the_tools_are_there_only_with_the_switch_on() {
     let (f, _g) = fixture!(|_: &mut Config| {});
     let app = simmer::routes::app(f.svc.clone());
-    for tool in ["meal_plan_get", "meal_plan_set"] {
+    for tool in ["meal_plan_get", "meal_plan_set", "meal_plan_shift"] {
         let e = fail(&app, tool, json!({})).await;
         assert_eq!((s(&e["code"]), s(&e["feature"])), ("feature_off".into(), "meal_plan".into()), "{tool}: {e}");
     }
@@ -373,4 +373,34 @@ async fn a_failing_row_rolls_the_whole_call_back() {
     let now = call(&app, "meal_plan_get", json!({"from": MON, "to": MON})).await;
     assert_eq!(now["change"].as_i64().unwrap(), change, "and the change counter too");
     assert_eq!(now["days"][0]["entries"][0]["revision"], 1);
+}
+
+#[tokio::test]
+async fn the_shelf_the_tick_and_the_shift_over_mcp() {
+    let (f, _g) = fixture!();
+    let app = simmer::routes::app(f.svc.clone());
+    // the shelf by day null; leaving day out of an update keeps the day; done ticks
+    let made = set(&app, json!({"add": [{"day": null, "recipe": "leek-soup"}, {"day": MON, "recipe": "garlic-pasta", "ref": "p"}, {"day": TUE, "leftover_of": "p"}]})).await;
+    let (soup, pasta) = (s(&made["added"][0]["id"]), s(&made["added"][1]["id"]));
+    assert!(made["added"][0]["day"].is_null(), "{made}");
+    let v = set(&app, json!({"update": [{"id": pasta, "done": true}]})).await;
+    assert_eq!((&v["updated"][0]["done"], &v["updated"][0]["day"]), (&json!(true), &json!(MON)), "{v}");
+    let v = call(&app, "meal_plan_get", json!({"from": MON, "to": TUE})).await;
+    assert_eq!((v["shelf"].as_array().unwrap().len(), s(&v["shelf"][0]["id"]), &v["shelf"][0]["done"]), (1, soup.clone(), &json!(false)), "{v}");
+    assert_eq!(v["days"][0]["entries"][0]["done"], true, "{v}");
+    // a meal sent to the shelf in a call takes its leftovers off, and says so
+    let v = set(&app, json!({"update": [{"id": pasta, "day": null}]})).await;
+    assert_eq!((v["removed_leftovers"].as_array().unwrap().len(), &v["updated"][0]["done"]), (1, &json!(false)), "{v}");
+    let e = fail(&app, "meal_plan_set", json!({"add": [{"day": WED, "leftover_of": soup}]})).await;
+    assert_eq!((s(&e["code"]), s(&e["reason"]), s(&e["row"])), ("bad_request".into(), "meal_on_shelf".into(), "add[0]".into()), "{e}");
+
+    // the shift: a free day gets the same answer as the page, then the assistant sends `reach`
+    set(&app, json!({"add": [{"day": MON, "recipe": "leek-soup"}, {"day": WED, "recipe": "garlic-pasta"}]})).await;
+    let e = fail(&app, "meal_plan_shift", json!({"from": MON})).await;
+    assert_eq!((s(&e["code"]), s(&e["free_day"]), &e["before"], &e["after"]), ("choice_needed".into(), TUE.into(), &json!(1), &json!(1)), "{e}");
+    let v = call(&app, "meal_plan_shift", json!({"from": MON, "reach": "all", "idempotency_key": "mcp-shift-1"})).await;
+    assert_eq!((v["moved"].as_array().unwrap().len(), s(&v["up_to"])), (2, THU.into()), "{v}");
+    let again = call(&app, "meal_plan_shift", json!({"from": MON, "reach": "all", "idempotency_key": "mcp-shift-1"})).await;
+    assert_eq!(again["replayed"], true);
+    assert_eq!((day(&app, TUE).await, day(&app, THU).await), (vec!["Leek soup".to_string()], vec!["Garlic pasta".to_string()]));
 }

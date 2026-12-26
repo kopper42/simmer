@@ -71,11 +71,37 @@
 //!   checked, so no day can make a request panic.
 //! * Every entry, made by the API or imported, meets [`check_entry`].
 //!
+//! # The shelf and the tick (the second version, docs/MEAL_PLAN.md section 14)
+//!
+//! An entry without a day is on the shelf ("Sometime"). The states of an entry, kept by
+//! [`check_entry`], by the writes here, by the import and by the table's check:
+//!
+//! * no day: only a recipe, and without a tick;
+//! * a tick (`done_at`): only a recipe or leftovers that has a day;
+//! * leftovers never name a meal on the shelf (400 `bad_request`, `reason: "meal_on_shelf"`);
+//!   a meal that goes to the shelf has its leftovers removed in the same write, and loses its
+//!   tick;
+//! * the shelf holds at most [`MAX_SHELF_ENTRIES`] (400 `bad_request`, `reason:
+//!   "shelf_full"`), checked as the limit of a day is.
+//!
+//! `day` of a `PATCH` and of `meal_plan_set` has three states, which the request types keep
+//! apart ([`Place`]), also in the hash of an idempotency key: not sent, the day stays; `null`,
+//! the recipe goes to the shelf; a date, the entry goes to that day. `before` and `after` name
+//! neighbours on the shelf as on a day. `done: true | false` sets and clears the tick; a tick
+//! needs a day, so "Cooked today" for a shelf meal is one `PATCH` with today's date and `done:
+//! true`, and its Undo one with `day: null`, the old neighbour and `done: false`. A `PATCH`
+//! that sends a meal to the shelf answers the ids of the leftovers it removed as
+//! `removed_leftovers`; its Undo sends them back as `restore_leftovers` with the meal's old day.
+//!
+//! The shift of uncooked meals is `meal_plan/shift.rs`; the plan as context of Home's Ask is
+//! `meal_plan/ask.rs`.
+//!
 //! # The MCP tools
 //!
-//! `meal_plan_get` and `meal_plan_set` (`src/mcp/meal_plan.rs`) run on `meal_plan/mcp.rs`: the
-//! same helpers as the web writes, and one write of several changes in one transaction, with
-//! the leftovers rules checked once after all of them.
+//! `meal_plan_get`, `meal_plan_set` and `meal_plan_shift` (`src/mcp/meal_plan.rs`) run on
+//! `meal_plan/mcp.rs` and `meal_plan/shift.rs`: the same helpers as the web writes, and one
+//! write of several changes in one transaction, with the leftovers rules checked once after all
+//! of them. `POST /api/meal-plan/batch` is `meal_plan_set` for the page.
 
 use chrono::NaiveDate;
 use schemars::JsonSchema;
@@ -91,8 +117,14 @@ use crate::db::shopping as sq;
 use crate::db::{self, Conn, Tx};
 use crate::error::{AppError, AppResult};
 
+mod ask;
+pub mod feed;
 mod mcp;
+mod shift;
+mod suggest;
 pub use mcp::{PlanAdd, PlanSet, PlanUpdate, MAX_SET_ROWS};
+pub use suggest::{SuggestJobs, SuggestRequest, MAX_SUGGEST_CANDIDATES};
+pub use shift::{ShiftRequest, ShiftUndo};
 
 /// Most days one read of the plan covers (`GET /api/meal-plan`, `meal_plan_get`): three months
 /// and a day, so a quarter fits whatever its months. Provisional (security wave 3).
@@ -100,6 +132,9 @@ pub const MAX_READ_DAYS: i64 = 92;
 /// Most entries one day holds: every way of putting an entry on a day is refused past it
 /// ([`check_day_room`]). Provisional (security wave 3).
 pub const MAX_DAY_ENTRIES: i64 = 40;
+/// Most entries the shelf holds, checked as the limit of a day is: every read of the plan
+/// answers the whole shelf (docs/MEAL_PLAN.md section 14.2).
+pub const MAX_SHELF_ENTRIES: i64 = 40;
 /// Most plan entries in an ordinary user’s import. Administrator and CLI restores are exempt.
 /// Provisional (security wave 3).
 pub const MAX_IMPORT_ENTRIES: usize = 10_000;
@@ -113,13 +148,23 @@ const MIN_GAP: f64 = 1e-6;
 
 // ----- requests ------------------------------------------------------------------------------
 
+/// A `day` of three states, as `PATCH` and `meal_plan_set` take it: `None` not sent (the day
+/// stays), `Some(None)` sent as `null` (the shelf), `Some(Some(day))` a day. Serialized back
+/// the same way (not sent stays out), so the hash of an idempotency key keeps them apart.
+pub type Place = Option<Option<String>>;
+
+/// The deserializer of a [`Place`]: a field that is present is `Some`, also when it is `null`.
+pub(crate) fn sent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Place, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
 /// `POST /api/meal-plan/entries`: a recipe (`recipe`, with `servings` or `factor`), leftovers
 /// (`leftover_of`) or a note (`note`); exactly one of the three.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct EntryCreate {
-    /// The day, `YYYY-MM-DD`.
-    #[serde(default)]
-    pub day: String,
+    /// The day, `YYYY-MM-DD`; `null` puts a recipe on the shelf (no day). Required.
+    #[serde(default, deserialize_with = "sent", skip_serializing_if = "Option::is_none")]
+    pub day: Place,
     /// The recipe to cook: its id, slug or path.
     #[serde(default)]
     pub recipe: Option<String>,
@@ -140,9 +185,10 @@ pub struct EntryCreate {
 /// `PATCH /api/meal-plan/entries/{id}`: any of the fields.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 pub struct EntryUpdate {
-    /// Move to this day, `YYYY-MM-DD`.
-    #[serde(default)]
-    pub day: Option<String>,
+    /// Move to this day, `YYYY-MM-DD`; `null` moves a recipe to the shelf (its leftovers are
+    /// removed, its tick taken off); not sent, the day stays.
+    #[serde(default, deserialize_with = "sent", skip_serializing_if = "Option::is_none")]
+    pub day: Place,
     /// Put the entry in front of this entry of the day. At most one of `before` and `after`;
     /// neither puts a moved entry at the end of the day.
     #[serde(default)]
@@ -159,6 +205,14 @@ pub struct EntryUpdate {
     /// New text (a note).
     #[serde(default)]
     pub note: Option<String>,
+    /// `true` ticks the entry (cooked, or eaten), `false` takes the tick off. Only a recipe or
+    /// leftovers that has a day (the day it ends up on in this change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<bool>,
+    /// Undo of a move to the shelf: the leftovers that move removed (its `removed_leftovers`),
+    /// brought back with the meal on its day, in the same transaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restore_leftovers: Vec<String>,
     /// The entry's revision as last read; another is 409 `conflict`.
     #[serde(default)]
     pub expected_revision: Option<i64>,
@@ -170,9 +224,9 @@ pub struct EntryUpdate {
 #[derive(Debug, Clone, Serialize)]
 pub struct EntryView {
     pub id: String,
-    /// `YYYY-MM-DD`.
-    pub day: String,
-    /// The order inside the day (with `added_at` and `id` after it).
+    /// `YYYY-MM-DD`; null on the shelf.
+    pub day: Option<String>,
+    /// The order inside the day or the shelf (with `added_at` and `id` after it).
     pub position: f64,
     /// `recipe`, `leftover` or `note`.
     pub kind: String,
@@ -197,10 +251,21 @@ pub struct EntryView {
     pub leftover_of_day: Option<String>,
     /// The text of a note; empty for the other kinds.
     pub note: String,
+    /// The tick: when the recipe was marked cooked or the leftovers eaten; null when not ticked.
+    pub done_at: Option<chrono::DateTime<chrono::Utc>>,
     pub revision: i64,
     pub added_by: String,
     pub added_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A read of the plan: the range, the change counter, the range's entries and the shelf.
+struct Read {
+    from: NaiveDate,
+    to: NaiveDate,
+    change: i64,
+    entries: Vec<EntryView>,
+    shelf: Vec<EntryView>,
 }
 
 // ----- helpers -------------------------------------------------------------------------------
@@ -229,6 +294,23 @@ pub fn days_after(d: NaiveDate, n: u64) -> NaiveDate {
     d.checked_add_days(chrono::Days::new(n)).filter(|x| *x <= LAST_DAY).unwrap_or(LAST_DAY)
 }
 
+/// The 400 of a day that would hold more than [`MAX_DAY_ENTRIES`] entries, or of the shelf
+/// (`day` `None`) over [`MAX_SHELF_ENTRIES`].
+pub fn place_full(day: Option<NaiveDate>, n: i64) -> AppError {
+    let Some(day) = day else {
+        let mut details = Map::new();
+        details.insert("reason".into(), json!("shelf_full"));
+        details.insert("day".into(), Value::Null);
+        details.insert("entries".into(), json!(n));
+        details.insert("limit".into(), json!(MAX_SHELF_ENTRIES));
+        return AppError::BadRequestWith {
+            message: format!("the shelf of the plan holds at most {MAX_SHELF_ENTRIES} entries; it would hold {n}"),
+            details: Box::new(details),
+        };
+    };
+    day_full(day, n)
+}
+
 /// The 400 of a day that would hold more than [`MAX_DAY_ENTRIES`] entries.
 pub fn day_full(day: NaiveDate, n: i64) -> AppError {
     let mut details = Map::new();
@@ -243,12 +325,13 @@ pub fn day_full(day: NaiveDate, n: i64) -> AppError {
 }
 
 /// The day limit, checked in the open transaction after a write that put an entry on `day`:
-/// 400 `day_full` when the day now holds more than [`MAX_DAY_ENTRIES`] (the caller's
-/// transaction is then dropped, so nothing is written).
-pub(crate) async fn check_day_room(conn: &mut Conn, day: NaiveDate) -> AppResult<()> {
+/// 400 `day_full` when the day now holds more than [`MAX_DAY_ENTRIES`], `shelf_full` when the
+/// shelf (`None`) holds more than [`MAX_SHELF_ENTRIES`] (the caller's transaction is then
+/// dropped, so nothing is written).
+pub(crate) async fn check_day_room(conn: &mut Conn, day: Option<NaiveDate>) -> AppResult<()> {
     let n = q::count_of_day(conn, day).await?;
-    if n > MAX_DAY_ENTRIES {
-        return Err(day_full(day, n));
+    if n > if day.is_some() { MAX_DAY_ENTRIES } else { MAX_SHELF_ENTRIES } {
+        return Err(place_full(day, n));
     }
     Ok(())
 }
@@ -259,10 +342,20 @@ pub(crate) async fn check_day_room(conn: &mut Conn, day: NaiveDate) -> AppResult
 /// `MAX_FACTOR`, servings and the recipe's servings above 0 (when given), and servings over the
 /// recipe's servings within the same range; a note has 1 to [`MAX_NOTE_CHARS`] characters.
 /// What a kind does not use is emptied (a leftovers entry keeps its meal's recipe and title):
-/// so the entry is stored as the API would store it. The message names the field.
+/// so the entry is stored as the API would store it. The states of an entry (the module
+/// documentation): no day only for a recipe, without a tick; a tick only for a recipe or
+/// leftovers with a day. The message names the field.
 pub fn check_entry(e: &mut EntryRow) -> Result<(), String> {
-    if !day_in_range(e.day) {
-        return Err(format!("the day {} is outside the days the plan takes, {} to {}", day_text(e.day), day_text(FIRST_DAY), day_text(LAST_DAY)));
+    match e.day {
+        Some(d) if !day_in_range(d) => {
+            return Err(format!("the day {} is outside the days the plan takes, {} to {}", day_text(d), day_text(FIRST_DAY), day_text(LAST_DAY)));
+        }
+        None if e.kind != "recipe" => return Err("only a recipe entry can be on the shelf (without a `day`); leftovers and notes need a day".into()),
+        None if e.done_at.is_some() => return Err("a meal on the shelf cannot be ticked (`done_at` needs a `day`)".into()),
+        _ => {}
+    }
+    if e.done_at.is_some() && e.kind == "note" {
+        return Err("a note cannot be ticked (`done_at` is for a recipe or leftovers)".into());
     }
     if !e.position.is_finite() {
         return Err("`position` must be a finite number".into());
@@ -310,7 +403,7 @@ fn not_found(id: Uuid) -> AppError {
 fn rule(reason: &str, message: String, other: Option<&EntryRow>) -> AppError {
     let mut details = Map::new();
     details.insert("reason".into(), json!(reason));
-    details.insert("day".into(), json!(other.map(|o| day_text(o.day))));
+    details.insert("day".into(), json!(other.and_then(|o| o.day).map(day_text)));
     details.insert("entry".into(), json!(other.map(|o| o.id.to_string())));
     AppError::BadRequestWith { message, details: Box::new(details) }
 }
@@ -395,7 +488,7 @@ pub async fn views(conn: &mut Conn, rows: &[EntryRow]) -> AppResult<Vec<EntryVie
             let recipe = e.kind == "recipe";
             EntryView {
                 id: e.id.to_string(),
-                day: day_text(e.day),
+                day: e.day.map(day_text),
                 position: e.position,
                 kind: e.kind.clone(),
                 recipe: (!e.recipe_id.is_empty()).then(|| e.recipe_id.clone()),
@@ -408,6 +501,7 @@ pub async fn views(conn: &mut Conn, rows: &[EntryRow]) -> AppResult<Vec<EntryVie
                 leftover_of: e.leftover_of.map(|u| u.to_string()),
                 leftover_of_day: e.leftover_of.and_then(|m| days.get(&m)).map(|d| day_text(*d)),
                 note: e.note.clone(),
+                done_at: e.done_at,
                 revision: e.revision,
                 added_by: e.added_by.clone(),
                 added_at: e.added_at,
@@ -424,19 +518,21 @@ async fn view_of(conn: &mut Conn, id: Uuid) -> AppResult<Value> {
 }
 
 /// The 409 of a neighbour that is gone or on another day: the day as it is.
-async fn neighbour_moved(conn: &mut Conn, day: NaiveDate, neighbour: &str) -> AppResult<AppError> {
+async fn neighbour_moved(conn: &mut Conn, day: Option<NaiveDate>, neighbour: &str) -> AppResult<AppError> {
     let rows = q::entries_of_day(conn, day).await?;
     let entries = views(conn, &rows).await?;
     let mut details = Map::new();
     details.insert("reason".into(), json!("neighbour_moved"));
-    details.insert("day".into(), json!(day_text(day)));
+    details.insert("day".into(), json!(day.map(day_text)));
     details.insert("entries".into(), serde_json::to_value(entries).unwrap_or(Value::Null));
-    Ok(AppError::SetConflict { message: format!("the entry {neighbour:?} is not on {} (anymore); read the day again", day_text(day)), details: Box::new(details) })
+    let place = day.map(day_text).unwrap_or_else(|| "the shelf".into());
+    Ok(AppError::SetConflict { message: format!("the entry {neighbour:?} is not on {place} (anymore); read it again"), details: Box::new(details) })
 }
 
-/// The position for an entry (`moving`, which is left out of the day's order) put on `day`
-/// before or after a neighbour, or at the end. Renumbers the day when the gap is too small.
-async fn place(conn: &mut Conn, day: NaiveDate, before: Option<&str>, after: Option<&str>, moving: Uuid) -> AppResult<f64> {
+/// The position for an entry (`moving`, which is left out of the day's order) put on `day` (or
+/// the shelf, `None`) before or after a neighbour, or at the end. Renumbers the place when the
+/// gap is too small.
+async fn place(conn: &mut Conn, day: Option<NaiveDate>, before: Option<&str>, after: Option<&str>, moving: Uuid) -> AppResult<f64> {
     if before.is_some() && after.is_some() {
         return Err(bad("send `before` or `after`, not both"));
     }
@@ -482,14 +578,19 @@ async fn place(conn: &mut Conn, day: NaiveDate, before: Option<&str>, after: Opt
     }
 }
 
-/// Leftovers on `day` must not be before their meal (only a meal that is not removed counts).
-pub(crate) async fn check_leftover_day(conn: &mut Conn, e: &EntryRow, day: NaiveDate) -> AppResult<()> {
+/// Leftovers on `day` must not be before their meal, and their meal must not be on the shelf
+/// (only a meal that is not removed counts). Leftovers always have a day ([`check_entry`]).
+pub(crate) async fn check_leftover_day(conn: &mut Conn, e: &EntryRow, day: Option<NaiveDate>) -> AppResult<()> {
     let Some(m) = e.leftover_of else { return Ok(()) };
     if let Some(meal) = q::entry_get(conn, m, false).await?.filter(|x| x.removed_at.is_none()) {
-        if day < meal.day {
+        let Some(meal_day) = meal.day else {
+            return Err(rule("meal_on_shelf", "leftovers cannot be of a meal on the shelf; give the meal a day first".into(), Some(&meal)));
+        };
+        let Some(day) = day else { return Err(bad("leftovers need a day")) };
+        if day < meal_day {
             return Err(rule(
                 "before_meal",
-                format!("leftovers cannot be before their meal, which is on {}; move the meal first", day_text(meal.day)),
+                format!("leftovers cannot be before their meal, which is on {}; move the meal first", day_text(meal_day)),
                 Some(&meal),
             ));
         }
@@ -497,18 +598,24 @@ pub(crate) async fn check_leftover_day(conn: &mut Conn, e: &EntryRow, day: Naive
     Ok(())
 }
 
-/// A meal on `day` must not be after its earliest leftovers.
-pub(crate) async fn check_meal_day(conn: &mut Conn, e: &EntryRow, day: NaiveDate) -> AppResult<()> {
+/// A meal on `day` must not be after its earliest leftovers, and a meal with leftovers cannot
+/// be on the shelf (`None`; a move to the shelf removes them first).
+pub(crate) async fn check_meal_day(conn: &mut Conn, e: &EntryRow, day: Option<NaiveDate>) -> AppResult<()> {
     if e.kind != "recipe" {
         return Ok(());
     }
     if let Some(first) = q::leftovers_of(conn, e.id).await?.into_iter().next() {
-        if day > first.day {
-            return Err(rule(
-                "after_leftovers",
-                format!("the meal cannot be after its leftovers, which are on {}; move the leftovers first", day_text(first.day)),
-                Some(&first),
-            ));
+        let first_day = first.day.unwrap_or(FIRST_DAY);
+        match day {
+            None => return Err(rule("has_leftovers", "a meal with leftovers cannot be on the shelf; remove the leftovers or give the meal a day".into(), Some(&first))),
+            Some(d) if d > first_day => {
+                return Err(rule(
+                    "after_leftovers",
+                    format!("the meal cannot be after its leftovers, which are on {}; move the leftovers first", day_text(first_day)),
+                    Some(&first),
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -552,7 +659,11 @@ fn server_today() -> NaiveDate {
 /// What an add knows before its transaction: the entry without its place (and leftovers
 /// without their meal), and the `leftover_of` that is resolved in the transaction.
 async fn prepare_create(svc: &AppService, req: &EntryCreate) -> AppResult<(EntryRow, Option<String>)> {
-    let day = parse_day("day", &req.day)?;
+    let day = match &req.day {
+        None => return Err(bad("day is required (a date, YYYY-MM-DD, or null for the shelf)")),
+        Some(None) => None,
+        Some(Some(d)) => Some(parse_day("day", d)?),
+    };
     let (recipe, leftover, note) = (given(&req.recipe), given(&req.leftover_of), req.note.as_deref().filter(|n| !n.trim().is_empty()));
     if [recipe.is_some(), leftover.is_some(), note.is_some()].iter().filter(|x| **x).count() != 1 {
         return Err(bad("send exactly one of `recipe`, `leftover_of` and `note`"));
@@ -577,6 +688,7 @@ async fn prepare_create(svc: &AppService, req: &EntryCreate) -> AppResult<(Entry
         updated_at: chrono::Utc::now(),
         revision: 1,
         removed_at: None,
+        done_at: None,
     };
     if let Some(r) = recipe {
         let (id, title, base) = read_recipe(svc, r).await?;
@@ -597,6 +709,9 @@ async fn prepare_create(svc: &AppService, req: &EntryCreate) -> AppResult<(Entry
 /// removed, else 400 `not_a_meal`.
 pub(crate) fn leftover_meal(meal: Option<EntryRow>, asked: &str) -> AppResult<EntryRow> {
     match meal.filter(|m| m.removed_at.is_none()) {
+        Some(m) if m.kind == "recipe" && m.day.is_none() => {
+            Err(rule("meal_on_shelf", format!("leftovers cannot be of a meal on the shelf; {asked:?} has no day yet"), Some(&m)))
+        }
         Some(m) if m.kind == "recipe" => Ok(m),
         other => Err(rule("not_a_meal", format!("leftovers must be of a recipe entry on the plan; {asked:?} is not one"), other.as_ref())),
     }
@@ -607,29 +722,52 @@ fn attach_meal(e: &mut EntryRow, meal: &EntryRow) {
     (e.leftover_of, e.recipe_id, e.recipe_title) = (Some(meal.id), meal.recipe_id.clone(), meal.recipe_title.clone());
 }
 
-/// What a change asks for, checked before its transaction: the new day, and `before` or `after`.
+/// What a change asks for, checked before its transaction: the new place (not sent, the shelf
+/// or a day), `before` or `after`, and the leftovers to bring back.
 struct Wanted {
-    day: Option<NaiveDate>,
+    day: Option<Option<NaiveDate>>,
     before: Option<String>,
     after: Option<String>,
+    restore: Vec<Uuid>,
 }
 
 fn check_update(req: &EntryUpdate) -> AppResult<Wanted> {
-    let day = req.day.as_deref().map(|d| parse_day("day", d)).transpose()?;
+    let day = match &req.day {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(d)) => Some(Some(parse_day("day", d)?)),
+    };
     let (before, after) = (given(&req.before), given(&req.after));
     if before.is_some() && after.is_some() {
         return Err(bad("send `before` or `after`, not both"));
     }
-    if day.is_none() && before.is_none() && after.is_none() && req.servings.is_none() && req.factor.is_none() && req.note.is_none() {
-        return Err(bad("nothing to change: send any of `day`, `before`, `after`, `servings`, `factor` and `note`"));
+    let mut restore = Vec::new();
+    for r in &req.restore_leftovers {
+        let id = Uuid::parse_str(r.trim()).map_err(|_| bad(format!("restore_leftovers: {r:?} is not an entry id")))?;
+        if !restore.contains(&id) {
+            restore.push(id);
+        }
     }
-    Ok(Wanted { day, before: before.map(str::to_string), after: after.map(str::to_string) })
+    if day.is_none() && before.is_none() && after.is_none() && req.servings.is_none() && req.factor.is_none() && req.note.is_none() && req.done.is_none() && restore.is_empty() {
+        return Err(bad("nothing to change: send any of `day`, `before`, `after`, `servings`, `factor`, `note`, `done` and `restore_leftovers`"));
+    }
+    Ok(Wanted { day, before: before.map(str::to_string), after: after.map(str::to_string), restore })
 }
 
-/// Change one entry in the open transaction; the entry as stored. With `rules`, the leftovers
-/// rules are checked against the plan as it is now; without, the caller checks them after the
-/// rest of its changes (`meal_plan_set`).
-async fn change_entry(conn: &mut Conn, id: Uuid, req: &EntryUpdate, wanted: &Wanted, rules: bool) -> AppResult<EntryRow> {
+/// What [`change_entry`] did: the entry as stored, and the leftovers a move to the shelf removed.
+pub(crate) struct Changed {
+    pub entry: EntryRow,
+    pub removed_leftovers: Vec<Uuid>,
+}
+
+/// Change one entry in the open transaction; the entry as stored, and the leftovers a move to
+/// the shelf removed. With `rules`, the leftovers rules are checked against the plan as it is
+/// now; without, the caller checks them after the rest of its changes (`meal_plan_set`).
+///
+/// A meal that goes to the shelf has its leftovers removed and loses its tick (unless the
+/// request sends `done: true`, which is refused there). `restore_leftovers` brings back removed
+/// leftovers of this meal once it is on its day, and checks their days.
+async fn change_entry(conn: &mut Conn, id: Uuid, req: &EntryUpdate, wanted: &Wanted, rules: bool) -> AppResult<Changed> {
     let mut e = q::entry_get(conn, id, true).await?.filter(|x| x.removed_at.is_none()).ok_or_else(|| not_found(id))?;
     check_revision("entry", id, e.revision, req.expected_revision)?;
     let old_day = e.day;
@@ -648,6 +786,29 @@ async fn change_entry(conn: &mut Conn, id: Uuid, req: &EntryUpdate, wanted: &Wan
     }
     let (before, after) = (wanted.before.as_deref(), wanted.after.as_deref());
     let day = wanted.day.unwrap_or(e.day);
+    if day.is_none() && e.kind != "recipe" {
+        return Err(bad("only a recipe can go to the shelf; leftovers and notes need a day"));
+    }
+    if day.is_none() && !wanted.restore.is_empty() {
+        return Err(rule("meal_on_shelf", "leftovers cannot be brought back while their meal is on the shelf; send the meal's day too".into(), None));
+    }
+    // the tick: as asked, else kept while the entry has a day
+    let done = req.done.unwrap_or(e.done_at.is_some() && day.is_some());
+    if done && e.kind == "note" {
+        return Err(bad("a note cannot be ticked"));
+    }
+    if done && day.is_none() {
+        return Err(bad("a meal on the shelf cannot be ticked; send the day it was cooked with the tick (for \"Cooked today\": today)"));
+    }
+    e.done_at = if done { e.done_at.or_else(|| Some(chrono::Utc::now())) } else { None };
+    // to the shelf: the meal's leftovers are removed in the same write
+    let mut removed_leftovers = Vec::new();
+    if day.is_none() && old_day.is_some() {
+        for l in q::leftovers_of(conn, e.id).await? {
+            q::set_removed(conn, l.id, true).await?;
+            removed_leftovers.push(l.id);
+        }
+    }
     if before.is_some() || after.is_some() || day != e.day {
         if rules {
             if e.kind == "leftover" {
@@ -665,7 +826,31 @@ async fn change_entry(conn: &mut Conn, id: Uuid, req: &EntryUpdate, wanted: &Wan
         check_day_room(conn, e.day).await?;
     }
     e.revision += 1;
-    Ok(e)
+    // Undo of a move to the shelf: the leftovers come back with their meal
+    let mut days = Vec::new();
+    for l in &wanted.restore {
+        let left = q::entry_get(conn, *l, true).await?.ok_or_else(|| not_found(*l))?;
+        if left.kind != "leftover" || left.leftover_of != Some(e.id) {
+            return Err(bad(format!("restore_leftovers: {l} is not leftovers of this meal")));
+        }
+        if left.removed_at.is_none() {
+            continue;
+        }
+        q::set_removed(conn, *l, false).await?;
+        if rules {
+            check_leftover_day(conn, &left, left.day).await?;
+        }
+        if !days.contains(&left.day) {
+            days.push(left.day);
+        }
+    }
+    for d in days {
+        check_day_room(conn, d).await?;
+    }
+    if rules && !wanted.restore.is_empty() {
+        check_meal_day(conn, &e, e.day).await?;
+    }
+    Ok(Changed { entry: e, removed_leftovers })
 }
 
 impl AppService {
@@ -721,31 +906,35 @@ impl AppService {
     /// position. `change` is read in the same snapshot as the entries on Postgres; on SQLite it
     /// is read first, so it is never newer than the entries.
     pub async fn meal_plan_range(&self, from: Option<&str>, to: Option<&str>) -> AppResult<Value> {
-        let (from, to, change, entries) = self.meal_plan_read(from, to).await?;
-        Ok(json!({"from": day_text(from), "to": day_text(to), "change": change, "entries": entries}))
+        let r = self.meal_plan_read(from, to).await?;
+        Ok(json!({"from": day_text(r.from), "to": day_text(r.to), "change": r.change, "entries": r.entries, "shelf": r.shelf}))
     }
 
     /// The range of a read (`from` and `to` as sent, each optional), its change counter and its
     /// entries. `change` is read in the same snapshot as the entries on Postgres; on SQLite it
     /// is read first, so it is never newer than the entries.
-    async fn meal_plan_read(&self, from: Option<&str>, to: Option<&str>) -> AppResult<(NaiveDate, NaiveDate, i64, Vec<EntryView>)> {
+    async fn meal_plan_read(&self, from: Option<&str>, to: Option<&str>) -> AppResult<Read> {
         self.require_meal_plan()?;
         let (from, to) = read_range(from, to)?;
-        if self.pool.is_sqlite() {
+        async fn rows(c: &mut Conn, from: NaiveDate, to: NaiveDate) -> AppResult<(i64, Vec<EntryView>, Vec<EntryView>)> {
+            let change = q::change(c).await?;
+            let rows = q::entries_between(c, from, to).await?;
+            let entries = views(c, &rows).await?;
+            let rows = q::shelf(c).await?;
+            let shelf = views(c, &rows).await?;
+            Ok((change, entries, shelf))
+        }
+        let (change, entries, shelf) = if self.pool.is_sqlite() {
             let mut c = db::acquire(&self.pool).await?;
-            let change = q::change(&mut c).await?;
-            let rows = q::entries_between(&mut c, from, to).await?;
-            let entries = views(&mut c, &rows).await?;
-            Ok((from, to, change, entries))
+            rows(&mut c, from, to).await?
         } else {
             let mut tx = db::begin(&self.pool).await?;
             q::snapshot(&mut tx).await?;
-            let change = q::change(&mut tx).await?;
-            let rows = q::entries_between(&mut tx, from, to).await?;
-            let entries = views(&mut tx, &rows).await?;
+            let r = rows(&mut tx, from, to).await?;
             db::commit(tx).await?;
-            Ok((from, to, change, entries))
-        }
+            r
+        };
+        Ok(Read { from, to, change, entries, shelf })
     }
 
     /// `GET /api/meal-plan/changes?since=N`: `{change, changed}`, one statement.
@@ -792,7 +981,8 @@ impl AppService {
             };
             let meal = leftover_meal(meal, l)?;
             if e.day < meal.day {
-                return Err(rule("before_meal", format!("leftovers cannot be before their meal, which is on {}", day_text(meal.day)), Some(&meal)));
+                let on = meal.day.map(day_text).unwrap_or_default();
+                return Err(rule("before_meal", format!("leftovers cannot be before their meal, which is on {on}"), Some(&meal)));
             }
             attach_meal(&mut e, &meal);
         }
@@ -814,9 +1004,10 @@ impl AppService {
         let wanted = check_update(req)?;
         let mut tx = db::begin(&self.pool).await?;
         let change = q::bump_change(&mut tx).await?;
-        change_entry(&mut tx, id, req, &wanted, true).await?;
+        let done = change_entry(&mut tx, id, req, &wanted, true).await?;
         let entry = view_of(&mut tx, id).await?;
-        self.meal_plan_finish(tx, &idem, json!({"entry": entry, "change": change})).await
+        let removed: Vec<String> = done.removed_leftovers.iter().map(Uuid::to_string).collect();
+        self.meal_plan_finish(tx, &idem, json!({"entry": entry, "change": change, "removed_leftovers": removed})).await
     }
 
     /// `DELETE /api/meal-plan/entries/{id}`: marks the entry removed; `{removed: id, change}`.

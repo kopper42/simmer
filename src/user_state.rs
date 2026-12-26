@@ -16,7 +16,7 @@
 //! # The document
 //!
 //! ```text
-//! {"format": "recipe-server-user-state", "version": 5, "exported_at": "...",
+//! {"format": "recipe-server-user-state", "version": 6, "exported_at": "...",
 //!  "accounts": [{"name", "password_hash", "role", "created_at", "updated_at"}, ...],
 //!  "shopping": {"stores": [...], "aisles": [...], "lists": [...], "list_recipes": [...],
 //!               "items": [...], "item_sources": [...], "staples": [...], "food_aisles": [...],
@@ -34,6 +34,16 @@
 //! before the meal plan reads it. A document older than version 5 is read as before: its
 //! `meal_plan`, `plan_day`, `plan_factor` and `plan_declined` are not looked at, so the plan
 //! and those columns stay as they are.
+//!
+//! Version 6 added the second version of the plan (docs/MEAL_PLAN.md section 14.9): entries
+//! without a day (the shelf) and the tick (`done_at` of an entry). A document is written as
+//! version 6 only when it holds one of these ([`has_shelf_data`]); otherwise as version 5
+//! without the entries' `done_at`, or as version 4, as above. A recipe on a list built from the
+//! shelf (a `plan_entry_id` and no `plan_day`) does not raise the version: version 5 says it
+//! already (its `plan_factor` is set, so it is plan data), and a release that reads version 5
+//! takes it in as it is. An entry of a version 5 document is read
+//! with a day and without a tick ([`mx::ENTRIES_V5`]); one that replaces a stored entry
+//! therefore takes its tick off (the file's row wins).
 //!
 //! Each array of `shopping` holds the rows of one table, with the table's column names as keys
 //! (the tables and the form of a value: [`crate::db::shopping_export`]). Removed and ticked
@@ -95,12 +105,15 @@
 //! The plan's rows meet the rules of the web API before anything is written (security wave 3):
 //! ordinary users may import at most [`crate::service::meal_plan::MAX_IMPORT_ENTRIES`] entries.
 //! Restores by administrators and local operators keep the original authors. All imports allow at most
-//! [`crate::service::meal_plan::MAX_DAY_ENTRIES`] on one day of the file;
+//! [`crate::service::meal_plan::MAX_DAY_ENTRIES`] on one day of the file and
+//! [`crate::service::meal_plan::MAX_SHELF_ENTRIES`] on its shelf;
 //! [`crate::service::meal_plan::check_entry`] on each row (days 1900-01-01 to 9999-12-31,
 //! factor 0.05 to 20, servings above 0, notes of 1 to 500 characters; what a kind does not use
-//! is emptied). After the merge, in the transaction: leftovers of a meal that is not removed
-//! must name a recipe entry on the same day or before, a meal of the file must not be after
-//! its leftovers, and no day the file puts an entry on may hold more than the day limit. Any
+//! is emptied; the states of an entry: no day only for a recipe without a tick, a tick only
+//! with a day). After the merge, in the transaction: leftovers of a meal that is not removed
+//! must name a recipe entry on the same day or before, never a meal on the shelf, a meal of the
+//! file must not be after its leftovers nor on the shelf with leftovers, and no day the file
+//! puts an entry on (nor the shelf) may hold more than its limit. Any
 //! row that fails refuses the whole plan (the message names the first such row and why): a
 //! plan is never half imported. `added_by` is kept only when the import keeps names
 //! ([`import_parts_by`] with `plan_by` `None`: the command line and an administrator's
@@ -123,10 +136,14 @@ pub const EXPORT_FORMAT: &str = "recipe-server-user-state";
 /// `accounts` (the local accounts, with password hashes, never passwords). Version 3 has no
 /// `user_preferences` (the colour themes once saved on the server). Version 4 added `shopping`
 /// (the shopping lists). Version 5 added the meal plan (`meal_plan`, and `plan_day`,
-/// `plan_factor` and `plan_declined` in `shopping`). Older files still import: their
-/// `user_preferences` are ignored, without `shopping` the lists are left as they are, and
-/// before version 5 the plan is.
-pub const EXPORT_VERSION: u64 = 5;
+/// `plan_factor` and `plan_declined` in `shopping`). Version 6 added the shelf and the tick
+/// (an entry without a day, `done_at`; a list recipe built from the shelf is version 5). Older files still
+/// import: their `user_preferences` are ignored, without `shopping` the lists are left as they
+/// are, and before version 5 the plan is.
+pub const EXPORT_VERSION: u64 = 6;
+/// The version of a document that holds the plan but no shelf entry and no tick: written as
+/// before the shelf, so the release before reads it.
+pub const EXPORT_VERSION_WITHOUT_SHELF: u64 = 5;
 /// The version of a document that holds nothing of the meal plan: written as before it, so the
 /// release before reads it.
 pub const EXPORT_VERSION_WITHOUT_PLAN: u64 = 4;
@@ -156,7 +173,7 @@ pub async fn export_parts(pool: &Pool, accounts: bool, shopping: bool) -> AppRes
 
 /// The document with these parts (a backup archive writes each as a part of its own). Its
 /// `version` is 5 when it holds anything of the meal plan, else 4 (see the module
-/// documentation).
+/// documentation; 6 with a shelf entry or a tick).
 pub async fn export_with(pool: &Pool, parts: Parts) -> AppResult<Value> {
     let at = sx::time_text(chrono::Utc::now());
     let mut doc = json!({ "format": EXPORT_FORMAT, "version": EXPORT_VERSION, "exported_at": at });
@@ -188,11 +205,32 @@ pub fn has_plan_data(doc: &Value) -> bool {
     declined || values
 }
 
-/// Write the document's version: 5 with plan data; else 4, with the keys of version 5 taken out
-/// of `shopping` (they are all empty then), so the document is what the release before wrote.
+/// Does this document hold anything that only version 6 has: an entry without a day (on the
+/// shelf) or with a tick? A recipe on a list built from a shelf meal has no `plan_day`, which
+/// version 5 can say as well.
+pub fn has_shelf_data(doc: &Value) -> bool {
+    doc["meal_plan"][mx::ENTRIES.key]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|r| r.get("day").is_some_and(Value::is_null) || r.get("done_at").is_some_and(|v| !v.is_null())))
+}
+
+/// Write the document's version: 6 with shelf data; 5 with plan data, with the entries'
+/// `done_at` taken out (it is empty then); else 4, with the keys of version 5 taken out of
+/// `shopping` (they are all empty then), so the document is what the release before wrote.
 fn set_version(doc: &mut Value) {
-    if has_plan_data(doc) {
+    if has_shelf_data(doc) {
         doc["version"] = json!(EXPORT_VERSION);
+        return;
+    }
+    for r in doc.get_mut("meal_plan").and_then(|p| p.get_mut(mx::ENTRIES.key)).and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(r) = r.as_object_mut() {
+            for c in mx::SHELF_COLUMNS {
+                r.remove(*c);
+            }
+        }
+    }
+    if has_plan_data(doc) {
+        doc["version"] = json!(EXPORT_VERSION_WITHOUT_SHELF);
         return;
     }
     doc["version"] = json!(EXPORT_VERSION_WITHOUT_PLAN);
@@ -497,11 +535,16 @@ fn check_import_meal_plan(doc: &Value, restore: bool) -> AppResult<Option<Vec<Ve
     if !restore && let Some(Value::Array(a)) = obj.get(t.key) && a.len() > max {
         return Err(bad(format!("meal_plan.entries holds {} entries; one import takes at most {max}. Ask an administrator to restore this backup", a.len())));
     }
-    let mut rows = check_rows(t, obj.get(t.key))?;
+    // before version 6 every entry has a day and none has a tick
+    let mut rows = if version_of(doc) < 6 {
+        check_rows(&mx::ENTRIES_V5, obj.get(t.key))?.into_iter().map(mx::v5_row).collect()
+    } else {
+        check_rows(t, obj.get(t.key))?
+    };
     check_values(t, &rows, "kind", mx::KINDS, false)?;
     check_values(t, &rows, "meal", mx::MEALS, true)?;
     let (factor, rev) = (t.col("scale_factor"), t.col("revision"));
-    let mut per_day: HashMap<chrono::NaiveDate, (usize, i64)> = HashMap::new();
+    let mut per_day: HashMap<Option<chrono::NaiveDate>, (usize, i64)> = HashMap::new();
     for (i, r) in rows.iter_mut().enumerate() {
         if !matches!(r[factor], Val::Real(Some(x)) if x > 0.0) {
             return Err(bad(format!("meal_plan.entries[{i}].scale_factor must be above 0")));
@@ -516,12 +559,13 @@ fn check_import_meal_plan(doc: &Value, restore: bool) -> AppResult<Option<Vec<Ve
         let d = per_day.entry(e.day).or_insert((i, 0));
         d.1 += 1;
     }
-    let limit = crate::service::meal_plan::MAX_DAY_ENTRIES;
-    if let Some((day, (i, n))) = per_day.iter().filter(|(_, (_, n))| *n > limit).min_by_key(|(_, (i, _))| *i) {
-        return Err(bad(format!(
-            "meal_plan.entries[{i}]: the file puts {n} entries on {}; a day of the plan holds at most {limit}",
-            db::meal_plan::day_text(*day)
-        )));
+    let limit = |d: &Option<chrono::NaiveDate>| if d.is_some() { crate::service::meal_plan::MAX_DAY_ENTRIES } else { crate::service::meal_plan::MAX_SHELF_ENTRIES };
+    if let Some((day, (i, n))) = per_day.iter().filter(|(d, (_, n))| *n > limit(d)).min_by_key(|(_, (i, _))| *i) {
+        let lim = limit(day);
+        return Err(bad(match day {
+            Some(d) => format!("meal_plan.entries[{i}]: the file puts {n} entries on {}; a day of the plan holds at most {lim}", db::meal_plan::day_text(*d)),
+            None => format!("meal_plan.entries[{i}]: the file puts {n} entries on the shelf; the shelf holds at most {lim}"),
+        }));
     }
     Ok(Some(rows))
 }
@@ -536,7 +580,11 @@ fn plan_entry(r: &[Val]) -> db::meal_plan::EntryRow {
         Val::Real(x) => x,
         _ => None,
     };
-    let day = chrono::NaiveDate::parse_from_str(&text("day"), "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN);
+    let day = r[t.col("day")].text().map(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap_or(chrono::NaiveDate::MIN));
+    let done_at = match r[t.col("done_at")] {
+        Val::Time(x) => x,
+        _ => None,
+    };
     let now = chrono::Utc::now();
     db::meal_plan::EntryRow {
         id: r[t.col("id")].id().unwrap_or_default(),
@@ -555,6 +603,7 @@ fn plan_entry(r: &[Val]) -> db::meal_plan::EntryRow {
         updated_at: now,
         revision: 1,
         removed_at: None,
+        done_at,
     }
 }
 
@@ -951,7 +1000,7 @@ async fn merge_meal_plan(tx: &mut Conn, file: &[Vec<Val>], plan_by: Option<&str>
     // the rules of the web API against the plan as it is after the merge (only entries that
     // are not removed count, as there)
     use crate::service::meal_plan as mp;
-    let mut days: HashSet<chrono::NaiveDate> = HashSet::new();
+    let mut days: HashSet<Option<chrono::NaiveDate>> = HashSet::new();
     for r in file {
         let Some(id) = id_at(t, r, "id") else { continue };
         let Some(e) = db::meal_plan::entry_get(tx, id, false).await? else { continue };
@@ -985,7 +1034,8 @@ mod tests {
         assert_eq!(check_import(&old).unwrap(), 2);
         old["user_preferences"] = json!("x");
         assert_eq!(check_import(&old).unwrap_err().code(), "bad_request");
-        assert_eq!(check_import(&doc(6)).unwrap_err().code(), "bad_request");
+        assert_eq!(check_import(&doc(6)).unwrap(), 0);
+        assert_eq!(check_import(&doc(7)).unwrap_err().code(), "bad_request");
         assert_eq!(check_import(&json!({ "format": "other", "version": 3 })).unwrap_err().code(), "bad_request");
         assert_eq!(check_import(&json!([])).unwrap_err().code(), "bad_request");
     }
@@ -1051,9 +1101,18 @@ mod tests {
         let mut doc = json!({ "version": 0, "shopping": { "plan_declined": [{ "why": "removed" }] } });
         set_version(&mut doc);
         assert_eq!(doc["version"], 5);
-        let mut doc = json!({ "version": 0, "accounts": [], "meal_plan": { "entries": [{}] } });
+        let mut doc = json!({ "version": 0, "accounts": [], "meal_plan": { "entries": [{ "day": "2026-12-21", "done_at": null }] } });
         set_version(&mut doc);
-        assert_eq!(doc["version"], 5);
+        assert_eq!(doc, json!({ "version": 5, "accounts": [], "meal_plan": { "entries": [{ "day": "2026-12-21" }] } }), "version 5, without done_at");
+        // the shelf and the tick make version 6; a list recipe built from the shelf does not
+        for entry in [json!({ "day": null, "done_at": null }), json!({ "day": "2026-12-21", "done_at": "2026-12-21T19:00:00Z" })] {
+            let mut doc = json!({ "version": 0, "meal_plan": { "entries": [entry.clone()] } });
+            set_version(&mut doc);
+            assert_eq!(doc, json!({ "version": 6, "meal_plan": { "entries": [entry] } }));
+        }
+        let mut doc = json!({ "version": 0, "shopping": { "list_recipes": [{ "id": "x", "plan_entry_id": "e", "plan_day": null, "plan_factor": 1.0 }], "plan_declined": [] } });
+        set_version(&mut doc);
+        assert_eq!(doc["version"], 5, "a list recipe without a plan_day is said by version 5 as well");
         let mut doc = json!({ "version": 0, "accounts": [] });
         set_version(&mut doc);
         assert_eq!(doc["version"], 4);

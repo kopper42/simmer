@@ -84,7 +84,7 @@ const SHOPPING: &[&str] = &[
 ];
 
 /// The meal plan's tools: listed only while the plan is switched on.
-const MEAL_PLAN: &[&str] = &["meal_plan_get", "meal_plan_set"];
+const MEAL_PLAN: &[&str] = &["meal_plan_get", "meal_plan_set", "meal_plan_shift"];
 
 /// Shopping lists and the meal plan both on: every tool is listed.
 fn switched_on(c: &mut Config) {

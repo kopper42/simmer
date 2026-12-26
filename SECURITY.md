@@ -84,8 +84,8 @@ These are known and not fixed yet. None needs more than the access it names.
   programs (yt-dlp excepted) see every environment variable of the server, secrets given as
   `SIMMER_*` variables included. Keep secrets in the files the settings name, not in
   environment variables, where a hook could read them. ssh is started with `-F /dev/null`,
-  so no ssh configuration file applies; the server's own git still reads the service
-  account's git configuration (`~/.gitconfig`), so keep that file out of reach of others.
+  so no ssh configuration file applies, and every git command ignores the service account's
+  git configuration (`~/.gitconfig`); the system's (`/etc/gitconfig`) is still read.
 - **Names from the repository reach the log unescaped.** A file or folder name with a line
   break in it can add a line of its own to the server's log, which administrators read in
   Settings, Logs. Only someone with push access to the recipes repository can do this.
@@ -94,3 +94,13 @@ These are known and not fixed yet. None needs more than the access it names.
   GitHub repository and the image registry they come from.
 - **File names with quotes, semicolons or line breaks** in the recipes repository are indexed;
   downloads quote them safely. Only someone with push access can create them.
+- **A directory user's session can outlast their directory account.** With the simple LDAP
+  method (and with the advanced one when no group is set) an open session is not checked
+  against the directory again, so someone removed there keeps access until the session
+  expires, up to 7 days after the login. End their sessions in Simmer as well
+  ([docs/LOGIN.md](docs/LOGIN.md#when-a-directory-user-loses-access)).
+- **Two routes answer everyone, also with `access.preset = "private"`.** `GET /api/version`
+  and `GET /api/me` tell a visitor without a login the release and commit, the recipe
+  repository's name and branch, the access levels, the login methods and the MCP mode, and
+  which features are on. Keep the server away from people who should not know this
+  ([docs/ACCESS.md](docs/ACCESS.md#what-anyone-can-read)).

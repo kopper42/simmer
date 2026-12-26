@@ -221,6 +221,8 @@ impl AppService {
     }
 
     pub async fn create_recipe_opts(&self, input: RecipeInput, opts: WriteOptions) -> AppResult<MutationResult> {
+        // here, not in the transports, so that no way in can skip it (MAX_RECIPE_BYTES, 400)
+        self.check_recipe_input(&input)?;
         let source = build_source(&input).map_err(|e| identity_ops::explain_client_id(&input, e))?;
         // checked on the text as sent, so offsets in the message match it; its parse also gives the title
         let parsed = validate_indexable_parsed(&source, self.cfg.security.index_max_file_bytes)?;
@@ -261,6 +263,7 @@ impl AppService {
     /// converted to weights" (the web UI's "Keep these weights"): that too changes only the
     /// commit subject. Both at once (a non-empty instruction and `true`) is a 400.
     pub async fn update_recipe_labelled(&self, reference: &str, input: RecipeInput, variation_instruction: Option<&str>, converted_to_weights: bool, opts: WriteOptions) -> AppResult<MutationResult> {
+        self.check_recipe_input(&input)?;
         if input.cook.is_none() && input.body.is_none() && input.steps.is_empty() {
             return Err(AppError::BadRequest("provide `cook` (the whole file), `body` or `steps`".into()));
         }

@@ -20,12 +20,14 @@ const PRIMARY = '.btn, .pill, .menu-item, .chip-timer, .menu-button';
 const PICS = { pictures: true };
 const GEN = { pictures: true, imageGen: true };
 const SHOP = { shopping: SHOP_ON, shoppingSeed: SHOP_SAMPLE };
-// the meal plan (meal_plan.test.cjs): a week with a card of every kind, on a fixed Wednesday
+// the meal plan (meal_plan.test.cjs): seven days with a card of every kind, on a fixed Wednesday;
+// the plan opens on Tuesday 15 (yesterday holds leftovers not ticked), Shakshuka of today is cooked
+// (a ticked card), and two recipes wait on the shelf
 const { PLAN_ON } = require('./lib/stub-meal-plan.cjs');
 const PLAN_NOW = '2026-12-16T12:00:00';
-// the week is drawn (on a phone Monday and Tuesday wait behind "Earlier this week")
+// the days are drawn (Thursday 17 is in the first seven days at every width)
 const planReady = (p) => p.locator('[data-entry-id="m3"]').waitFor();
-const PLAN = { pictures: true, mealPlan: PLAN_ON, mealPlanSeed: { entries: [
+const PLAN_WEEK = [
   { id: 'm1', day: '2026-12-14', recipe: 'winter-stew', servings: 5 },
   { id: 'l1', day: '2026-12-15', leftover_of: 'm1' },
   { id: 'm2', day: '2026-12-16', recipe: 'shakshuka' },
@@ -34,14 +36,24 @@ const PLAN = { pictures: true, mealPlan: PLAN_ON, mealPlanSeed: { entries: [
   { id: 'm4', day: '2026-12-19', recipe: 'pancakes', servings: 6 },
   { id: 'm5', day: '2026-12-19', recipe: 'garlic-pasta', servings: 2 },
   { id: 'm6', day: '2026-12-20', recipe_id: 'gone-1', recipe_title: 'Shepherd’s Pie' },
+];
+const PLAN = { pictures: true, mealPlan: PLAN_ON, mealPlanSeed: { entries: [
+  ...PLAN_WEEK.map((e) => (e.id === 'm2' ? { ...e, done: true } : e)),
+  { id: 's1', day: null, recipe: 'lemon-rice', servings: 4 },
+  { id: 's2', day: null, recipe: 'green-salad' },
 ] } };
+// the build states: the clock on Sunday 13 and the plan opened on Monday 14, so the seven days on
+// screen are Mon 14 to Sun 20 and the build takes all of them (MEAL_PLAN.md 14.5)
+const PLAN_SHOP_NOW = '2026-12-13T12:00:00';
+const PLAN_SHOP_HASH = '#/plan/2026-12-14';
+const PLAN_BASE = { pictures: true, mealPlan: PLAN_ON, mealPlanSeed: { entries: PLAN_WEEK } };
 const SHOP_ADD = { shopping: SHOP_ON, shoppingSeed: SHOP_ADD_SAMPLE };
 // the shopping list from the plan (meal_plan_list.test.cjs): the week with shopping lists on; a list
 // that holds recipes of the week, so an Update shows every kind of row (one taken off by hand, one
 // bought and cleared, one whose servings changed, one no longer planned, one deleted)
-const PLAN_SHOP = { ...PLAN, shopping: SHOP_ON, shoppingSeed: { lists: [{ id: 'groceries', name: 'Groceries', is_default: true }, { id: 'costco', name: 'Costco run' }] } };
+const PLAN_SHOP = { ...PLAN_BASE, shopping: SHOP_ON, shoppingSeed: { lists: [{ id: 'groceries', name: 'Groceries', is_default: true }, { id: 'costco', name: 'Costco run' }] } };
 const PLAN_SRC = (lr, title, amount) => ({ kind: 'recipe', list_recipe_id: lr, recipe_title: title, amount_text: amount });
-const PLAN_UPDATE = { ...PLAN, shopping: SHOP_ON, shoppingSeed: { lists: [{ id: 'groceries', name: 'Groceries', is_default: true,
+const PLAN_UPDATE = { ...PLAN_BASE, shopping: SHOP_ON, shoppingSeed: { lists: [{ id: 'groceries', name: 'Groceries', is_default: true,
   declined: { m1: 'removed', m5: 'emptied' },
   recipes: [
     { id: 'lr-shak', recipe_id: 'shakshuka-1', recipe_title: 'Shakshuka', servings: 2, base_servings: 2, scale_factor: 1, plan_entry_id: 'm2', plan_day: '2026-12-16', item_ids: ['eggs'] },
@@ -118,6 +130,8 @@ const STATES = [
     await p.getByRole('region', { name: 'Selected recipes' }).getByRole('button', { name: 'Remove' }).click();
     await p.getByRole('button', { name: 'Remove 1 recipe' }).waitFor();
   } },
+  // the Today line of the meal plan (home_today.test.cjs): today's Shakshuka, cooked
+  { name: 'home, the Today line', hash: '#/', login: true, stub: { ...PLAN, mealPlan: { ...PLAN_ON, home_today: true } }, fixedTime: PLAN_NOW, act: async (p) => { await p.locator('.home-today:not([hidden]) .home-today-meal').first().waitFor(); } },
   { name: 'recipe', hash: '#/r/' + PASTA },
   { name: 'recipe, logged in, More menu open', hash: '#/r/' + PASTA, login: true, act: async (p) => { await p.getByRole('button', { name: 'More actions' }).click(); await p.getByRole('menu').waitFor(); } },
   { name: 'recipe, Scale sheet with a result', hash: '#/r/' + PASTA, login: true, act: async (p) => {
@@ -223,6 +237,8 @@ const STATES = [
   { name: 'add from a web address, error', hash: '#/new/url', login: true, act: async (p) => { await p.getByRole('button', { name: 'Get recipe' }).click(); await p.getByText('Paste the web address').waitFor(); } },
   { name: 'add from text', hash: '#/new/text', login: true },
   { name: 'add from a picture', hash: '#/new/picture', login: true },
+  // phone only: there the link to the original is folded away (views/add.js originalLink)
+  { name: 'add from a picture, the link to the original opened', hash: '#/new/picture', login: true, act: async (p) => { const s = p.locator('.draft-link-fold > summary'); if (await s.count()) await s.click(); } },
   { name: 'login', hash: '#/login' },
   { name: 'login, error', hash: '#/login', allowHttp: [401], act: async (p) => {
     await p.getByLabel('User name').fill('alice'); await p.getByLabel('Password').fill('wrong'); await p.getByRole('button', { name: 'Log in' }).click(); await p.locator('.login-error .banner').waitFor();
@@ -444,15 +460,31 @@ const STATES = [
   // the meal plan (meal_plan.test.cjs)
   { name: 'meal plan, the week', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => { await planReady(p); } },
   { name: 'meal plan, the earlier days shown', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
-    await planReady(p); if (await p.locator('.plan-earlier').isVisible()) await p.locator('.plan-earlier').click();
+    await planReady(p); if (await p.locator('.plan-earlier').isVisible()) { await p.locator('.plan-earlier').click(); await p.locator('[data-entry-id="m1"]').waitFor(); }
+  } },
+  { name: 'meal plan, the More menu open', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Shift uncooked meals a day' }).waitFor();
+  } },
+  { name: 'meal plan, the shift asks where to stop', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, allowHttp: [409], act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Shift uncooked meals a day' }).click();
+    await p.getByRole('dialog', { name: 'Shift uncooked meals' }).waitFor();
+  } },
+  { name: 'meal plan, a shelf card\'s menu open', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'Actions for Lemon Rice' }).click(); await p.getByRole('menuitem', { name: 'Cooked today' }).waitFor();
+  } },
+  { name: 'meal plan, a card\'s Remove button with the keyboard focus', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'Remove Tomato Soup' }).focus(); await p.keyboard.press('Shift+Tab'); await p.keyboard.press('Tab');
+  } },
+  { name: 'meal plan, the picker of the shelf', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'Add to the shelf' }).locator('visible=true').click();
+    await p.getByRole('dialog', { name: 'Add to the shelf' }).getByRole('heading', { name: 'Planned lately' }).waitFor();
   } },
   { name: 'meal plan, read only', hash: '#/plan', login: true, stub: { ...PLAN, access: { levels: { meal_plan_write: 'admin' } } }, fixedTime: PLAN_NOW, act: async (p) => { await planReady(p); } },
   { name: 'meal plan, a card\'s menu open', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
     await p.getByRole('button', { name: 'Actions for Tomato Soup' }).click(); await p.getByRole('menu').waitFor();
   } },
   { name: 'meal plan, the Move dialog with the leftovers rule', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
-    await planReady(p); if (await p.locator('.plan-earlier').isVisible()) await p.locator('.plan-earlier').click();
-    await p.locator('[data-entry-id="l1"] .plan-card-more').click(); await p.getByRole('menuitem', { name: 'Move…' }).click(); await p.getByRole('dialog').waitFor();
+    await planReady(p); await p.locator('[data-entry-id="l1"] .plan-card-more').click(); await p.getByRole('menuitem', { name: 'Move…' }).click(); await p.getByRole('dialog').waitFor();
   } },
   { name: 'meal plan, Change servings', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
     await p.getByRole('button', { name: 'Actions for Tomato Soup' }).click(); await p.getByRole('menuitem', { name: 'Change servings…' }).click(); await p.getByRole('dialog').waitFor();
@@ -467,27 +499,75 @@ const STATES = [
     await p.getByRole('button', { name: 'Add to Thursday 17' }).locator('visible=true').click();
     await p.getByRole('button', { name: 'A note instead' }).click(); await p.getByRole('textbox', { name: 'Note' }).fill('Eating out');
   } },
+  // suggestions for the free days (meal_plan_suggest.test.cjs, stub-plan-suggest.cjs's own answer)
+  { name: 'meal plan, the Suggest dialog', hash: '#/plan', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Suggest meals for free days…' }).click();
+    await p.getByRole('dialog', { name: 'Suggest meals' }).getByRole('button', { name: 'One vegetarian' }).click();
+  } },
+  { name: 'meal plan, waiting for suggestions', hash: '#/plan', login: true, stub: { ...PLAN, planSuggestMs: 1e9 }, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Suggest meals for free days…' }).click();
+    await p.getByRole('dialog', { name: 'Suggest meals' }).getByRole('button', { name: 'Suggest' }).click(); await p.locator('.plan-suggest-wait').waitFor();
+  } },
+  { name: 'meal plan, suggestion cards with Discard and Keep all', hash: '#/plan', login: true, stub: { ...PLAN, planSuggestMs: 0 }, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Suggest meals for free days…' }).click();
+    await p.getByRole('dialog', { name: 'Suggest meals' }).getByRole('button', { name: 'Suggest' }).click(); await p.locator('.plan-suggest-foot').waitFor();
+  } },
+  { name: 'meal plan, a new dish among the suggestion cards', hash: '#/plan', login: true, stub: { ...PLAN, planSuggestMs: 0 }, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Suggest meals for free days…' }).click();
+    const d = p.getByRole('dialog', { name: 'Suggest meals' });
+    await d.getByRole('combobox', { name: 'Suggest' }).selectOption('also'); await d.getByRole('button', { name: 'Suggest' }).click();
+    await p.locator('.plan-card.is-dish').locator('visible=true').first().waitFor();
+  } },
+  { name: 'meal plan, making the draft of a new dish', hash: '#/plan', login: true, stub: { ...PLAN, planSuggestMs: 0 }, fixedTime: PLAN_NOW, act: async (p, stub) => {
+    await planReady(p); await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Suggest meals for free days…' }).click();
+    const d = p.getByRole('dialog', { name: 'Suggest meals' });
+    await d.getByRole('combobox', { name: 'Suggest' }).selectOption('also'); await d.getByRole('button', { name: 'Suggest' }).click();
+    stub.holdDrafts();
+    await p.locator('.plan-card.is-dish .plan-suggest-draft').locator('visible=true').first().click(); await p.locator('.plan-dish-wait').waitFor();
+  } },
+  { name: 'editor, the draft of a new dish with the meal it plans', hash: '#/plan', login: true, stub: { ...PLAN, planSuggestMs: 0 }, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Suggest meals for free days…' }).click();
+    const d = p.getByRole('dialog', { name: 'Suggest meals' });
+    await d.getByRole('combobox', { name: 'Suggest' }).selectOption('also'); await d.getByRole('button', { name: 'Suggest' }).click();
+    await p.locator('.plan-card.is-dish .plan-suggest-draft').locator('visible=true').first().click(); await p.locator('.editor-plan-target .banner').waitFor();
+  } },
+  { name: 'meal plan, the ideas behind Other', hash: '#/plan', login: true, stub: { ...PLAN, planSuggestMs: 0 }, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Suggest meals for free days…' }).click();
+    await p.getByRole('dialog', { name: 'Suggest meals' }).getByRole('button', { name: 'Suggest' }).click();
+    await p.locator('.plan-suggest-other-btn').first().click(); await p.getByRole('button', { name: 'Ask for more ideas' }).waitFor();
+  } },
+  { name: 'meal plan, the picker with its own suggestions', hash: '#/plan', login: true, stub: { ...PLAN, planSuggestMs: 0 }, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.getByRole('button', { name: 'Add to the shelf' }).locator('visible=true').click();
+    await p.getByRole('button', { name: 'Suggest something for the shelf' }).click();
+    await p.getByRole('dialog', { name: 'Suggest meals' }).getByRole('button', { name: 'Suggest' }).click();
+    await p.getByRole('heading', { name: 'Suggested for the shelf' }).waitFor();
+  } },
   { name: 'meal plan switched off', hash: '#/plan', login: true, act: async (p) => { await p.getByRole('heading', { name: 'Not available', level: 1 }).waitFor(); } },
+  // the calendar feed's dialog (meal_plan_feed.test.cjs, MEAL_PLAN.md 14.7)
+  { name: 'meal plan, the calendar feed dialog', hash: '#/plan', login: true, stub: { ...PLAN, mealPlan: { ...PLAN_ON, feed_enabled: true } }, fixedTime: PLAN_NOW, act: async (p) => {
+    await planReady(p); await p.locator('.plan-more').click(); await p.getByRole('menuitem', { name: 'Calendar feed…' }).click();
+    await p.locator('.plan-feed-add').waitFor();
+  } },
   { name: 'recipe, Add to meal plan dialog', hash: '#/r/shakshuka', login: true, stub: PLAN, fixedTime: PLAN_NOW, act: async (p) => {
     await p.getByRole('button', { name: 'More' }).first().click(); await p.getByRole('menuitem', { name: 'Add to meal plan' }).click();
     await p.getByRole('dialog').getByRole('radio').first().waitFor();
   } },
-  { name: 'meal plan, the week with Build shopping list', hash: '#/plan', login: true, stub: PLAN_SHOP, fixedTime: PLAN_NOW, act: async (p) => { await planReady(p); await p.getByRole('button', { name: 'Build shopping list' }).waitFor(); } },
-  { name: 'meal plan, Build shopping list, a first build with every line shown', hash: '#/plan', login: true, stub: PLAN_SHOP, fixedTime: PLAN_NOW, act: async (p) => {
+  { name: 'meal plan, the week with Build shopping list', hash: PLAN_SHOP_HASH, login: true, stub: PLAN_SHOP, fixedTime: PLAN_SHOP_NOW, act: async (p) => { await planReady(p); await p.getByRole('button', { name: 'Build shopping list' }).waitFor(); } },
+  { name: 'meal plan, Build shopping list, a first build with every line shown', hash: PLAN_SHOP_HASH, login: true, stub: PLAN_SHOP, fixedTime: PLAN_SHOP_NOW, act: async (p) => {
     await planBuildOpen(p); await p.getByRole('button', { name: 'Show every line' }).click();
   } },
-  { name: 'meal plan, Build shopping list, an Update with recipes that come off, change, stay off and one added again', hash: '#/plan', login: true, stub: PLAN_UPDATE, fixedTime: PLAN_NOW, act: async (p) => {
+  { name: 'meal plan, Build shopping list, an Update with recipes that come off, change, stay off and one added again', hash: PLAN_SHOP_HASH, login: true, stub: PLAN_UPDATE, fixedTime: PLAN_SHOP_NOW, act: async (p) => {
     await planBuildOpen(p); await p.getByRole('checkbox', { name: 'Add again: Winter Stew' }).check();
     await p.waitForFunction(() => document.querySelector('.shop-plan-row[data-entry-id="m1"]')?.dataset.action === 'add');
     await p.waitForFunction(() => !document.querySelector('.shop-add-lines.is-updating'));
   } },
-  { name: 'meal plan, Build shopping list, two dates too far apart', hash: '#/plan', login: true, stub: PLAN_SHOP, fixedTime: PLAN_NOW, act: async (p) => {
+  { name: 'meal plan, Build shopping list, two dates too far apart', hash: PLAN_SHOP_HASH, login: true, stub: PLAN_SHOP, fixedTime: PLAN_SHOP_NOW, act: async (p) => {
     await planBuildOpen(p); await p.getByRole('radio', { name: 'Dates…' }).click();
     await p.getByLabel('To', { exact: true }).fill('2027-02-01'); await p.locator('.shop-add-lines .banner').waitFor();
   } },
-  { name: 'meal plan, Build shopping list, nothing to update', hash: '#/plan', login: true, stub: { ...PLAN_UPDATE, shoppingSeed: { lists: [{ id: 'groceries', name: 'Groceries', is_default: true,
+  { name: 'meal plan, Build shopping list, nothing to update', hash: PLAN_SHOP_HASH, login: true, stub: { ...PLAN_UPDATE, shoppingSeed: { lists: [{ id: 'groceries', name: 'Groceries', is_default: true,
     recipes: [{ id: 'lr-shak', recipe_id: 'shakshuka-1', recipe_title: 'Shakshuka', servings: 2, base_servings: 2, scale_factor: 1, plan_entry_id: 'm2', plan_day: '2026-12-16', item_ids: ['eggs'] }],
-    items: [{ id: 'eggs', name: 'eggs', amount_text: '4', sources: [PLAN_SRC('lr-shak', 'Shakshuka', '4')] }] }] } }, fixedTime: PLAN_NOW, act: async (p) => {
+    items: [{ id: 'eggs', name: 'eggs', amount_text: '4', sources: [PLAN_SRC('lr-shak', 'Shakshuka', '4')] }] }] } }, fixedTime: PLAN_SHOP_NOW, act: async (p) => {
     await planBuildOpen(p); await p.getByRole('radio', { name: 'Dates…' }).click();
     await p.getByLabel('From', { exact: true }).fill('2026-12-16'); await p.getByLabel('To', { exact: true }).fill('2026-12-16');
     await p.locator('.banner', { hasText: 'Nothing to update' }).waitFor();
@@ -522,9 +602,10 @@ const DESKTOP_STATES = new Set(['home', 'home, logged in', 'home, select mode wi
   'shopping list, a recipe\'s menu open', 'settings, Shopping lists with Home Assistant and its lists', 'settings, Shopping lists, CalDAV chosen and a failed test',
   'shopping list, Send with a destination, for an administrator (Sync now, Set up in Settings)',
   'settings, AI assistants with sign-in and a test result',
-  'meal plan, the week', 'meal plan, a card\'s menu open', 'meal plan, the Move dialog with the leftovers rule', 'meal plan, the picker of a day', 'recipe, Add to meal plan dialog',
+  'meal plan, the week', 'meal plan, a card\'s menu open', 'meal plan, a shelf card\'s menu open', 'meal plan, the More menu open', 'meal plan, the shift asks where to stop', 'meal plan, a card\'s Remove button with the keyboard focus', 'meal plan, the Move dialog with the leftovers rule', 'meal plan, the picker of a day', 'recipe, Add to meal plan dialog',
   'meal plan, the week with Build shopping list', 'meal plan, Build shopping list, a first build with every line shown',
-  'meal plan, Build shopping list, an Update with recipes that come off, change, stay off and one added again', 'shopping list with recipes from the plan, by recipe']);
+  'meal plan, Build shopping list, an Update with recipes that come off, change, stay off and one added again', 'shopping list with recipes from the plan, by recipe',
+  'meal plan, suggestion cards with Discard and Keep all']);
 for (const st of STATES) {
   for (const phone of [true, false]) {
     if (!phone && !DESKTOP_STATES.has(st.name)) continue;

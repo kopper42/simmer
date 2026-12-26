@@ -58,7 +58,7 @@ A secret is never written into the config file: the file names another file that
 
 | File key | Variable | Kind | Default | Secret | Meaning |
 |---|---|---|---|---|---|
-| `url_file` | `SIMMER_DATABASE_URL`, `SIMMER_DATABASE_URL_FILE`, `DATABASE_URL` | text | unset | yes | The database. Unset: a SQLite file, simmer.db, in the data directory. A SQLite file elsewhere: sqlite:/path/to/simmer.db (on a local disk). A PostgreSQL server: postgres://user:password@host/database. It can hold a password, so it is a secret; the old variable name DATABASE_URL stays valid without a warning. |
+| `url_file` | `SIMMER_DATABASE_URL`, `SIMMER_DATABASE_URL_FILE`, `DATABASE_URL` | text | unset | yes | The database. Unset: a SQLite file, simmer.db, in the data directory. A SQLite file elsewhere: sqlite:/path/to/simmer.db (on a local disk). A PostgreSQL server: postgres://user:password@host/database. Without sslmode in the address (that is, sslmode=prefer) the connection is encrypted only if the server offers TLS, so nothing guarantees it; for a server on another computer add ?sslmode=require (always encrypted, the server's certificate not checked) or ?sslmode=verify-full (encrypted, and the certificate and host name checked; needs sslrootcert=/path/to/ca.crt or an authority the system trusts). It can hold a password, so it is a secret; the old variable name DATABASE_URL stays valid without a warning. |
 | `sqlite_cache_bytes` | `SIMMER_SQLITE_CACHE_BYTES` | number | `4194304` | no | SQLite only: page cache of each database connection (up to 8 are open), 1 MiB to 1 GiB. |
 | `sqlite_mmap_bytes` | `SIMMER_SQLITE_MMAP_BYTES` | number | `134217728` | no | SQLite only: how much of the database file is read through a memory map (the system's file cache, shared by all connections). 0 turns it off; at most 4 GiB. |
 | `sqlite_temp_store` | `SIMMER_SQLITE_TEMP_STORE` | text | `memory` | no | SQLite only: where large sorts and temporary tables go, memory or file. |
@@ -67,12 +67,14 @@ A secret is never written into the config file: the file names another file that
 
 | File key | Variable | Kind | Default | Secret | Meaning |
 |---|---|---|---|---|---|
-| `repo_url` | `SIMMER_REPO_URL` | text | `file://<data directory>/recipes.git` | no | Git address of the recipes repository. file://<path>: a local bare repository, created on the first start. ssh://...: a git server, with storage.ssh_key and storage.known_hosts. |
+| `repo_url` | `SIMMER_REPO_URL` | text | `file://<data directory>/recipes.git` | no | Git address of the recipes repository. file://<path>: a local bare repository, created on the first start. ssh://...: a git server, with storage.ssh_key and storage.known_hosts. https://...: a git server, with storage.https_token_file when it asks for a password. |
 | `repo_dir` | `SIMMER_REPO_DIR` | path | `<data directory>/repo` | no | The server's working clone. Its lock file (<name>.lock) is created beside it. |
 | `repo_branch` | `SIMMER_REPO_BRANCH` | text | `main` | no | Branch the recipes are on. |
 | `repo_full_name` | `SIMMER_REPO_FULL_NAME` | text | unset | no | owner/name of the repository as the git server reports it in push webhooks. Unset: every webhook is ignored (the server still polls). |
 | `ssh_key` | `SIMMER_GIT_SSH_KEY` | path | unset | no | Private SSH key for the git server. A plain path: no white space, %, ${, quotes or backslashes, and not starting with ~ or -. Unset: ssh's own default keys. No ssh configuration file (~/.ssh/config, /etc/ssh/ssh_config) is read. |
 | `known_hosts` | `SIMMER_GIT_KNOWN_HOSTS` | path | unset | no | known_hosts file with the git server's host key. A plain path, as for storage.ssh_key. Unset: ssh's own default file. Host keys are always checked. |
+| `https_token_file` | `SIMMER_GIT_HTTPS_TOKEN`, `SIMMER_GIT_HTTPS_TOKEN_FILE` | text | unset | yes | Password or access token for a recipes repository reached over https://. It is given only to the server named in storage.repo_url, and never over http:// to another machine. Git configuration files of the service account (~/.gitconfig) are not read, so a credential helper set there is not used. Unset: no credentials are sent. |
+| `https_username` | `SIMMER_GIT_HTTPS_USERNAME` | text | `git` | no | User name that goes with storage.https_token_file. Most git servers accept any name with an access token; some want the account's name. Unset: the user name in storage.repo_url, else git. |
 | `recipes_subdir` | `SIMMER_RECIPES_SUBDIR` | text | unset | no | Directory inside the repository where new recipes are written. Unset: the repository root. |
 | `sync_interval_secs` | `SIMMER_SYNC_INTERVAL_SECS` | number | `300` | no | How often the server fetches the repository, in seconds (at least 10 is used). |
 | `author_name` | `SIMMER_GIT_AUTHOR_NAME` | text | `Simmer` | no | Name on the server's commits. |
@@ -178,6 +180,7 @@ A secret is never written into the config file: the file names another file that
 | `vision_model` | `SIMMER_LLM_VISION_MODEL` | text | unset | no | Model name for drafts from pictures, on the same endpoint. Unset: drafts from pictures are off. |
 | `timeout_secs` | `SIMMER_LLM_TIMEOUT_SECS` | number | `180` | no | Time allowed for one request, both endpoints together, in seconds. |
 | `idle_cold_secs` | `SIMMER_LLM_IDLE_COLD_SECS` | number | `300` | no | After this many idle seconds the model is assumed unloaded, so the next call is expected to be slow. Only used for the wait-time estimate. |
+| `draft_reasoning` | `SIMMER_LLM_DRAFT_REASONING` | text | `default` | no | How much the model may reason before it answers, for recipe drafts only (from text, pictures, video links and web pages, variations of a recipe and the new dishes of a meal plan suggestion); Ask, scaling, shopping and meal plan suggestions and the Test buttons are not changed. default: nothing is added to the request. off: the request carries "chat_template_kwargs": {"enable_thinking": false}. low: the request carries "reasoning_effort": "low". off and low trade some care in the answer for speed: a model that reasons at length can take a minute or more even for a short caption. They are understood by llama.cpp's llama-server and some other OpenAI-compatible servers, and ignored or refused by others. An endpoint that refuses them (answers 400 or 422) is asked again without them, and without response_format if it refuses that too; this is done for each request and noted in the log. Changed in Settings without a restart. |
 | `api_key_file` | `SIMMER_LLM_API_KEY`, `SIMMER_LLM_API_KEY_FILE` | text | unset | yes | API key for the endpoint, if it needs one. |
 | `max_question_chars` | `SIMMER_LLM_MAX_QUESTION_CHARS` | number | `2000` | no | Longest question accepted by Ask. |
 | `max_history_turns` | `SIMMER_LLM_MAX_HISTORY_TURNS` | number | `8` | no | Most earlier turns sent with a question. |
@@ -193,6 +196,7 @@ A secret is never written into the config file: the file names another file that
 | `drafts` | `SIMMER_AI_FEATURE_DRAFTS` | true / false | `true` | no | Recipe drafts made by the model: from pasted text, pictures, video links, and web pages without recipe data. A web page that carries structured recipe data is drafted without AI and is always there. |
 | `picture_gen` | `SIMMER_AI_FEATURE_PICTURE_GEN` | true / false | `true` | no | Pictures made by AI. Uploading pictures needs no AI and is always there. |
 | `shopping` | `SIMMER_AI_FEATURE_SHOPPING` | true / false | `true` | no | Shopping list suggestions: the aisle of a new food, and a result for amounts that cannot simply be added. Without it a list still works, with rules alone. Needs shopping lists on (shopping.enabled). |
+| `plan_suggest` | `SIMMER_AI_FEATURE_PLAN_SUGGEST` | true / false | `true` | no | Meal plan suggestions: an AI model picks meals from your recipes for the free days of the plan. Nothing is planned until a person keeps a suggestion. Needs the meal plan on (meal_plan.enabled). |
 
 ## `[ai.picture_gen]`: Pictures made by AI
 
@@ -222,6 +226,7 @@ A secret is never written into the config file: the file names another file that
 | `video_max_concurrent` | `SIMMER_DRAFT_VIDEO_MAX_CONCURRENT` | number | `2` | no | yt-dlp runs at the same time (1 to 16). |
 | `video_ytdlp_updates` | `SIMMER_DRAFT_VIDEO_YTDLP_UPDATES` | text | `managed` | no | Who keeps yt-dlp up to date: managed (administrators install newer releases in Settings, Video import tools; kept in <data directory>/tools/yt-dlp) or external (drafts.video_ytdlp is always used; update it yourself). docs/VIDEO_TOOLS.md. |
 | `video_ytdlp_check` | `SIMMER_DRAFT_VIDEO_YTDLP_CHECK` | text | `off` | no | Check for a new yt-dlp release by itself: off (only when an administrator presses Check for updates), daily or weekly. Only the server checks, only while video links are on; it asks GitHub's API for the latest release and installs nothing. Changed in Settings, Video import tools, without a restart. docs/VIDEO_TOOLS.md. |
+| `video_ytdlp_extra_key` | `SIMMER_DRAFT_VIDEO_YTDLP_EXTRA_KEY` | path | unset | no | A file with one more OpenPGP public key (armored or binary) that may sign a yt-dlp release, besides yt-dlp's release key built into Simmer: for a change of key at yt-dlp before the next Simmer release. An update installs a release only when the signature of its SHA2-256SUMS verifies with one of the two keys. A file that is named but cannot be read or holds no usable key is a warning at start and refuses every update until it is fixed or the setting removed. Unset: only the built-in key. docs/VIDEO_TOOLS.md. |
 
 ## `[images]`: Recipe pictures
 
@@ -291,6 +296,9 @@ A secret is never written into the config file: the file names another file that
 |---|---|---|---|---|---|
 | `enabled` | `SIMMER_MEAL_PLAN_ENABLED` | true / false | `false` | no | The meal plan (docs/MEAL_PLAN.md): which recipes are cooked on which day. false: the page, the API and the MCP tools of the plan are not offered; the entries that exist are kept. Who may see and change it is access.meal_plan_read and access.meal_plan_write. Changed in Settings without a restart. |
 | `week_start` | `SIMMER_MEAL_PLAN_WEEK_START` | text | `monday` | no | The first day of a week on the meal plan's page: monday, sunday or saturday. |
+| `home_today` | `SIMMER_MEAL_PLAN_HOME_TODAY` | true / false | `false` | no | A line on Home with today's meals from the plan (recipes and leftovers), for everyone who may see the plan. Changed in Settings without a restart. |
+| `feed_enabled` | `SIMMER_MEAL_PLAN_FEED_ENABLED` | true / false | `false` | no | The calendar feed (docs/MEAL_PLAN.md 14.7): the plan as an iCalendar file at a private address, for a calendar app to subscribe to. Whoever has the address can read the plan without logging in. Switched off and on again, the address stays the same; Settings, Meal plan, Replace the address makes a new one. Changed in Settings without a restart. |
+| `feed_past_days` | `SIMMER_MEAL_PLAN_FEED_PAST_DAYS` | number | `30` | no | How many past days the calendar feed keeps, 0 to 366; 0 keeps today and later only. The server counts from its own day (UTC in a container) and keeps one day more. Changed in Settings without a restart. |
 
 ## Not settings
 

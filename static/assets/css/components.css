@@ -498,6 +498,16 @@
 .share-url { overflow-wrap: anywhere; text-align: center; font-size: var(--fs-sm); }
 .share-rule { margin: var(--s1) 0; }
 .share-print strong { color: var(--ink); }
+/* "Calendar feed…" of the meal plan (views/meal-plan-feed.js): the link, the address with Copy, the
+ * code; the printed page (.plan-feed-print) shows only in print (print.css) */
+.plan-feed-dialog .dialog-body { display: flex; flex-direction: column; gap: var(--s2); }
+.plan-feed-dialog p { margin: 0; }
+.plan-feed-copy-row { display: flex; gap: var(--s2); align-items: flex-end; }
+.plan-feed-field { flex: 1 1 auto; min-width: 0; margin: 0; }
+.plan-feed-url { width: 100%; font-size: var(--fs-sm); }
+.plan-feed-code { width: 200px; }
+.plan-feed-who { font-weight: 600; }
+.plan-feed-print { display: none; }
 /* "Install app" on an iPhone or iPad (views/install.js): the app's icon beside a short lead, then
  * three numbered steps whose button names carry the glyph of that button */
 .install-dialog { width: min(440px, calc(100% - 2 * var(--gutter))); }

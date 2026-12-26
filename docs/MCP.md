@@ -762,7 +762,7 @@ connects. Some REST routes have no tool on purpose (below; the parity table at t
 | repo | `repo_sync` (`full`), `repo_sync_status` |
 | operations | `operations_get` (`id`: an operation id) |
 | shopping lists | `shopping_lists_list`, `shopping_lists_get`, `shopping_lists_text`, `shopping_lists_create`, `shopping_lists_update`, `_delete`, `shopping_lists_preview_add`, `shopping_lists_add_recipes`, `_rescale_recipe`, `_remove_recipe`, `_refresh_recipe`, `shopping_lists_add_items`, `shopping_lists_check`, `_update_item`, `_answer_item`, `_delete_item`, `_restore_item`, `shopping_lists_clear_checked`, `staples_list`, `staples_update`, `aisles_list`, `aisles_update`; see [Shopping lists](#shopping-lists) |
-| meal plan | `meal_plan_get` (`from`, `to`), `meal_plan_set` (`add`, `update`, `remove`, `idempotency_key`); see [Meal plan](#meal-plan) |
+| meal plan | `meal_plan_get` (`from`, `to`), `meal_plan_set` (`add`, `update`, `remove`, `idempotency_key`), `meal_plan_shift` (`from` or `entry`, `reach`, `idempotency_key`); see [Meal plan](#meal-plan) |
 
 `labels_assign`, `labels_unassign` and `recipes_add_note` name the recipe `id`, like every `recipes_*` tool; the
 old name `recipe` is still accepted.
@@ -786,6 +786,9 @@ Multi-file tools (`labels_create`/`rename`/`merge`/`delete`, `ingredients_rename
 | `GET /api/meal-plan/changes` | `meal_plan_get` answers `change`; polling is for the page |
 | `GET /api/meal-plan/recent` | `recipes_search`; the recently planned recipes are for the page's picker |
 | `POST /api/meal-plan/entries/{id}/restore` | none: Undo of the page. Over MCP, add the entry again with `meal_plan_set` (it gets a new id) |
+| `POST /api/meal-plan/shift` with `undo` | none: Undo of the page. Over MCP, move the entries back with `meal_plan_set` |
+| `GET /api/meal-plan/feed/{file}`, `GET /api/meal-plan/feed`, `POST /api/meal-plan/feed/replace` | none: the calendar feed is for calendar apps, its address for the page and for administrators ([MEAL_PLAN.md](MEAL_PLAN.md) 14.7) |
+| `POST /api/meal-plan/suggest`, `GET` and `DELETE /api/meal-plan/suggest/{job}` | none: an assistant that plans is itself the one that suggests; it reads the collection with `recipes_search` and plans with `meal_plan_set` |
 
 ## Feature switches: MCP mode, Origin check, AI features
 
@@ -917,7 +920,11 @@ endpoint whose address is no preset's uses the OpenAI paths.
 A preset can also name a key check (`key_check_path`): a path below the address that answers
 2xx only with a valid key. OpenRouter's is `key`, because its model lists answer without a
 key; the Test buttons of the AI settings ask it ([SETUP_API.md](SETUP_API.md#ai)). No other
-built-in preset has one, since none was tried. Google's address is known to
+built-in preset has one, since none was tried. A preset can name headers to send with the
+request for the list of models, besides the key (`models_headers`): Anthropic's has
+`anthropic-version`, because its address refuses the list without it (400) although the
+requests to a model need no such header. A list that comes in pages (`has_more` and
+`last_id` in the answer, as Anthropic's) is read to its end. Google's address is known to
 serve its Imagen models; its other picture models may not answer there.
 The built-in presets suggest no model names, because those go out of date; type the model
 the provider lists. Only the picture endpoints of xAI and OpenAI have been tried against the
@@ -935,7 +942,9 @@ Fields: `id` (lowercase letters, digits, `-` and `_`), `name`, `base_url`, `need
 (default true), `key_url`, `model`, `vision_model`, `pictures` (default false),
 `picture_model`, `picture_path` and `picture_models_path` (paths below the address, without a
 `/` at either end; defaults `images/generations` and `models`), `key_check_path` (a path of
-the same kind; default none), the quirks `no_temperature` and `no_response_format` (default false),
+the same kind; default none), `models_headers` (a table of at most 8 header names and values,
+such as `{ anthropic-version = "2023-06-01" }`; not `authorization`, `host` or `cookie`;
+default none), the quirks `no_temperature` and `no_response_format` (default false),
 and the picture quirks `picture_no_size` and `picture_no_response_format` (default false).
 `base_url` and `key_url` must be `http://` or `https://` addresses without a user name,
 password, query or fragment. An unknown field, an id used twice, more than 100 entries or a
@@ -946,7 +955,8 @@ the settings screen shows the reason, naming the entry and the field.
 **Quirks** are request fields a provider refuses. When an endpoint's address is the address
 of a preset (compared without a trailing `/`, scheme and host in any case), the AI client
 leaves out `temperature` (`no_temperature`) or `response_format` (`no_response_format`) in
-every request to that endpoint. The fallback endpoint has its own preset, or none. A
+every request to that endpoint. Anthropic's preset has both: its models answer 400 to
+`temperature` and to a `response_format` of `json_object`. The fallback endpoint has its own preset, or none. A
 provider that refuses `response_format` with 400 is also retried without it, quirk or not.
 The AI client reads the file at start, and again when a setting of the text model changes
 (the master switch, an address, the key, a model name, the time limit or a size limit).
@@ -1494,7 +1504,7 @@ no group. A name is matched as the recipe list's filters match it: without regar
 | `GET /api/version`, `server_version` | `{name, version, commit, commit_short, dirty, build_time, repo, branch, recipes_dir}` |
 | `GET /api/sync/status`, `repo_sync_status` | `{repo, branch, indexed_head, local_head, remote_head, remote_head_known, in_sync, indexing_pending, index_format_version, stored_index_format_version, recipes, stale_recipes, diagnostics, identity_diagnostics, poll_interval_secs, last_successful_sync_at, last_indexed_at, last_sync_at, last_sync_ok, last_sync_error, last_sync_trigger, last_sync_report}`. It never waits for the repository lock. |
 | `GET /api/ai/status?task=` | The wait estimate of one AI task, for the web UI's waiting states; not an MCP tool. `task` is `draft_text` (drafts from text, pages, videos), `draft_picture`, `ask`, `scale`, `weights` (the density lookup of weight conversion) or `picture_gen`; another value is `400 bad_request`. Answer: `{task, model, state, busy, samples, typical_secs, upper_secs, idle_cold_secs}`. `state` is `cold` when no call to the model succeeded in the last `ai.idle_cold_secs` seconds, else `warm`, and `unknown` with no model, no endpoint or no successful call yet. `typical_secs` and `upper_secs` are the median and 90th percentile of the last 50 successful calls of that task and model that started in the same state (all of them when fewer than three match), `null` with fewer than three calls. `busy`: the AI (or picture) slot is taken. Kept in memory only. |
-| `POST /api/sync`, `repo_sync` | `{full, old_head, new_head, added, updated, deleted, unchanged, failed, full_reason, errors}` |
+| `POST /api/sync`, `repo_sync` | `{full, old_head, new_head, added, updated, deleted, unchanged, failed, full_reason, errors}`. `full: true` needs the administrator role on the web, and over MCP the shared access token or stdio (a personal sign-in gets `forbidden`); one full sync at a time, a second one while it runs is `409 conflict`. |
 
 Index diagnostics (`diagnostics`, and `diagnostic` on a stale recipe or a write result) are `{path, blob_sha, commit_sha,
 file_commit, class, severity, message, recorded_at, has_stale_row}`, with `class` one of `rejected_path`,
@@ -1523,7 +1533,7 @@ no tool here commits.
 | `shopping_lists_create` | no | `name` | `POST /api/shopping/lists` |
 | `shopping_lists_update` | no | `list` (required), any of `name`, `is_default: true`, `archived` (true or false), `expected_revision`; rename, make default, archive, bring back | `PATCH .../{list}` (not `store_id`) |
 | `shopping_lists_delete` | no | `list` (required) | `DELETE .../{list}` |
-| `shopping_lists_preview_add` | yes | `list`, `recipes` or `plan` (`from`, `to`, `restore`: build from the meal plan), `skip_staples`; writes nothing | `POST .../{list}/preview` |
+| `shopping_lists_preview_add` | yes | `list`, `recipes` or `plan` (`from`, `to`, `restore`, `shelf`: build from the meal plan; `shelf: true` also builds the meals planned without a day; meals ticked as cooked are left out), `skip_staples`; writes nothing | `POST .../{list}/preview` |
 | `shopping_lists_add_recipes` | no | the preview's request plus `preview_token`, `learned`, `answers`, `exclude`, `include` | `POST .../{list}/recipes` |
 | `shopping_lists_rescale_recipe` | no | `list`, `list_recipe`, `servings` or `factor`, `expected_revision` | `PATCH .../{list}/recipes/{list_recipe}` |
 | `shopping_lists_remove_recipe` | no | `list`, `list_recipe`, `expected_revision` | `DELETE .../{list}/recipes/{list_recipe}` |
@@ -1625,7 +1635,7 @@ when it starts. In `read-only` mode only the six read-only tools are listed; the
 
 ## Meal plan
 
-When the meal plan is switched on (`[meal_plan] enabled`), two tools read and change it: thin
+When the meal plan is switched on (`[meal_plan] enabled`), three tools read and change it: thin
 wrappers over the same service as the plan's page ([MEAL_PLAN.md](MEAL_PLAN.md), sections 4 and
 7). They use the web API's rules and error codes. The plan lives in the database, not in Git: no
 tool here commits.
@@ -1633,7 +1643,8 @@ tool here commits.
 | Tool | Read-only | Main arguments; what it does | Routes |
 |---|---|---|---|
 | `meal_plan_get` | yes | `from`, `to` (dates); every day of the range with its entries | `GET /api/meal-plan` |
-| `meal_plan_set` | no | `add`, `update`, `remove`, `idempotency_key`; several changes in one transaction | `POST /api/meal-plan/entries`, `PATCH` and `DELETE /api/meal-plan/entries/{id}` |
+| `meal_plan_set` | no | `add`, `update`, `remove`, `idempotency_key`; several changes in one transaction | `POST /api/meal-plan/entries`, `PATCH` and `DELETE /api/meal-plan/entries/{id}`, `POST /api/meal-plan/batch` |
+| `meal_plan_shift` | no | `from` or `entry`, `reach`, `idempotency_key`; moves the meals not cooked one day later | `POST /api/meal-plan/shift` |
 
 **Days.** A day is a date, `YYYY-MM-DD`. Without `from`, `meal_plan_get` reads from the server's
 today, which in a container is the day in UTC unless `TZ` is set, and may not be the person's.
@@ -1647,7 +1658,8 @@ days.
 { from, to, today, change,
   days: [{ day, weekday, entries: [{ id, day, kind, recipe, title, recipe_deleted,
                                      servings, factor, leftover_of, leftover_of_day,
-                                     note, revision }] }] }
+                                     note, done, revision }] }],
+  shelf: [{ id, day: null, kind: "recipe", ... }] }
 ```
 
 `today` is the server's day; `days` holds every day of the range, the empty ones too, and the
@@ -1656,17 +1668,22 @@ entries of a day in their order. `kind` is `recipe`, `leftover` or `note`. A rec
 name their meal in `leftover_of`, with its day in `leftover_of_day` (also when it is outside the
 range; null when the meal was removed); a note has `note`. `recipe` is the recipe's id, for
 leftovers the meal's recipe. `title` is the recipe's title now, or the one stored with the entry
-when the recipe was deleted (`recipe_deleted: true`).
+when the recipe was deleted (`recipe_deleted: true`). `done` is true for a meal that was
+cooked or leftovers that were eaten (a tick). `shelf` holds the recipes planned without a day, in
+their order, whatever the range; it is never more than 40.
 
 **`meal_plan_set`** takes up to three lists, at most 100 rows together:
 
 - `remove`: entry ids.
-- `update`: `[{id, day, before | after, servings, factor, note, expected_revision}]`, the fields of
-  `PATCH /api/meal-plan/entries/{id}`. `day` moves the entry; `before` or `after` names an entry of
-  that day it goes next to (neither: the end of the day). `expected_revision` that does not match
+- `update`: `[{id, day, before | after, servings, factor, note, done, expected_revision}]`, the
+  fields of `PATCH /api/meal-plan/entries/{id}`. `day` moves the entry: left out, the entry keeps its
+  day; `null` puts a recipe on the shelf, which removes its leftovers and its tick. `before` or
+  `after` names an entry of that day (or of the shelf) it goes next to (neither: the end). `done`
+  sets or clears the tick; only an entry with a day, and never a note, can be ticked. `expected_revision` that does not match
   is `conflict` with `id` and `revision`.
 - `add`: `[{day, recipe | leftover_of | note, servings | factor, ref}]`, the body of `POST
-  /api/meal-plan/entries`, at the end of the day, in the order sent. `ref` is a name the caller
+  /api/meal-plan/entries`, at the end of the day, in the order sent. `day: null` puts a recipe on
+  the shelf; leftovers and notes need a day. `ref` is a name the caller
   chooses; `leftover_of` is an entry id or the `ref` of another row of the same `add`, so a meal
   and its leftovers are planned in one call.
 
@@ -1679,15 +1696,17 @@ Any refusal rolls the whole call back: nothing of it is written. The error's mes
 the row (`add[1]: ...`), and an error with more fields carries it as `row`, for example
 `{"code": "bad_request", "reason": "before_meal", "row": "add[1]", "day": "2026-12-24",
 "entry": "..."}`. The reasons of the leftovers rule are those of the web API: `not_a_meal`,
-`before_meal` and `after_leftovers`.
+`before_meal` and `after_leftovers`; those of the shelf are `shelf_full` (40 on the shelf),
+`meal_on_shelf` (leftovers of a meal without a day) and `has_leftovers`.
 
 It answers
 
 ```
-{ change, added: [entry + ref], updated: [entry], removed: [id] }
+{ change, added: [entry + ref], updated: [entry], removed: [id], removed_leftovers: [id] }
 ```
 
-with the entries in the form of `meal_plan_get`, as they are after the call. `change` is the
+with the entries in the form of `meal_plan_get`, as they are after the call. `removed_leftovers`
+are the leftovers removed because their meal went to the shelf. `change` is the
 plan's change counter, raised once by the call. With `idempotency_key`, a retry answers the first
 result, its ids included, with `replayed: true`, and plans nothing twice; the same key with another
 request is `idempotency_key_reused`. A call that only removes entries that are removed already
@@ -1709,11 +1728,39 @@ An example: plan a soup for Monday that is eaten again on Tuesday.
 Moving both to Thursday and Friday later is one call:
 `{"update": [{"id": "6a0f…", "day": "2026-12-24"}, {"id": "c2d8…", "day": "2026-12-25"}]}`.
 
+**`meal_plan_shift`** is "we did not cook tonight": it moves the meals that were not cooked one
+day later. It takes `from` (a date: that day and every later one) or `entry` (an entry id: it, the
+entries after it on its day and every later day). Ticked entries, notes and the shelf stay; a meal
+stays when leftovers of it stay on its day. When a day ahead has no meal to move, the first call
+moves nothing and answers `choice_needed` (409):
+
+```
+{ "error": { "code": "choice_needed", "reason": "free_day", "message": "...",
+             "free_day": "2026-12-26", "before": 3, "after": 2 } }
+```
+
+`before` and `after` count the meals that would move before and after that free day. The
+assistant asks the person and calls again with `reach`: `free_day` stops there, `all` moves the
+meals after it too. It answers
+
+```
+{ change, moved: [{ id, day, from_day, revision }],
+  stayed: [{ id, day, title, why: "leftovers" }],
+  up_to, free_day, undo: [{ id, day, position, revision }] }
+```
+
+`up_to` is the latest day a meal moved to; `free_day` is the free day it stopped at (with `reach:
+"free_day"`), or null; `undo` is what
+the page sends back to `POST /api/meal-plan/shift` to undo the move (over MCP, move the entries
+back with `meal_plan_set`). An entry that is ticked, a note or on the shelf cannot start a shift
+(`bad_request`); so is a meal on the last day, 9999-12-31 (`reason: "last_day"`), and a day that
+would go over 40 entries (`reason: "day_full"`). Nothing moves then.
+
 **Who.** A new entry is attributed to the MCP caller in `added_by` (`bearer` over `/mcp` with the
 shared token, the stdio actor over `simmer mcp-stdio`). The `[access]` groups `meal_plan_read` and
 `meal_plan_write` govern the web API only; over MCP the token decides.
 
-**The switch and the modes.** While `[meal_plan] enabled` is false the two tools are not listed
+**The switch and the modes.** While `[meal_plan] enabled` is false the three tools are not listed
 and a call answers `feature_off` with `feature: "meal_plan"`, in every mode; `/mcp` reads the switch
 on every `tools/list` and every call, as for the shopping lists. The plan does not need shopping
 lists, and the shopping tools do not need the plan. In `read-only` mode only `meal_plan_get` is
@@ -1763,7 +1810,7 @@ Every error is `{"error": {"code", "message", ...}}` over HTTP and the same obje
 | 400 | `bad_request` | Invalid input, including NUL bytes or text over `SIMMER_MAX_RECIPE_BYTES` (default 1 MiB) in a preview, create, update or import file, a tag or category in a `cook` text that the naming rule refuses (no `,` `/` or newline, at most 80 characters; a value the file already carries is accepted on update), an explicit segment or section name that would not read back unchanged (Cooklang markup in it), a symlinked path, a `preview_token` that belongs to another request, an invalid idempotency key, `expected_revision` and `If-Match` that disagree, Ask limits, an ambiguous scale anchor. Nothing was saved. |
 | 401 | `unauthorized` | Missing or wrong bearer token or session (`WWW-Authenticate: Bearer`; on `/mcp` with sign-in on, the header also names `resource_metadata` and `scope`, see [What clients see](#what-clients-see)). |
 | 403 | `forbidden` | Missing or wrong CSRF token, `Origin` not `SIMMER_PUBLIC_ORIGIN`, login refused by `SIMMER_REQUIRE_HTTPS_LOGIN` or a foreign origin, account not allowed by the group/allow-list, admin required. |
-| 403 | `feature_off` | An AI feature that is switched off (`[ai] enabled`, `[ai.features]`), with `feature`: `ask`, `smart_scale` (also for `lookup: true` of `recipes_scale`), `drafts` or `picture_gen`. Nothing was sent to the AI endpoint. Also the shopping lists while `[shopping] enabled` is false, with `feature: "shopping"` (every shopping endpoint and tool). Also the meal plan while `[meal_plan] enabled` is false, with `feature: "meal_plan"` (every endpoint under `/api/meal-plan` and both meal plan tools). See [Feature switches](#feature-switches-mcp-mode-origin-check-ai-features). |
+| 403 | `feature_off` | An AI feature that is switched off (`[ai] enabled`, `[ai.features]`), with `feature`: `ask`, `smart_scale` (also for `lookup: true` of `recipes_scale`), `drafts`, `picture_gen` or `plan_suggest` (the meal plan's suggestions, a web route only). Nothing was sent to the AI endpoint. Also the shopping lists while `[shopping] enabled` is false, with `feature: "shopping"` (every shopping endpoint and tool). Also the meal plan while `[meal_plan] enabled` is false, with `feature: "meal_plan"` (every endpoint under `/api/meal-plan` but the calendar feed's file, which answers 404, and the meal plan tools). See [Feature switches](#feature-switches-mcp-mode-origin-check-ai-features). |
 | 403 | `mcp_off` | A request to `/mcp` (with a valid token) while `[mcp] mode` is `off`. |
 | 403 | `mcp_read_only` | MCP tool error only: a tool that is not read-only, called while `[mcp] mode` is `read-only`. Nothing was run. |
 | 403 | `origin_not_allowed` | A request to `/mcp` whose `Origin` is neither this server's address nor in `[mcp] allowed_origins`. |
@@ -1882,7 +1929,7 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Settings: the last sign-ins at /mcp | `GET /api/mcp/oidc/recent` | a login | — | {enabled, events: [{at, outcome (accepted, refused or no_grant), reason, principal, name, client, scopes, groups, grant}]}: the last 8 sign-in tokens /mcp checked, newest first, one event per token, with the reason of a refusal; kept in memory, emptied by a change of [mcp.oidc]; never the token; a logged-in administrator; not exposed over MCP; docs/SETUP_API.md |
 | Settings, Video import tools: show yt-dlp | `GET /api/settings/yt-dlp` | a login | — | {enabled, mode (managed or external), active {source: bundled or managed, version, path}, bundled {path, version, error}, previous, problem, note, last_check {at, latest, error, by: admin or schedule}, latest {version, published_at, notes, url}, update_available, last_action, job {state: idle or running, action, step, version, bytes, total}, can_update, can_restore, deno {path, version}, managed_dir, limits, schedule {every: off, daily or weekly, scheduler, next_at}}; runs the configured program's --version (remembered until the file changes); contacts nobody; a logged-in administrator; not exposed over MCP; docs/VIDEO_TOOLS.md |
 | Settings, Video import tools: check for a new yt-dlp | `POST /api/settings/yt-dlp/check` | a login | — | asks the GitHub API for the latest stable release of yt-dlp/yt-dlp (HTTPS, size cap, time limit, redirects to GitHub's hosts only) and records it, also in managed = external; answers like GET; 502 bad_gateway when GitHub cannot be asked (recorded as last_check.error); a logged-in administrator with the CSRF token; not exposed over MCP; docs/VIDEO_TOOLS.md |
-| Settings, Video import tools: update yt-dlp | `POST /api/settings/yt-dlp/update` | a login | — | 202 with the answer of GET while the latest release is downloaded in the background into <data directory>/tools/yt-dlp, checked against SHA2-256SUMS, run once with --version and only then made the active copy; follow job and last_action with GET; no body; 409 conflict while an update or restore runs, when drafts.video_ytdlp_updates = external, and when drafts.video_ytdlp is unset; a logged-in administrator with the CSRF token; not exposed over MCP; docs/VIDEO_TOOLS.md |
+| Settings, Video import tools: update yt-dlp | `POST /api/settings/yt-dlp/update` | a login | — | 202 with the answer of GET while the latest release is downloaded in the background into <data directory>/tools/yt-dlp, checked against SHA2-256SUMS after its OpenPGP signature verifies with yt-dlp's release key (or drafts.video_ytdlp_extra_key), run once with --version and only then made the active copy; follow job and last_action with GET; no body; 409 conflict while an update or restore runs, when drafts.video_ytdlp_updates = external, and when drafts.video_ytdlp is unset; a logged-in administrator with the CSRF token; not exposed over MCP; docs/VIDEO_TOOLS.md |
 | Settings, Video import tools: restore the previous yt-dlp | `POST /api/settings/yt-dlp/restore` | a login | — | makes the previous copy (an earlier managed version, or the bundled program) the active one again, after checking its hash; the copy it replaces becomes the previous one; answers like GET; 409 conflict when there is none, when it is missing or changed, while an update runs, and in managed = external; a logged-in administrator with the CSRF token; not exposed over MCP; docs/VIDEO_TOOLS.md |
 | Settings, Logs: show the server's recent log lines | `GET /api/settings/logs` | a login | — | the last log lines this process wrote (at most 2000 and about 1 MiB, in memory only, lost at a restart; the journal keeps them all); ?after=<seq> (only newer lines), ?level=error|warn|info|debug|trace (that level and more severe), ?limit=1..2000 (default 1000; the newest when more match); 400 for a bad value; {entries [{seq, at, level, target, message, fields}], first_seq, last_seq, started_at, capacity {lines, bytes}, capturing}; Cache-Control: no-store; a logged-in administrator; not exposed over MCP; docs/OPERATIONS.md |
 | Shopping lists: list them | `GET /api/shopping/lists` | `shopping_read` | `shopping_lists_list` | ?archived=true adds archived lists; {lists: [ListSummary], default_id}; makes the first store, its aisles, the default list and the default staples on first use; docs/SHOPPING_API.md |
@@ -1899,7 +1946,7 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Shopping lists: tick or untick items | `POST /api/shopping/lists/{list}/check` | `shopping_write` | `shopping_lists_check` | {items: [{id, checked}]} or {names: [], checked}; sets a state, takes no revision; unticking joins a line with its extra line; {applied: [Item], ambiguous, not_found, change}; Idempotency-Key |
 | Shopping lists: clear the cart | `POST /api/shopping/lists/{list}/clear-checked` | `shopping_write` | `shopping_lists_clear_checked` | deletes the ticked lines with their sources; {removed: n, change}; Idempotency-Key |
 | Shopping lists: restore a removed item | `POST /api/shopping/items/{item}/restore` | `shopping_write` | `shopping_lists_restore_item` | brings a removed line back with its sources; an unticked one joins the open line of the same food when there is one; 404 unless the line is removed; {item: Item, change}; Idempotency-Key |
-| Shopping lists: preview adding recipes | `POST /api/shopping/lists/{list}/preview` | `shopping_write` | `shopping_lists_preview_add` | AddRequest {recipes: [{recipe, servings | factor, if_present, expand}], skip_staples} or {plan: {from, to, restore}, skip_staples}; writes nothing; Preview with preview_token (15 minutes), each line's aisle and effect (new, merge, extra, removed), questions, skipped staples and what the AI proposed (learned), with plan also what the build does with each entry; needs shopping_write, with plan also meal_plan_read |
+| Shopping lists: preview adding recipes | `POST /api/shopping/lists/{list}/preview` | `shopping_write` | `shopping_lists_preview_add` | AddRequest {recipes: [{recipe, servings | factor, if_present, expand}], skip_staples} or {plan: {from, to, restore, shelf}, skip_staples}; writes nothing; Preview with preview_token (15 minutes), each line's aisle and effect (new, merge, extra, removed), questions, skipped staples and what the AI proposed (learned), with plan also what the build does with each entry; needs shopping_write, with plan also meal_plan_read |
 | Shopping lists: add recipes (commit a preview) | `POST /api/shopping/lists/{list}/recipes` | `shopping_write` | `shopping_lists_add_recipes` | the AddRequest of the preview plus preview_token, answers, exclude, include, learned; {detail: ListDetail, added, raised, skipped, change}, with plan also removed and rescaled; 409 preview_expired with a fresh preview; Idempotency-Key; with plan also meal_plan_read |
 | Shopping lists: rescale a recipe on a list | `PATCH /api/shopping/lists/{list}/recipes/{list_recipe}` | `shopping_write` | `shopping_lists_rescale_recipe` | {servings} or {factor}; optional expected_revision (the list's); its sub-recipes follow by the same ratio; ticked lines stay, extra demand goes on an extra line; {detail, rescaled, change}; Idempotency-Key |
 | Shopping lists: remove a recipe from a list | `DELETE /api/shopping/lists/{list}/recipes/{list_recipe}` | `shopping_write` | `shopping_lists_remove_recipe` | ?expected_revision=N (the list's); its sub-recipes and their shares go; a line left without sources goes unless changed by hand or ticked; {detail, removed, change}; Idempotency-Key |
@@ -1921,13 +1968,21 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Shopping lists: keep a list in step with a list in the destination | `PUT /api/shopping/lists/{list}/destination` | `admin` | — | access group admin; {remote_list} or {create: true, name}: map the list (a webhook: switch it on; the body may be {}); answers the list's destination object; 409 when either side is mapped already |
 | Shopping lists: stop keeping a list in step with the destination | `DELETE /api/shopping/lists/{list}/destination` | `admin` | — | access group admin; the links are dropped, the items there stay; {unmapped, list_id, links_dropped} |
 | Shopping lists: sync a list with its destination now | `POST /api/shopping/lists/{list}/sync` | `shopping_write` | — | ?wait=N seconds (0 to 20, default 10): asks the server's dispatcher to push and pull the list now, without waiting for a retry, and waits up to N seconds for it; {done, destination}; 400 when the list has no destination |
-| Meal plan: read a range of days | `GET /api/meal-plan` | `meal_plan_read` | `meal_plan_get` | ?from=&to= (YYYY-MM-DD, 1900-01-01 to 9999-12-31; at most 92 days; default: the server's today and the 6 days after); {from, to, change, entries}: the entries by day and position, each with its recipe's current title and picture while it exists (recipe_deleted when not), and for leftovers leftover_of_day (the meal's day, also outside the range; null when the meal is gone); docs/MEAL_PLAN.md |
+| Meal plan: read a range of days | `GET /api/meal-plan` | `meal_plan_read` | `meal_plan_get` | ?from=&to= (YYYY-MM-DD, 1900-01-01 to 9999-12-31; at most 92 days; default: the server's today and the 6 days after); {from, to, change, entries, shelf}: the entries by day and position, and the shelf (the recipes without a day) in its order; each with its recipe's current title and picture while it exists (recipe_deleted when not), done_at (the tick), and for leftovers leftover_of_day (the meal's day, also outside the range; null when the meal is gone); docs/MEAL_PLAN.md |
 | Meal plan: has the plan changed | `GET /api/meal-plan/changes` | `meal_plan_read` | — | ?since=N; {change, changed}: whether the plan's change counter is above N; one query, for polling every few seconds |
-| Meal plan: recipes planned recently | `GET /api/meal-plan/recent` | `meal_plan_read` | — | ?limit=N (default 12, at most 50); {recipes: [{recipe, title, image, day}]}: the recipes planned most recently that still exist, each once, newest day first; for the picker |
-| Meal plan: add an entry | `POST /api/meal-plan/entries` | `meal_plan_write` | `meal_plan_set` | {day, recipe, servings or factor}, {day, leftover_of} or {day, note}; at the end of the day; at most 40 on one day (400 bad_request, reason day_full); leftovers are never before their meal (400 bad_request with reason, day, entry); 201 {entry, change}; Idempotency-Key |
-| Meal plan: change or move an entry | `PATCH /api/meal-plan/entries/{id}` | `meal_plan_write` | `meal_plan_set` | any of {day, before or after, servings, factor, note}; before/after name an entry of the day (409 conflict with day and entries when it is not there); optional expected_revision (409 conflict with id and revision); a meal never after its leftovers, leftovers never before their meal (400 bad_request); {entry, change}; Idempotency-Key |
+| Meal plan: recipes planned recently | `GET /api/meal-plan/recent` | `meal_plan_read` | — | ?limit=N (default 12, at most 50); {recipes: [{recipe, title, image, day}]}: the recipes planned most recently on a day that still exist, each once, newest day first (the shelf does not count); for the picker |
+| Meal plan: add an entry | `POST /api/meal-plan/entries` | `meal_plan_write` | `meal_plan_set` | {day, recipe, servings or factor}, {day, leftover_of} or {day, note}; day null puts a recipe on the shelf; at the end of the day; at most 40 on one day (400 bad_request, reason day_full) and on the shelf (shelf_full); leftovers are never before their meal nor of a meal on the shelf (400 bad_request with reason, day, entry); 201 {entry, change}; Idempotency-Key |
+| Meal plan: change or move an entry | `PATCH /api/meal-plan/entries/{id}` | `meal_plan_write` | `meal_plan_set` | any of {day, before or after, servings, factor, note, done, restore_leftovers}; day: not sent keeps the day, null moves a recipe to the shelf (its leftovers are removed and answered as removed_leftovers, its tick is taken off), a date moves the entry there; before/after name an entry of the day or the shelf (409 conflict with day and entries when it is not there); done true/false sets or clears the tick (only with a day); restore_leftovers brings back the leftovers of a move to the shelf (its Undo); optional expected_revision (409 conflict with id and revision); a meal never after its leftovers, leftovers never before their meal (400 bad_request); {entry, change, removed_leftovers}, with done true also on_lists: [{list, name, recipe, revision, open_lines}], the lists on which the recipe built from the entry still has lines to buy (empty with shopping off or without shopping_write); Idempotency-Key |
+| Meal plan: change several entries at once | `POST /api/meal-plan/batch` | `meal_plan_write` | `meal_plan_set` | {add, update, remove} as meal_plan_set takes them (at most 100 rows; day null for the shelf, done for the tick), in one transaction, all or nothing; {change, added, updated, removed, removed_leftovers}; Idempotency-Key |
+| Meal plan: shift uncooked meals a day | `POST /api/meal-plan/shift` | `meal_plan_write` | `meal_plan_shift` | exactly one of {from} (a day), {entry} (an id) and {undo} (the undo list of an earlier answer); reach free_day or all when the shift meets a free day (without it: 409 choice_needed with free_day, before, after; nothing moves); 400 bad_request with reason last_day or day_full, nothing moves; {change, moved: [{id, day, from_day, revision}], stayed: [{id, day, title, why}], up_to, free_day, undo: [{id, day, position, revision}]}; Undo: {change, restored}, 409 conflict when an entry changed since; Idempotency-Key |
+| Meal plan: suggest meals for free days | `POST /api/meal-plan/suggest` | `meal_plan_read` and `meal_plan_write` and `read` and `ai` | — | needs meal_plan_read, meal_plan_write, read and the access group ai, and the switch ai.features.plan_suggest (403 feature_off; 503 without a text model); {from, to (the days on screen), days (the free days to fill, between from and to), shelf (also for the shelf), shared, skip_recent (the 28 days before from), note, use_up, exclude (recipe ids already offered)}; 202 {job, state: running, elapsed_secs}: an AI model picks recipes of the collection in a background job of the caller's (follow it with GET /api/meal-plan/suggest/{job}); new_dishes: true lets the model add dishes that are not in the collection, kept as drafts, only_new_dishes: true asks for such dishes only (no recipe of the collection is offered), exclude_dishes names dishes already offered; both need the access groups add and modify and the switch ai.features.drafts too; one job per person and the model's one slot (429 busy); writes nothing to the plan; not an MCP tool (an assistant that plans suggests itself); docs/MEAL_PLAN.md 14.6 |
+| Meal plan: follow a suggestion job | `GET /api/meal-plan/suggest/{job}` | `meal_plan_read` and `meal_plan_write` and `read` and `ai` | — | ?wait=N (seconds, at most 20): waits for the end; {job, state (running, done or failed), elapsed_secs}; done adds {days: [{day, ideas}], shelf: [ideas], not_free, message?}, each idea {recipe, shelf_entry?, title, image, reason, servings, base_servings, shares: [{ingredient, entry, title}], uses_up} or, with new_dishes, {dish: {title, description}, title, image: null, reason, servings, base_servings: null} for a dish that is not in the collection, up to five a day, ranked; failed adds error {status, code, message}; 404 for a job that is unknown, another person's, cancelled, expired (10 minutes after its end) or lost in a restart |
+| Meal plan: cancel a suggestion job | `DELETE /api/meal-plan/suggest/{job}` | `meal_plan_read` and `meal_plan_write` and `read` and `ai` | — | stops a running job, forgets a finished one; 204; 404 as for the GET |
 | Meal plan: remove an entry | `DELETE /api/meal-plan/entries/{id}` | `meal_plan_write` | `meal_plan_set` | marks the entry removed (kept a day for Undo, then deleted); {removed: id, change}; Idempotency-Key |
 | Meal plan: undo removing an entry | `POST /api/meal-plan/entries/{id}/restore` | `meal_plan_write` | — | brings back a removed entry with its id while it is kept; {entry, change}; Idempotency-Key |
+| Meal plan: the calendar feed | `GET /api/meal-plan/feed/{file}` | the token in the address | — | file is <token>.ics: the plan as an iCalendar file for a calendar app to subscribe to (docs/MEAL_PLAN.md 14.7); no login and no access group, the token is the credential; 404 for a wrong token, the feed off (meal_plan.feed_enabled) or the plan off, never 403; one all-day event per entry with a day, from meal_plan.feed_past_days days back (and one day more); weak ETag, 304 on If-None-Match; Content-Type: text/calendar; charset=utf-8; Cache-Control: private, no-cache; not an MCP tool |
+| Meal plan: the calendar feed's address | `GET /api/meal-plan/feed` | `meal_plan_read` | — | {enabled, token}: whether the feed is on, and its token (made now when there is none; null while the feed is off); the page puts the address together; not an MCP tool |
+| Meal plan: replace the calendar feed's address | `POST /api/meal-plan/feed/replace` | an administrator | — | the administrator role; a new token, the old address stops at once for every calendar; {enabled, token}; not an MCP tool |
 | List and search recipes (search box, tag/category filters) | `GET /api/recipes` | `read` | `recipes_search` | q (at most 256 characters, 32 terms, 8 alternatives; more answers 400), tag, tags (comma-separated: all of them), category, ingredient, variation (true: only variations, false: none), adapted_from (the variations of this recipe: id, path or slug), limit, offset; each summary says variation: true|false; weak ETag; If-None-Match answers 304 (after the access check); Cache-Control: no-cache, private unless read is open to anyone |
 | Create a recipe | `POST /api/recipes` | `add` | `recipes_create` | structured JSON or a raw .cook text; optional Idempotency-Key header; commits to Forgejo |
 | Upload a recipe picture (main, gallery or step picture) | `POST /api/images` | `modify` | `images_upload` | JSON {media_type, data (base64), thumb?}; 201 pending (committed with the next recipe save that references it) or 200 already in the repository; SIMMER_IMAGE_MAX_BYTES / SIMMER_IMAGE_THUMB_MAX_BYTES (413); docs/IMAGES.md |
@@ -1935,12 +1990,12 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Follow a picture being made with AI | `GET /api/images/generate/{job}` | `modify` and `ai` | — | ?wait=N (seconds, at most 20) answers as soon as the job ends; {job, state: running | done | failed, elapsed_secs}, done with picture (the pending picture with generated, model, prompt), failed with error {status, code, message} (502 bad_gateway when the picture service fails, 502 picture_key_refused when it refuses the key); a finished job is kept 10 minutes; 404 for a job that is unknown, another user's, cancelled, expired or lost in a restart; Cache-Control: no-store; not exposed over MCP (images_generate waits); docs/IMAGES.md |
 | Cancel a picture being made with AI | `DELETE /api/images/generate/{job}` | `modify` and `ai` | — | 204; stops a running job (the generation slot is free at once) or forgets a finished one; 404 as for GET; not exposed over MCP; docs/IMAGES.md |
 | Live-preview a recipe without saving | `POST /api/recipes/preview` | `read` | `recipes_preview` | does not write or commit; reports parse issues with line numbers and slug collisions; anonymous: SIMMER_PREVIEW_MAX_BYTES body, SIMMER_PREVIEW_MAX_CONCURRENT at a time (429 busy) |
-| Draft a recipe from a web address, pasted text or pictures (fills the New recipe form) | `POST /api/recipes/draft` | `add` | `recipes_draft, recipes_draft_variation` | does not write or commit; answers kind=draft, or kind=choose (choices: 2-12 recipes) when choices=true and the material holds several; send one back as pick to draft it; combine=true drafts everything as one recipe; source=url uses the page's schema.org data, else the AI; a draft that needs the AI also needs the access group ai (a page with schema.org data does not); a video link (YouTube, Facebook, Instagram, TikTok, Vimeo, Dailymotion) is read as a video when SIMMER_DRAFT_VIDEO_YTDLP is set (else 503); text and image need the AI (image: SIMMER_LLM_VISION_MODEL); a draft from pictures keeps them (re-encoded, without metadata) as pending uploads in draft.source_images; source=variation rewrites a saved recipe (recipe, instruction, optional context, optional copy_image to keep the original's main picture) as a new draft with adapted_from, and needs the Ask feature too; body limit sized for SIMMER_DRAFT_MAX_IMAGES pictures; one AI request at a time (429 busy); docs/DRAFTS.md |
+| Draft a recipe from a web address, pasted text or pictures (fills the New recipe form) | `POST /api/recipes/draft` | `add` | `recipes_draft, recipes_draft_variation` | does not write or commit; answers kind=draft, or kind=choose (choices: 2-12 recipes) when choices=true and the material holds several; send one back as pick to draft it; combine=true drafts everything as one recipe; source=url uses the page's schema.org data, else the AI; a draft that needs the AI also needs the access group ai (a page with schema.org data does not); a video link (YouTube, Facebook, Instagram, TikTok, Vimeo, Dailymotion) is read as a video when SIMMER_DRAFT_VIDEO_YTDLP is set (else 503); text and image need the AI (image: SIMMER_LLM_VISION_MODEL); a draft from pictures keeps them (re-encoded, without metadata) as pending uploads in draft.source_images; source=variation rewrites a saved recipe (recipe, instruction, optional context, optional copy_image to keep the original's main picture) as a new draft with adapted_from, and needs the Ask feature too; source=dish writes a new recipe for a dish that is not in the collection (dish: {title, description, servings, wishes}, as a meal plan suggestion names it); body limit sized for SIMMER_DRAFT_MAX_IMAGES pictures; one AI request at a time (429 busy); docs/DRAFTS.md |
 | View a recipe whose slug is `draft` | `GET /api/recipes/draft` | `read` | `recipes_get` | the same answer as GET /api/recipes/{id} |
 | View a recipe | `GET /api/recipes/{id}` | `read` | `recipes_get` | id is a uuid, slug or repo path; weak ETag; If-None-Match answers 304 (after the access check); Cache-Control: no-cache, private unless read is open to anyone |
 | Scale a recipe by a factor, to servings or to an ingredient amount (view only) | `POST /api/recipes/{id}/scale` | `read` | `recipes_scale` | linear scaling and weights (weights = dry or all, from the built-in table and the cache) are part of reading; mode=ai and lookup=true (ask the model about unknown ingredients) also need the access group ai; does not commit |
 | Ask a question about a recipe | `POST /api/recipes/{id}/ask` | `read` and `ai` | — | needs the access group ai; does not commit; not an MCP tool (the MCP client is the assistant) |
-| Ask a cooking question or one about the app (no recipe) | `POST /api/ask` | `ai` | — | needs the access group ai; the model sees no recipe and not the collection, only a guide to the web UI (src/app_help.md, the sections for the features that are on); same question and history limits as POST /api/recipes/{id}/ask; not an MCP tool (the MCP client is the assistant); does not commit |
+| Ask a cooking question or one about the app (no recipe) | `POST /api/ask` | `ai` | — | needs the access group ai; the model sees no recipe and not the collection, only a guide to the web UI (src/app_help.md, the sections for the features that are on); with the meal plan on and the access group meal_plan_read, every question also carries the plan to the AI provider: the shelf and the days from the day before today to two weeks after it, with servings, ticks and the text of notes (docs/MEAL_PLAN.md 14.6); today is the asker's day, sent as today (YYYY-MM-DD; without it no plan is sent); reads the plan, changes nothing; same question and history limits as POST /api/recipes/{id}/ask; not an MCP tool (the MCP client is the assistant); does not commit |
 | Edit a recipe | `PUT /api/recipes/{id}` | `modify` | `recipes_update` | replaces the .cook file; needs expected_revision (body) or If-Match; optional variation_instruction (the text replaces the recipe with an AI variation; commit subject Replace recipe with a variation); optional converted_to_weights (true: the amounts were converted to weights; commit subject Convert recipe amounts to weights; not with variation_instruction); optional Idempotency-Key; commits to Forgejo |
 | Delete a recipe | `DELETE /api/recipes/{id}` | `remove` | `recipes_delete` | removes the .cook file; needs ?expected_revision= or If-Match; optional Idempotency-Key; commits to Forgejo |
 | Remove several recipes (Home: Select, then Remove) | `POST /api/remove` | `remove` | `recipes_delete_many` | {recipes: [id, slug or path, ...]}; removes the .cook files and, in the same commit, the picture files no remaining recipe uses; preview (detail: recipes with status remove or error, pictures, warnings), then preview_token; 409 target_set_changed; Idempotency-Key |
@@ -1965,8 +2020,8 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Export backup (recipes, pictures, tag definitions) | `GET /api/backup/export` | `read` | — | a zip: simmer-backup.json, recipes/<the repository's files>; streamed; at most 4 exports at once (2 without a login), else 503 with Retry-After; docs/BACKUP.md; CLI: simmer export-backup; not exposed over MCP |
 | Export chosen recipes (Home: Select, then Export) | `POST /api/backup/export` | `read` | — | JSON {recipes: [id, slug or path, ...]} (at most 500); the same archive with only those recipes and the pictures they use, no tag definitions, never accounts; goes back in through Import; an unknown reference is a 404; docs/BACKUP.md; the MCP tool recipes_export takes the same optional recipes list (as JSON, not an archive) |
 | Export backup with accounts | `GET /api/backup/export/full` | an administrator; `read`, `admin` not off | — | the same archive plus accounts/user-state.json (password hashes, never passwords; no settings, tokens or keys); the export limits as above; the administrator role whatever access.admin says; CLI: simmer export-backup --with-accounts; not exposed over MCP |
-| Import: upload and preview | `POST /api/backup/import` | `add` | — | multipart/form-data: a backup archive, a zip of .cook files, .cook files, or the export of another recipe app (Paprika, Mealie, Tandoor, Nextcloud Cookbook, schema.org Recipe JSON; converted to Cooklang); changes nothing; answers the report with upload.id and preview_token; the upload waits on the server (SIMMER_IMPORT_STAGING_TTL_SECS); not exposed over MCP |
-| Import: from a git repository or a folder on the server | `POST /api/backup/import/source` | `add` | — | {git: {url, ref, subdir, username, password}} or {path, subdir}; an https or http address for add; an ssh address (the server's own key), a file:// address, a path or {path} needs the administrator role whatever access.admin says; https/http/ssh addresses must be public unless SIMMER_IMPORT_GIT_ALLOW_PRIVATE; file:// and paths inside SIMMER_IMPORT_ROOTS; changes nothing; answers like the upload, with upload.origin; CLI: simmer import --git; not exposed over MCP |
+| Import: upload and preview | `POST /api/backup/import` | `add` | — | multipart/form-data: a backup archive, a zip of .cook files, .cook files, or the export of another recipe app (Paprika, Mealie, Tandoor, Nextcloud Cookbook, schema.org Recipe JSON; converted to Cooklang); changes nothing; answers the report with upload.id and preview_token; the upload waits on the server (SIMMER_IMPORT_STAGING_TTL_SECS); room for the declared length, or IMPORT_UPLOAD_MAX_BYTES without one, is reserved before it is read (503 when there is none); not exposed over MCP |
+| Import: from a git repository or a folder on the server | `POST /api/backup/import/source` | `add` | — | {git: {url, ref, subdir, username, password}} or {path, subdir}; an https or http address for add; an ssh address (the server's own key), a file:// address, a path or {path} needs the administrator role whatever access.admin says; https/http/ssh addresses must be public unless SIMMER_IMPORT_GIT_ALLOW_PRIVATE; file:// and paths inside SIMMER_IMPORT_ROOTS; changes nothing; answers like the upload, with upload.origin; a git address: one import per user and 3 on the server at once (429 busy), room for IMPORT_UNPACKED_MAX_BYTES reserved (503), the clone stopped once it grows past that (413); CLI: simmer import --git; not exposed over MCP |
 | Import: from web addresses | `POST /api/backup/import/urls` | `add` | — | {urls: ["https://...", ...]} (1 to SIMMER_IMPORT_URLS_MAX, duplicates read once); 202 with upload.id and progress; the addresses are read in the background, a few side by side (at most 2 per site, one AI request at a time) (schema.org data without AI, else the AI model, which needs the ai group: without it such an address is a failed item) and staged; poll the progress, then preview and apply as for an upload; CLI: simmer import --urls; not exposed over MCP |
 | Import: progress of reading web addresses | `GET /api/backup/import/{id}/progress` | `add` | — | state (reading, ready, failed, cancelled), done, total, current, items [{url, status, title, method, reason}]; not exposed over MCP |
 | Import: apply with choices | `POST /api/backup/import/{id}` | `add` | — | {preview_token, choices: {"<index>": keep_mine | use_imported | keep_both}, on_certain, on_probable, accounts, preview}; one commit; use_imported also needs modify, accounts needs the administrator role whatever access.admin says, and admin not off; Idempotency-Key; CLI: simmer import; not exposed over MCP |
@@ -1994,10 +2049,10 @@ The webhook and the HTML page are intentionally not tools; `POST /api/import/upl
 | Count the options of the filter menus (Home) | `GET /api/facets` | `read` | — | q, tag, tags, category, ingredient, variation, adapted_from as for the recipe list; recipes per category and per grouped tag, each menu counted without its own selection; weak ETag; If-None-Match answers 304 (after the access check); Cache-Control: no-cache, private unless read is open to anyone |
 | Set the tag groups (the Home filter menus) | `PUT /api/tag-groups` | `modify` | `tag_groups_set` | replaces the whole group list in recipe-taxonomy.json (one commit); expected_revision of the definitions file, or preview / preview_token; Idempotency-Key |
 | Move database-only tag/category definitions into the repository | `POST /api/taxonomy/export` | `modify` | — | one commit to recipe-taxonomy.json; preview (dry run) first; compares the rebuilt taxonomy |
-| Sync / reindex from the repo | `POST /api/sync` | `modify` | `repo_sync` | body {"full": true} re-parses every file |
+| Sync / reindex from the repo | `POST /api/sync` | `modify` | `repo_sync` | body {"full": true} re-parses every file and needs the administrator role whatever access.admin says (MCP: the shared token or stdio, not a sign-in); one full sync at a time, 409 while one runs; CLI: simmer sync [--full] |
 | Show sync status (footer) | `GET /api/sync/status` | `read` | `repo_sync_status` |  |
-| Estimate the wait for an AI request | `GET /api/ai/status` | `read` | — | task = draft_text, draft_picture, ask, scale, weights or picture_gen; median and 90th percentile of recent successful calls, cold or warm, busy; null estimates with fewer than three calls; not exposed over MCP |
+| Estimate the wait for an AI request | `GET /api/ai/status` | `read` | — | task = draft_text, draft_picture, ask, scale, weights, picture_gen or plan_suggest; median and 90th percentile of recent successful calls, cold or warm, busy; null estimates with fewer than three calls; not exposed over MCP |
 | Resolve a write's outcome (pending or unknown) | `GET /api/operations/{id}` | `add` or `modify` or `remove` or `note` | `operations_get` | for whoever may change recipes (any of add, modify, remove, note); id is the operation_id / Idempotency-Key; answers from the cache, else from Git (one lookup at a time; 429 busy with Retry-After meanwhile): saved, not_saved or unknown |
-| Forgejo push webhook | `POST /api/webhooks/forgejo` | signature | — | called by Forgejo (HMAC signature), not a user action; 401 before the body is read when no webhook secret is set; body at most 1 MiB (413) |
+| Forgejo push webhook | `POST /api/webhooks/forgejo` | signature | — | called by Forgejo (HMAC signature), not a user action; 401 before the body is read when no webhook secret is set; body at most 1 MiB (413); deliveries coalesce: while a webhook sync runs a delivery is answered at once as queued and at most one more run follows |
 | MCP transport (Streamable HTTP) | `POST /mcp` | bearer | all tools | JSON-RPC 2.0 |
 <!-- PARITY:END -->

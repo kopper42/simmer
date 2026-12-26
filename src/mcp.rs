@@ -218,6 +218,7 @@ impl From<DraftToolParams> for crate::draft::DraftRequest {
             instruction: p.instruction,
             context: p.context,
             copy_image: p.copy_image,
+            dish: None,
         }
     }
 }
@@ -809,9 +810,6 @@ impl RecipeMcp {
         annotations(destructive_hint = false)
     )]
     async fn recipes_create(&self, Parameters(p): Parameters<CreateParams>) -> Result<CallToolResult, McpError> {
-        if let Err(e) = self.svc.check_recipe_input(&p.recipe) {
-            return ok::<()>(Err(e));
-        }
         ok(self.svc.create_recipe_opts(p.recipe, WriteOptions { idempotency_key: p.idempotency_key, expected_revision: None }).await)
     }
 
@@ -820,9 +818,6 @@ impl RecipeMcp {
     )]
     async fn recipes_update(&self, Parameters(p): Parameters<UpdateParams>) -> Result<CallToolResult, McpError> {
         let opts = WriteOptions { idempotency_key: p.idempotency_key, expected_revision: p.expected_revision };
-        if let Err(e) = self.svc.check_recipe_input(&p.recipe) {
-            return ok::<()>(Err(e));
-        }
         ok(self.svc.update_recipe_labelled(&p.id, p.recipe, p.variation_instruction.as_deref(), p.converted_to_weights, opts).await)
     }
 
@@ -1022,10 +1017,16 @@ impl RecipeMcp {
     // ----- repo sync -------------------------------------------------------------------------------
 
     #[tool(
-        description = "Fetch the Git repository and re-index what changed. Needed only after the repository was changed outside this server (a push, an edit on the Git host); writes through this server are indexed already. `full: true` re-reads every recipe.",
+        description = "Fetch the Git repository and re-index what changed. Needed only after the repository was changed outside this server (a push, an edit on the Git host); writes through this server are indexed already. `full: true` re-reads every recipe; it is for administrators (the shared access token, or the local stdio transport; not a personal sign-in), and only one runs at a time.",
         annotations(destructive_hint = false)
     )]
     async fn repo_sync(&self, Parameters(p): Parameters<SyncRequest>) -> Result<CallToolResult, McpError> {
+        // the web asks a full sync of the administrator role. Over MCP the shared token is the
+        // administrators' credential (only they see it) and stdio is the operator's own
+        // process; a personal sign-in is an ordinary user, whatever it may write.
+        if p.full && is_signed_in(&self.svc.caller) {
+            return ok::<()>(Err(AppError::Forbidden(FULL_SYNC_FORBIDDEN.into())));
+        }
         ok(self.svc.sync(p).await)
     }
 
@@ -1241,6 +1242,16 @@ where
 pub async fn serve_stdio(svc: AppService) -> anyhow::Result<()> {
     serve_on(svc, tokio::io::stdin(), tokio::io::stdout()).await
 }
+
+/// The refusal of `repo_sync` with `full` for a personal sign-in.
+const FULL_SYNC_FORBIDDEN: &str = "a full sync is for administrators: over MCP only the shared access token or the local stdio transport may ask for one; sync without `full`, or ask an administrator";
+
+/// Is this MCP caller a person signed in with their own token (OIDC), rather than the shared
+/// token or the stdio transport?
+fn is_signed_in(caller: &Caller) -> bool {
+    caller.principal.starts_with("oidc:")
+}
+
 
 #[cfg(test)]
 mod tests {

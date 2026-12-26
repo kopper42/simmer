@@ -246,6 +246,8 @@ impl AppService {
                 None => return Err(AppError::BadRequest("picture: the data is not a JPEG, PNG or WebP picture".into())),
             }
             images::dimensions(&bytes).ok_or_else(|| AppError::BadRequest("picture: the picture's header cannot be read (width and height)".into()))?;
+            // like an upload: stored without its hidden data, named after the cleaned file
+            let bytes = images::without_hidden_data(bytes, "picture")?;
             let hash = images::content_hash(&bytes);
             Ok((bytes, hash))
         })
@@ -571,36 +573,34 @@ impl AppService {
         let Some(items) = items else { return };
         live.finishing.store(true, Ordering::SeqCst);
         let staged = self.stage_url_batch(pending, items, live.snapshot().total).await;
-        let now = Utc::now();
+        // The end of the batch goes to `progress.json` first and is shown by this process
+        // after that: whoever is told `ready` or `failed` here finds the same in the file.
+        let mut end = live.snapshot();
+        end.current = None;
+        end.finished_at = Some(Utc::now());
         match &staged {
             Ok(s) => {
-                live.update(|p| {
-                    p.state = "ready".into();
-                    p.current = None;
-                    p.finished_at = Some(now);
-                });
-                live.write(&path).await;
+                end.state = "ready".into();
                 tracing::info!(upload = %id, recipes = s.recipes.len(), "import: web addresses read");
             }
             Err(e) => {
                 tracing::warn!(upload = %id, error = %e, "import: staging the web addresses failed");
-                live.update(|p| {
-                    p.state = "failed".into();
-                    p.current = None;
-                    p.finished_at = Some(now);
-                    p.error = Some(reason_of(e));
-                });
-                // staging removed the directory; keep the progress so the client learns why
-                let (principal, p, dir, path) = (live.principal.clone(), live.snapshot(), dir.clone(), path.clone());
-                let _ = tokio::task::spawn_blocking(move || {
-                    use std::os::unix::fs::DirBuilderExt;
-                    if std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).is_ok() {
-                        let _ = save(&path, &principal, &p);
-                    }
-                })
-                .await;
+                end.state = "failed".into();
+                end.error = Some(reason_of(e));
             }
         }
+        // failed staging removed the directory; it is made again to keep the progress, so the
+        // client learns why
+        let again = staged.is_err();
+        let (principal, p) = (live.principal.clone(), end.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::DirBuilderExt;
+            if !again || std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).is_ok() {
+                let _ = save(&path, &principal, &p);
+            }
+        })
+        .await;
+        live.update(|p| *p = end);
     }
 
     /// Read the addresses, up to [`READERS`] at a time, updating `live` as each one starts

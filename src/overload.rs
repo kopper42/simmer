@@ -110,6 +110,9 @@ pub const LONG_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/images"),
     ("POST", "/api/images/generate"),
     ("GET", "/api/images/generate/{job}"),
+    // meal plan suggestions (the start takes the model's slot; the poll waits)
+    ("POST", "/api/meal-plan/suggest"),
+    ("GET", "/api/meal-plan/suggest/{job}"),
     // imports
     ("POST", "/api/import"),
     ("POST", "/api/import/upload"),
@@ -274,7 +277,7 @@ pub async fn admit(State(a): State<Admission>, mut req: Request, next: Next) -> 
         return next.run(req).await;
     }
     let Ok(total) = a.limits.total.clone().try_acquire_owned() else {
-        tracing::warn!(path = %req.uri().path(), "request refused: the server is serving as many requests as it may (overload)");
+        tracing::warn!(path = %crate::service::meal_plan::feed::log_path(req.uri().path()), "request refused: the server is serving as many requests as it may (overload)");
         return overloaded("the server is busy; try again in a moment");
     };
     let anonymous = if has_credential(&a.live, req.uri().path(), req.headers()) {
@@ -283,7 +286,7 @@ pub async fn admit(State(a): State<Admission>, mut req: Request, next: Next) -> 
         match a.limits.anonymous.clone().try_acquire_owned() {
             Ok(p) => Some(p),
             Err(_) => {
-                tracing::warn!(path = %req.uri().path(), "request refused: as many requests without a login are served as may be (overload)");
+                tracing::warn!(path = %crate::service::meal_plan::feed::log_path(req.uri().path()), "request refused: as many requests without a login are served as may be (overload)");
                 return overloaded("the server is busy with requests from visitors who are not logged in; try again in a moment (logged-in users are still served)");
             }
         }
@@ -367,7 +370,7 @@ pub async fn cut_off(State(limit): State<Duration>, req: Request, next: Next) ->
         return match tokio::time::timeout(limit, next.run(req)).await {
             Ok(r) => r,
             Err(_) => {
-                tracing::warn!(path = %path, seconds = limit.as_secs_f32(), "request cut off: no answer within the request timeout");
+                tracing::warn!(path = %crate::service::meal_plan::feed::log_path(&path), seconds = limit.as_secs_f32(), "request cut off: no answer within the request timeout");
                 AppError::Overloaded {
                     code: "timed_out",
                     message: "the server took too long to answer this request; try again in a moment".into(),
@@ -392,7 +395,7 @@ pub async fn cut_off(State(limit): State<Duration>, req: Request, next: Next) ->
         Ok(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         Ok(Err(e)) => AppError::Internal(format!("the request's task ended: {e}")).into_response(),
         Err(_) => {
-            tracing::warn!(path = %path, seconds = limit.as_secs_f32(), "no answer within the request timeout; the change goes on in the background");
+            tracing::warn!(path = %crate::service::meal_plan::feed::log_path(&path), seconds = limit.as_secs_f32(), "no answer within the request timeout; the change goes on in the background");
             AppError::Overloaded {
                 code: "timed_out",
                 message: "the server took too long to answer; the change goes on in the background and may still be saved. Reload to see whether it was, before you send it again".into(),

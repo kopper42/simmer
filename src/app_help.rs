@@ -15,12 +15,16 @@ const GUIDE: &str = include_str!("app_help.md");
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Switches {
     /// AI features that are available, by [`Feature::key`] (`ask`, `smart_scale`, `drafts`,
-    /// `picture_gen`, `shopping`).
+    /// `picture_gen`, `shopping`, `plan_suggest`).
     pub ai: Vec<&'static str>,
     /// `shopping_lists`: the shopping lists are switched on.
     pub shopping_lists: bool,
     /// `meal_plan`: the meal plan is switched on.
     pub meal_plan: bool,
+    /// `home_today`: Home shows the Today line of the meal plan (`[meal_plan] home_today`).
+    pub home_today: bool,
+    /// `meal_plan_feed`: the meal plan and its calendar feed are switched on.
+    pub meal_plan_feed: bool,
     /// `mcp`: AI assistants may connect (`mcp.mode` is not off).
     pub mcp: bool,
     /// `picture_drafts`: drafts from pictures (a vision model is set up).
@@ -37,6 +41,8 @@ impl Switches {
             ai: Feature::ALL.iter().filter(|f| s.cfg.feature(**f).is_available()).map(|f| f.key()).collect(),
             shopping_lists: s.shopping_enabled(),
             meal_plan: s.meal_plan_enabled(),
+            home_today: s.cfg.meal_plan.home_today,
+            meal_plan_feed: s.meal_plan_enabled() && s.cfg.meal_plan.feed_enabled,
             mcp: s.cfg.mcp.mode != McpMode::Off,
             picture_drafts: drafts["image"].as_bool().unwrap_or(false),
             video: drafts["video"].as_bool().unwrap_or(false),
@@ -49,6 +55,8 @@ impl Switches {
         match key {
             "shopping_lists" => self.shopping_lists,
             "meal_plan" => self.meal_plan,
+            "home_today" => self.home_today,
+            "meal_plan_feed" => self.meal_plan_feed,
             "mcp" => self.mcp,
             "picture_drafts" => self.picture_drafts,
             "video" => self.video,
@@ -58,7 +66,7 @@ impl Switches {
 }
 
 /// Every key a `needs:` line may name.
-pub const KEYS: &[&str] = &["ask", "smart_scale", "drafts", "picture_gen", "shopping", "shopping_lists", "meal_plan", "mcp", "picture_drafts", "video"];
+pub const KEYS: &[&str] = &["ask", "smart_scale", "drafts", "picture_gen", "shopping", "plan_suggest", "shopping_lists", "meal_plan", "home_today", "meal_plan_feed", "mcp", "picture_drafts", "video"];
 
 /// One section of the guide: its text (heading included) and its `needs:` keys.
 struct Section {
@@ -137,9 +145,11 @@ mod tests {
 
     fn all_on() -> Switches {
         Switches {
-            ai: vec!["ask", "smart_scale", "drafts", "picture_gen", "shopping"],
+            ai: vec!["ask", "smart_scale", "drafts", "picture_gen", "shopping", "plan_suggest"],
             shopping_lists: true,
             meal_plan: true,
+            home_today: true,
+            meal_plan_feed: true,
             mcp: true,
             picture_drafts: true,
             video: true,
@@ -184,6 +194,13 @@ mod tests {
         let g = guide(&plan_only);
         assert!(g.contains("## Meal plan") && !g.contains("## Shopping list from the meal plan") && !g.contains("## Shopping lists"), "{g}");
         assert!(guide(&all_on()).contains("## Shopping list from the meal plan"));
+        // Ask's knowledge of the plan needs both; the Today line needs its own setting
+        assert!(!g.contains("## Home: Ask and the meal plan") && !g.contains("## Home: today's meals"), "{g}");
+        let g = guide(&Switches { meal_plan: true, home_today: true, ai: vec!["ask"], ..Switches::default() });
+        assert!(g.contains("## Home: Ask and the meal plan") && g.contains("## Home: today's meals"), "{g}");
+        // the calendar feed only with its own switch
+        assert!(!g.contains("## The meal plan in a calendar app"), "{g}");
+        assert!(guide(&Switches { meal_plan: true, meal_plan_feed: true, ..Switches::default() }).contains("## The meal plan in a calendar app"));
     }
 
     #[test]

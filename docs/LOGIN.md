@@ -194,9 +194,10 @@ typed. There is no service account and no search.
 
 - Everyone the directory accepts is a `user`.
 - Nobody from the directory is an administrator. The administrator is a local account.
-- An open session is not checked against the directory again. Someone removed from the
-  directory keeps their session until it expires (7 days) or an administrator ends it
-  (`POST /api/sessions/revoke`).
+- An open session is not checked against the directory again: there is no service account
+  to ask with. Someone removed from the directory, or whose password was changed there, keeps
+  their session until it expires, up to 7 days after the login
+  ([When a directory user loses access](#when-a-directory-user-loses-access)).
 - The name must pass the uid rules (section 1) before anything is sent. In a pattern that is a
   distinguished name the name is also escaped as a DN attribute value (RFC 4514), so it can
   never add or leave a component. The name of the session is the typed name in lowercase.
@@ -220,11 +221,39 @@ This is what the server did before the simple form existed, and every setting me
 meant: the server binds as the service account, searches `user_base` with `user_filter` for
 exactly one entry, then binds as that entry with the password typed. `allowed_group` and
 `allowed_users` say who may log in (everyone the search finds, when neither is set);
-`admin_group` and `auth.admin_users` say who is an administrator; membership is checked again
-every `auth.recheck_secs`.
+`admin_group` and `auth.admin_users` say who is an administrator. An open session's access is
+decided again every `auth.recheck_secs`; the directory itself is asked again only when
+`allowed_group` or `admin_group` is set (see below).
 
 The service account's password switches this form on. When it and `name_pattern` are both set,
 the advanced form is used, the pattern is ignored, and `check-config` says so.
+
+### When a directory user loses access
+
+A session is a signed cookie that lasts 7 days from the login; it is not made longer by use.
+The password is checked at the login only. What the server checks again while a directory
+user's session is open depends on the method:
+
+| Method and settings | Checked again during the session |
+|---|---|
+| Simple (`name_pattern`) | nothing: the session lasts until it expires or is ended |
+| Advanced, no `allowed_group`, `allowed_users`, `admin_group` or `auth.admin_users` | nothing: everyone the search found at the login keeps the session |
+| Advanced with `allowed_users` and/or `auth.admin_users` only | the names on those lists, every `auth.recheck_secs` (default 900); the directory is not asked, so a user removed from the directory but still on `allowed_users` keeps the session |
+| Advanced with `allowed_group` or `admin_group` | the directory, every `auth.recheck_secs`: a user it no longer finds, or who left the allowed group, is logged out at the next request after that; a user who left the admin group loses the administrator role |
+
+A password changed or an account locked in the directory does not end an open session in any
+of these cases. Where nothing is checked again, a user removed from the directory keeps
+access for up to 7 days. These end the sessions earlier:
+
+- an administrator ends the user's sessions (Library, or `POST /api/sessions/revoke` with
+  `{"uid": "..."}`), or everyone's (`POST /api/sessions/revoke-all`);
+- the user logs out (that ends their sessions on every device);
+- a local account of the same name is created (section 3);
+- LDAP login is switched off;
+- a new session secret (section 5) logs everybody out, and so does rebuilding the database
+  ([OPERATIONS.md](OPERATIONS.md#6-rollback-and-the-database)).
+
+So when someone leaves, remove them from the directory **and** end their sessions in Simmer.
 
 ## 3. A name that exists in both
 

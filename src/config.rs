@@ -76,6 +76,9 @@ pub struct Config {
     pub repo_full_name: String,
     pub git_ssh_key: Option<PathBuf>,
     pub git_known_hosts: Option<PathBuf>,
+    /// `storage.https_token_file` with `storage.https_username`, for the server of `repo_url`.
+    /// `None`: no token, or one that cannot be used with this address (a warning says why).
+    pub git_https: Option<crate::git::HttpsToken>,
     /// Where new recipes are written inside the repo ("" = repo root).
     pub recipes_subdir: String,
     /// Directories the server-side import is allowed to read.
@@ -114,6 +117,9 @@ pub struct Config {
     /// `LLM_IDLE_COLD_SECS` (default 300): after this many idle seconds the model is assumed
     /// unloaded. Only used for the wait-time estimate ([`crate::ai_timing`]).
     pub llm_idle_cold_secs: u64,
+    /// `LLM_DRAFT_REASONING` (default `default`): what the recipe-draft requests ask of the
+    /// model's reasoning ([`crate::llm::DraftReasoning`]).
+    pub llm_draft_reasoning: crate::llm::DraftReasoning,
     pub llm_api_key: Option<String>,
     /// `[ai] enabled` and `[ai.features]`; ask [`Config::feature`], not these.
     pub ai: crate::features::AiSwitches,
@@ -205,6 +211,11 @@ impl Config {
         let oidc = crate::oidc::OidcSettings::from_lookup(get, security.public_origin.as_deref())?;
         oidc.validate()?;
         warnings.extend(oidc.warnings());
+        if let Some(p) = &drafts.video_ytdlp_extra_key
+            && let Some(why) = crate::ytdlp::signature::key_file_problem(p)
+        {
+            warnings.push(format!("DRAFT_VIDEO_YTDLP_EXTRA_KEY: {why}"));
+        }
         if drafts.url_allow_private {
             warnings.push("DRAFT_URL_ALLOW_PRIVATE is on: recipe drafts may fetch pages from private, loopback and link-local addresses".to_string());
         }
@@ -227,6 +238,7 @@ impl Config {
             repo_full_name: text("REPO_FULL_NAME"),
             git_ssh_key: path("GIT_SSH_KEY"),
             git_known_hosts: path("GIT_KNOWN_HOSTS"),
+            git_https: None,
             recipes_subdir: get("RECIPES_SUBDIR").unwrap_or_default().trim_matches('/').to_string(),
             import_roots: get("IMPORT_ROOTS").unwrap_or_default().split(':').filter(|s| !s.is_empty()).map(PathBuf::from).collect(),
             sync_interval_secs: parse_num("SYNC_INTERVAL_SECS", get("SYNC_INTERVAL_SECS"), 300)?,
@@ -260,6 +272,7 @@ impl Config {
             llm_model: text("LLM_MODEL"),
             llm_timeout_secs: parse_num("LLM_TIMEOUT_SECS", get("LLM_TIMEOUT_SECS"), 180)?,
             llm_idle_cold_secs: parse_num("LLM_IDLE_COLD_SECS", get("LLM_IDLE_COLD_SECS"), 300)?,
+            llm_draft_reasoning: get("LLM_DRAFT_REASONING").map(|v| crate::llm::DraftReasoning::parse(&v)).transpose().map_err(|e| anyhow::anyhow!(e))?.unwrap_or_default(),
             llm_api_key: get("LLM_API_KEY"),
             ai: {
                 // a switch that is not set is on
@@ -274,6 +287,7 @@ impl Config {
                     drafts: on("AI_FEATURE_DRAFTS")?,
                     picture_gen: on("AI_FEATURE_PICTURE_GEN")?,
                     shopping: on("AI_FEATURE_SHOPPING")?,
+                    plan_suggest: on("AI_FEATURE_PLAN_SUGGEST")?,
                     drafts_withheld: false,
                 }
             },
@@ -301,6 +315,22 @@ impl Config {
                     .transpose()
                     .map_err(|e| anyhow::anyhow!(e))?
                     .unwrap_or(crate::features::WeekStart::Monday),
+                home_today: match get("MEAL_PLAN_HOME_TODAY") {
+                    None => false,
+                    v => parse_bool("MEAL_PLAN_HOME_TODAY", v)?,
+                },
+                feed_enabled: match get("MEAL_PLAN_FEED_ENABLED") {
+                    None => false,
+                    v => parse_bool("MEAL_PLAN_FEED_ENABLED", v)?,
+                },
+                feed_past_days: {
+                    let n: u32 = parse_num("MEAL_PLAN_FEED_PAST_DAYS", get("MEAL_PLAN_FEED_PAST_DAYS"), crate::service::meal_plan::feed::DEFAULT_PAST_DAYS)?;
+                    let max = crate::service::meal_plan::feed::MAX_PAST_DAYS;
+                    if n > max {
+                        anyhow::bail!("MEAL_PLAN_FEED_PAST_DAYS={n} is more than {max}");
+                    }
+                    n
+                },
             },
             security,
             access,
@@ -314,6 +344,13 @@ impl Config {
             images: ImageConfig::from_lookup(get)?,
             image_gen: ImageGenConfig::from_lookup(get)?,
         };
+        let mut cfg = cfg;
+        if let Some(token) = get("GIT_HTTPS_TOKEN") {
+            match crate::git::HttpsToken::for_store(&cfg.repo_url, get("GIT_HTTPS_USERNAME").as_deref(), &token) {
+                Ok(t) => cfg.git_https = Some(t),
+                Err(why) => warnings.push(format!("GIT_HTTPS_TOKEN: {why}")),
+            }
+        }
         // ssh reads these paths itself (see `git::check_ssh_path`)
         for (name, p) in [("GIT_SSH_KEY", &cfg.git_ssh_key), ("GIT_KNOWN_HOSTS", &cfg.git_known_hosts)] {
             if let Some(p) = p {
@@ -458,6 +495,11 @@ impl Config {
                 if !self.shopping.enabled { "shopping lists are off" } else { "switched off, or AI text is off" },
             ),
             ("meal plan", self.meal_plan.enabled, "meal_plan.enabled is false"),
+            (
+                "meal plan suggestions (AI)",
+                self.meal_plan.enabled && ai(Feature::PlanSuggest),
+                if !self.meal_plan.enabled { "the meal plan is off" } else { "switched off, or AI text is off" },
+            ),
         ]
     }
 
@@ -517,6 +559,7 @@ impl Config {
             repo_full_name: "alex/recipes".into(),
             git_ssh_key: None,
             git_known_hosts: None,
+            git_https: None,
             recipes_subdir: String::new(),
             import_roots: vec![],
             sync_interval_secs: 300,
@@ -543,6 +586,7 @@ impl Config {
             llm_model: "test-model".into(),
             llm_timeout_secs: 5,
             llm_idle_cold_secs: 300,
+            llm_draft_reasoning: Default::default(),
             llm_api_key: None,
             ai: Default::default(),
             shopping: Default::default(),
@@ -896,6 +940,11 @@ pub struct DraftConfig {
     /// `DRAFT_VIDEO_YTDLP_CHECK` (default `off`): how often the server asks GitHub for the
     /// latest yt-dlp release by itself (`off`, `daily`, `weekly`). A live setting.
     pub video_ytdlp_check: crate::ytdlp::CheckEvery,
+    /// `DRAFT_VIDEO_YTDLP_EXTRA_KEY` (default unset): absolute path of a file with one more
+    /// OpenPGP public key a yt-dlp release's checksum file may be signed with, besides yt-dlp's
+    /// release key built into Simmer (src/ytdlp/signature.rs). Read at every update; a file that
+    /// cannot be used is a warning at start and refuses every update.
+    pub video_ytdlp_extra_key: Option<std::path::PathBuf>,
 }
 
 impl Default for DraftConfig {
@@ -914,6 +963,7 @@ impl Default for DraftConfig {
             video_max_concurrent: 2,
             video_ytdlp_updates: crate::ytdlp::UpdateMode::Managed,
             video_ytdlp_check: crate::ytdlp::CheckEvery::Off,
+            video_ytdlp_extra_key: None,
         }
     }
 }
@@ -941,6 +991,7 @@ impl DraftConfig {
                 None => d.video_ytdlp_check,
                 Some(v) => crate::ytdlp::CheckEvery::parse(&v).ok_or_else(|| anyhow::anyhow!("DRAFT_VIDEO_YTDLP_CHECK={:?} must be off, daily or weekly", v.trim()))?,
             },
+            video_ytdlp_extra_key: env("DRAFT_VIDEO_YTDLP_EXTRA_KEY").map(|v| std::path::PathBuf::from(v.trim())).filter(|p| !p.as_os_str().is_empty()),
         };
         c.validate()?;
         Ok(c)
@@ -967,6 +1018,11 @@ impl DraftConfig {
             if !p.is_absolute() {
                 anyhow::bail!("DRAFT_VIDEO_YTDLP={:?} must be an absolute path", p.display().to_string());
             }
+        }
+        if let Some(p) = &self.video_ytdlp_extra_key
+            && !p.is_absolute()
+        {
+            anyhow::bail!("DRAFT_VIDEO_YTDLP_EXTRA_KEY={:?} must be an absolute path", p.display().to_string());
         }
         if !(5..=600).contains(&self.video_timeout_secs) {
             anyhow::bail!("DRAFT_VIDEO_TIMEOUT_SECS={} must be between 5 and 600", self.video_timeout_secs);

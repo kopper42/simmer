@@ -14,7 +14,7 @@
 // answers 403 `feature_off`), `opts.mcpMode` ('off' | 'read-only' | 'read-write') and
 // `opts.shopping` ({ enabled, unit_hint, offline }; default off); GET /api/me reports `can`, `access`, `ai`,
 // `shopping` and `mcp` from them (the shopping list endpoints are in stub-shopping.cjs).
-// `opts.mealPlan` ({ enabled, week_start }; default off) is GET /api/me `meal_plan`; the plan's
+// `opts.mealPlan` ({ enabled, week_start, home_today }; default off) is GET /api/me `meal_plan`; the plan's
 // endpoints are in stub-meal-plan.cjs.
 // GET /sw.js is the service worker: with `opts.shopping.offline` (and `enabled`) the worker made
 // from static/sw.js, as build.rs makes it but with the unversioned addresses this stub serves;
@@ -265,7 +265,7 @@ const PRESETS = {
   private: { read: 'user', add: 'user', modify: 'user', remove: 'user', note: 'user', ai: 'user', admin: 'admin', shopping_read: 'user', shopping_write: 'user', meal_plan_read: 'user', meal_plan_write: 'user' },
 };
 const DOING = { read: 'read recipes', add: 'add recipes', modify: 'change recipes', remove: 'delete recipes', note: 'add notes to recipes', ai: 'use the AI features', admin: 'use the administration features', shopping_read: 'see the shopping lists', shopping_write: 'change the shopping lists', meal_plan_read: 'see the meal plan', meal_plan_write: 'change the meal plan' };
-const FEATURE_LABEL = { ask: 'Ask', smart_scale: 'smart scaling', drafts: 'recipe drafts', picture_gen: 'pictures made by AI', shopping: 'shopping list suggestions' };
+const FEATURE_LABEL = { ask: 'Ask', smart_scale: 'smart scaling', drafts: 'recipe drafts', picture_gen: 'pictures made by AI', shopping: 'shopping list suggestions', plan_suggest: 'meal plan suggestions' };
 const CHANGES = ['add', 'modify', 'remove', 'note'];
 /** The titles of the sample recipes (samples/*.cook), for POST /api/import/samples. */
 const SAMPLE_TITLES = Object.freeze(["Apple Crisp", "Apple Pie", "Brown Butter Chocolate Chip Cookies", "Creamy Chipotle Lime Sauce", "Lemon Cheesecake", "Margherita Pizza", "Pizza Dough", "Potato Leek Soup", "Red Lentil Dahl", "Shakshouka", "Skillet Chicken Tacos", "Sunday Roast Chicken"]);
@@ -369,6 +369,9 @@ class Stub {
     // a variation (`source: "variation"`): `variationAnswer` ({ status, body }) is sent instead of
     // the draft the stub writes from the recipe (Stub#variation)
     this.variationAnswer = null;
+    // a dish (`source: "dish"`): `dishAnswer` ({ status, body }) is sent instead of the draft the
+    // stub writes from the dish's name (Stub#dish)
+    this.dishAnswer = null;
     // POST /api/images/generate (docs/IMAGES.md, "Pictures made by AI"): `opts.imageGen` turns the feature on
     // (GET /api/me `images.generate`). A POST starts a job (202) that GET /api/images/generate/{job}
     // follows and DELETE cancels (`genJobs`: id -> job). holdImageGen() keeps the jobs started
@@ -539,7 +542,7 @@ class Stub {
   /** GET /api/me `ai` (src/features.rs ai_features): which AI features are available. */
   aiFeatures() {
     const drafts = this.opts.drafts === undefined ? DR.me_drafts : this.opts.drafts;
-    return { ask: true, smart_scale: true, drafts: !drafts || drafts.text !== false, picture_gen: !!this.opts.imageGen, shopping: true, ...(this.opts.ai || {}) };
+    return { ask: true, smart_scale: true, drafts: !drafts || drafts.text !== false, picture_gen: !!this.opts.imageGen, shopping: true, plan_suggest: true, ...(this.opts.ai || {}) };
   }
   /** GET /api/me `shopping` (src/features.rs shopping_features): `opts.shopping` over the defaults (off). */
   shopping() {
@@ -548,9 +551,18 @@ class Stub {
     s.offline = s.enabled === true && s.offline === true;
     return s;
   }
-  /** GET /api/me `meal_plan`: `opts.mealPlan` over the defaults (off, the week from Monday). */
+  /**
+   * GET /api/me `meal_plan`: `opts.mealPlan` over the defaults (off, the week from Monday, no Today
+   * line on Home, the calendar feed off). `feed_enabled` is never true while the plan is off (src/features.rs).
+   */
   mealPlan() {
-    return { enabled: false, week_start: 'monday', ...(this.opts.mealPlan || {}) };
+    const m = { enabled: false, week_start: 'monday', home_today: false, feed_enabled: false, ...(this.opts.mealPlan || {}) };
+    return { enabled: m.enabled === true, week_start: m.week_start, home_today: m.home_today === true, feed_enabled: m.enabled === true && m.feed_enabled === true };
+  }
+  /** `[meal_plan] feed_past_days` (opts.mealPlan.feed_past_days, default 30). */
+  feedPastDays() {
+    const n = (this.opts.mealPlan || {}).feed_past_days;
+    return Number.isInteger(n) ? n : 30;
   }
   mcpMode() { return this.opts.mcpMode || 'read-write'; }
   mcpToken() { return this.opts.mcpToken === undefined ? 'stub-mcp-token' : this.opts.mcpToken; }
@@ -608,7 +620,13 @@ class Stub {
     // a build from the meal plan (`plan` in the body) also needs `meal_plan_read`
     if (/^\/api\/shopping\/lists\/[^/]+\/(preview|recipes)$/.test(p) && method === 'POST' && body && body.plan !== undefined) return g('shopping_write', 'meal_plan_read');
     if (p.startsWith('/api/shopping/')) return method === 'GET' ? g('shopping_read') : g('shopping_write');
+    // the calendar feed (docs/MEAL_PLAN.md 14.7): the file by its token needs no group (src/access.rs
+    // Rule::Token), replacing the address the administrator role; the address itself is a read
+    if (method === 'GET' && /^\/api\/meal-plan\/feed\/[^/]+$/.test(p) && p !== '/api/meal-plan/feed/replace') return 'always';
+    if (p === '/api/meal-plan/feed/replace') return { administrator: [] };
     // the meal plan (docs/MEAL_PLAN.md section 4, stub-meal-plan.cjs): reads `meal_plan_read`, the rest `meal_plan_write`
+    // suggestions (14.6) write nothing but need all four groups
+    if (p === '/api/meal-plan/suggest' || p.startsWith('/api/meal-plan/suggest/')) return g('meal_plan_read', 'meal_plan_write', 'read', 'ai');
     if (p === '/api/meal-plan' || p.startsWith('/api/meal-plan/')) return method === 'GET' ? g('meal_plan_read') : g('meal_plan_write');
     if (p === '/api/ask') return g('ai');
     if (/^\/api\/recipes\/[^/]+\/ask$/.test(p)) return g('read', 'ai');
@@ -1090,6 +1108,8 @@ class Stub {
       const off = this.featureOff('ask');
       if (off) return off;
       if (!body || !body.question) return err(400, 'bad_request', 'question is empty');
+      // the general Ask takes the asker's day (`today`, src/service/meal_plan/ask.rs): not a day is 400
+      if (p === '/api/ask' && body.today != null && String(body.today).trim() !== '' && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.today).trim())) return err(400, 'bad_request', `today ${JSON.stringify(body.today)} is not a date (YYYY-MM-DD)`);
       return { status: 200, body: { answer: this.askAnswer, model: 'stub-model' } };
     }
     if ((m = p.match(/^\/api\/recipes\/([^/]+)\/history(?:\/([^/]+))?$/)) && method === 'GET') {
@@ -1761,7 +1781,7 @@ class Stub {
 
   /** GET /api/ai/status?task= like src/service.rs `ai_status`: 400 for an unknown task. */
   aiStatusRoute(task) {
-    const TASKS = ['draft_text', 'draft_picture', 'ask', 'scale', 'weights', 'picture_gen'];
+    const TASKS = ['draft_text', 'draft_picture', 'ask', 'scale', 'weights', 'picture_gen', 'plan_suggest'];
     if (!TASKS.includes(task)) return err(400, 'bad_request', `unknown task ${JSON.stringify(task)}; use one of ${TASKS.join(', ')}`);
     const model = task === 'picture_gen' ? (this.opts.imageGen ? 'stub-image-model' : null) : 'stub-model';
     return { status: 200, body: { task, model, state: 'unknown', busy: false, samples: 0, typical_secs: null, upper_secs: null, idle_cold_secs: 300, ...(this.aiStatus[task] || {}) } };
@@ -1782,6 +1802,8 @@ class Stub {
     if ('copy_image' in body && typeof body.copy_image !== 'boolean') return bad('`copy_image` must be true or false');
     if (body.copy_image === true && body.source !== 'variation') return bad('`copy_image` is only for source=variation');
     if (body.source === 'variation') return this.variation(body);
+    if (body.source === 'dish') return this.dish(body);
+    if ('dish' in body) return bad('`dish` is only for source=dish');
     if (body.combine && body.pick) return bad('combine cannot be used with pick');
     if ('pick' in body) {
       const pk = body.pick;
@@ -1920,6 +1942,41 @@ class Stub {
       kind: 'draft', method: 'ai', model: 'stub-model', warnings, draft,
       preview: this.preview({ ...draft, metadata }).body,
     } };
+  }
+
+  /**
+   * POST /api/recipes/draft with `source: "dish"` (src/service/draft.rs dish_source): checks the
+   * request like the server (a dish {title 1 to 120 characters, description at most 400, servings 1
+   * to 100, wishes at most 2000} and none of the other sources' fields), then answers a draft
+   * titled like the dish, with its servings (else 4), no source, author or picture, and the
+   * server's first warning. `dishAnswer` ({ status, body }) is sent instead when set.
+   */
+  async dish(body) {
+    const bad = (m) => err(400, 'bad_request', m);
+    for (const k of ['url', 'text', 'images', 'choices', 'pick', 'combine', 'recipe', 'instruction', 'context', 'copy_image']) if (k in body) return bad(`\`${k}\` cannot be used with source=dish`);
+    const extra = Object.keys(body).filter((k) => !['source', 'dish'].includes(k));
+    if (extra.length) return bad('unexpected fields: ' + extra.join(','));
+    const d = body.dish;
+    if (!d || typeof d !== 'object') return bad('source=dish needs `dish`: {title, description, servings, wishes}');
+    const unknown = Object.keys(d).filter((k) => !['title', 'description', 'servings', 'wishes'].includes(k));
+    if (unknown.length) return bad('dish: unknown field ' + unknown[0]);
+    const title = typeof d.title === 'string' ? d.title.replace(/\s+/g, ' ').trim() : '';
+    if (!title) return bad('source=dish needs `dish.title`: the name of the dish');
+    if ([...title].length > 120) return bad('`dish.title` is too long');
+    if (d.description != null && (typeof d.description !== 'string' || [...d.description].length > 400)) return bad('`dish.description` is too long');
+    if (d.wishes != null && (typeof d.wishes !== 'string' || [...d.wishes].length > 2000)) return bad('`dish.wishes` is too long');
+    if (d.servings != null && !(Number.isInteger(d.servings) && d.servings >= 1 && d.servings <= 100)) return bad('`dish.servings` must be a whole number from 1 to 100');
+    if (this.draftDelayMs) await new Promise((r) => setTimeout(r, this.draftDelayMs));
+    if (this.draftHold) await this.draftHold;
+    this.draftsAnswered++;
+    if (this.dishAnswer) return clone(this.dishAnswer);
+    const draft = {
+      title, description: d.description || null, author: null, servings: d.servings ?? 4, servings_text: null,
+      prep_minutes: 10, cook_minutes: 20, source: null, tags: [], categories: [], suggested_tags: [], suggested_categories: [],
+      body: `Cook the @${title.toLowerCase().replace(/[^a-z ]/g, '').trim() || 'food'}{1} in a #pan{} for ~{20%minutes}.\n`,
+    };
+    const warnings = [`Written by AI from the name of a dish, "${title}"; it does not come from a cookbook or a web page. Check the amounts, times and steps before you save.`];
+    return { status: 200, body: { kind: 'draft', method: 'ai', model: 'stub-model', warnings, draft, preview: this.preview(draft).body } };
   }
 
   /** The draft the stub answers for a pick: titled like the pick, with a body naming it. */

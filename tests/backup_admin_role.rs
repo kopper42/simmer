@@ -104,7 +104,7 @@ async fn household(svc: &AppService) {
     }
     let doc = json!({ "format": simmer::user_state::EXPORT_FORMAT, "version": simmer::user_state::EXPORT_VERSION_WITHOUT_PLAN, "exported_at": T1, "shopping": { "lists": [Value::Object(list)] } });
     simmer::user_state::import(&svc.pool, &doc).await.unwrap();
-    svc.meal_plan_create(&EntryCreate { day: "2026-12-21".into(), note: Some("Eating out".into()), ..Default::default() }, None).await.unwrap();
+    svc.meal_plan_create(&EntryCreate { day: Some(Some("2026-12-21".into())), note: Some("Eating out".into()), ..Default::default() }, None).await.unwrap();
 }
 
 fn zip_names(bytes: &[u8]) -> Vec<String> {

@@ -15,11 +15,9 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{cap_chars, one_line};
 use crate::error::AppError;
@@ -187,6 +185,12 @@ impl VideoRef {
 
     pub fn is_youtube(&self) -> bool {
         matches!(self, VideoRef::YouTube(_))
+    }
+
+    /// Does the site give its videos titles of their own? TikTok, Instagram and Facebook do
+    /// not: the server takes the first line of the caption (or the post's text) instead.
+    pub fn has_own_title(&self) -> bool {
+        matches!(self, VideoRef::YouTube(_) | VideoRef::Vimeo { .. } | VideoRef::Dailymotion(_))
     }
 
     /// The address kept as the draft's `source` and used as the cache key; also the address
@@ -393,8 +397,12 @@ pub struct Video {
     pub transcript_kind: TranscriptKind,
     /// Later cues were dropped when the video was read ([`limit_transcript`]).
     pub transcript_truncated: bool,
-    /// Recipe-page candidates from the description and pinned comment (see [`EXCLUDED_LINK_HOSTS`]).
+    /// Recipe-page candidates from the description and pinned comment, shortener links
+    /// included (see [`skipped_host`]).
     pub links: Vec<String>,
+    /// The links of the description and pinned comment that are never fetched but are not
+    /// video or social sites (link hubs; not shops): named when no recipe is found.
+    pub other_links: Vec<String>,
 }
 
 // ----- running yt-dlp -----------------------------------------------------------------------
@@ -409,9 +417,6 @@ const MAX_VTT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ERROR_CHARS: usize = 200;
 /// Public prefix of every failure.
 const FAILED: &str = "the video could not be read";
-/// After yt-dlp has exited, how long its output is still read (a left-over child process
-/// holding the pipes open is killed, so this is a safety net only).
-const PIPE_GRACE: Duration = Duration::from_secs(2);
 /// Longest description kept (YouTube allows 5000 characters).
 pub const MAX_DESCRIPTION_CHARS: usize = 10_000;
 /// Longest pinned comment kept (YouTube allows 10000 characters).
@@ -458,49 +463,50 @@ fn ytdlp_args(r: &VideoRef, out_dir: &Path, s: &VideoSettings) -> Vec<OsString> 
     a
 }
 
-/// Read all of `r` into `kept`, keeping at most `cap` bytes (the rest is drained so the child never
-/// blocks); what was read so far survives when the read is abandoned.
-async fn read_capped_into<R: AsyncRead + Unpin>(mut r: R, cap: usize, kept: &mut Vec<u8>) {
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let room = cap.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
-            }
-        }
-    }
+/// The whole message when YouTube refuses to show a video to the server until it signs in
+/// ("Sign in to confirm you’re not a bot"): plain words, without yt-dlp's text, since neither a
+/// newer yt-dlp nor another try right away helps.
+pub const YOUTUBE_REFUSAL: &str = "YouTube is refusing to show videos to this server for now (it asks for a sign-in to prove the request is not automated). This usually passes within a day. Try again later, or paste the video's description as text.";
+/// The whole message when Vimeo wants a login for a video (HTTP 401 on the player address, an
+/// embed-only video, or "The web client only works when logged-in").
+pub const VIMEO_LOGIN: &str = "Vimeo did not let this server read the video without a login. Paste the video's description as text instead.";
+
+/// Is `m` one of the failures said in plain words ([`YOUTUBE_REFUSAL`], [`VIMEO_LOGIN`])? Such
+/// a message is passed on as it is, without the hint about a newer yt-dlp release.
+pub fn is_plain_failure(m: &str) -> bool {
+    m == YOUTUBE_REFUSAL || m == VIMEO_LOGIN
 }
 
-/// Kills yt-dlp's whole process group (yt-dlp and every program it started, such as its
-/// JavaScript runtime) when dropped: after a normal exit (left-over children), on the time
-/// limit, and when the request is abandoned (the future is dropped).
-struct GroupKill(Option<i32>);
-
-impl GroupKill {
-    fn kill(&mut self) {
-        if let Some(pgid) = self.0.take().filter(|p| *p > 1) {
-            // SAFETY: killpg only sends a signal; the group is the one yt-dlp was started in
-            // (`process_group(0)`: its ID is yt-dlp's PID). A group that is already gone gives
-            // ESRCH, which is ignored.
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
-            }
-        }
-    }
+/// Is this yt-dlp error YouTube's demand to sign in and prove the request is not automated
+/// ("Sign in to confirm you’re not a bot", with a typographic or a plain apostrophe)? Not the
+/// age check ("Sign in to confirm your age").
+fn is_bot_refusal(error: &str) -> bool {
+    error.replace('’', "'").to_ascii_lowercase().contains("sign in to confirm you're not a bot")
 }
 
-impl Drop for GroupKill {
-    fn drop(&mut self) {
-        self.kill();
-    }
+/// Is this yt-dlp error Vimeo asking for a login (seen with yt-dlp 2026.12.06 and 2026.12.12 on
+/// public videos)?
+fn is_vimeo_login(error: &str) -> bool {
+    error.contains("HTTP Error 401") || error.contains("embed-only video") || error.contains("only works when logged-in")
 }
 
-/// The client-visible failure: [`FAILED`] plus at most 200 characters of `detail`, with URL
-/// query strings and the temporary directory removed.
-fn failure(detail: Option<&str>, tmp: &Path) -> AppError {
-    match detail.map(|d| clean_error_text(d, tmp)).filter(|d| !d.is_empty()) {
+/// The client-visible failure, from what yt-dlp printed: a known refusal in plain words
+/// ([`YOUTUBE_REFUSAL`], [`VIMEO_LOGIN`]) when any `ERROR:` line is one (with
+/// `--ignore-errors` the refusal need not be the first), else [`FAILED`] plus at most 200
+/// characters of the first error line, with URL query strings and the temporary directory
+/// removed.
+fn failure(r: &VideoRef, stderr: &[u8], tmp: &Path) -> AppError {
+    let text = String::from_utf8_lossy(stderr);
+    let errors: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("ERROR:")).map(str::trim).collect();
+    let plain = match r {
+        VideoRef::YouTube(_) => errors.iter().any(|e| is_bot_refusal(e)).then_some(YOUTUBE_REFUSAL),
+        VideoRef::Vimeo { .. } => errors.iter().any(|e| is_vimeo_login(e)).then_some(VIMEO_LOGIN),
+        _ => None,
+    };
+    if let Some(m) = plain {
+        return AppError::FetchFailed(m.to_string());
+    }
+    match errors.first().map(|d| clean_error_text(d, tmp)).filter(|d| !d.is_empty()) {
         Some(d) => AppError::FetchFailed(format!("{FAILED}: {d}")),
         None => AppError::FetchFailed(FAILED.to_string()),
     }
@@ -520,26 +526,6 @@ fn clean_error_text(d: &str, tmp: &Path) -> String {
     cap_chars(&s, MAX_ERROR_CHARS)
 }
 
-/// The text after `ERROR:` on yt-dlp's first error line.
-fn first_error_line(stderr: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(stderr).lines().find_map(|l| l.trim().strip_prefix("ERROR:").map(|r| r.trim().to_string()))
-}
-
-async fn spawn(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
-    // ETXTBSY: the program file was just written and another thread's fork still holds it
-    // open; this clears within milliseconds.
-    let mut tries = 0;
-    loop {
-        match cmd.spawn() {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 5 => {
-                tries += 1;
-                tokio::time::sleep(Duration::from_millis(20 * tries)).await;
-            }
-            r => return r,
-        }
-    }
-}
-
 /// Run yt-dlp and read its files. Errors: AppError::FetchFailed (section 2 message rules).
 pub async fn fetch_video(r: &VideoRef, s: &VideoSettings) -> crate::error::AppResult<Video> {
     if !r.valid() {
@@ -554,68 +540,16 @@ pub async fn fetch_video(r: &VideoRef, s: &VideoSettings) -> crate::error::AppRe
     let mut cmd = tokio::process::Command::new(&s.ytdlp);
     // a short list of variables, never the server's settings and secrets (src/ytdlp.rs)
     crate::ytdlp::program_env(&mut cmd);
-    cmd.args(ytdlp_args(r, &dir, s))
-        .current_dir(&dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // its own process group, so the time limit and an abandoned request end every program
-        // it started too (see GroupKill)
-        .process_group(0)
-        .kill_on_drop(true);
-    let mut child = spawn(&mut cmd).await.map_err(|e| {
-        tracing::warn!(video_id = id, error = %e, "yt-dlp could not be started");
-        AppError::FetchFailed(format!("{FAILED}: the video reader could not be started"))
-    })?;
-    let mut group = GroupKill(child.id().and_then(|p| i32::try_from(p).ok()));
-    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let mut err_buf: Vec<u8> = vec![];
-    let res = {
-        let mut out_buf: Vec<u8> = vec![];
-        let out = async {
-            if let Some(o) = stdout {
-                read_capped_into(o, MAX_OUTPUT_BYTES, &mut out_buf).await;
-            }
-        };
-        let err = async {
-            if let Some(e) = stderr {
-                read_capped_into(e, MAX_OUTPUT_BYTES, &mut err_buf).await;
-            }
-        };
-        tokio::pin!(out, err);
-        let (mut out_done, mut err_done) = (false, false);
-        let run = async {
-            // read both pipes while waiting, so a full pipe never blocks yt-dlp
-            let status = loop {
-                tokio::select! {
-                    st = child.wait() => break st,
-                    _ = &mut out, if !out_done => out_done = true,
-                    _ = &mut err, if !err_done => err_done = true,
-                }
-            };
-            // yt-dlp has exited: end whatever it left running (it could hold the pipes open),
-            // then take the rest of the output, but never wait long for it
-            group.kill();
-            let _ = tokio::time::timeout(PIPE_GRACE, async {
-                if !out_done {
-                    (&mut out).await;
-                }
-                if !err_done {
-                    (&mut err).await;
-                }
-            })
-            .await;
-            status
-        };
-        tokio::time::timeout(s.timeout, run).await
-    };
-    let stderr = err_buf;
-    let status = match res {
-        Ok(st) => st,
-        Err(_) => {
-            group.kill();
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+    cmd.args(ytdlp_args(r, &dir, s)).current_dir(&dir);
+    // stdin closed, its own process group killed when the run ends (also every program it
+    // started, and when the request is abandoned), output read with a cap (src/ytdlp/run.rs)
+    let (status, stderr) = match crate::ytdlp::run::run_capped(&mut cmd, s.timeout, MAX_OUTPUT_BYTES).await {
+        Ok(f) => (f.status, f.stderr),
+        Err(crate::ytdlp::run::RunError::Spawn(e)) => {
+            tracing::warn!(video_id = id, error = %e, "yt-dlp could not be started");
+            return Err(AppError::FetchFailed(format!("{FAILED}: the video reader could not be started")));
+        }
+        Err(crate::ytdlp::run::RunError::TimedOut) => {
             tracing::warn!(video_id = id, secs = s.timeout.as_secs(), "yt-dlp timed out");
             return Err(AppError::FetchFailed(format!("{FAILED}: it took longer than {} seconds", s.timeout.as_secs())));
         }
@@ -652,7 +586,7 @@ pub async fn fetch_video(r: &VideoRef, s: &VideoSettings) -> crate::error::AppRe
     }
     let Some((stem, info, info_len)) = found else {
         tracing::warn!(video_id = id, elapsed_ms, exit_code = ?code, stderr_bytes = stderr.len(), "yt-dlp wrote no info.json");
-        return Err(failure(first_error_line(&stderr).as_deref(), &dir));
+        return Err(failure(r, &stderr, &dir));
     };
 
     // captions: manual before automatic, then the language order of DRAFT_VIDEO_SUB_LANGS
@@ -694,7 +628,7 @@ pub async fn fetch_video(r: &VideoRef, s: &VideoSettings) -> crate::error::AppRe
     v.url = r.canonical_url();
     if s.max_comments == 0 {
         v.pinned_comment = None;
-        v.links = extract_links(&[v.description.as_str()]);
+        (v.links, v.other_links) = extract_links(&[v.description.as_str()]);
     }
     tracing::info!(
         video_id = id,
@@ -904,7 +838,7 @@ pub fn parse_info(info: &Value, vtt: Option<&str>, automatic: bool) -> Video {
     if let Some(p) = &pinned_comment {
         texts.push(p);
     }
-    let links = extract_links(&texts);
+    let (links, other_links) = extract_links(&texts);
     let transcript = vtt.map(parse_vtt).unwrap_or_default();
     let transcript_kind = match (transcript.is_empty(), automatic) {
         (true, _) => TranscriptKind::None,
@@ -925,6 +859,7 @@ pub fn parse_info(info: &Value, vtt: Option<&str>, automatic: bool) -> Video {
         transcript_kind,
         transcript_truncated: false,
         links,
+        other_links,
     }
 }
 
@@ -1028,38 +963,59 @@ pub fn parse_vtt(vtt: &str) -> Vec<Cue> {
 
 // ----- links ----------------------------------------------------------------------------------
 
-/// Hosts never taken as recipe pages: video and social sites, link hubs, shorteners and shops.
-/// `name` matches the host and its subdomains; `name.*` matches `name` under any one- or
-/// two-label top-level domain (amazon.com, amazon.co.uk, smile.amazon.de).
-pub const EXCLUDED_LINK_HOSTS: &[&str] = &[
-    // video and social
+/// Hosts never taken as recipe pages, by group (see [`skipped_host`]). `name` matches the host
+/// and its subdomains; `name.*` matches `name` under any one- or two-label top-level domain
+/// (amazon.com, amazon.co.uk, smile.amazon.de).
+///
+/// Video and social sites.
+pub const SOCIAL_LINK_HOSTS: &[&str] = &[
     "youtube.com", "youtu.be", "youtube-nocookie.com", "google.*", "goo.gl", "g.co", "g.page",
     "instagram.com", "instagr.am", "tiktok.com", "facebook.com", "fb.com", "fb.me", "fb.watch",
     "x.com", "twitter.com", "t.co", "threads.net", "pinterest.*", "pin.it", "snapchat.com",
     "reddit.com", "redd.it", "twitch.tv", "discord.gg", "discord.com", "whatsapp.com", "wa.me",
     "t.me", "telegram.me", "spotify.com", "spoti.fi", "apple.co", "music.apple.com", "podcasts.apple.com",
-    "bsky.app", "linkedin.com", "lnkd.in", "vimeo.com",
-    // support and link hubs
-    "patreon.com", "ko-fi.com", "buymeacoffee.com", "paypal.com", "paypal.me", "gofundme.com",
+    "bsky.app", "linkedin.com", "lnkd.in", "vimeo.com", "dailymotion.com", "dai.ly",
+];
+/// Support and link hubs.
+pub const HUB_LINK_HOSTS: &[&str] = &[
+    "patreon.com", "ko-fi.com", "buymeacoffee.com",
     "linktr.ee", "beacons.ai", "linkin.bio", "lnk.bio", "campsite.bio", "hoo.be", "msha.ke", "bio.link",
     "stan.store", "flow.page",
-    // shorteners and affiliate redirects
+];
+/// Shorteners and affiliate redirects: followed (the page finally reached is used when its
+/// host is on none of these lists).
+pub const SHORTENER_LINK_HOSTS: &[&str] = &[
     "bit.ly", "bitly.com", "tinyurl.com", "ow.ly", "buff.ly", "is.gd", "v.gd", "rebrand.ly", "cutt.ly",
     "shorturl.at", "tiny.cc", "rb.gy", "t.ly", "geni.us", "lnk.to", "found.ee", "smarturl.it", "go.magik.ly",
     "shareasale.com", "awin1.com", "howl.me", "shop-links.co", "click.linksynergy.com", "kit.co",
-    // shops
+];
+/// Shops and payment pages.
+pub const SHOP_LINK_HOSTS: &[&str] = &[
+    "paypal.com", "paypal.me", "gofundme.com",
     "amazon.*", "amzn.to", "amzn.eu", "amzn.com", "a.co", "ebay.*", "etsy.com", "aliexpress.com",
     "temu.com", "walmart.com", "target.com", "bestbuy.com", "shopltk.com", "liketoknow.it", "shopmy.us",
     "shop.app", "myshopify.com", "teespring.com", "spring.com", "creator-spring.com", "fourthwall.com",
     "redbubble.com", "teepublic.com", "skillshare.com", "squarespace.com", "bookshop.org", "toasttab.com",
 ];
 
+/// Why a link's host is never read as a recipe page ([`skipped_host`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkippedHost {
+    /// A video or social site ([`SOCIAL_LINK_HOSTS`]).
+    Social,
+    /// A support or link hub ([`HUB_LINK_HOSTS`]).
+    Hub,
+    /// A shortener or affiliate redirect ([`SHORTENER_LINK_HOSTS`]).
+    Shortener,
+    /// A shop or payment page ([`SHOP_LINK_HOSTS`]).
+    Shop,
+}
+
 /// Links taken at most.
 pub const MAX_LINKS: usize = 20;
 
-fn host_excluded(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    EXCLUDED_LINK_HOSTS.iter().any(|e| match e.strip_suffix(".*") {
+fn host_in(host: &str, list: &[&str]) -> bool {
+    list.iter().any(|e| match e.strip_suffix(".*") {
         Some(name) => {
             let labels: Vec<&str> = host.split('.').collect();
             labels.iter().enumerate().any(|(i, l)| {
@@ -1071,10 +1027,22 @@ fn host_excluded(host: &str) -> bool {
     })
 }
 
+/// The group of the never-a-recipe-page lists `host` is on, if any (the first match in the
+/// order social, hub, shortener, shop).
+pub fn skipped_host(host: &str) -> Option<SkippedHost> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    [(SOCIAL_LINK_HOSTS, SkippedHost::Social), (HUB_LINK_HOSTS, SkippedHost::Hub), (SHORTENER_LINK_HOSTS, SkippedHost::Shortener), (SHOP_LINK_HOSTS, SkippedHost::Shop)]
+        .into_iter()
+        .find_map(|(list, kind)| host_in(&host, list).then_some(kind))
+}
+
 /// Every http(s) URL in `texts`, cleaned (`utm_*` parameters and fragments removed),
-/// deduplicated, without excluded hosts, at most [`MAX_LINKS`].
-fn extract_links(texts: &[&str]) -> Vec<String> {
+/// deduplicated, without video and social sites. First: the links to fetch (any other host,
+/// shortener links included), at most [`MAX_LINKS`]; second: the link hubs (shop links are dropped), at most
+/// [`MAX_LINKS`], which are never fetched.
+fn extract_links(texts: &[&str]) -> (Vec<String>, Vec<String>) {
     let mut out: Vec<String> = vec![];
+    let mut other: Vec<String> = vec![];
     for t in texts {
         let lower = t.to_ascii_lowercase();
         let mut pos = 0;
@@ -1104,7 +1072,17 @@ fn extract_links(texts: &[&str]) -> Vec<String> {
             }
             let Ok(mut url) = url::Url::parse(raw) else { continue };
             let Some(host) = url.host_str() else { continue };
-            if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() || host_excluded(host) {
+            if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+                continue;
+            }
+            let list = match skipped_host(host) {
+                Some(SkippedHost::Social) => continue,
+                None | Some(SkippedHost::Shortener) => &mut out,
+                // a shop link is never where the recipe is
+                Some(SkippedHost::Shop) => continue,
+                Some(SkippedHost::Hub) => &mut other,
+            };
+            if list.len() >= MAX_LINKS {
                 continue;
             }
             url.set_fragment(None);
@@ -1115,15 +1093,42 @@ fn extract_links(texts: &[&str]) -> Vec<String> {
                 url.query_pairs_mut().clear().extend_pairs(kept);
             }
             let s = url.to_string();
-            if s.len() <= super::fetch::MAX_URL_CHARS && !out.contains(&s) {
-                out.push(s);
-                if out.len() == MAX_LINKS {
-                    return out;
+            if s.len() <= super::fetch::MAX_URL_CHARS && !list.contains(&s) {
+                list.push(s);
+                if out.len() == MAX_LINKS && other.len() == MAX_LINKS {
+                    return (out, other);
                 }
             }
         }
     }
-    out
+    (out, other)
+}
+
+/// Words that say the recipe is somewhere this server cannot read ([`says_recipe_elsewhere`]),
+/// each matched as whole words in a row.
+const ELSEWHERE_PHRASES: &[&[&str]] = &[
+    &["link", "in", "bio"],
+    &["link", "in", "my", "bio"],
+    &["recipe", "in", "bio"],
+    &["recipe", "in", "my", "bio"],
+    &["recipe", "in", "the", "comments"],
+    &["recipe", "in", "comments"],
+];
+/// "comment" followed by "recipe" within this many words ("Comment RECIPE", "comment the word
+/// “recipe”") asks viewers to comment to be sent the recipe.
+const COMMENT_RECIPE_WORDS: usize = 3;
+
+/// Does the caption say that the recipe is elsewhere: in the creator's profile ("link in bio")
+/// or sent on request ("comment “recipe”", "recipe in the comments")? Case and punctuation are
+/// ignored.
+pub fn says_recipe_elsewhere(texts: &[&str]) -> bool {
+    texts.iter().any(|t| {
+        let lower = t.to_lowercase();
+        let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let phrase = ELSEWHERE_PHRASES.iter().any(|p| words.windows(p.len()).any(|w| w == *p));
+        let comment = words.iter().enumerate().any(|(i, w)| *w == "comment" && words[i + 1..].iter().take(COMMENT_RECIPE_WORDS).any(|n| *n == "recipe"));
+        phrase || comment
+    })
 }
 
 // ----- material text --------------------------------------------------------------------------
@@ -1801,24 +1806,108 @@ mod tests {
             https://bit.ly/abc https://shop.myshopify.com/p https://youtube.com/@x https://m.facebook.com/x \
             nothttps://evil.example/x http://plain.example:8080/r?x=1 https:// https://user:pw@host.example/ \
             https://amazonfresh.example/recipes";
+        let (links, other) = extract_links(&[text]);
         assert_eq!(
-            extract_links(&[text]),
+            links,
             vec![
                 "https://cook.example/a-b",
                 "https://other.example/Path?id=3",
                 "https://en.wikipedia.org/wiki/Confit_(cooking)",
+                // a shortener is followed, so it is a link to fetch
+                "https://bit.ly/abc",
                 "http://plain.example:8080/r?x=1",
                 "https://amazonfresh.example/recipes",
             ]
         );
-        let many: String = (0..30).map(|i| format!("https://site{i}.example/r ")).collect();
-        assert_eq!(extract_links(&[many.as_str()]).len(), MAX_LINKS);
+        // link hubs are never fetched but kept apart (none here); shops, video and social sites are dropped
+        assert_eq!(other, Vec::<String>::new());
+        let many: String = (0..30).map(|i| format!("https://site{i}.example/r https://linktr.ee/c{i} ")).collect();
+        let (links, other) = extract_links(&[many.as_str()]);
+        assert_eq!((links.len(), other.len()), (MAX_LINKS, MAX_LINKS));
         for h in ["amazon.com", "www.amazon.co.uk", "amzn.to", "youtu.be", "www.instagram.com", "vm.tiktok.com", "x.com", "twitter.com", "linktr.ee", "patreon.com", "pin.it", "google.de"] {
-            assert!(host_excluded(h), "{h}");
+            assert!(skipped_host(h).is_some(), "{h}");
         }
         for h in ["blog.example", "amazon.example.org", "notyoutube.com", "xx.com", "seriouseats.com", "x.company.example"] {
-            assert!(!host_excluded(h), "{h}");
+            assert_eq!(skipped_host(h), None, "{h}");
         }
+        for (h, kind) in [
+            ("www.youtube.com", SkippedHost::Social),
+            ("vimeo.com", SkippedHost::Social),
+            // every site read as a video is one
+            ("www.dailymotion.com", SkippedHost::Social),
+            ("dai.ly", SkippedHost::Social),
+            ("linktr.ee", SkippedHost::Hub),
+            ("www.patreon.com", SkippedHost::Hub),
+            ("bit.ly", SkippedHost::Shortener),
+            ("TinyURL.com.", SkippedHost::Shortener),
+            ("geni.us", SkippedHost::Shortener),
+            ("amzn.to", SkippedHost::Shop),
+            ("www.amazon.co.uk", SkippedHost::Shop),
+            // a payment page is no link hub: never named as where the recipe may be
+            ("www.paypal.com", SkippedHost::Shop),
+            ("paypal.me", SkippedHost::Shop),
+            ("gofundme.com", SkippedHost::Shop),
+        ] {
+            assert_eq!(skipped_host(h), Some(kind), "{h}");
+        }
+        assert_eq!(skipped_host("cook.example"), None);
+    }
+
+    #[test]
+    fn captions_that_say_the_recipe_is_elsewhere() {
+        for t in [
+            "Full recipe: link in bio!",
+            "LINK IN MY BIO 👆",
+            "recipe in bio",
+            "Recipe in my bio.",
+            "Comment RECIPE and I'll send it to you",
+            "comment “recipe” for the full list",
+            "Comment the word \"Recipe\" below",
+            "Full recipe in the comments 👇",
+            "recipe in comments",
+        ] {
+            assert!(says_recipe_elsewhere(&["Garlic confit", t]), "{t}");
+        }
+        for t in [
+            "Garlic confit: 3 heads of garlic, 300 ml olive oil.",
+            "Leave a comment below and tell me what you think of the recipe",
+            "Comments are welcome. My favourite recipe!",
+            "blink in biology",
+            "",
+        ] {
+            assert!(!says_recipe_elsewhere(&[t]), "{t}");
+        }
+    }
+
+    #[test]
+    fn known_refusals_are_said_in_plain_words() {
+        let yt = fx_ref();
+        let vimeo = VideoRef::Vimeo { id: "76979871".into(), hash: None };
+        let tmp = Path::new("/tmp/recipe-video-x");
+        let msg = |r: &VideoRef, stderr: &str| failure(r, stderr.as_bytes(), tmp).to_string();
+        for bot in [
+            "ERROR: [youtube] Gk3vR9xQe2A: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication. See https://x.example/wiki?a=1 for how",
+            "WARNING: x\nERROR: [youtube] Gk3vR9xQe2A: Unable to download subtitles: HTTP Error 429\nERROR: [youtube] Gk3vR9xQe2A: Sign in to confirm you're not a bot.",
+        ] {
+            assert_eq!(msg(&yt, bot), YOUTUBE_REFUSAL);
+        }
+        assert!(is_plain_failure(YOUTUBE_REFUSAL) && is_plain_failure(VIMEO_LOGIN));
+        // the age check is not the bot refusal
+        let age = msg(&yt, "ERROR: [youtube] Gk3vR9xQe2A: Sign in to confirm your age.");
+        assert_eq!(age, "the video could not be read: [youtube] Gk3vR9xQe2A: Sign in to confirm your age.");
+        assert!(!is_plain_failure(&age));
+        for login in [
+            "ERROR: [vimeo] 76979871: Unable to download webpage: HTTP Error 401: Unauthorized (caused by <HTTPError 401: Unauthorized>)",
+            "ERROR: [vimeo] 76979871: Cannot download embed-only video without embedding URL. Please call yt-dlp with the URL of the embedding webpage instead",
+            "ERROR: [vimeo] 76979871: The web client only works when logged-in. Use --cookies",
+        ] {
+            assert_eq!(msg(&vimeo, login), VIMEO_LOGIN, "{login}");
+            // only for the site that says it
+            assert!(msg(&yt, login).starts_with("the video could not be read: "), "{login}");
+        }
+        let fb = VideoRef::Facebook("1834574887663460".into());
+        assert!(msg(&fb, "ERROR: Sign in to confirm you’re not a bot").starts_with("the video could not be read: "));
+        assert_eq!(msg(&vimeo, "ERROR: [vimeo] 76979871: Video unavailable"), "the video could not be read: [vimeo] 76979871: Video unavailable");
     }
 
     #[test]
@@ -2003,7 +2092,10 @@ id="${{last##*v=}}"
         assert_eq!(v.transcript_kind, TranscriptKind::Automatic);
         assert_eq!(v.transcript[0].text, "hey everyone welcome back to the kitchen", "en chosen over de");
         assert!(v.pinned_comment.is_some());
-        assert_eq!(v.links.len(), 2);
+        // the two blog pages and the geni.us shortener; linktr.ee apart; the shop links are dropped
+        assert_eq!(v.links.len(), 3, "{:?}", v.links);
+        assert!(v.links.iter().any(|l| l.starts_with("https://geni.us/")), "{:?}", v.links);
+        assert_eq!(v.other_links, ["https://linktr.ee/simmerkitchen"]);
         let args: Vec<String> = std::fs::read_to_string(&args_file).unwrap().lines().map(str::to_string).collect();
         let n = args.len();
         assert_eq!(&args[n - 2..], ["--", "https://www.youtube.com/watch?v=Gk3vR9xQe2A"]);

@@ -87,7 +87,7 @@ async fn a_new_file_is_created_migrated_and_opened_with_the_right_settings() {
     for t in ["cookware", "steps", "timers", "recipe_images"] {
         assert!(!tables.iter().any(|x| x == t), "the unread table {t} was dropped (migration 0010): {tables:?}");
     }
-    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations WHERE success", &[]).await, 12);
+    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations WHERE success", &[]).await, 13);
     assert_eq!(testing::int(&db.pool, "SELECT max(version) FROM _sqlx_migrations", &[]).await, db::latest_known_migration_of(&db.pool));
     assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM session_epochs WHERE uid = '*' AND epoch > 0", &[]).await, 1, "the global epoch row");
 
@@ -131,14 +131,14 @@ async fn a_new_file_is_created_migrated_and_opened_with_the_right_settings() {
 
     // a second start changes nothing; so do three at once on a brand-new file
     db::migrate(&db.pool).await.unwrap();
-    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 12);
+    assert_eq!(testing::int(&db.pool, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 13);
     let url2 = testing::sqlite_url_in(db.dir.path(), "second");
     let (p1, p2, p3) = (db::connect(&url2).await.unwrap(), db::connect(&url2).await.unwrap(), db::connect(&url2).await.unwrap());
     let (r1, r2, r3) = tokio::join!(db::migrate(&p1), db::migrate(&p2), db::migrate(&p3));
     r1.unwrap();
     r2.unwrap();
     r3.unwrap();
-    assert_eq!(testing::int(&p3, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 12);
+    assert_eq!(testing::int(&p3, "SELECT count(*) FROM _sqlx_migrations", &[]).await, 13);
 
     // a file with a migration this binary does not know is refused, untouched
     testing::execute(&db.pool, "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (99990001, 'from the future', true, x'00', 0)", &[])

@@ -525,7 +525,8 @@ export function describeError(e) {
   switch (e.status) {
     case 0: return m;
     case 401:
-      if (state.loggedIn()) state.clearSession();
+      // the server ended the session: what this browser keeps for that user goes (core/once.js)
+      if (state.loggedIn()) state.clearSession({ ended: true });
       return state.loginPossible()
         ? 'You are not logged in, or your session has expired. Log in and try again.'
         : 'This needs a login, and logging in is not set up on this server.';

@@ -386,7 +386,7 @@ function modal(kind, opts) {
   const d = el('dialog', {
     class: [kind === 'sheet' ? 'sheet' : 'dialog', opts.class, kind === 'sheet' && opts.side === 'bottom' && 'sheet-bottom', opts.size === 'wide' && (kind === 'sheet' ? 'sheet-wide' : 'dialog-wide')],
     'aria-labelledby': titleId, 'aria-describedby': opts.describedBy || null,
-  }, el('div', { class: 'dialog-head' }, titleEl, opts.dismissible === false ? null : closeBtn), bodyEl, foot);
+  }, el('div', { class: 'dialog-head' }, titleEl, opts.headActions || null, opts.dismissible === false ? null : closeBtn), bodyEl, foot);
   let result, resolveClosed;
   const closed = new Promise((r) => { resolveClosed = r; });
   const close = (value) => { if (!d.open) return; result = value; d.close(); };
@@ -430,8 +430,9 @@ function modal(kind, opts) {
 
 /**
  * Open a modal dialog (native <dialog>, focus trapped, Escape and the backdrop close it unless
- * `dismissible: false`, focus returns to where it was). `actions` go in the footer.
- * @param {{ title: string, body: any, actions?: Node[], size?: 'wide', onClose?: (value: any) => void,
+ * `dismissible: false`, focus returns to where it was). `actions` go in the footer, `headActions`
+ * (icon buttons, rarely needed) in the header between the title and Close.
+ * @param {{ title: string, body: any, actions?: Node[], headActions?: Node[], size?: 'wide', onClose?: (value: any) => void,
  *   initialFocus?: HTMLElement, dismissible?: boolean, closeLabel?: string, class?: string }} opts
  * @returns {{ el: HTMLDialogElement, body: HTMLDivElement, foot: HTMLDivElement, close: (value?: any) => void, closed: Promise<any>, setTitle: (t: string) => void, isOpen: () => boolean }}
  */
@@ -441,7 +442,7 @@ export const dialog = (opts) => modal('dialog', opts);
  * Open a sheet: a right-hand drawer from 768px, a bottom sheet on phones (`side: 'bottom'` keeps
  * it at the bottom everywhere). Same behaviour and controller as dialog(). Used for Scale, Ask
  * and the phone account menu.
- * @param {{ title: string, body: any, actions?: Node[], side?: 'auto'|'bottom', size?: 'wide', onClose?: (value: any) => void,
+ * @param {{ title: string, body: any, actions?: Node[], headActions?: Node[], side?: 'auto'|'bottom', size?: 'wide', onClose?: (value: any) => void,
  *   initialFocus?: HTMLElement, closeLabel?: string, class?: string }} opts
  * @returns {ReturnType<typeof dialog>}
  */

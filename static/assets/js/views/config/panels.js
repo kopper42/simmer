@@ -354,13 +354,32 @@ function betterName(r, model, key, field, test) {
   } }))];
 }
 
+/** "What does AI add?": the long explanation of the AI switch at setup, folded away as a link. */
+function aiAbout() {
+  const d = disclosure({ plain: true, summary: 'What does AI add?', body: [
+    el('ul', { class: 'cfg-ai-about-list' },
+      el('li', {}, el('strong', {}, 'Ask: '), 'questions about a recipe, about cooking, or about using Simmer.'),
+      el('li', {}, el('strong', {}, 'Drafts: '), 'a recipe from pasted text, from a web page that has no recipe data, from a photo or from a video.'),
+      el('li', {}, el('strong', {}, 'Recipes: '), 'smart scaling, variations of a recipe, and weights for ingredients the built-in table does not know.'),
+      el('li', {}, el('strong', {}, 'Shopping lists and the meal plan: '), 'the aisle of an item the rules do not know, and suggestions for the free days of the plan.'),
+      el('li', {}, el('strong', {}, 'Pictures: '), 'a picture made for a recipe, by a picture model with its own settings.')),
+    el('p', {}, 'It needs an AI service that speaks the OpenAI API: a hosted provider, which asks for a key and may charge, or a model you run yourself.'),
+    el('p', {}, 'Without it nothing is ever sent to an AI service. Writing, importing, searching, plain scaling, adding from a web link with recipe data, shopping lists and the meal plan all work without it. You can switch it on in Settings later.'),
+  ] });
+  d.classList.add('cfg-ai-about');
+  return d;
+}
+
 /** @param {PanelCtx} ctx */
 export function aiPanel(ctx) {
   const { model, phase, info } = ctx;
   const E = 'ai.enabled';
   const all = model.keysOf('ai');
   const features = all.filter((k) => k.startsWith('ai.features.'));
-  const pictures = all.filter((k) => k.startsWith('ai.picture_gen.'));
+  // the picture endpoint's fields in the order of the text endpoint's: address, key, model
+  const PIC_FIRST = ['ai.picture_gen.base_url', 'ai.picture_gen.api_key', 'ai.picture_gen.model'];
+  const picKeys = all.filter((k) => k.startsWith('ai.picture_gen.'));
+  const pictures = [...PIC_FIRST.filter((k) => picKeys.includes(k)), ...picKeys.filter((k) => !PIC_FIRST.includes(k))];
   const main = ['ai.base_url', 'ai.api_key', 'ai.model', 'ai.vision_model'];
   const others = rest(model, 'ai', [E, ...main, ...features, ...pictures]);
   const on = () => model.get(E) === true;
@@ -559,7 +578,10 @@ export function aiPanel(ctx) {
   const box = el('div', { class: 'cfg-panel cfg-ai' },
     fileProblem ? banner({ kind: 'warn', role: null, title: 'The provider file was not used', message: fileProblem }) : null,
     phase === 'settings' && now ? lead(!now.enabled ? 'The AI features are off.' : now.configured ? 'The AI features are on.' : 'The AI features are switched on, but no endpoint and model are set, so nothing is offered yet.') : null,
-    settingField(model, E, { hint: 'Off: nothing is ever sent to an AI endpoint. Writing, importing, searching, plain scaling and adding from a web link with recipe data all work without it.' }),
+    settingField(model, E, { hint: phase === 'setup'
+      ? 'Ask about a recipe, turn photos, videos and web pages into recipes, get suggestions for the meal plan. Needs an AI service.'
+      : 'Off: nothing is ever sent to an AI endpoint. Writing, importing, searching, plain scaling and adding from a web link with recipe data all work without it.' }),
+    phase === 'setup' ? aiAbout() : null,
     inner);
   return {
     el: box,

@@ -199,6 +199,7 @@ pub mod epochs;
 pub mod known_logins;
 pub mod meal_plan;
 pub mod meal_plan_export;
+pub mod meal_plan_feed;
 pub mod operations;
 pub mod probe;
 pub mod shopping;

@@ -47,7 +47,7 @@ static INSTALLED: OnceCell<Option<Version>> = OnceCell::const_new();
 pub async fn installed() -> Option<Version> {
     *INSTALLED
         .get_or_init(|| async {
-            let out = tokio::process::Command::new("git").arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+            let out = super::command(None).arg("--version").output();
             let text = match tokio::time::timeout(std::time::Duration::from_secs(10), out).await {
                 Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
                 _ => String::new(),

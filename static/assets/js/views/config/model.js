@@ -65,6 +65,11 @@ export const SPECS = Object.freeze({
   'ai.model': { label: 'Model' },
   'ai.vision_model': { label: 'Model for pictures and video' },
   'ai.api_key': { label: 'Key' },
+  'ai.draft_reasoning': { label: 'Reasoning for recipe drafts', options: [
+    { value: 'default', label: 'As the model is set up' },
+    { value: 'off', label: 'Off (enable_thinking: false)' },
+    { value: 'low', label: 'Low (reasoning_effort: low)' },
+  ] },
   'ai.features.ask': { label: 'Ask: questions about a recipe' },
   'ai.features.smart_scale': { label: 'Smart scaling' },
   'ai.features.drafts': { label: 'Recipe drafts from pasted text, pictures and video' },
@@ -116,11 +121,15 @@ export const SPECS = Object.freeze({
     { value: 'sunday', label: 'Sunday' },
     { value: 'saturday', label: 'Saturday' },
   ] },
+  'meal_plan.home_today': { label: 'Today\'s meals on Home' },
+  'meal_plan.feed_enabled': { label: 'Calendar feed' },
+  'meal_plan.feed_past_days': { label: 'Keep past days in the calendar feed for' },
   'drafts.video_ytdlp_check': { label: 'Check for new releases by itself', options: [
     { value: 'off', label: 'Off: only when you press “Check for updates”' },
     { value: 'daily', label: 'Once a day' },
     { value: 'weekly', label: 'Once a week' },
   ] },
+  'drafts.video_ytdlp_extra_key': { label: 'Additional key for yt-dlp releases', placeholder: '/data/yt-dlp-extra-key.asc' },
 });
 
 /** The label of a setting: plain words where the screens name it, else its key. */

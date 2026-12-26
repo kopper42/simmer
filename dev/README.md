@@ -9,6 +9,7 @@ No local Rust toolchain is needed: everything runs in containers (docker or podm
 | `dev/reap-build-dirs.sh` | Removes build directories that are no longer used (run daily, see below) |
 | `dev/tools.Dockerfile` | Debian 13 image with the runtime packages, `psql` and `shellcheck` |
 | `dev/test-scripts-docker.sh` | Runs `scripts/test-scripts.sh` in that image, including the database tests |
+| `dev/pg-tls-live.sh` | Encrypted connections to PostgreSQL: a throwaway PostgreSQL with TLS and certificates made for the run, `tests/db_tls.rs` against it (`sslmode` require, verify-full, disable), then both removed ([OPERATIONS.md](../docs/OPERATIONS.md#encrypted-connections-to-postgresql)) |
 
 Browser tests of the web UI are described in [tests/ui/README.md](../tests/ui/README.md). The
 performance benchmark (`examples/perf_bench.rs`) is described in [BENCHMARKS.md](BENCHMARKS.md).

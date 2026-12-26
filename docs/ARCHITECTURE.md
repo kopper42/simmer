@@ -173,10 +173,25 @@ and for a file without a usable id, a new random id as for a create). Endpoints 
 ## Reading and indexing
 
 - `POST /api/sync` (MCP `repo_sync`) fetches and indexes the commits since the indexed commit;
-  `{"full": true}` re-parses every file. A poller does the same every `SIMMER_SYNC_INTERVAL_SECS` (300 s).
+  `{"full": true}` re-parses every file. A full sync needs the administrator role whatever
+  `access.admin` says (over MCP: the shared access token or the stdio transport, not a personal
+  sign-in; anyone else gets `403 forbidden`), and only one runs at a time: a second one while
+  one runs is `409 conflict`. A sync without `full` needs `modify`. `simmer sync [--full]` is the
+  operator's and has neither limit. A poller does the same every `SIMMER_SYNC_INTERVAL_SECS` (300 s).
   A push webhook from the git server (`POST /api/webhooks/forgejo`, HMAC-signed with
   `SIMMER_WEBHOOK_SECRET`; the route is named after Forgejo, whose format it reads) triggers a sync early.
   Its body may be 1 MiB; without a webhook secret it is refused (401) before the body is read.
+  Deliveries coalesce: at most one webhook sync runs and at most one more is due. A delivery that
+  arrives while one runs is answered at once with `{"result": "queued: a sync is running; one
+  more follows it"}`, and any number of them during one run give exactly one further run, which
+  fetches whatever was pushed meanwhile (`"accepted: sync started"` when it starts one). Every
+  kind of sync (webhook, sync button, full sync, poll) still waits for the repository lock to
+  plan, so they take turns.
+- Blobs are read whole only up to a cap: the indexer and id assignment read at most
+  `SIMMER_INDEX_MAX_FILE_BYTES` per file (the tree listing's size is checked first), every other
+  read at most 64 MiB per object. Git's stated size is checked before anything is read, so a
+  repository cannot make the server allocate more; such a read stops with `422
+  unprocessable` (`reason: file_too_large`) and a fixed message.
 - Files are read from Git objects, never through the work tree; committed symlinks and submodules are
   never followed. A file that cannot be indexed gets a diagnostic; if an earlier version was indexed,
   that version is still served and marked `stale: true` with the diagnostic attached.

@@ -1,8 +1,8 @@
 # Shopping lists: design
 
 Status: **built, off by default** (`[shopping] enabled`). The list, staples, aisles, adding from
-a recipe, the MCP tools and three destinations (webhook, Home Assistant, CalDAV) exist; the meal
-planner of section 8 and the top bar's item count do not. Where the built behaviour differs from
+a recipe, the MCP tools, three destinations (webhook, Home Assistant, CalDAV), the top bar's
+item count and the meal planner of section 8 exist (the planner: [MEAL_PLAN.md](MEAL_PLAN.md)). Where the built behaviour differs from
 this page, [SHOPPING_API.md](SHOPPING_API.md) (the web API), [MCP.md](MCP.md#shopping-lists) (the
 tools) and [SHOPPING_DESTINATIONS.md](SHOPPING_DESTINATIONS.md) (the administrator's guide) are
 right: for one, the destination has a single secret (`shopping.destination.secret`), not one per

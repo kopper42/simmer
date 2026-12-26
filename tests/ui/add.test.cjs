@@ -520,7 +520,7 @@ test('a visitor who may add, on a server without the AI: no "log in" anywhere on
     assert.equal(await page.locator('main').getByRole('link', { name: 'Log in' }).count(), 0);
   }));
 
-test('on a phone the read button is still on screen with two pictures (the usual case)', { skip: 'known gap: the optional "Link to the original" field pushes the read button below a 664px phone screen' }, () =>
+test('on a phone the read button is still on screen with two pictures (the usual case)', () =>
   withPage({ login: 'alice', viewport: { width: 390, height: 664 } }, async ({ page }) => {
     await open(page, 'image');
     await page.setInputFiles(fileInput, [await picture(page, { w: 300, h: 400, name: 'a.png' }), await picture(page, { w: 300, h: 400, name: 'b.png' })]);
@@ -531,6 +531,38 @@ test('on a phone the read button is still on screen with two pictures (the usual
     assert.ok(bottom <= 664, `the read button ends at ${Math.round(bottom)}px, below the 664px screen`);
     assert.equal(await page.locator('.drop-icon').isVisible(), false, 'the big picture icon steps aside once pictures are in');
     if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
+  }));
+
+test('on a phone the link to the original is folded away until it is asked for or holds a link', () =>
+  withPage({ login: 'alice', viewport: { width: 390, height: 664 } }, async ({ page, stub }) => {
+    await open(page, 'image');
+    const fold = page.locator('#way-panel-image details.draft-link-fold');
+    const link = page.getByLabel('Link to the original');
+    assert.equal(await fold.evaluate((d) => d.open), false);
+    assert.equal(await link.isVisible(), false);
+    await fold.locator('summary', { hasText: 'Add a link to the original' }).click();
+    await link.fill('example.com/card');
+    // left and come back to: a field that holds a link is shown
+    await page.evaluate(() => { location.hash = '#/new'; });
+    await page.getByRole('heading', { level: 1, name: 'Add a recipe' }).waitFor();
+    await open(page, 'image');
+    assert.equal(await fold.evaluate((d) => d.open), true);
+    assert.equal(await link.inputValue(), 'example.com/card');
+    await page.setInputFiles(fileInput, await picture(page, { w: 300, h: 400, name: 'a.png' }));
+    await page.locator('.thumb canvas').waitFor();
+    await page.getByRole('button', { name: 'Read the picture' }).click();
+    await waitForRequests(stub, 'POST', '/api/recipes/draft', 1);
+    assert.equal(drafts(stub)[0].body.url, 'https://example.com/card');
+    // the text way folds it the same way
+    await open(page, 'text');
+    assert.equal(await page.locator('#way-panel-text details.draft-link-fold').evaluate((d) => d.open), false);
+  }));
+
+test('on a wide screen the link to the original is not folded', () =>
+  withPage({ login: 'alice' }, async ({ page }) => {
+    await open(page, 'image');
+    assert.equal(await page.locator('.draft-link-fold').count(), 0);
+    assert.ok(await page.getByLabel('Link to the original').isVisible());
   }));
 
 // ---- after the hand-off: the editor's side ----------------------------------------------------
@@ -656,7 +688,7 @@ test('with video links on, the web address way says so; a YouTube address gets t
     assert.match(await card(page, 'From a web address').textContent(), /a recipe page or a video\./);
     await open(page, 'url');
     const box = page.getByLabel('Web address of a recipe page or a video link');
-    assert.match(await panel(page, 'url').textContent(), /or the link to a video \(YouTube, Facebook, Instagram, TikTok, Vimeo, Dailymotion\)/);
+    assert.match(await panel(page, 'url').textContent(), /or the link to a video \(YouTube, Facebook, Instagram, TikTok, Dailymotion\)/);
     const release = stub.holdDrafts();
     await box.fill('https://youtu.be/dQw4w9WgXcQ');
     await page.getByRole('button', { name: 'Get recipe' }).click();

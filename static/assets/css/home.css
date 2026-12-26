@@ -307,3 +307,37 @@
 .remove-warnings, .remove-missing, .remove-changes { margin: var(--s1) 0 var(--s2); padding-left: var(--s5); overflow-wrap: anywhere; }
 .remove-keep p { margin: 0 0 var(--s2); }
 .remove-msg:empty { display: none; }
+
+/* the Today line (views/home-today.js, docs/MEAL_PLAN.md 14.10): today's meals from the plan,
+ * between the title and the filters. One slim box: the word "Today", the meals side by side, and
+ * "Meal plan" at the end. A ticked meal is quiet. On a phone the meals stack below "Today", with
+ * "Meal plan" beside it. */
+.home-today {
+  display: flex; align-items: center; gap: var(--s3) var(--s5);
+  margin: var(--s2) 0 var(--s4); padding: var(--s2) var(--s3);
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
+}
+.home-today[hidden] { display: none; }
+.home-today-head {
+  flex: none; margin: 0; color: var(--ink-2);
+  font-family: var(--font-ui); font-size: var(--fs-xs); font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+}
+.home-today-meals { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s5); flex: 1 1 auto; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.home-today-meal { min-width: 0; }
+.home-today-link { display: flex; align-items: center; gap: var(--s2); min-width: 0; color: inherit; text-decoration: none; border-radius: var(--r-sm); }
+a.home-today-link:hover .home-today-title { text-decoration: underline; }
+.home-today-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.home-today-pic { flex: none; width: 44px; height: 33px; border-radius: var(--r-sm); }
+.home-today-text { display: flex; flex-direction: column; min-width: 0; }
+.home-today-title { font-weight: 700; line-height: var(--lh-tight); overflow-wrap: anywhere; }
+.home-today-meta { color: var(--ink-2); font-size: var(--fs-sm); }
+.home-today-meal.is-done .home-today-title { font-weight: 400; color: var(--ink-2); }
+.home-today-meal.is-done .home-today-pic img { opacity: 0.55; }
+.home-today-plan { flex: none; margin-left: auto; font-size: var(--fs-sm); }
+@media (max-width: 599px) {
+  .home-today { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2) var(--s3); }
+  .home-today-meals { grid-column: 1 / -1; grid-row: 2; flex-direction: column; gap: var(--s2); }
+  .home-today-plan { grid-column: 2; grid-row: 1; }
+  .home-today-link { min-height: var(--tap); }
+}
+@media (forced-colors: active) { .home-today { border-color: CanvasText; } }

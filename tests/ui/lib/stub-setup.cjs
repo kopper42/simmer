@@ -78,9 +78,22 @@ for (const body of [SR.state.body, SR.settings.body]) {
   }
   g.fields = fields;
 }
+// `ai.draft_reasoning` (src/config/settings.rs): the recorded fixture is older than it, so it is
+// added the same way, right after `ai.api_key`, with the server's words.
+const REASONING_HELP = 'How much the model may reason before it answers, for recipe drafts only (from text, pictures, video links and web pages, variations of a recipe and the new dishes of a meal plan suggestion); Ask, scaling, shopping and meal plan suggestions and the Test buttons are not changed. default: nothing is added to the request. off: the request carries "chat_template_kwargs": {"enable_thinking": false}. low: the request carries "reasoning_effort": "low". off and low trade some care in the answer for speed: a model that reasons at length can take a minute or more even for a short caption. They are understood by llama.cpp\'s llama-server and some other OpenAI-compatible servers, and ignored or refused by others. An endpoint that refuses them (answers 400 or 422) is asked again without them, and without response_format if it refuses that too; this is done for each request and noted in the log. Changed in Settings without a restart.';
+for (const body of [SR.state.body, SR.settings.body]) {
+  const g = body.groups.ai;
+  if (!g || g.fields['ai.draft_reasoning']) continue;
+  const fields = {};
+  for (const [k, v] of Object.entries(g.fields)) {
+    fields[k] = v;
+    if (k === 'ai.api_key') fields['ai.draft_reasoning'] = { key: 'ai.draft_reasoning', kind: 'text', secret: false, set: true, value: 'default', source: 'default', fixed: false, variable: null, editable: true, applies: 'live', help: REASONING_HELP };
+  }
+  g.fields = fields;
+}
 // The meal plan (docs/MEAL_PLAN.md section 6): the access groups `meal_plan_read` and
 // `meal_plan_write` (after the shopping groups in "access") and the group "meal_plan" (`enabled`,
-// `week_start`, after "shopping"). The recorded fixture is older than them, and the server's words
+// `week_start`, `home_today`, after "shopping"). The recorded fixture is older than them, and the server's words
 // are not written yet, so the descriptions here are written from the plan. The group's name
 // "meal_plan" is this stub's assumption.
 const PLAN_ACCESS = {
@@ -90,6 +103,10 @@ const PLAN_ACCESS = {
 const PLAN_FIELDS = {
   'meal_plan.enabled': ['boolean', false, 'The meal plan (docs/MEAL_PLAN.md). false: the page, the API and the MCP tools of the plan are not offered; what is planned is kept. Who may see and change it is access.meal_plan_read and access.meal_plan_write. Changed in Settings without a restart.'],
   'meal_plan.week_start': ['text', 'monday', 'The first day of a week of the plan: monday, sunday or saturday. Changed in Settings without a restart.'],
+  'meal_plan.home_today': ['boolean', false, "A line on Home with today's meals from the plan (recipes and leftovers), for everyone who may see the plan. Changed in Settings without a restart."],
+  // the calendar feed (docs/MEAL_PLAN.md 14.7), the words of src/config/settings.rs
+  'meal_plan.feed_enabled': ['boolean', false, 'The calendar feed (docs/MEAL_PLAN.md 14.7): the plan as an iCalendar file at a private address, for a calendar app to subscribe to. Whoever has the address can read the plan without logging in. Switched off and on again, the address stays the same; Settings, Meal plan, Replace the address makes a new one. Changed in Settings without a restart.'],
+  'meal_plan.feed_past_days': ['number', 30, 'How many past days the calendar feed keeps, 0 to 366; 0 keeps today and later only. The server counts from its own day (UTC in a container) and keeps one day more. Changed in Settings without a restart.'],
 };
 for (const body of [SR.state.body, SR.settings.body]) {
   const acc = body.groups.access;
@@ -247,6 +264,9 @@ function init(stub) {
     const plan = stub.mealPlan();
     if (plan.enabled) conf.file.set('meal_plan.enabled', true);
     if (plan.week_start !== 'monday') conf.file.set('meal_plan.week_start', plan.week_start);
+    if (plan.home_today) conf.file.set('meal_plan.home_today', true);
+    if ((stub.opts.mealPlan || {}).feed_enabled) conf.file.set('meal_plan.feed_enabled', true);
+    if (stub.feedPastDays() !== 30) conf.file.set('meal_plan.feed_past_days', stub.feedPastDays());
   }
   // the destination of stub-shopping-dest.cjs: `opts.shoppingDest.settings` ({ type, url, ... }
   // without the prefix) goes into the config file, `secret: true` saves a secret, `secretFixed`
@@ -397,7 +417,8 @@ function apply(stub) {
     shopping: on && get('ai.features.shopping') !== false,
   };
   o.shopping = { enabled: get('shopping.enabled') === true, unit_hint: get('shopping.unit_hint') || 'off', offline: get('shopping.offline') === true };
-  o.mealPlan = { enabled: get('meal_plan.enabled') === true, week_start: get('meal_plan.week_start') || 'monday' };
+  const past = get('meal_plan.feed_past_days');
+  o.mealPlan = { enabled: get('meal_plan.enabled') === true, week_start: get('meal_plan.week_start') || 'monday', home_today: get('meal_plan.home_today') === true, feed_enabled: get('meal_plan.feed_enabled') === true, feed_past_days: Number.isInteger(past) ? past : 30 };
 }
 
 // ---- a change: `{ set, unset, secrets }` (src/setup/change.rs parse and plan) ------------------
@@ -520,6 +541,8 @@ function plan(stub, body, phase, allowed) {
   // recorded: the server's words, as 422 invalid_settings naming the setting)
   const bad422 = (key, message) => ({ error: err(422, 'invalid_settings', message, { setting: key }) });
   // the meal plan's first day of the week (not recorded: the words are this stub's)
+  const past = get('meal_plan.feed_past_days');
+  if (past != null && past !== '' && !(Number.isInteger(Number(past)) && Number(past) >= 0 && Number(past) <= 366)) return bad422('meal_plan.feed_past_days', `MEAL_PLAN_FEED_PAST_DAYS=${past} is more than 366`);
   if (get('meal_plan.week_start') && !WEEK_STARTS.includes(get('meal_plan.week_start'))) return bad422('meal_plan.week_start', `SIMMER_MEAL_PLAN_WEEK_START=${JSON.stringify(get('meal_plan.week_start'))} is not one of monday, sunday, saturday`);
   const kind = get('shopping.destination.type') || 'none';
   const offered = destTypes(stub);

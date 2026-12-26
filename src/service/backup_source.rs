@@ -84,6 +84,78 @@ pub struct SourceRules {
     pub any_path: bool,
 }
 
+/// Imports from a git repository that may run at once for one user (one caller principal).
+pub const GIT_IMPORTS_PER_USER: usize = 1;
+/// Imports from a git repository that may run at once on the whole server, administrators
+/// included.
+pub const GIT_IMPORTS_TOTAL: usize = 3;
+/// The answer when the caller already runs an import from a repository (429).
+pub const GIT_IMPORT_RUNNING: &str = "an import from a git repository of yours is still running; wait for it to finish, then try again";
+/// The answer when the server runs as many imports from a repository as it allows (429).
+pub const GIT_IMPORTS_BUSY: &str = "the server is importing from as many git repositories as it allows at once; try again in a few minutes";
+/// The answer when the room for a clone cannot be reserved (503).
+pub const NO_ROOM_FOR_CLONE: &str =
+    "there is not enough room on the server to clone a repository right now; finish or discard an import that waits here, or try again later";
+
+/// The imports from a git repository running now: how many per caller and in all. A place is
+/// taken before anything is cloned and given back however the import ends ([`GitImportPlace`]).
+/// One per process, kept across settings changes (a field of the service).
+#[derive(Debug)]
+pub struct GitImports {
+    per_user: usize,
+    total: usize,
+    running: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+}
+
+impl Default for GitImports {
+    fn default() -> Self {
+        Self::new(GIT_IMPORTS_PER_USER, GIT_IMPORTS_TOTAL)
+    }
+}
+
+impl GitImports {
+    pub fn new(per_user: usize, total: usize) -> Self {
+        Self { per_user, total, running: Default::default() }
+    }
+
+    /// Imports running now, in all.
+    pub fn running(&self) -> usize {
+        self.running.lock().unwrap_or_else(|e| e.into_inner()).values().sum()
+    }
+
+    /// Take a place for `principal`, or refuse at once (429 with a fixed message).
+    pub fn enter(self: &std::sync::Arc<Self>, principal: &str) -> AppResult<GitImportPlace> {
+        let mut m = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if m.get(principal).copied().unwrap_or(0) >= self.per_user {
+            return Err(AppError::Busy(GIT_IMPORT_RUNNING.into()));
+        }
+        if m.values().sum::<usize>() >= self.total {
+            return Err(AppError::Busy(GIT_IMPORTS_BUSY.into()));
+        }
+        *m.entry(principal.to_string()).or_default() += 1;
+        Ok(GitImportPlace { imports: self.clone(), principal: principal.to_string() })
+    }
+}
+
+/// A running import's place in [`GitImports`], given back when dropped.
+#[derive(Debug)]
+pub struct GitImportPlace {
+    imports: std::sync::Arc<GitImports>,
+    principal: String,
+}
+
+impl Drop for GitImportPlace {
+    fn drop(&mut self) {
+        let mut m = self.imports.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = m.get_mut(&self.principal) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(&self.principal);
+            }
+        }
+    }
+}
+
 /// What a test puts in place of what the server finds out itself. The server never sets it.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -182,18 +254,66 @@ fn clone_failure(stderr: &[u8], shown: &str, git_ref: Option<&str>) -> AppError 
     AppError::FetchFailed(msg)
 }
 
+/// How often a running clone's folder is measured.
+pub const CLONE_WATCH_EVERY: Duration = Duration::from_secs(1);
+
+/// The answer when a clone grows past its limit while git runs (413).
+fn clone_too_large(cap: u64) -> AppError {
+    AppError::PayloadTooLarge(format!("the repository is larger than {cap} bytes (IMPORT_UNPACKED_MAX_BYTES) while it is cloned; the clone was stopped and nothing was imported"))
+}
+
+/// Bytes of every file under `root`, `.git` included (what a running clone has written).
+/// Blocking.
+pub fn bytes_under(root: &Path) -> u64 {
+    let mut bytes = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(t) if t.is_file() => bytes += e.metadata().map(|m| m.len()).unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    bytes
+}
+
+/// What came of a watched clone.
+enum Watched<T> {
+    Done(T),
+    /// The folder passed the limit; git was stopped (dropping its future kills it).
+    TooLarge,
+}
+
+/// Run `git` (its `output()` future) while `into` is measured every [`CLONE_WATCH_EVERY`]:
+/// past `cap` bytes the clone is given up, and `room` is shrunk to what may still come.
+async fn watched<T>(git: impl std::future::Future<Output = T>, into: &Path, cap: u64, mut room: Option<&mut crate::export_lane::Reservation>) -> Watched<T> {
+    tokio::pin!(git);
+    let mut tick = tokio::time::interval(CLONE_WATCH_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // the first tick is at once
+    loop {
+        tokio::select! {
+            out = &mut git => return Watched::Done(out),
+            _ = tick.tick() => {
+                let dir = into.to_path_buf();
+                let on_disk = tokio::task::spawn_blocking(move || bytes_under(&dir)).await.unwrap_or(0);
+                if on_disk > cap {
+                    return Watched::TooLarge;
+                }
+                if let Some(r) = room.as_deref_mut() {
+                    r.shrink_to(cap - on_disk);
+                }
+            }
+        }
+    }
+}
+
 /// The full commit of `HEAD` in `dir`, when it is a git working tree.
 async fn head_of(dir: &Path) -> Option<String> {
-    let out = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
+    let out = crate::git::command(Some(dir)).args(["rev-parse", "--verify", "HEAD"]).env("GIT_CONFIG_NOSYSTEM", "1").output();
     let out = tokio::time::timeout(Duration::from_secs(30), out).await.ok()?.ok()?;
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
@@ -203,17 +323,30 @@ impl AppService {
     /// Stage an import from a git repository or a folder, for this caller. The answer is the
     /// staged upload; the preview follows with [`AppService::backup_import`].
     pub async fn stage_import_source(&self, source: ImportSource, rules: SourceRules) -> AppResult<Staged> {
-        let pending = {
+        // a clone: one place per caller and a few in all, taken before anything is fetched,
+        // and room for what the clone may write (the clone's size limit) reserved beside the
+        // exports and uploads. Both are held until the import is staged or has failed.
+        let (place, clone_bytes) = match &source {
+            ImportSource::Git(_) => (Some(self.git_imports.enter(&self.caller.principal)?), self.cfg.security.import_unpacked_max_bytes),
+            ImportSource::Directory { .. } => (None, 0),
+        };
+        let (pending, room) = {
             let svc = self.clone();
             tokio::task::spawn_blocking(move || {
                 svc.sweep_import_staging();
                 let staging = svc.import_staging();
                 staging.check_room(0)?;
-                staging.begin()
+                let room = match clone_bytes {
+                    0 => None,
+                    n => Some(svc.export_lane.reserve_incoming(&staging, n).ok_or_else(|| AppError::Unavailable(NO_ROOM_FOR_CLONE.into()))?),
+                };
+                Ok::<_, AppError>((staging.begin()?, room))
             })
             .await
             .map_err(|e| AppError::Internal(format!("staging area: {e}")))??
         };
+        let _place = place;
+        let mut room = room;
         let limits = self.import_limits();
         let principal = self.caller.principal.clone();
         match source {
@@ -246,7 +379,9 @@ impl AppService {
             }
             ImportSource::Git(g) => {
                 let clone_dir = pending.clone_dir();
-                let cloned = self.clone_source(&g, rules, &clone_dir).await;
+                let cloned = self.clone_into(&g, rules, &clone_dir, CloneHooks::default(), room.as_mut()).await;
+                // the clone is in named files now, which the staging area's own count sees
+                drop(room);
                 let (origin, dir) = match cloned {
                     Ok(x) => x,
                     Err(e) => {
@@ -260,15 +395,18 @@ impl AppService {
         }
     }
 
-    /// Clone `g` into `into`; check its size and drop `.git`. Returns the origin and the
-    /// folder to read.
-    async fn clone_source(&self, g: &GitSource, rules: SourceRules, into: &Path) -> AppResult<(Origin, PathBuf)> {
-        self.clone_source_with(g, rules, into, CloneHooks::default()).await
-    }
-
-    /// [`AppService::clone_source`] with what a test puts in place ([`CloneHooks`]).
+    /// Clone `g` into `into` with what a test puts in place ([`CloneHooks`]); see
+    /// [`AppService::clone_into`].
     #[doc(hidden)]
     pub async fn clone_source_with(&self, g: &GitSource, rules: SourceRules, into: &Path, hooks: CloneHooks) -> AppResult<(Origin, PathBuf)> {
+        self.clone_into(g, rules, into, hooks, None).await
+    }
+
+    /// Clone `g` into `into`; check its size and drop `.git`. Returns the origin and the
+    /// folder to read. While git runs, the folder (its `.git` included) is measured every
+    /// [`CLONE_WATCH_EVERY`]: past `IMPORT_UNPACKED_MAX_BYTES` the clone is stopped (413), and
+    /// `room`, the reservation made for it, is given back as far as the bytes are on the disk.
+    async fn clone_into(&self, g: &GitSource, rules: SourceRules, into: &Path, hooks: CloneHooks, room: Option<&mut crate::export_lane::Reservation>) -> AppResult<(Origin, PathBuf)> {
         let remote = import_remote(&g.url)?;
         let git_ref = match g.git_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(r) => {
@@ -344,7 +482,7 @@ impl AppService {
             }
         };
 
-        let mut cmd = tokio::process::Command::new("git");
+        let mut cmd = crate::git::command(None);
         // only this one transport; no redirects to another host; no stored credentials
         cmd.args(["-c", "protocol.allow=never", "-c", &format!("protocol.{protocol}.allow=always")])
             .args(["-c", "http.followRedirects=false", "-c", "credential.helper=", "-c", "submodule.recurse=false"]);
@@ -362,11 +500,9 @@ impl AppService {
             cmd.arg("--branch").arg(r);
         }
         cmd.arg("--").arg(&target).arg(into);
-        // neither the system's nor the service user's git configuration applies: a
-        // `url.<base>.insteadOf` there could send the checked address somewhere else
-        cmd.env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        // neither the service user's git configuration (`crate::git::command`) nor the system's
+        // applies: a `url.<base>.insteadOf` there could send the checked address somewhere else
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ASKPASS", "/bin/false")
             .env("SSH_ASKPASS", "/bin/false")
             .env("GIT_LFS_SKIP_SMUDGE", "1")
@@ -375,22 +511,22 @@ impl AppService {
             // configuration from the server's own environment would come after ours
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_CONFIG_COUNT")
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         // the server's own key and known hosts, through the environment (never the command text)
         crate::git::apply_ssh(
             &mut cmd,
             self.cfg.git_ssh_key.as_deref(),
             self.cfg.git_known_hosts.as_deref(),
-            crate::git::SshOptions { ignore_global_git_config: true, ..Default::default() },
+            crate::git::SshOptions::default(),
         );
         let secs = self.cfg.security.import_git_timeout_secs;
-        let out = match tokio::time::timeout(Duration::from_secs(secs), cmd.output()).await {
+        let cap = self.cfg.security.import_unpacked_max_bytes;
+        let out = match tokio::time::timeout(Duration::from_secs(secs), watched(cmd.output(), into, cap, room)).await {
             Err(_) => return Err(AppError::FetchFailed(format!("the clone of {shown} did not finish within {secs} seconds (IMPORT_GIT_TIMEOUT_SECS); nothing was imported"))),
-            Ok(Err(e)) => return Err(AppError::Internal(format!("cannot run git: {e}"))),
-            Ok(Ok(o)) => o,
+            Ok(Watched::TooLarge) => return Err(clone_too_large(cap)),
+            Ok(Watched::Done(Err(e))) => return Err(AppError::Internal(format!("cannot run git: {e}"))),
+            Ok(Watched::Done(Ok(o))) => o,
         };
         if !out.status.success() {
             let why = git_complaint(&out.stderr);
@@ -482,6 +618,32 @@ mod tests {
             let m = m.to_string();
             assert!(!m.contains("10.0.0.7") && !m.contains("8080") && !m.contains("fatal"), "{m}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_running_clone_is_stopped_past_its_cap_and_gives_back_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let into = tmp.path().join("clone");
+        std::fs::create_dir_all(into.join(".git/objects")).unwrap();
+        std::fs::write(into.join(".git/objects/pack"), vec![0u8; 600]).unwrap();
+        std::fs::write(into.join("a.cook"), vec![b'a'; 300]).unwrap();
+        assert_eq!(bytes_under(&into), 900, "the .git folder counts while the clone runs");
+        // a "git" that never ends: past the cap the watcher gives up on it
+        let r = watched(std::future::pending::<()>(), &into, 800, None).await;
+        assert!(matches!(r, Watched::TooLarge));
+        // under the cap the reservation shrinks to what may still come, then git ends
+        let budget = crate::export_lane::SpaceBudget::new();
+        let mut room = budget.try_reserve(1000, u64::MAX).unwrap();
+        let git = async {
+            tokio::time::sleep(CLONE_WATCH_EVERY + CLONE_WATCH_EVERY / 2).await;
+            7
+        };
+        let r = watched(git, &into, 1000, Some(&mut room)).await;
+        assert!(matches!(r, Watched::Done(7)));
+        assert_eq!(room.bytes(), 100);
+        assert_eq!(budget.reserved(), 100);
+        drop(room);
+        assert_eq!(budget.reserved(), 0);
     }
 
     #[test]

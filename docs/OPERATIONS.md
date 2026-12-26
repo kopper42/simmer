@@ -281,7 +281,7 @@ A few more directives are listed in the unit as comments to try one at a time: `
 
 The unit and the drop-in hold non-secret values as `Environment=` lines; **values in `/etc/simmer/env` override them** (systemd's `EnvironmentFile=` wins over `Environment=`; the unit marks the file optional). What differs per host belongs in the env file, in particular **`SIMMER_BIND`**: the drop-in's `Environment=SIMMER_BIND=0.0.0.0:8080` is only a fallback. Behind the HTTPS proxy set `SIMMER_BIND=127.0.0.1:8080` in the env file ([HTTPS_ROLLOUT.md](HTTPS_ROLLOUT.md)); the server logs a CONFIGURATION WARNING at startup when it listens on a non-loopback address while `SIMMER_TRUSTED_PROXIES` or an `https://` `SIMMER_PUBLIC_ORIGIN` says it is behind a proxy. The stdio wrapper reads the same unit values (section 8), so nothing is repeated by hand.
 
-Recipe pictures ([IMAGES.md](IMAGES.md)): uploads wait in `SIMMER_IMAGES_PENDING_DIR=/var/lib/simmer/pending-images` (the default under the data directory, inside `ReadWritePaths`, created 0700 by the service) until a recipe save commits them; the poller deletes expired ones. Committed pictures are ordinary files in the recipes repository, so the repository backup, `rebuild-index.sh` and the restore drill cover them; the pending area needs no backup. `simmer gc-images [--dry-run]` removes picture files no recipe mentions any more (the clean-up after bulk operations, imports and edits made on the git server). `simmer make-thumbnails [--dry-run]` gives every picture file without a thumbnail one, in one commit: run it once after upgrading to a version that makes thumbnails itself, and after pictures were pushed to the git server by hand, so that lists load the small thumbnails instead of the full pictures ([IMAGES.md](IMAGES.md#thumbnails)).
+Recipe pictures ([IMAGES.md](IMAGES.md)): uploads wait in `SIMMER_IMAGES_PENDING_DIR=/var/lib/simmer/pending-images` (the default under the data directory, inside `ReadWritePaths`, created 0700 by the service) until a recipe save commits them; the poller deletes expired ones. Committed pictures are ordinary files in the recipes repository, so the repository backup, `rebuild-index.sh` and the restore drill cover them; the pending area needs no backup. `simmer gc-images [--dry-run]` removes picture files no recipe mentions any more (the clean-up after bulk operations, imports and edits made on the git server). `simmer make-thumbnails [--dry-run]` gives every picture file without a thumbnail one, in one commit: run it once after upgrading to a version that makes thumbnails itself, and after pictures were pushed to the git server by hand, so that lists load the small thumbnails instead of the full pictures ([IMAGES.md](IMAGES.md#thumbnails)). `simmer strip-picture-metadata [--dry-run]` removes the hidden data (EXIF with the place a photo was taken, XMP, comments) from the picture files already stored, in one commit, renaming each cleaned picture and changing the recipes that use it: run it once after upgrading to a version that cleans uploads; the originals stay in the repository's history ([IMAGES.md](IMAGES.md#hidden-data)).
 
 `SIMMER_LDAP_BIND_PASSWORD_FILE` and `SIMMER_SESSION_SECRET_FILE` name files the service reads **itself, as the service user** (systemd does not inject them): they must be readable by that user. A named file that is missing, unreadable or empty stops the start with a message that names it.
 
@@ -320,6 +320,7 @@ With the example unit and an env file. A server set up through the setup screen 
 | Webhook secret | the file named by `SIMMER_WEBHOOK_SECRET_FILE` | protected copy | make a new one; update the webhook on the git server |
 | Session key | `SIMMER_SESSION_SECRET_FILE`, or `<data directory>/secrets/session-secret` | optional | a new one is made; everyone logs in again |
 | LDAP bind password, LDAP CA certificate | the files named by `SIMMER_LDAP_BIND_PASSWORD_FILE` and `SIMMER_LDAP_TLS_CA` | with the directory's own records | copy again from the directory's administrator |
+| Token for a recipes repository reached over https | the file named by `SIMMER_GIT_HTTPS_TOKEN_FILE` | protected copy | make a new token on the git server with write access to the one repository; replace the file; restart |
 | Deploy key for the recipes (write) | `SIMMER_GIT_SSH_KEY` | not required | generate a new key as the service user, add it with write access, remove the old one |
 | Git server host key pin | `SIMMER_GIT_KNOWN_HOSTS` | not required | pin again from a verified fingerprint (section 12) |
 | The index | the database's recipe tables (PostgreSQL: schema `public`) | **not** backed up: it is rebuilt from the repository | `rebuild-index.sh`, or start the server on an empty database |
@@ -394,6 +395,12 @@ The server runs git with `StrictHostKeyChecking=yes`, so a changed host key make
    ```
 4. Use the same verified line in the backup machine's known_hosts file and in restore drills, and record the fingerprint (it is public) with your recovery notes.
 
+**What git and ssh read.** Every git command of the server ignores the service account's own git configuration (`~/.gitconfig`, `~/.config/git/config`), and ssh reads no configuration file. So nothing written into the account's home can change how git runs. What the server needs has its own setting:
+
+- a private repository over `https://`: `storage.https_token_file` (or the variable `SIMMER_GIT_HTTPS_TOKEN_FILE`) and, when the git server wants the account's name, `storage.https_username`. The token is given only to the server named in `storage.repo_url`. A credential helper in the account's git configuration is no longer used;
+- a git server whose certificate is signed by your own certificate authority: add the authority to the system's trusted certificates, or set `GIT_SSL_CAINFO=<file>` in the service's environment. An `http.sslCAInfo` line in the account's git configuration is no longer read;
+- the system's git configuration (`/etc/gitconfig`) is still read. It belongs to root, not to the service.
+
 ## 13. Operating the clone only as the service user
 
 `/var/lib/simmer/repo` belongs to the service user. Running `git` there as root triggers git's "dubious ownership" protection, and can leave root-owned files that break the service's next write. Do not add a `safe.directory` exception for root. Instead:
@@ -419,6 +426,8 @@ Operational scripts follow the same rule. `rebuild-index.sh --run-as simmer` run
 The server writes plain log lines to standard error (the journal under systemd, `docker logs` in a container). `RUST_LOG` sets the level (`info` in the example unit; `warn` for the stdio wrapper). The first line names the build: `simmer starting version=… commit=… dirty=… built=…`. A server-side failure answers the client with an `error_id` and writes the detail to the log under that id. Lines that start `CONFIGURATION WARNING` at start-up name settings that do not fit together. There is no JSON log format and no single structured line per operation.
 
 `simmer serve` also keeps its last log lines in memory, for **Settings, Logs** (administrators only; `GET /api/settings/logs`, [SETUP_API.md](SETUP_API.md#logs)). It holds the lines that pass the same `RUST_LOG` filter, at most 2000 lines and about 1 MiB of text, the oldest dropped first; one line's message and fields are cut at 8 KiB. Nothing is written to disk: a restart empties it, and lines from before the start of this process are not there. The journal or `docker logs` stays the full record. CLI commands and `simmer mcp-stdio` keep nothing. The page's own requests to that address are not kept, so watching it does not fill it. The log lines are meant not to carry passwords, keys or tokens: the addresses of fetched pages and of the AI endpoint are logged without their query and user name.
+
+**The meal plan's calendar feed** ([MEAL_PLAN.md](MEAL_PLAN.md) 14.7) has its secret in the address: `/api/meal-plan/feed/<token>.ics`. Simmer's own lines that name a request's path (an overloaded server, a refused host, a request cut off, the request lines at `tower_http=debug`) write `/api/meal-plan/feed/(token).ics` instead. The reverse proxy's access log has the whole address, token and all: whoever reads that log can read the plan. Keep that log private, leave the feed off, or replace the address (Settings, Meal plan) after the log was shown to someone.
 
 ## 15. Testing the scripts
 
@@ -625,6 +634,47 @@ The wrapper removes the HTTP-only secrets (section 8), so the session secret, th
 **With nothing configured** `simmer serve` needs only `git` on the `PATH` and starts in setup mode: it serves the setup screen and nothing else until setup is finished ([SETUP_API.md](SETUP_API.md)). With `SIMMER_SETUP=skip` it runs on its defaults instead: a SQLite database (`simmer.db`) and a local recipe repository in the data directory, reading open to everyone, local accounts on with no account made yet (`simmer set-admin-password` makes the administrator, or a password file named by `SIMMER_ADMIN_PASSWORD_FILE` does at the start), no MCP access token (so `/mcp` lets nobody in; `mcp.mode` is `read-write` when unset, and the setup screen writes `off`), and the AI features unavailable because no endpoint is set.
 
 
+### Encrypted connections to PostgreSQL
+
+The server speaks TLS to PostgreSQL (with the system's OpenSSL, the same library it uses for
+LDAP and HTTPS). Whether a connection is encrypted is decided by `sslmode` in the database
+address:
+
+| `sslmode` | Encrypted | The server's certificate |
+|---|---|---|
+| `disable` | never | not used |
+| `prefer`, **also what an address without `sslmode` means** | only if the server offers TLS; otherwise a plain connection, without a word | not checked |
+| `require` | always, or no connection | not checked: protects against listening, not against someone posing as the database server |
+| `verify-ca` | always, or no connection | signed by an authority this server trusts; the name is not checked |
+| `verify-full` | always, or no connection | signed by an authority this server trusts **and** made out to the host name in the address |
+
+`prefer` never guarantees encryption: a server without TLS, or anyone on the way who answers
+for it, gets the password and every query in clear text. When the database is on another
+computer, use `verify-full`, or at least `require`. On one machine, or between two
+containers of the compose example on their own network, a plain connection is common.
+
+`verify-full` and `verify-ca` need the authority that signed the database server's
+certificate: either in the system's trusted certificates (the image and Debian:
+`ca-certificates`), or as a PEM file named with `sslrootcert`, readable by the server's user
+(in a container, a file mounted into it):
+
+```
+postgres://simmer:<password>@db.example.org:5432/simmer?sslmode=verify-full&sslrootcert=/data/secrets/db-ca.crt
+```
+
+The setup screen's Test and the settings page take the same address. When the encrypted
+connection fails, the server does not start and says why, without the address or its password:
+for example `database: error occurred while attempting to establish a TLS connection: server
+does not support TLS` (`require` or stricter against a server without TLS), `... certificate
+verify failed ... (unable to get local issuer certificate)` (the authority is not known: check
+`sslrootcert`), or `... (hostname mismatch)` (the address names the server by a name its
+certificate does not carry). The setup screen's Test says only "the encrypted connection
+failed".
+
+`rebuild-index.sh`, `restore-drill.sh` and the schema check of `install-release.sh` (section 5) run `psql` with the same `sslmode` and
+`sslrootcert` as the address names. `dev/pg-tls-live.sh` checks all of the above against a
+throwaway server ([dev/README.md](../dev/README.md)).
+
 ### Memory of a SQLite server
 
 Three settings in `[database]` decide what the SQLite database adds to the server's memory
@@ -679,6 +729,7 @@ simmer import-user-state FILE  restore them from such a file ("-" = stdin; all o
 simmer assign-ids [--dry-run] [--convert-meta-lines] [--idempotency-key KEY]   section 16
 simmer gc-images [--dry-run]   remove picture files no recipe mentions any more, in one commit (IMAGES.md)
 simmer make-thumbnails [--dry-run]   make the missing thumbnails of the pictures in the repository, in one commit (IMAGES.md)
+simmer strip-picture-metadata [--dry-run]   remove hidden data (EXIF, GPS, XMP) from the stored pictures, in one commit (IMAGES.md)
 simmer export-taxonomy [--apply]   move database-only tag and category definitions into recipe-taxonomy.json (TAXONOMY.md)
 simmer healthcheck             ask the server on this machine for /ready; status 0 when healthy (the image's health check)
 simmer parity-table            print the endpoint table of MCP.md
@@ -772,6 +823,13 @@ A proxy adds `Strict-Transport-Security` once HTTPS works, and none of the other
 dashboard show Simmer in a frame, list the dashboard's site in `server.frame_origins` (Settings,
 "How this server is reached"); do not remove the headers in the proxy
 ([HOME_ASSISTANT.md](HOME_ASSISTANT.md#simmer-in-a-dashboard-panel)).
+
+**Calendar apps** that subscribe to the meal plan's feed send requests without a session: each
+takes one of the 64 places above while it is served. There is no limit per address of the feed.
+A calendar asks every few minutes to every few hours, as its app decides, and an unchanged plan
+is answered 304 without reading the entries. A household's calendars add little; a leaked
+address that someone polls hard counts against the anonymous places like any other visitor.
+Replace the address then (Settings, Meal plan).
 
 A server without a proxy has Simmer's limits alone: the 10 seconds for a request head and the
 1024 connections hold, but one address can still take every anonymous slot. Put a proxy in

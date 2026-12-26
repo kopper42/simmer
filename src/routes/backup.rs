@@ -89,7 +89,7 @@ pub(super) fn rows() -> Vec<(Endpoint, MethodRouter<Live>)> {
                 "POST",
                 "/api/backup/import",
                 "",
-                "multipart/form-data: a backup archive, a zip of .cook files, .cook files, or the export of another recipe app (Paprika, Mealie, Tandoor, Nextcloud Cookbook, schema.org Recipe JSON; converted to Cooklang); changes nothing; answers the report with upload.id and preview_token; the upload waits on the server (SIMMER_IMPORT_STAGING_TTL_SECS); not exposed over MCP",
+                "multipart/form-data: a backup archive, a zip of .cook files, .cook files, or the export of another recipe app (Paprika, Mealie, Tandoor, Nextcloud Cookbook, schema.org Recipe JSON; converted to Cooklang); changes nothing; answers the report with upload.id and preview_token; the upload waits on the server (SIMMER_IMPORT_STAGING_TTL_SECS); room for the declared length, or IMPORT_UPLOAD_MAX_BYTES without one, is reserved before it is read (503 when there is none); not exposed over MCP",
             ),
             // the handler enforces IMPORT_UPLOAD_MAX_BYTES while it receives
             post(upload).layer(DefaultBodyLimit::disable()),
@@ -101,7 +101,7 @@ pub(super) fn rows() -> Vec<(Endpoint, MethodRouter<Live>)> {
                 "POST",
                 "/api/backup/import/source",
                 "",
-                "{git: {url, ref, subdir, username, password}} or {path, subdir}; an https or http address for add; an ssh address (the server's own key), a file:// address, a path or {path} needs the administrator role whatever access.admin says; https/http/ssh addresses must be public unless SIMMER_IMPORT_GIT_ALLOW_PRIVATE; file:// and paths inside SIMMER_IMPORT_ROOTS; changes nothing; answers like the upload, with upload.origin; CLI: simmer import --git; not exposed over MCP",
+                "{git: {url, ref, subdir, username, password}} or {path, subdir}; an https or http address for add; an ssh address (the server's own key), a file:// address, a path or {path} needs the administrator role whatever access.admin says; https/http/ssh addresses must be public unless SIMMER_IMPORT_GIT_ALLOW_PRIVATE; file:// and paths inside SIMMER_IMPORT_ROOTS; changes nothing; answers like the upload, with upload.origin; a git address: one import per user and 3 on the server at once (429 busy), room for IMPORT_UNPACKED_MAX_BYTES reserved (503), the clone stopped once it grows past that (413); CLI: simmer import --git; not exposed over MCP",
             ),
             post(from_source),
         ),
@@ -321,9 +321,16 @@ pub(super) async fn export_recipes(s: AppService, granted: &Option<Extension<Gra
     }
 }
 
+/// The answer when the bytes an upload may still write cannot be reserved (503).
+pub(super) const NO_ROOM_FOR_UPLOAD: &str =
+    "there is not enough room on the server for this upload right now; finish or discard an import that waits here, or try again later (an upload that is not applied is removed by itself)";
+
 /// Receive the files of a multipart upload into the upload's directory. The total is capped
-/// while reading, so nothing larger than `max` is ever written.
-async fn receive(mp: &mut Multipart, pending: &crate::backup::Pending, max: u64, max_files: usize) -> AppResult<Vec<Source>> {
+/// while reading, so nothing larger than `max` is ever written. `room` holds what the upload
+/// may still write ([`upload`]): it is given back as the bytes reach the disk, where the staging
+/// area's own count sees them, so nothing is counted twice.
+async fn receive(mp: &mut Multipart, pending: &crate::backup::Pending, max: u64, max_files: usize, room: &mut crate::export_lane::Reservation) -> AppResult<Vec<Source>> {
+    let reserved = room.bytes();
     let too_large = || AppError::PayloadTooLarge(format!("the upload is larger than {max} bytes (IMPORT_UPLOAD_MAX_BYTES)"));
     let mut sources = vec![];
     let mut total = 0u64;
@@ -345,8 +352,11 @@ async fn receive(mp: &mut Multipart, pending: &crate::backup::Pending, max: u64,
                 return Err(too_large());
             }
             out.write_all(&chunk).await?;
+            // what the buffer passed on is on the disk now
+            room.shrink_to(reserved.saturating_sub(total - out.buffer().len() as u64));
         }
         out.flush().await?;
+        room.shrink_to(reserved.saturating_sub(total));
         sources.push(Source { name, path });
     }
     Ok(sources)
@@ -361,17 +371,26 @@ async fn upload(State(s): State<AppService>, actor: Option<Extension<Actor>>, gr
         return Err(AppError::PayloadTooLarge(format!("the upload is larger than {max} bytes (IMPORT_UPLOAD_MAX_BYTES)")));
     }
     let staging = s.import_staging();
-    let pending = {
+    // Room for everything the upload may still write is reserved before a byte is read, in
+    // the budget the exports reserve in: the declared length, or the route's cap when the
+    // body comes without one (chunked). Reserving the whole cap up front, rather than in
+    // steps, refuses an upload that could not finish before it has written anything, and
+    // bounds the uploads that run side by side by the room there is. The reservation is
+    // given back as the bytes reach the disk, and the rest when the upload ends either way.
+    let want = declared.map_or(max, |n| n.min(max));
+    let (pending, mut room) = {
         let (staging, svc) = (staging.clone(), s.clone());
         tokio::task::spawn_blocking(move || {
             svc.sweep_import_staging();
-            staging.check_room(declared.unwrap_or(0))?;
-            staging.begin()
+            let room = svc.export_lane.reserve_incoming(&staging, want).ok_or_else(|| AppError::Unavailable(NO_ROOM_FOR_UPLOAD.into()))?;
+            Ok::<_, AppError>((staging.begin()?, room))
         })
         .await
         .map_err(|e| AppError::Internal(format!("staging area: {e}")))??
     };
-    let sources = match receive(&mut mp, &pending, max, s.cfg.security.import_max_files).await {
+    let received = receive(&mut mp, &pending, max, s.cfg.security.import_max_files, &mut room).await;
+    drop(room);
+    let sources = match received {
         Ok(v) if v.is_empty() => {
             pending.discard_async().await;
             return Err(AppError::BadRequest("no files given: send a backup archive, a zip of .cook files, .cook files or another app's export as multipart/form-data".into()));

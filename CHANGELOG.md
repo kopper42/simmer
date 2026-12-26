@@ -10,7 +10,225 @@ running it on existing data. Read the notes of every release you pass.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The first change after linking a shopping list on a new installation is sent.** When a
+  list was linked to another app before any shopping list had ever changed, the first change
+  made afterwards (the very first entry of the change log) counted as sent already and
+  reached the other app only with the next change.
+- **A finished batch of web addresses is on disk before it is shown as finished.** The
+  progress file was written a moment after the batch showed "ready" or "failed"; it is now
+  written first.
+- **On a phone, the read button of "From a picture" stays on the screen.** With two pictures
+  chosen, the optional "Link to the original" pushed "Read the 2 pictures" below a small
+  phone's screen. On a narrow screen the field is now folded behind "Add a link to the
+  original" until it is opened or holds a link, also on "From text", and the line under the
+  pictures is shorter ("Up to 4 pictures of the same recipe."). Wide screens show the field
+  as before.
+- **Home could show the list as it was before a change.** When the page was opened and the
+  server answered who the visitor is before the Home page's code had loaded, an early answer
+  with the recipe list was kept and painted the next time Home asked for the list: after
+  removing recipes in select mode they were still shown, and a recipe just saved could be
+  missing from Home, until the page was loaded again. The early answer is now only for the
+  first showing.
+- **AI settings: the buttons no longer jump when the models are listed.** The line that says
+  whether the endpoint answered with its models appeared only once the list was asked for,
+  which for "Pictures made by AI" is when that part comes into view, and pushed "Make a test
+  picture" down under the pointer; a click at that moment was lost. The line now has its room
+  from the start.
+- **Imported recipes keep their amounts.** Converting another app's export or a page's
+  recipe data without AI could run an amount or a note into an ingredient's name and set the
+  ingredient down at the wrong word. Now "1 and 1/2 cups", "1 cup plus 2 tablespoons",
+  "2 teaspoons / 6 g", "1 28oz can" and "Optional: 1/2 cup" are read as amounts and notes; a
+  heading in the ingredient list ("For the dough:", "FILLING") is left out instead of becoming
+  an ingredient; a long name is no longer matched by its last word; "packed brown sugar" finds
+  "brown sugar" in the steps; and several ingredients that end in the same word (three
+  butters) are placed one per step that names it, when the numbers agree. A Mealie ingredient
+  with a food is read from its fields, so its note no longer joins the name. Recipes that
+  were imported before are not changed.
+- **Anthropic's models can be listed.** With the Anthropic preset the model chooser and the
+  Test buttons said "The endpoint answered 400 and no list of models": Anthropic refuses the
+  list without its `anthropic-version` header. The preset now sends it (a new preset field,
+  `models_headers`, also for `ai-providers.toml`), and a list that comes in pages is read to
+  its end. When an endpoint answers with an error instead of a list, the message now quotes
+  what the endpoint said.
+- **Anthropic's models answer.** Anthropic's current models refuse `temperature` and a
+  `response_format` of `json_object` with a 400, so every AI request to them failed. The
+  Anthropic preset now has the quirks `no_temperature` and `no_response_format`, and Simmer
+  leaves both fields out of requests to that address.
+- **Meal plan: the tick of a card sits in its corner.** The round "Cooked" button was twice
+  as far from the side of its card as from the top; it is now the same distance from both.
+
+### Added
+
+- **Ask: start a new conversation.** The Ask panel keeps its conversation while the page is
+  open, and the earlier questions and answers go to the AI with each new question. Once
+  something was asked, a "New conversation" button beside Close (on Home's Ask and on a
+  recipe's) empties it, so the next question starts fresh. "Undo" brings the conversation
+  back until the next question is sent or the panel is closed.
+- **A recipe written by Home's Ask can be saved.** Under an answer that reads like a recipe,
+  "Save as a recipe" sorts the answer into a draft and opens it in the editor, in place of
+  copying it into "From text" by hand. Nothing is saved until Save is pressed there. The
+  button is shown to those who may add recipes and use AI drafts; making the draft is one
+  more request to the AI model. Changes asked for after a recipe ("make it spicier") are
+  sent together with the recipe they are about.
+- **Meal plan suggestions: only new dishes.** The Suggest dialog's tick box "Also think of
+  dishes I do not have yet" is now a choice "Suggest": meals from my recipes, my recipes and
+  dishes I do not have yet, or only dishes I do not have yet. With the last one no recipe of
+  the collection is offered (`only_new_dishes: true` in `POST /api/meal-plan/suggest`).
+  "Ask for more ideas" no longer repeats a new dish that was offered (`exclude_dishes`).
+- **The meal plan's shelf, ticks and shifting (server side).** A meal may wait on a shelf
+  without a day (`day: null`, at most 40), and a meal with a day may be ticked as cooked
+  (`done: true`). `GET /api/meal-plan` answers `shelf` and each entry's `done_at`. A meal moved
+  to the shelf takes its leftovers off the plan, and the answer names them
+  (`removed_leftovers`) so that Undo can bring them back (`restore_leftovers`).
+  `POST /api/meal-plan/shift` moves the plan from a day or from one meal a day later, up to the
+  next free day or to the end, with an Undo that refuses entries changed since;
+  `POST /api/meal-plan/batch` takes several changes at once. Over MCP, `meal_plan_get` answers
+  the shelf and the ticks, `meal_plan_set` takes `day: null` and `done`, and the new tool
+  `meal_plan_shift` moves the plan. A ticked meal is left out of a list built from the plan
+  ([docs/MEAL_PLAN.md](docs/MEAL_PLAN.md), section 14).
+- **The meal plan's shelf on the shopping list.** "Build shopping list" has a tick box "Meals on
+  the shelf", ticked, and names the meals already cooked among what adds nothing; the list page
+  shows "Sometime" for a recipe from the shelf. Ticking a meal that still has lines to buy asks
+  whether to take it off the list. In the API: `plan.shelf` in the preview and commit and in the
+  two MCP tools, and `on_lists` in the answer of a tick
+  ([docs/SHOPPING_API.md](docs/SHOPPING_API.md), "From the meal plan").
+- **Today's meals on Home, and Ask knows the plan.** A new setting, `[meal_plan] home_today`
+  (off; Settings, "Meal plan"), puts a line on Home with today's recipes and leftovers for
+  everyone who may see the plan. With the plan on, Home's Ask sends the plan to the AI provider
+  with every question of someone who may see it: the shelf and the days from yesterday to two
+  weeks ahead, with servings, ticks and the text of notes. The page sends its own day as
+  `today`; without it no plan is sent ([docs/ACCESS.md](docs/ACCESS.md),
+  [docs/MEAL_PLAN.md](docs/MEAL_PLAN.md) 14.6 and 14.10).
+- **The meal plan in a calendar app.** With `[meal_plan] feed_enabled` on (off by default;
+  Settings, Meal plan), the plan is an iCalendar file at a private address,
+  `/api/meal-plan/feed/<token>.ics`, that a calendar app subscribes to: one all-day event per
+  meal, leftovers and note with a day, "✓ " in front of a ticked meal, past days kept for
+  `[meal_plan] feed_past_days` (30). "Calendar feed…" in the plan's More menu shows the address
+  with "Add to calendar", Copy, a QR code and Print. Whoever has the address can read the plan
+  without logging in; an administrator can replace it. The address is not in a backup
+  ([docs/MEAL_PLAN.md](docs/MEAL_PLAN.md) 14.7, [docs/ACCESS.md](docs/ACCESS.md)).
+- **Meal plan suggestions by AI.** "Suggest meals for free days…" in the meal plan's More
+  menu, and "Suggest something for Sunday" in a day's picker, ask an AI model to pick meals
+  from the collection for the free days shown, from a sentence ("Three quick dinners, one
+  vegetarian"), with "Use up" and a preference for shared ingredients. The answers are dashed
+  cards with Keep and Other, and Keep all plans them in one step with one Undo; nothing is
+  planned until a suggestion is kept. The server makes them in a background job of the
+  caller's (`POST /api/meal-plan/suggest`, then `GET` or `DELETE
+  /api/meal-plan/suggest/{job}`), sends the model a shortlist of at most 60 recipes, and keeps
+  only answers that name a real recipe for a day that was asked for. It needs
+  `meal_plan_read`, `meal_plan_write`, `read` and `ai`, and the switch
+  `[ai.features] plan_suggest` (on by default). With "Also think of dishes I do not have yet"
+  (unticked; for those with `add` and `modify` and the drafts switch) the model may add dishes
+  that are not in the collection: "Make a draft" on such a card has the AI write the recipe
+  (`POST /api/recipes/draft` with the new `source: "dish"`), the editor opens with it, and the
+  meal is planned once the recipe is saved ([docs/MEAL_PLAN.md](docs/MEAL_PLAN.md), section 14.6;
+  [docs/DRAFTS.md](docs/DRAFTS.md);
+  [docs/ACCESS.md](docs/ACCESS.md)).
+- `simmer strip-picture-metadata [--dry-run]` removes hidden data from the pictures already
+  in the recipe repository, in one commit: each cleaned picture gets its new name and the
+  recipes that use it are updated. The dry run counts the pictures, those with hidden data
+  and those with location data, and changes nothing ([docs/IMAGES.md](docs/IMAGES.md)).
+- `drafts.video_ytdlp_extra_key` (`SIMMER_DRAFT_VIDEO_YTDLP_EXTRA_KEY`) names a file with one
+  more trusted yt-dlp release key, in case yt-dlp changes its key before the next Simmer
+  release.
+- `storage.https_token_file` (or the variable `SIMMER_GIT_HTTPS_TOKEN_FILE`) and
+  `storage.https_username` give the server the password or access token of a recipe
+  repository reached over `https://`. The token is given only to the server named in
+  `storage.repo_url`.
+- **The README's quick start shows the build from source beside Docker.** It began with "You
+  need Docker", which read as if Simmer ran in Docker only. It now has both ways: the compose
+  file, or a clone, `cargo build --release` and the one program on Linux. The program is
+  unchanged.
+- **Faster AI drafts on models that reason first.** A new setting, `[ai] draft_reasoning`
+  (`SIMMER_LLM_DRAFT_REASONING`; Settings, AI, More settings), asks the model to reason less
+  before it writes a recipe draft: `off` or `low`, with `default` leaving requests as they
+  were. On a local reasoning model a small draft took a third of the time with `off`. An
+  endpoint that refuses the request field (answers 400 or 422) gets the request again without
+  it.
+- **A video that only points to its recipe says so.** When no recipe is found in a video
+  whose caption links to a page that could not be read, or says "link in bio" or "comment
+  RECIPE", the message names the link or says that the recipe is elsewhere. Links to shops,
+  payment pages and social sites, short links that lead nowhere readable, and addresses the
+  server does not fetch are never named.
+
+### Changed
+
+- **The README's pictures are new**, taken from the current program, and it shows and names
+  the two optional features, shopping lists and the meal plan, each with its own picture.
+  `tests/ui/tools/readme-screenshots.sh` takes all five.
+- **Settings: a saved key shows in its field.** The field of a key or password that is
+  saved says "Saved. Type a new one to replace it." instead of standing empty; the value
+  itself is still never shown.
+- **AI settings: the picture key sits below the picture endpoint.** The fields of "Pictures
+  made by AI" are now in the order of the text endpoint's: address, key, model.
+
+- **Setup offers the features up front.** The quick setup page has a "Features" section:
+  "Shopping lists" and "Meal plan" are ticked to begin with, and "Use AI features" is a third
+  box, unticked, that opens the provider, the address, the key and the models on the same page
+  when it is ticked. "What does AI add?" under it explains what the AI is for. A server that is
+  set up through the API alone, or that is upgraded, is not changed: shopping lists and the meal
+  plan stay off there unless the settings name them ([docs/SETUP_API.md](docs/SETUP_API.md)).
+- **GitHub takes issues, not pull requests.** Only the maintainer can open a pull request
+  there. A fix is offered in an issue, as a description, a patch or a link to a commit in a
+  fork, and is applied with credit ([CONTRIBUTING.md](CONTRIBUTING.md#where-changes-go)).
+- Asking yt-dlp or deno for its version runs the program like a video read: in its own
+  process group, which is killed when the run ends, with its output read up to a cap.
+- The maintenance scripts (`rebuild-index.sh`, `restore-drill.sh`, the installer's schema
+  check) pass `sslrootcert` from the database address on to `psql`.
+- **Video links.** Short links in a video's description (bit.ly and the like) are followed
+  to the recipe page they lead to; they are read after the other links, and two links to the
+  same page count as one. A draft taken from a page linked in a video credits the video's
+  channel when the page names no author, also when the page was picked among several. A draft that holds only part of a recipe (fewer
+  than three ingredients, or no amounts) says so in its first warning. TikTok, Instagram and
+  Facebook drafts no longer carry the note that quotes the caption as the video's title.
+- **YouTube's sign-in demand and Vimeo's login are answered in plain words.** When YouTube
+  refuses the server ("Sign in to confirm you're not a bot"), the message says so and
+  YouTube videos are not tried again for 15 minutes. Vimeo, which no longer lets public
+  videos be read without a login, gets its own message and is no longer named on the Add
+  screen.
+
 ### Security
+
+- **Uploaded pictures kept their hidden data.** A picture is now stored without its EXIF
+  (camera, time and the place a photo was taken), XMP, IPTC, comments and text chunks; before,
+  an uploaded picture was stored as sent and served with all of it. Nothing is re-encoded:
+  the image data is unchanged, and the orientation and the colour profile are kept. This
+  holds for uploads from the page, the API and MCP, and for pictures of imported web
+  addresses and other apps' exports. A picture whose structure cannot be read is refused.
+  Who it concerns: whoever can see a recipe's picture, which with the default access is
+  everyone. Pictures stored earlier need the new command (see **Upgrading**).
+- **A yt-dlp update was checked only against a checksum from the same release.** An update
+  from Settings now installs a release only when the OpenPGP signature of its checksum file
+  verifies with yt-dlp's release key, which is built in. A missing or wrong signature
+  refuses the update and the copy in use stays. Who could use it: whoever can publish a
+  yt-dlp release, when an administrator started an update.
+- **The connection to PostgreSQL could not be encrypted.** `sslmode=require`, `verify-ca`
+  and `verify-full` in the database address now work; before, the server was built without
+  TLS for the database, so the connection stayed in clear text or failed.
+- **A full re-index could be started by any user who may change recipes, again and again.**
+  `POST /api/sync` with `full` and the MCP tool `repo_sync` with `full` need the
+  administrator role, and only one full re-index runs at a time (409 otherwise).
+- **Each push webhook delivery started its own sync.** Deliveries now coalesce: at most one
+  sync runs and one more follows it.
+- **Uploads and git imports could fill the disk.** An upload reserves the room it may need
+  before it is read; a clone is stopped once it passes the import limit; imports from a git
+  repository are limited to one per user and three on the server.
+- **"Use once" variations stayed in the browser after logout.** They are deleted when their
+  user logs out or the session ends.
+- **git read the service account's own configuration.** In the container image the
+  account's home is the data directory, so a file written there (`.gitconfig`) could name
+  programs for git to run. Every git command of the server now ignores the account's git
+  configuration, as the store test and the import from a git repository already did, and
+  all of them start in one place. No way to write such a file is known. Who it concerns:
+  installations that relied on that file (see **Upgrading**).
+- Reading a file from the recipe repository never takes more than a fixed cap per object,
+  and the recipe size limit is checked by the write itself, so no entry point can skip it.
+- Documented: sessions of directory (LDAP) users are not checked against the directory
+  again with the simple method, or with the advanced one without groups, for up to 7 days
+  ([docs/LOGIN.md](docs/LOGIN.md)); and what `GET /api/version` and `GET /api/me` show to a
+  visitor who is not logged in ([docs/ACCESS.md](docs/ACCESS.md)).
 
 - **The release pipeline: an approval, pinned images, and the dependency check.** Publishing
   an image now waits for a reviewer in the GitHub environment `release`, and the job fails
@@ -21,6 +239,47 @@ running it on existing data. Read the notes of every release you pass.
   the Rust dependencies for known vulnerabilities before it builds, and refuses a
   `Cargo.lock` with a source other than crates.io. Who it concerns: whoever publishes
   releases; an installation is not affected.
+
+### Upgrading
+
+- **If the recipe repository is reached over `https://` with a password or token**, set
+  `storage.https_token_file` before upgrading: a credential helper in the service account's
+  `~/.gitconfig` is no longer used, and without the setting every sync fails with an
+  authentication error. Likewise `http.sslCAInfo` there is no longer read: add your
+  certificate authority to the system's trusted certificates or set `GIT_SSL_CAINFO`
+  ([docs/OPERATIONS.md](docs/OPERATIONS.md), "What git and ssh read"). Repositories reached
+  over ssh and the local repository need nothing.
+- Run `simmer strip-picture-metadata --dry-run` and then `simmer strip-picture-metadata`
+  once after upgrading, and again after restoring a backup archive or pushing pictures by
+  hand. The originals stay in the recipe repository's history; if that repository is
+  public, see [docs/IMAGES.md](docs/IMAGES.md), "Hidden data". A cleaned upload gets a
+  different name and size than the file that was sent.
+- A database address without `sslmode` behaves as before (`prefer`), except that the
+  connection is now encrypted when the server offers TLS. If a server with broken TLS
+  refuses a connection that worked before, add `sslmode=disable`. For PostgreSQL on another
+  computer, add `sslmode=verify-full` (with `sslrootcert`) or `require`.
+- A personal MCP sign-in can no longer start a full re-index; use an administrator's
+  session, the shared token or `simmer sync --full`.
+- The push webhook can now answer `queued: …` as well as `accepted: …`.
+- A git repository whose files and pack together come near the import limit is now stopped
+  while it is cloned.
+- The database changes at the first start (migration 0022, SQLite 0013): the plan's day may be
+  empty, a column for the tick (`done_at`), and a table for the address of the plan's
+  calendar feed (`user_state.meal_plan_feed`). On SQLite the plan's table is made again with
+  its rows. Nothing to do on the data, and no recipe is reindexed.
+- `day: null` in `PATCH /api/meal-plan/entries/{id}`, in `POST /api/meal-plan/entries` and in
+  `meal_plan_set` now means "to the shelf"; before, it was refused. A script that leaves the
+  day out keeps the day as before.
+- A backup with a shelf meal or a tick is written as archive version 4 and user-state document
+  version 6 and cannot be restored into the release before. A backup without them keeps the
+  old numbers ([docs/BACKUP.md](docs/BACKUP.md#versions)).
+- Going back to the release before: on PostgreSQL, give every meal on the shelf a day first,
+  then rebuild the index with the older program as for migration 0020; the ticks and the feed
+  table stay in `user_state`, unused. With SQLite, put back the copy the upgrade made.
+- Meal plan suggestions are on wherever the meal plan and a text model are: they send the
+  titles, tags, times and servings of up to 60 recipes, the ingredients they share with the
+  meals planned on the days shown, those meals and the person's wishes to the AI provider. To keep that from happening, set `[ai.features] plan_suggest =
+  false` (`AI_FEATURE_PLAN_SUGGEST=false`).
 
 ## [0.1.0-rc.10] - 2026-12-23
 

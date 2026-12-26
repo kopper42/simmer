@@ -237,6 +237,16 @@ test('picture test: the button is beside the picture model; without an address i
     assert.equal(await picResult(r).textContent(), '');
   }));
 
+test('the picture endpoint has its fields in the order of the text endpoint: address, key, model', () =>
+  withPage(withPictures({}), async ({ page }) => {
+    const r = await openAi(page);
+    await ready(page);
+    const order = (root, prefix) => root.locator(`[data-setting^="${prefix}"]`).evaluateAll((es) => es.map((e) => e.dataset.setting));
+    assert.deepEqual((await order(picPart(r), 'ai.picture_gen.')).slice(0, 3), ['ai.picture_gen.base_url', 'ai.picture_gen.api_key', 'ai.picture_gen.model']);
+    const text = (await order(r, 'ai.')).filter((k) => ['ai.base_url', 'ai.api_key', 'ai.model'].includes(k));
+    assert.deepEqual(text, ['ai.base_url', 'ai.api_key', 'ai.model']);
+  }));
+
 test('picture test: it sends the picture address, model and key typed, never list_only; a pass says no picture is made', () =>
   withPage(withPictures({ 'ai.picture_gen.base_url': 'http://paint.example.org/v1', 'ai.picture_gen.model': 'my-model' }), async ({ page, stub }) => {
     const r = await openAi(page);
@@ -386,6 +396,20 @@ for (const colorScheme of ['light', 'dark']) {
 const NOT_YET = ' Press "Test" beside a model to check it.';
 const FALLBACK = 'ai.base_url_fallback';
 const openMore = (r) => r.locator('summary', { hasText: 'More settings' }).click();
+
+test('reasoning for recipe drafts: a choice of three under "More settings", saved like any other setting', () =>
+  withPage(asAdmin({ aiModels: MODELS }), async ({ page, stub }) => {
+    const r = await openAi(page);
+    await openMore(r);
+    const reasoning = r.locator('select[name="ai.draft_reasoning"]');
+    assert.equal(await r.locator('[data-setting="ai.draft_reasoning"] label').first().textContent(), 'Reasoning for recipe drafts');
+    assert.deepEqual(await reasoning.locator('option').allTextContents(), ['As the model is set up', 'Off (enable_thinking: false)', 'Low (reasoning_effort: low)']);
+    assert.equal(await reasoning.inputValue(), 'default');
+    await reasoning.selectOption('off');
+    await save(r).click();
+    await r.locator('.cfg-saved').waitFor();
+    assert.deepEqual(stub.requests('PUT', '/api/settings')[0].body.set, { 'ai.draft_reasoning': 'off' });
+  }));
 
 test('field tests: each model has its own Test; the line at the end says which features are ready, which are not, which are not tested', () =>
   withPage(withPictures({ 'ai.vision_model': 'my-model', 'ai.base_url_fallback': 'http://ai2.example.org:8080/v1' }), async ({ page, stub }) => {
@@ -661,6 +685,21 @@ test('test picture: a hosted provider is named as charging; a failure says why; 
     assert.equal(tests(stub).length, 1, 'nothing more was sent');
   }));
 
+test('test picture: the button does not move when the picture models are listed as the part comes into view', () =>
+  withPage(withPictures({ 'ai.picture_gen.base_url': 'http://paint.example.org/v1', 'ai.picture_gen.model': 'my-model' }), async ({ page, stub }) => {
+    const r = await openAi(page);
+    await ready(page);
+    const asked = () => asks(stub).filter((b) => b.list_only && b.kind === 'pictures').length;
+    // how far the button is below the top of its part
+    const place = () => picPart(r).evaluate((d) => Math.round(d.querySelector('.cfg-picture-make button').getBoundingClientRect().top - d.getBoundingClientRect().top));
+    assert.equal(asked(), 0, 'the part is below the screen: its list is not read yet');
+    const before = await place();
+    await makePicture(r).scrollIntoViewIfNeeded();
+    await ready(page, 1);
+    assert.equal(asked(), 1);
+    assert.equal(await place(), before, 'the status line had its room before it had its text');
+  }));
+
 for (const colorScheme of ['light', 'dark']) {
   test(`field tests a11y (${colorScheme}): answers under the fields, a changed field, the summary, a test picture`, () =>
     withPage({ ...withPictures({ 'ai.vision_model': 'my-model', 'ai.picture_gen.base_url': 'http://paint.example.org/v1', 'ai.picture_gen.model': 'my-model' }), colorScheme }, async ({ page }) => {
@@ -672,6 +711,9 @@ for (const colorScheme of ['light', 'dark']) {
       await result(r, 'ai.vision_model').locator('.banner', { hasText: 'The test failed' }).waitFor();
       await field(r, 'ai.model').fill('my-vision-model');
       await result(r, 'ai.model').locator('.cfg-untested').waitFor();
+      // the picture models are listed once their part is in view; the click waits for that
+      await makePicture(r).scrollIntoViewIfNeeded();
+      await ready(page, 1);
       await makePicture(r).click();
       await madeResult(r).locator('img').waitFor();
       await summary(r).locator('.cfg-not-ready').waitFor();

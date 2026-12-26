@@ -350,6 +350,18 @@ pub async fn list_get(conn: &mut Conn, id: Uuid, lock: bool) -> AppResult<Option
     Ok(on_conn!(conn, |c| sqlx::query(q).bind(id.to_string()).fetch_optional(&mut *c).await?.as_ref().map(list_row)))
 }
 
+/// The lists that are not archived and hold a recipe built from this plan entry (a top-level
+/// recipe with this `plan_entry_id`), the default first, then by name.
+pub async fn lists_with_plan_entry(conn: &mut Conn, entry: &str) -> AppResult<Vec<ListRow>> {
+    let text = format!(
+        "SELECT {LIST_COLS} FROM {{list}} WHERE archived_at IS NULL \
+         AND id IN (SELECT list_id FROM {{list_recipe}} WHERE plan_entry_id = $1 AND parent_id IS NULL) \
+         ORDER BY is_default DESC, lower(name), created_at"
+    );
+    let q = sql(conn.backend(), &text);
+    Ok(on_conn!(conn, |c| sqlx::query(q).bind(entry).fetch_all(&mut *c).await?.iter().map(list_row).collect()))
+}
+
 /// The id of the default list.
 pub async fn default_list_id(conn: &mut Conn) -> AppResult<Option<Uuid>> {
     let q = sql(conn.backend(), "SELECT id FROM {list} WHERE is_default");

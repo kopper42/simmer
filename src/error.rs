@@ -54,6 +54,11 @@ pub enum AppError {
     /// (`expired` or `changed`) and `preview`, a fresh preview to show instead.
     #[error("{message}")]
     PreviewExpired { message: String, details: Box<Map<String, Value>> },
+    /// A write that needs the caller to choose first (409 `choice_needed`): a shift of the meal
+    /// plan that would carry meals past a free day. `details` is added to the error object
+    /// (for the shift: `reason`, `free_day`, `before`, `after`).
+    #[error("{message}")]
+    ChoiceNeeded { message: String, details: Box<Map<String, Value>> },
     /// Update/delete without an expected revision while `REQUIRE_REVISION` is on (428).
     #[error("{0}")]
     RevisionRequired(String),
@@ -145,6 +150,7 @@ impl AppError {
             AppError::NotFound(_) => "not_found",
             AppError::Conflict(_) | AppError::StaleWrite { .. } | AppError::SetConflict { .. } => "conflict",
             AppError::PreviewExpired { .. } => "preview_expired",
+            AppError::ChoiceNeeded { .. } => "choice_needed",
             AppError::RevisionRequired(_) => "revision_required",
             AppError::IdempotencyMismatch { .. } => "idempotency_key_reused",
             AppError::OutcomeUnknown { .. } => "outcome_unknown",
@@ -171,7 +177,7 @@ impl AppError {
         match self {
             AppError::BadRequest(_) | AppError::BadRequestWith { .. } => StatusCode::BAD_REQUEST,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
-            AppError::Conflict(_) | AppError::StaleWrite { .. } | AppError::SetConflict { .. } | AppError::PreviewExpired { .. } => StatusCode::CONFLICT,
+            AppError::Conflict(_) | AppError::StaleWrite { .. } | AppError::SetConflict { .. } | AppError::PreviewExpired { .. } | AppError::ChoiceNeeded { .. } => StatusCode::CONFLICT,
             AppError::RevisionRequired(_) => StatusCode::PRECONDITION_REQUIRED,
             AppError::IdempotencyMismatch { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::OutcomeUnknown { .. } | AppError::NotSaved { .. } => StatusCode::BAD_GATEWAY,
@@ -235,7 +241,7 @@ impl AppError {
                     e.extend(m);
                 }
             }
-            AppError::SetConflict { details, .. } | AppError::PreviewExpired { details, .. } | AppError::BadRequestWith { details, .. } => {
+            AppError::SetConflict { details, .. } | AppError::PreviewExpired { details, .. } | AppError::ChoiceNeeded { details, .. } | AppError::BadRequestWith { details, .. } => {
                 e.extend(details.as_ref().clone());
             }
             AppError::IdempotencyMismatch { operation_id, .. } => {

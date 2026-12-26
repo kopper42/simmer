@@ -92,14 +92,12 @@ impl CatFile {
 
     fn start_with(dir: &Path, config: &[&str]) -> AppResult<Self> {
         use std::process::Stdio;
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.arg("-C").arg(dir);
+        let mut cmd = crate::git::command(Some(dir));
         for c in config {
             cmd.args(["-c", c]);
         }
         let mut child = cmd
             .args(["cat-file", "--batch"])
-            .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -506,15 +504,10 @@ impl BlobPool {
             use std::process::Stdio;
             let _permit = self.streams.clone().acquire_owned().await.map_err(|_| AppError::Internal("blob pool closed".into()))?;
             SPAWNS.fetch_add(1, Ordering::Relaxed);
-            let mut child = tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(&self.dir)
+            let mut child = crate::git::command(Some(&self.dir))
                 .args(["cat-file", "blob", sha])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| AppError::Git(format!("cannot run git: {e}")))?;
             let mut out = child.stdout.take().ok_or_else(|| AppError::Git("no stdout for git cat-file".into()))?;
@@ -545,15 +538,10 @@ impl BlobPool {
         let work = async {
             let permit = self.streams.clone().acquire_owned().await.map_err(|_| AppError::Internal("blob pool closed".into()))?;
             SPAWNS.fetch_add(1, Ordering::Relaxed);
-            let mut child = tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(&self.dir)
+            let mut child = crate::git::command(Some(&self.dir))
                 .args(["cat-file", "blob", sha])
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| AppError::Git(format!("cannot run git: {e}")))?;
             let mut out = child.stdout.take().ok_or_else(|| AppError::Git("no stdout for git cat-file".into()))?;

@@ -9,12 +9,13 @@
 //    repository) and, when the page came through an HTTPS proxy, one tick box for its address.
 //    A choice the environment has made already is not asked: it is one line that says so. On a
 //    server whose database and store are both set by variables only the password is left.
-//    A tick box adds the sample recipes (`samples` of finish): ticked for a new repository on
-//    this server, unticked when the repository has recipes already or the store is a git server. A
-//    second tick box, unticked, switches on shopping lists (`shopping.enabled = true` in `set`), and
-//    a third, unticked, the meal plan (`meal_plan.enabled = true`); each is not shown when a
-//    variable gives that setting. "Finish setup" sends it all
-//    (POST /api/setup/finish).
+//    Under "Features" are three tick boxes: shopping lists (`shopping.enabled = true` in `set`)
+//    and the meal plan (`meal_plan.enabled = true`), both ticked, and "Use AI features"
+//    (`ai.enabled`), unticked, which is the AI step's own panel: ticked, it opens the provider,
+//    the address, the key and the models here. Each is not shown when a variable gives that
+//    setting. A tick box adds the sample recipes (`samples` of finish): ticked for a new
+//    repository on this server, unticked when the repository has recipes already or the store is
+//    a git server. "Finish setup" sends it all (POST /api/setup/finish).
 // 3. "More options" opens the same settings as steps, listed as a menu on the left in which
 //    every step can be opened at any time, in this order: how the server is reached,
 //    who may do what, the administrator's password, the database, the recipe store, the AI
@@ -262,11 +263,12 @@ export async function showSetup(main, opts) {
         el('div', { class: 'hint', id: `${id}-hint` },
           'Twelve recipes to explore the app with. They are tagged sample, so you can find them again later.', note));
     }
-    // shopping lists: unticked; ticked, finishing writes `shopping.enabled = true`. Not offered when
-    // a variable gives the setting, which setup then cannot change.
+    // shopping lists: ticked, and finishing then writes `shopping.enabled = true`; unticked,
+    // nothing is sent and the server leaves them off. Not offered when a variable gives the
+    // setting, which setup then cannot change.
     const SHOP = 'shopping.enabled';
     const canShop = !!model.field(SHOP) && model.canEdit(SHOP);
-    let wantShopping = false;
+    let wantShopping = true;
     const shoppingBoxes = [];
     function shoppingField(id) {
       if (!canShop) return null;
@@ -282,7 +284,7 @@ export async function showSetup(main, opts) {
     // the meal plan: the same as the shopping lists, with `meal_plan.enabled`
     const PLAN = 'meal_plan.enabled';
     const canPlan = !!model.field(PLAN) && model.canEdit(PLAN);
-    let wantPlan = false;
+    let wantPlan = true;
     const planBoxes = [];
     function planField(id) {
       if (!canPlan) return null;
@@ -310,6 +312,18 @@ export async function showSetup(main, opts) {
       part.el = el('section', { class: 'setup-part', 'aria-labelledby': `setup-quick-${part.id}`, dataset: { part: part.id } },
         el('h2', { id: `setup-quick-${part.id}` }, part.title), part.slot);
     }
+    // "Features": shopping lists, the meal plan and the AI switch. The AI switch is the AI
+    // step's panel, which stands here while the quick screen is shown (place()).
+    const AI = 'ai.enabled';
+    const aiOnQuick = !!model.field(AI) && model.canEdit(AI);
+    const aiSlot = aiOnQuick ? el('div', { class: 'setup-step-body setup-ai', dataset: { part: 'ai' } }) : null;
+    const quickShopping = shoppingField('setup-quick-shopping'), quickPlan = planField('setup-quick-meal-plan');
+    const features = quickShopping || quickPlan || aiSlot
+      ? el('section', { class: 'setup-part setup-features', 'aria-labelledby': 'setup-quick-features', dataset: { part: 'features' } },
+        el('h2', { id: 'setup-quick-features' }, 'Features'), quickShopping, quickPlan, aiSlot)
+      : null;
+    /** Whether the step's panel stands on the quick screen. */
+    const onQuick = (id) => parts.some((x) => x.id === id) || (id === 'ai' && aiOnQuick);
     const fixedLines = [
       askDatabase || !model.field(D) ? null : el('li', { dataset: { fixed: 'database' } }, el('strong', {}, 'Database: '), `${envNote(D)}.`),
       askStore || !model.field(U) ? null : el('li', { dataset: { fixed: 'store' } }, el('strong', {}, 'Recipe store: '),
@@ -338,11 +352,10 @@ export async function showSetup(main, opts) {
         reach.plain ? plainHttpWarning() : null,
         parts.map((x) => x.el),
         proxyLine,
+        features,
         samplesField('setup-quick-samples'),
-        shoppingField('setup-quick-shopping'),
-        planField('setup-quick-meal-plan'),
         fixedLines.length ? el('ul', { class: 'setup-fixed', 'aria-label': 'Already set' }, fixedLines) : null,
-        el('p', { class: 'cfg-note muted' }, 'The database and the recipe store cannot be changed here after setup. Who may do what, the AI features, MCP and logging in with a directory are under "More options", and in Settings afterwards.'),
+        el('p', { class: 'cfg-note muted' }, 'The database and the recipe store cannot be changed here after setup. Who may do what, what the AI is used for, MCP and logging in with a directory are under "More options", and in Settings afterwards.'),
         quickErr,
         el('div', { class: 'btn-row setup-actions' }, moreOptions, quickFinish)));
 
@@ -351,6 +364,7 @@ export async function showSetup(main, opts) {
     function place() {
       for (const st of steps) if (st.panel) st.body.append(st.panel.el);
       if (mode === 'quick') for (const part of parts) part.slot.append(stepOf(part.id).panel.el);
+      if (mode === 'quick' && aiSlot) aiSlot.append(stepOf('ai').panel.el);
     }
     function showQuick({ focus = true } = {}) {
       mode = 'quick';
@@ -395,11 +409,13 @@ export async function showSetup(main, opts) {
       const s = steps.find((x) => x.panel && x.panel.el.querySelector(`[data-setting="${CSS.escape(key)}"]`));
       if (!s) return false;
       // on the quick screen when the setting is asked there, else on its step
-      if (mode === 'quick' && !parts.some((x) => x.id === s.id)) showFull(steps.indexOf(s), { focus: false });
+      if (mode === 'quick' && !onQuick(s.id)) showFull(steps.indexOf(s), { focus: false });
       else if (mode === 'full') go(steps.indexOf(s), { focus: false });
       const node = s.panel.el.querySelector(`[data-setting="${CSS.escape(key)}"]`);
       openAround(node);
       for (let p = node; p && p !== s.panel.el; p = p.parentElement) if (p.hidden) p.hidden = false;
+      // a setting the quick screen leaves out of a panel it shows (what the AI is used for)
+      if (mode === 'quick' && !node.getClientRects().length) showFull(steps.indexOf(s), { focus: false });
       if (model.setError(key, message)) return true;
       const errBox = mode === 'quick' ? quickErr : s.errBox;
       setKids(errBox, banner({ kind: 'error', message, focusable: true }));
@@ -412,8 +428,9 @@ export async function showSetup(main, opts) {
     function validateAll() {
       if (mode === 'quick') {
         for (const part of parts) if (!stepOf(part.id).panel.validate()) return false;
+        if (aiOnQuick && !stepOf('ai').panel.validate()) return false;
         // what is not on the quick screen is as the server suggests unless the steps changed it
-        const other = steps.find((st) => st.panel && !parts.some((x) => x.id === st.id) && !st.panel.validate());
+        const other = steps.find((st) => st.panel && !onQuick(st.id) && !st.panel.validate());
         if (!other) return true;
         showFull(steps.indexOf(other), { focus: false });
         other.panel.validate();
@@ -445,7 +462,7 @@ export async function showSetup(main, opts) {
         first.clear(); again.clear(); model.clearSecrets();
         code = null;
         wizard = null;
-        showDone(done || {});
+        showDone(done || {}, { ai: model.field(AI) ? model.get(AI) === true : null });
       } catch (e) {
         setBusy(btn, false);
         if (e.handled) return;
@@ -486,7 +503,7 @@ export async function showSetup(main, opts) {
   }
 
   // ---- the end -------------------------------------------------------------------------------
-  function showDone(done) {
+  function showDone(done, chosen = {}) {
     const mcp = done.mcp || {};
     const login = done.login || {};
     const pending = Array.isArray(done.restart_pending) ? done.restart_pending : [];
@@ -503,6 +520,8 @@ export async function showSetup(main, opts) {
           mcp.token_generated ? ' An access token was made. Once you are logged in, you find it in the menu under "Connect an AI assistant".' : ' No new access token was made.') : null,
         done.shopping && done.shopping.enabled === true ? el('li', { dataset: { report: 'shopping' } }, 'Shopping lists are on. Who may use them is in Settings, under "Who may do what".') : null,
         done.meal_plan && done.meal_plan.enabled === true ? el('li', { dataset: { report: 'meal-plan' } }, 'The meal plan is on. Who may use it is in Settings, under "Who may do what".') : null,
+        chosen.ai === true ? el('li', { dataset: { report: 'ai' } }, 'The AI features are on.')
+          : chosen.ai === false ? el('li', { dataset: { report: 'ai' } }, 'The AI features are off. You can switch them on in Settings, under "AI features".') : null,
         samplesLine(done.samples)),
       pending.length ? banner({ kind: 'warn', role: null, title: 'Restart the server to finish', message: ['These settings are saved and apply after the server is restarted: ', el('code', {}, pending.join(', ')), '. Until then the server keeps running as it was started.'] }) : null,
       warnings.length ? el('div', { class: 'setup-warnings' }, el('h2', {}, 'Notes from the server'), el('ul', {}, warnings.map((w) => el('li', {}, say(w))))) : null,

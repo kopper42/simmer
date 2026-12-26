@@ -16,10 +16,10 @@ these levels (section 6).
 |---|---|
 | `read` | Reading: the recipe list and search, a recipe, its `.cook` file, pictures, tags, categories, ingredients, the filter counts, the export, the sync status, a recipe's history (its versions and their changes), the live preview of unsaved text, and plain (linear) scaling. |
 | `add` | Creating a recipe. File import follows it (JSON, upload, an https git address, web addresses). A folder on the server and a git repository over ssh or on the server's disk also need the administrator role (below). |
-| `modify` | Changing a recipe, restoring an earlier version of it included. Tags and categories (create, rename, merge, delete, assign), tag groups, pictures (upload), ingredient rename and merge, giving a recipe an id, moving tag definitions into the repository and asking for a re-index follow it. |
+| `modify` | Changing a recipe, restoring an earlier version of it included. Tags and categories (create, rename, merge, delete, assign), tag groups, pictures (upload), ingredient rename and merge, giving a recipe an id, moving tag definitions into the repository and asking for a re-index follow it. A full re-index (`POST /api/sync` with `full`) needs the administrator role as well. |
 | `remove` | Deleting a recipe. |
 | `note` | Adding a note to a recipe. |
-| `ai` | Using the AI features at all: Ask, smart scaling, recipe drafts, pictures made by AI. Whether a feature is set up is a separate matter; this group says who may use the ones that are. |
+| `ai` | Using the AI features at all: Ask, smart scaling, recipe drafts, pictures made by AI, suggestions for the meal plan. Whether a feature is set up is a separate matter; this group says who may use the ones that are. |
 | `admin` | Administration: ending sessions, the MCP connection details, giving every recipe an id, the density cache of weight conversion. |
 | `shopping_read` | Seeing the shopping lists, the staples and the aisles ([SHOPPING_LISTS.md](SHOPPING_LISTS.md)). |
 | `shopping_write` | Changing the shopping lists: their lines, ticks, the recipes on a list, creating and archiving lists, the staples, the aisles and their order, a food's aisle. |
@@ -38,8 +38,30 @@ The two meal plan groups apply only while the meal plan is on (`[meal_plan] enab
 off, every endpoint under `/api/meal-plan` answers 403 `feature_off` with `"feature": "meal_plan"`,
 whatever the levels say. Like the lists, the plan belongs to the household: everyone with the
 group sees and changes the same plan. Of those endpoints the reads (`GET`) need `meal_plan_read`
-and every other one `meal_plan_write`. The plan does not need shopping lists, and they do not need
-the plan.
+and every other one `meal_plan_write`, except the suggestions (below). The plan does not need
+shopping lists, and they do not need the plan.
+
+**Suggestions for the plan send recipes to the AI.** "Suggest meals for free days…" sends the
+AI provider, which can be an outside service, the titles, tags, times and servings of up to 60
+recipes of the collection, what is planned on the days on screen (notes included) and the
+recipes on the shelf, the person's own words and what they want to use up. Nothing is written to
+the plan until a person keeps a suggestion. It needs `meal_plan_read`, `meal_plan_write`, `read`
+and `ai`, and the switch `[ai.features] plan_suggest`. Dishes that are not in the collection
+(`new_dishes`, `only_new_dishes`) also need `add` and `modify` and the drafts switch, because such a dish is kept
+as a draft that is saved as a new recipe (`POST /api/recipes/draft` with `source: "dish"`, which
+needs `add` and `ai` like every AI draft).
+
+**The calendar feed is the exception** ([MEAL_PLAN.md](MEAL_PLAN.md) 14.7). Its file,
+`GET /api/meal-plan/feed/<token>.ics`, needs no access group and no login: a calendar app cannot
+log in, so the token in the address is the credential. A wrong token, the feed off
+(`[meal_plan] feed_enabled`) or the plan off answer 404, never 403 `feature_off`. Whoever has the
+address reads the plan. Reading the address for the dialog (`GET /api/meal-plan/feed`) needs
+`meal_plan_read`; replacing it (`POST /api/meal-plan/feed/replace`) needs the administrator role.
+
+**Who keeps access through the feed.** There is one address for the household. A person who loses
+`meal_plan_read`, or whose account is removed, keeps the plan in their calendar until an
+administrator replaces the address in Settings, Meal plan. Switching the feed off stops it for
+everyone at once; switching it on again brings the same address back.
 
 **The day on a shopping list built from the plan belongs to the list.** When a list is built from
 the plan, each recipe on it keeps the day it is planned for. That day is part of the list:
@@ -47,6 +69,15 @@ everyone who may see the list sees it (`shopping_read`), also without `meal_plan
 after the plan is switched off. It is in the copy the browser keeps of a list for use without a
 connection. It goes to nobody else: the apps a list is linked to get its lines, not the days.
 Building the list from the plan needs `shopping_write` and `meal_plan_read`, and both switches on.
+
+**Home's Ask carries the plan to the AI provider.** With the plan on, Ask on Home
+(`POST /api/ask`, group `ai`) sends the plan with every question of someone who also has
+`meal_plan_read`: the shelf and the days from the day before the asker's day to two weeks after
+it, with servings, ticks and the text of notes ("Dinner at Anna's"). This holds for every question
+asked there, also one about converting cups, and the AI provider can be an outside service.
+`meal_plan_read` is checked before any of the plan is read; without it, or with the plan off, the
+model gets no plan. The page sends its own day with the question; without one no plan is sent.
+Ask only reads the plan ([MEAL_PLAN.md](MEAL_PLAN.md) 14.6).
 
 Some endpoints need more than one group:
 
@@ -56,6 +87,7 @@ Some endpoints need more than one group:
 | Draft a recipe (`POST /api/recipes/draft`) | `add`; a draft that needs the AI (pasted text, pictures, video, a page without recipe data) also needs `ai` |
 | Import from web addresses (`POST /api/backup/import/urls`) | `add`; an address that needs the AI (a video, a page without recipe data) is read only with `ai`, and is a failed item of the batch without it |
 | Make a picture with AI (`POST /api/images/generate`; its job: `GET` and `DELETE /api/images/generate/{job}`) | `modify` and `ai` |
+| Suggest meals for the plan (`POST /api/meal-plan/suggest`; its job: `GET` and `DELETE /api/meal-plan/suggest/{job}`) | `meal_plan_read`, `meal_plan_write`, `read` and `ai`; with `new_dishes` or `only_new_dishes` also `add` and `modify` |
 | Smart scaling (`POST /api/recipes/{id}/scale` with `mode: "ai"`), and the density lookup of weights (`lookup: true`) | `read` and `ai` |
 | What became of a change (`GET /api/operations/{id}`) | any one of `add`, `modify`, `remove`, `note` |
 
@@ -63,11 +95,48 @@ A few endpoints belong to no group:
 
 - **Always reachable**, whatever the levels: the page (`/`) and its files (`/assets/...`),
   `/health`, `/ready`, `/api/version`, `POST /api/login`, `POST /api/logout` and `GET /api/me`.
-  A login page needs exactly these.
+  A login page needs exactly these. What two of them tell a visitor who is not logged in is
+  listed below ([What anyone can read](#what-anyone-can-read)).
 - **The user's own account** (`PUT /api/me/password`): needs a login
   in every setting.
 - **The push webhook** (`POST /api/webhooks/forgejo`): the git server signs it; it is not a
   visitor's request.
+
+### What anyone can read
+
+`GET /api/version` and `GET /api/me` answer everyone, in every preset, `private` included: the
+page reads them before anybody has logged in, to show the footer and the login form. Anyone
+who can reach the server can therefore read, without a login:
+
+- **`GET /api/version`:** the program's `name`, `version`, `commit`, `commit_short`, `dirty`
+  and `build_time`; `repo`, the repository's owner/name as set in `storage.repo_full_name`
+  (empty when unset); `branch` (`storage.repo_branch`); and `recipes_dir`
+  (`storage.recipes_subdir`, `/` when unset). The git address of the repository, its host,
+  user and key are **not** in it.
+- **`GET /api/me`** (for a visitor who is not logged in `uid` and `csrf` are null and
+  `admin` and `local` false):
+  - `access`: the `preset`, every group's `levels`, and `login` (whether anybody can log in);
+    `can`: what a visitor without a login may do, one true/false per group.
+  - `login`: which login methods work, `local` and `ldap` (true/false; never the directory's
+    address or names).
+  - `mcp`: `mode` (`off`, `read-only` or `read-write`), `token` (whether a shared access token
+    exists, never the token), `oidc` (whether assistants can sign in) and `connect` (false
+    without a login).
+  - which features are switched on and their limits: `ai` (one true/false per AI feature),
+    `drafts` (which draft sources work, and their size limits), `images` (picture limits and
+    types, and `generate`), `shopping` (on or off, the unit hint, offline use) and
+    `meal_plan` (on or off, the first day of the week). Model names and AI addresses are not
+    in it.
+
+None of this lets anyone in, but it tells a stranger what the server is, which release it
+runs, the name of the recipe repository and how logging in works. The two answers are not
+trimmed for visitors on purpose, and no setting hides them. An operator who minds should
+keep the server away from people who should not know this: reachable on the home network
+only, or behind a proxy that asks for a login of its own before it passes anything on
+([HTTPS_ROLLOUT.md](HTTPS_ROLLOUT.md)). Leaving `storage.repo_full_name` unset keeps the
+repository's name out of `/api/version` (it also switches the push webhook off). When
+sign-in for MCP clients is on, the documents under `/.well-known/oauth-protected-resource`
+are open too and name the sign-in provider ([MCP.md](MCP.md#sign-in-with-an-oidc-provider)).
 
 ## 2. Levels
 
@@ -195,7 +264,7 @@ model, which the visitor may not use. The batch itself is not refused.
                 "shopping_read": "user", "shopping_write": "user", "meal_plan_read": "user", "meal_plan_write": "user" }
   },
   "shopping": { "enabled": false, "unit_hint": "off", "offline": false },
-  "meal_plan": { "enabled": false, "week_start": "monday" }
+  "meal_plan": { "enabled": false, "week_start": "monday", "feed_enabled": false }
 }
 ```
 
@@ -208,7 +277,8 @@ are on (`enabled`), which units they prefer (`unit_hint`: `off`, `metric` or `us
 the browser may keep them for use without the server (`offline`: `[shopping] offline` and the
 lists both on; docs/SHOPPING_LISTS.md section 8a); the two shopping groups in `can` say whether
 this visitor may use them. `meal_plan` says whether the meal plan is on (`enabled`) and the
-first day of its week (`week_start`: `monday`, `sunday` or `saturday`); the two meal plan groups
+first day of its week (`week_start`: `monday`, `sunday` or `saturday`) and whether its calendar
+feed is on (`feed_enabled`: `[meal_plan] feed_enabled` and the plan both on); the two meal plan groups
 in `can` say whether this visitor may see and change it. The fields that were there
 before (`uid`, `csrf`, `admin`, `drafts`, `images`) are unchanged.
 
@@ -318,6 +388,7 @@ the page only avoids offering what would be refused.
 | Delete (a recipe's "More actions") | `can.remove` |
 | "Add a note" | `can.note` |
 | Ask (on a recipe and on the home page) | `ai.ask` and `can.ai` |
+| The Today line on Home (today's meals from the plan) | `meal_plan.enabled`, `meal_plan.home_today` and `can.meal_plan_read` |
 | Substitute action on an ingredient row (a recipe page; opens Ask) | `ai.ask` and `can.ai` |
 | "Smart (AI)" in the Scale sheet (linear scaling is always there) | `ai.smart_scale` and `can.ai` |
 | The "By weight" toggle at a recipe's Ingredients (shown when the detail's `weighable` is true, or `weighable_small` with small amounts chosen) | always; its "Look up with AI" needs `ai.smart_scale` and `can.ai` |
@@ -325,6 +396,9 @@ the page only avoids offering what would be refused.
 | Adding from pasted text or from a picture, reading a video link | `ai.drafts` and `can.ai` (and `can.add`) |
 | "Create with AI" in the editor, "Create a picture with AI" on a recipe | `ai.picture_gen`, `can.ai` and `can.modify` |
 | Ending sessions (Library) | `can.admin` |
+| "Calendar feed…" in the meal plan's More menu | `meal_plan.feed_enabled` and `can.meal_plan_read` |
+| The choice "Suggest" (new dishes) in the meal plan's Suggest dialog, and "Make a draft" on a new dish | what the dialog needs, and `ai.drafts`, `can.add` and `can.modify` |
+| "Replace the address" (Settings, Meal plan) | the administrator role |
 
 A page that needs a group the visitor lacks sends them to the login when logging in would help
 (the level is `user` or `admin`, a login method exists and nobody is logged in), and back to

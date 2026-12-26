@@ -152,7 +152,7 @@ in the config file by hand and needs a restart; the settings API lists those und
 | `access` | `access.preset`, `access.read`, `access.add`, `access.modify`, `access.remove`, `access.note`, `access.ai`, `access.admin`, `access.shopping_read`, `access.shopping_write` | at setup and later, live |
 | `database` | `database.url` (secret) | at setup only |
 | `store` | `storage.repo_url`, `storage.repo_branch`, `storage.ssh_key`, `storage.known_hosts`, `storage.recipes_subdir`, `storage.author_name`, `storage.author_email` | at setup only |
-| `ai` | `ai.enabled`, `ai.base_url`, `ai.base_url_fallback`, `ai.model`, `ai.vision_model`, `ai.api_key` (secret), `ai.features.ask`, `ai.features.smart_scale`, `ai.features.drafts`, `ai.features.picture_gen`, `ai.features.shopping`, `ai.picture_gen.base_url`, `ai.picture_gen.model`, `ai.picture_gen.api_key` (secret) | at setup and later, live |
+| `ai` | `ai.enabled`, `ai.base_url`, `ai.base_url_fallback`, `ai.model`, `ai.vision_model`, `ai.api_key` (secret), `ai.draft_reasoning`, `ai.features.ask`, `ai.features.smart_scale`, `ai.features.drafts`, `ai.features.picture_gen`, `ai.features.shopping`, `ai.picture_gen.base_url`, `ai.picture_gen.model`, `ai.picture_gen.api_key` (secret) | at setup and later, live |
 | `mcp` | `mcp.mode`, `mcp.allowed_origins` | at setup and later, live |
 | `mcp_oidc` | `mcp.oidc.enabled`, `mcp.oidc.provider`, `mcp.oidc.issuer`, `mcp.oidc.resource`, `mcp.oidc.scope_read`, `mcp.oidc.scope_write`, `mcp.oidc.scopes_advertised`, `mcp.oidc.groups_claim`, `mcp.oidc.group_read`, `mcp.oidc.group_write`, `mcp.oidc.username_claim`, `mcp.oidc.shared_token`, `mcp.oidc.audience`, `mcp.oidc.require_at_jwt`, `mcp.oidc.tls_ca` | at setup and later, live; the other `mcp.oidc.*` keys are in no group ([MCP.md](MCP.md#sign-in-with-an-oidc-provider)) |
 | `ldap` | `auth.ldap.url`, `auth.ldap.name_pattern`, `auth.ldap.bind_dn`, `auth.ldap.bind_password` (secret), `auth.ldap.user_base`, `auth.ldap.user_filter`, `auth.ldap.allowed_group`, `auth.ldap.allowed_users`, `auth.ldap.admin_group`, `auth.admin_users`, `auth.ldap.tls_ca`, `auth.recheck_secs` | at setup and later, live |
@@ -346,10 +346,16 @@ the `shared` preset, AI off and MCP off.
 ([BACKUP.md](BACKUP.md#sample-recipes)). The screen ticks it when `existing.repository` of the
 state is false and the recipe store is on this server; a git store may hold recipes already,
 so there the box starts unticked.
-Shopping lists are off unless `set` names `shopping.enabled = true`. The screen offers them as a
-tick box, "Shopping lists", that starts unticked and is not shown when a variable gives
-`shopping.enabled`. Nothing else turns them on: a server that was set up before they existed,
-or that is upgraded, keeps them off until an administrator switches them on in Settings.
+Shopping lists are off unless `set` names `shopping.enabled = true`, and the meal plan is off
+unless it names `meal_plan.enabled = true`. The quick screen offers both under "Features" as
+tick boxes, "Shopping lists" and "Meal plan", that start ticked; a box is not shown when a
+variable gives its setting, and an unticked box sends nothing. Only the screen turns them on:
+a finish call without these keys, a server that was set up before they existed and a server
+that is upgraded all keep them off until an administrator switches them on in Settings.
+The third box under "Features" is "Use AI features" (`ai.enabled`), unticked, with one line of
+what it is for and the rest behind "What does AI add?". Ticked, it opens the provider, the
+address, the key and the models on the quick screen, and Finish asks for the address and the
+model. What the AI is used for (`ai.features.*`) stays on its step under "More options".
 
 What happens, in order:
 
@@ -487,8 +493,9 @@ or `{}` for the store the server is set to use. `branch` defaults to `main`. `ss
 `known_hosts` are paths of files on the server; the key itself is never sent. A path with
 white space, `%`, `${`, a quote or a backslash in it, or one that starts with `~` or `-`, is 400
 (ssh would read it as something else); the message starts with the field's name. The test
-runs git and ssh as the server does, but without the service account's git configuration
-and without any ssh configuration file.
+runs git and ssh as the server does: without the service account's git configuration and
+without any ssh configuration file. The token of an https store (`storage.https_token_file`) is
+given only to the server of `storage.repo_url`, whatever address is tested.
 
 Accepted addresses: `ssh://`, `user@host:path`, `file://` and `http(s)://` without a
 password. Anything else is 400. A `file://` address is a repository on the server's own
@@ -714,7 +721,7 @@ ordinary users, and `access.admin = off` does not close them.
        "model": null, "vision_model": null,
        "pictures": true, "picture_model": null,
        "picture_path": "images", "picture_models_path": "images/models",
-       "key_check_path": "key", "quirks": [], "picture_quirks": []}
+       "key_check_path": "key", "models_headers": {}, "quirks": [], "picture_quirks": []}
     ],
     "file": "/data/ai-providers.toml",
     "file_found": false,
@@ -739,6 +746,8 @@ ordinary users, and `access.admin = off` does not close them.
   `picture_models_path` are where, below the address, when it is not at the OpenAI paths
   (`null`: `images/generations` and `models`). `key_check_path` is where, below the address,
   the Test buttons check the key (`null`: the key is not checked on its own).
+  `models_headers` holds the headers sent with the request for the list of models, besides
+  the key (`{}`: none).
   `quirks` names the request fields the AI client leaves out for that address
   (`no_temperature`, `no_response_format`), and `picture_quirks` the fields of the picture
   request the picture client leaves out for that address (`no_size`, `no_response_format`;
@@ -884,6 +893,7 @@ Live (a change through `PUT /api/settings` applies with the next request):
 | `access.preset` and the levels | the gate of every route; `can` and `access` of `GET /api/me` |
 | `ai.enabled`, `ai.features.*` | every AI endpoint and MCP tool; `ai`, `drafts`, `images.generate` of `GET /api/me` |
 | `ai.base_url`, `ai.base_url_fallback`, `ai.model`, `ai.vision_model`, `ai.api_key` | the text-model client, rebuilt when one of them changes |
+| `ai.draft_reasoning` | the reasoning field of the next recipe-draft request; the text-model client and its one inference slot stay |
 | `ai.picture_gen.base_url`, `.model`, `.api_key` | the picture-model client, rebuilt when one of them changes |
 | `mcp.mode`, `mcp.allowed_origins` | the guard of `/mcp` and the tools offered; `mcp` of `GET /api/me`; the connection dialog |
 | the keys of `mcp_oidc` | the gate of `/mcp`, the metadata documents, the connection dialog, `mcp` of `GET /api/me`, the token endpoints. The token validator is rebuilt when one of them changes: its key cache and its memory of tokens seen start empty |

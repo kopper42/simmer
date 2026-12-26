@@ -1,5 +1,5 @@
-/* The meal plan: the week (views/meal-plan.js), its dialogs and the picker (views/meal-plan-add.js)
- * and the link in the top bar (shell.js). Tokens only. */
+/* The meal plan: the shelf and the days (views/meal-plan.js), its dialogs and the picker
+ * (views/meal-plan-add.js) and the link in the top bar (shell.js). Tokens only. */
 
 /* the top bar link: from 600px (on a phone the menu has it) */
 .topbar .plan-link[hidden] { display: none; }
@@ -14,13 +14,42 @@
 .plan-head .page-head { margin: 0; }
 .plan-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
 .plan-nav { display: flex; align-items: center; gap: var(--s2); }
+/* previous and next week: two chevrons */
+.plan-step-week { gap: 0; }
+.plan-step-week .icon + .icon { margin-left: -9px; }
 .plan-msg:empty { display: none; }
-.plan-earlier { justify-self: start; align-self: flex-start; }
+/* on a phone the list of days keeps Today of the five controls; Earlier and Later grow it */
+.plan-earlier, .plan-later { align-self: flex-start; }
+@media (max-width: 899px) { .plan-step { display: none; } }
 
-/* ---------- two weeks: one list of days on a phone, a row of seven columns per week from 900px ---------- */
-.plan-week { display: flex; flex-direction: column; gap: var(--s5); }
-.plan-row { display: flex; flex-direction: column; gap: var(--s2); }
-.plan-row-title { margin: 0; font-family: var(--font-ui); font-size: var(--fs-sm); font-weight: 600; color: var(--ink-2); }
+/* ---------- the shelf, "Sometime" (docs/MEAL_PLAN.md 14.2) ---------- */
+.plan-shelf {
+  margin-bottom: var(--s4); padding: var(--s2) var(--s3) var(--s3); border: 1px dashed var(--field-line); border-radius: var(--r);
+  display: flex; flex-direction: column; gap: var(--s2); min-width: 0;
+}
+.plan-shelf-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--s1) var(--s3); }
+.plan-shelf-title { margin: 0; font-family: var(--font-ui); font-size: var(--fs-sm); font-weight: 700; color: var(--ink-2); }
+.plan-shelf-hint { font-size: var(--fs-sm); color: var(--ink-2); }
+.plan-shelf-row { display: flex; align-items: center; gap: var(--s3); min-width: 0; }
+.plan-shelf .plan-shelf-cards { flex-direction: row; flex-wrap: wrap; gap: var(--s3); align-items: stretch; }
+.plan-shelf .plan-shelf-cards:empty { display: none; }
+.plan-shelf .plan-card { width: 200px; flex: none; }
+.plan-shelf-add { flex: none; color: var(--ink-2); }
+.plan-shelf-add-head { display: none; margin-left: auto; color: var(--ink-2); }
+.plan-shelf.is-drop-target { outline: 2px dashed var(--accent); outline-offset: 2px; background: var(--accent-soft); }
+.plan-shelf .plan-drop-line { width: 3px; height: auto; margin: 0 -1px; align-self: stretch; }
+/* on a phone the shelf scrolls sideways (its menus open as a sheet there, so nothing is cut off) */
+@media (max-width: 599px) {
+  .plan-shelf-row { align-items: stretch; }
+  .plan-shelf .plan-shelf-cards { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity; padding-bottom: var(--s1); }
+  .plan-shelf .plan-card { width: 150px; scroll-snap-align: start; }
+  .plan-shelf-head { align-items: center; }
+  .plan-shelf-add-head { display: inline-flex; }
+  .plan-shelf .plan-shelf-add.plan-add { display: none; }
+}
+
+/* ---------- the days: one list on a phone, a row of seven columns from 900px ---------- */
+.plan-week { display: flex; flex-direction: column; gap: var(--s3); }
 .plan-row-days { display: grid; gap: 0; }
 .plan-day { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s3) 0; border-top: 1px solid var(--line); }
 .plan-day-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); min-height: var(--tap); }
@@ -38,19 +67,18 @@
 .plan-add, .plan-add-head { color: var(--ink-2); }
 .plan-add-head { flex: none; }
 
-/* on a phone the days before today in this week wait behind "Earlier this week" */
 @media (max-width: 899px) {
-  .plan-week:not(.show-earlier) .plan-day.is-earlier { display: none; }
   .plan-add-head .icon + span { display: none; }
   .plan-add-head { width: var(--tap); padding: 0; justify-content: center; }
 }
 
 /* ---------- a card ---------- */
 /* no overflow: hidden here: the card's menu opens below its button and must reach past the card;
-   the picture and the link round their own corners instead */
+   the picture and the link round their own corners instead. In a list: the body, the menu, the
+   tick; the × lies over the top left corner */
 .plan-card {
   --card-r: calc(var(--r) - 1px);
-  position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--lift);
 }
 .plan-card-link { display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: center; gap: var(--s3); color: inherit; text-decoration: none; min-width: 0; border-radius: var(--card-r); }
@@ -59,18 +87,61 @@
 .plan-card-pic { width: 88px; height: 100%; min-height: 72px; aspect-ratio: auto; border-radius: var(--card-r) 0 0 var(--card-r); }
 .plan-card-body { display: flex; flex-direction: column; gap: 2px; padding: var(--s2) var(--s3); min-width: 0; }
 .plan-card-link .plan-card-body { padding-left: 0; }
+/* leftovers: the whole body is the link, its lines one under the other */
+.plan-card-body.plan-card-link { display: flex; align-items: flex-start; }
 .plan-card-title { font-family: var(--font-display); font-weight: 700; font-size: var(--fs-md); line-height: var(--lh-tight); overflow-wrap: anywhere; }
 .plan-card-meta { color: var(--ink-2); font-size: var(--fs-sm); }
 .plan-card-kind { color: var(--ink-2); font-size: var(--fs-xs); font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
 .plan-card-note { margin: 0; overflow-wrap: anywhere; }
-.plan-card-menu { align-self: center; padding-right: var(--s1); }
+.plan-card-menu { grid-column: 2; grid-row: 1; align-self: center; padding-right: var(--s1); }
+
+/* the tick: a round button, "Cooked" / "Eaten" (docs/MEAL_PLAN.md 14.3) */
+.plan-tick, .plan-card .plan-tick.btn {
+  grid-column: 3; grid-row: 1; align-self: center; margin-right: var(--s2);
+  width: 32px; height: 32px; min-width: 32px; min-height: 32px; padding: 0; border-radius: 50%;
+  border: 1.5px solid var(--field-line); background: var(--surface); color: var(--ink-2);
+}
+.plan-tick .icon { width: 16px; height: 16px; }
+.plan-card .plan-tick.btn:hover { border-color: var(--accent); color: var(--accent); background: var(--surface); }
+.plan-card .plan-tick.btn[aria-pressed="true"], .plan-tick.is-static { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+.plan-tick.is-static { display: inline-grid; place-items: center; }
+/* a larger target than it looks, on a phone */
+.plan-tick::after { content: ""; position: absolute; inset: -6px; }
+.plan-tick { position: relative; }
+/* the ×: only on the card under the pointer, or holding the keyboard focus */
+.plan-card-x, .plan-card .plan-card-x.btn {
+  position: absolute; top: 6px; left: 6px; z-index: 1; width: 28px; height: 28px; min-width: 28px; min-height: 28px; padding: 0;
+  border-radius: 50%; border: 1px solid var(--line); background: var(--surface); color: var(--ink); box-shadow: var(--lift);
+  opacity: 0; pointer-events: none;
+}
+.plan-card-x .icon { width: 14px; height: 14px; }
+.plan-card-x::after { content: ""; position: absolute; inset: -8px; }
+.plan-card-x:focus-visible, .plan-card:has(:focus-visible) .plan-card-x { opacity: 1; pointer-events: auto; }
+@media (hover: hover) { .plan-card:hover .plan-card-x { opacity: 1; pointer-events: auto; } }
+.plan-card.is-dragging .plan-card-x, .plan-drag-picture .plan-card-x { opacity: 0; }
+/* a ticked card is quieter and stays where it is */
+.plan-card.is-done { box-shadow: none; background: var(--surface-2); }
+/* the picture fades; a letter in its place keeps its contrast */
+.plan-card.is-done .plan-card-pic img { opacity: 0.55; }
+.plan-card.is-done .plan-card-title { color: var(--ink-2); }
 /* leftovers and notes add nothing to the shopping: an outline, no fill */
 .plan-card.is-leftover, .plan-card.is-note { background: transparent; border-style: dashed; border-color: var(--field-line); box-shadow: none; }
 .plan-card.is-leftover .plan-card-title { color: var(--ink-2); }
 .plan-card.is-gone { background: var(--surface-2); box-shadow: none; }
 .plan-card-gone { font-style: italic; }
 
-/* ---------- from 900px: seven columns, a row per week ---------- */
+/* ---------- a card as a tile: on the shelf always, in the days from 900px ---------- */
+.plan-shelf .plan-card { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto; align-items: end; }
+.plan-shelf .plan-card-link { grid-column: 1 / -1; grid-row: 1 / -1; grid-template-columns: 1fr; gap: 0; align-items: stretch; }
+.plan-shelf .plan-card-pic { width: 100%; height: auto; min-height: 0; aspect-ratio: 4 / 3; border-radius: var(--card-r) var(--card-r) 0 0; }
+.plan-shelf .plan-card-link .plan-card-body { padding: var(--s2) var(--s3) calc(var(--s2) + 2px); padding-right: 40px; }
+.plan-shelf .plan-card > .plan-card-body { grid-column: 1 / -1; grid-row: 1 / -1; padding-right: 40px; }
+.plan-shelf .plan-card-menu { grid-column: 2; grid-row: 2; align-self: end; padding: 0 var(--s1) var(--s1) 0; position: relative; z-index: 1; }
+/* the button form is named too: its rule above is the stronger one and would keep its right margin */
+.plan-shelf .plan-tick, .plan-shelf .plan-card .plan-tick.btn { position: absolute; top: 6px; right: 6px; margin: 0; z-index: 1; }
+.plan-shelf .plan-card-menu:has(> [aria-expanded="true"]) { z-index: 2; }
+
+/* ---------- from 900px: seven columns ---------- */
 @media (min-width: 900px) {
   .plan-week { gap: var(--s4); }
   .plan-row-days { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: var(--s3); align-items: start; }
@@ -87,17 +158,18 @@
   .plan-day-title { flex: 1; }
   .plan-add-head { display: none; }
   .plan-add { display: inline-flex; align-self: center; font-size: var(--fs-sm); }
-  .plan-earlier { display: none; }
   .plan-card { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto; align-items: end; }
   .plan-card-link { grid-column: 1 / -1; grid-row: 1 / -1; grid-template-columns: 1fr; gap: 0; align-items: stretch; }
   .plan-card-pic { width: 100%; height: auto; min-height: 0; aspect-ratio: 4 / 3; border-radius: var(--card-r) var(--card-r) 0 0; }
   .plan-card-link .plan-card-body { padding: var(--s2) var(--s3) calc(var(--s2) + 2px); padding-right: 40px; }
   .plan-card > .plan-card-body { grid-column: 1 / -1; grid-row: 1 / -1; padding-right: 40px; }
   .plan-card-menu { grid-column: 2; grid-row: 2; align-self: end; padding: 0 var(--s1) var(--s1) 0; position: relative; z-index: 1; }
+  .plan-tick, .plan-card .plan-tick.btn { position: absolute; top: 6px; right: 6px; margin: 0; z-index: 1; }
   .plan-card-title { font-size: var(--fs-md); }
-  /* the menu is wider than a column: in the first four days of a row it opens to the right of its
+  /* the menu is wider than a column: in the first four days of the row it opens to the right of its
      button, in the last three to the left, so it stays on the page */
   .plan-day:nth-child(-n+4) .plan-card-menu > .menu { right: auto; left: 0; }
+  .plan-earlier, .plan-later { display: none; }
   /* an open menu lies over the cards and menu buttons below it, those of the next row too (no day
      or row makes a stacking context of its own) */
   .plan-card-menu:has(> [aria-expanded="true"]) { z-index: 2; }
@@ -111,12 +183,14 @@
 .plan-drag-picture > .plan-card { list-style: none; transform: rotate(3deg); box-shadow: var(--lift); }
 .plan-drag-picture .plan-card-menu { visibility: hidden; }
 .plan-week.is-dragging .plan-day { transition: outline-color var(--fast) var(--ease); }
+.plan-shelf-add.plan-add { display: inline-flex; }
 .plan-day.is-drop-target { outline: 2px dashed var(--accent); outline-offset: 2px; background: var(--accent-soft); }
 .plan-drop-line { list-style: none; height: 3px; margin: -1px 0; border-radius: 2px; background: var(--accent); }
 @media (forced-colors: active) {
   .plan-drop-line { background: Highlight; }
-  .plan-day.is-drop-target { outline-color: Highlight; }
+  .plan-day.is-drop-target, .plan-shelf.is-drop-target { outline-color: Highlight; }
   .plan-today { border: 1px solid CanvasText; }
+  .plan-card .plan-tick.btn[aria-pressed="true"], .plan-tick.is-static { background: Highlight; color: HighlightText; }
 }
 @media (prefers-reduced-motion: reduce) { .plan-week.is-dragging .plan-day { transition: none; } }
 
@@ -126,6 +200,7 @@
 .plan-days-list { max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); }
 .plan-days-item { display: grid; grid-template-columns: auto 4.5em minmax(0, 1fr); align-items: center; gap: var(--s3); padding: var(--s2) var(--s3); min-height: var(--tap); border-top: 1px solid var(--line); cursor: pointer; }
 .plan-days-item:first-child { border-top: 0; }
+.plan-days-item.is-shelf .plan-days-name { font-style: italic; }
 .plan-days-item:has(input:checked) { background: var(--accent-soft); }
 .plan-days-item input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
 .plan-days-name { font-weight: 600; }
@@ -153,6 +228,35 @@
 .plan-pick-none { margin: 0; }
 .plan-pick .dialog-foot .grow { flex: 1; }
 
+/* the question after a tick (views/meal-plan-lists.js): the message on its own row, the buttons after it */
+.toast.plan-on-lists-toast { flex-wrap: wrap; row-gap: var(--s1); }
+.plan-on-lists-toast .toast-msg { flex: 1 1 calc(100% - 40px); }
+.plan-on-lists { list-style: none; margin: var(--s1) 0 0; padding: 0; display: grid; gap: var(--s1); }
+.plan-on-lists li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+
 @media print {
-  .plan-nav, .plan-build, .plan-add, .plan-add-head, .plan-card-menu, .plan-earlier { display: none; }
+  .plan-nav, .plan-build, .plan-more-menu, .plan-add, .plan-add-head, .plan-card-menu, .plan-earlier, .plan-later, .plan-card-x, .plan-tick:not([aria-pressed="true"]) { display: none; }
 }
+
+/* ---------- suggestions (views/meal-plan-suggest.js, docs/MEAL_PLAN.md 14.6) ---------- */
+/* a suggestion is not part of the plan: a dashed card without a lift, the reason and its two
+   buttons under the link */
+.plan-card.is-suggestion { grid-template-columns: minmax(0, 1fr); background: transparent; border-style: dashed; border-color: var(--accent); box-shadow: none; }
+.plan-card.is-suggestion .plan-card-kind { color: var(--accent); }
+.plan-suggest-why { margin: 0; padding: 0 var(--s3); overflow-wrap: anywhere; }
+.plan-suggest-acts { display: flex; flex-wrap: wrap; gap: var(--s2); padding: var(--s2) var(--s3) var(--s3); }
+.plan-suggest-bar:empty, .plan-pick-suggest:empty { display: none; }
+.plan-suggest-bar { margin-bottom: var(--s3); }
+.plan-suggest-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3); margin-top: var(--s4); padding: var(--s3); border: 1px dashed var(--accent); border-radius: var(--r); }
+.plan-suggest-count { margin: 0; }
+.plan-suggest-lead { margin: 0; }
+.plan-suggest-other .dialog-foot .grow { flex: 1; }
+.plan-pick-item.is-current { background: var(--surface-2); }
+/* a dish that is not in the collection: no picture and no link, the body takes the card's width */
+.plan-card-link.plan-card-dish { grid-template-columns: minmax(0, 1fr); }
+.plan-card-link.plan-card-dish .plan-card-body { padding: var(--s2) var(--s3); }
+.plan-card-link.plan-card-dish:hover .plan-card-title { text-decoration: none; }
+.plan-suggest-dishes-hint { margin: 0 0 0 calc(20px + var(--s2)); }
+@media print { .plan-card.is-suggestion, .plan-suggest-foot, .plan-suggest-bar { display: none; } }
+/* the tick boxes about the collection's recipes, while only new dishes are asked for */
+.plan-suggest-form .check.is-disabled { opacity: 0.55; }

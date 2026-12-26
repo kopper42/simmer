@@ -32,7 +32,8 @@
 #      file (lists, lines, sources, recipes on a list with the plan's day and factor, staples,
 #      stores, aisles, what was learned, settings, history, the plan entries a list declined) is
 #      in the database by its key, and that every meal plan entry of the file is there by its
-#      id, on its day, of its kind and not removed; a file without shopping lists (written
+#      id, on its day (or on the shelf), of its kind, ticked when the file has it ticked
+#      (user-state version 6) and not removed; a file without shopping lists (written
 #      before they existed) is a WARN; a file without a meal plan (nothing was planned, or it
 #      was written before user-state version 5) is said, not counted; without --user-state the
 #      drill WARNs that user state was not drilled,
@@ -317,7 +318,8 @@ SQL
       fi
     fi
     # the meal plan (user-state version 5 on): every entry of the file is in the database by its
-    # id, on its day, of its kind and not removed (an import keeps the entries the file does not
+    # id, on its day or the shelf, of its kind, ticked or not as in the file (version 6) and not
+    # removed (an import keeps the entries the file does not
     # have, raises the revision of those it replaces, and empties a leftovers link whose meal is
     # nowhere, so neither is compared)
     plan_check="$(q <<SQL
@@ -331,7 +333,9 @@ SELECT (SELECT (doc ->> 'version')::int >= 5 AND doc ? 'meal_plan' FROM d),
        (SELECT count(*) FROM e),
        (SELECT count(*) FROM e WHERE NOT EXISTS (
           SELECT 1 FROM user_state.meal_plan_entry m
-          WHERE m.id = (e.x ->> 'id')::uuid AND m.day = (e.x ->> 'day')::date AND m.kind = e.x ->> 'kind' AND m.removed_at IS NULL));
+          WHERE m.id = (e.x ->> 'id')::uuid AND m.day IS NOT DISTINCT FROM (e.x ->> 'day')::date AND m.kind = e.x ->> 'kind'
+            AND m.removed_at IS NULL
+            AND (NOT e.x ? 'done_at' OR (m.done_at IS NULL) = (e.x ->> 'done_at' IS NULL))));
 SQL
 )" || plan_check="error"
     if [ "$plan_check" = error ]; then

@@ -99,7 +99,7 @@ async fn wipe(pool: &Pool) {
 /// The entries of a day that are not removed.
 async fn on_day(pool: &Pool, day: &str) -> i64 {
     let mut c = simmer::db::acquire(pool).await.unwrap();
-    q::count_of_day(&mut c, day.parse().unwrap()).await.unwrap()
+    q::count_of_day(&mut c, Some(day.parse().unwrap())).await.unwrap()
 }
 
 async fn live(pool: &Pool) -> i64 {
@@ -112,7 +112,7 @@ async fn raw(pool: &Pool, day: &str, position: f64, recipe: Option<(&str, f64)>)
     let now = chrono::Utc::now();
     let e = EntryRow {
         id: Uuid::new_v4(),
-        day: day.parse().unwrap(),
+        day: Some(day.parse().unwrap()),
         position,
         kind: if recipe.is_some() { "recipe".into() } else { "note".into() },
         recipe_id: recipe.map(|r| r.0.to_string()).unwrap_or_default(),
@@ -127,6 +127,7 @@ async fn raw(pool: &Pool, day: &str, position: f64, recipe: Option<(&str, f64)>)
         updated_at: now,
         revision: 1,
         removed_at: None,
+        done_at: None,
     };
     let mut tx = simmer::db::begin(pool).await.unwrap();
     q::insert_entry(&mut tx, &e).await.unwrap();

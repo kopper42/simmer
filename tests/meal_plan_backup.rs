@@ -93,6 +93,14 @@ async fn plan(pool: &Pool) -> Value {
     user_state::export_meal_plan(pool).await.unwrap()["entries"].clone()
 }
 
+/// The entries as a document of version 5 holds them: without `done_at` (which must be empty).
+fn v5(mut entries: Value) -> Value {
+    for e in entries.as_array_mut().unwrap() {
+        assert!(e.as_object_mut().unwrap().remove("done_at").is_some_and(|v| v.is_null()), "{e}");
+    }
+    entries
+}
+
 fn entry<'a>(entries: &'a Value, id: &str) -> &'a Value {
     entries.as_array().unwrap().iter().find(|e| e["id"] == id).unwrap_or_else(|| panic!("no entry {id} in {entries}"))
 }
@@ -215,21 +223,21 @@ fn manifest(version: u64) -> String {
 async fn a_round_trip_carries_the_plan_with_its_ids() {
     let (fx, _g) = fixture!();
     let pool = &fx.svc.pool;
-    let soup = add(&fx.svc, EntryCreate { day: "2026-12-21".into(), recipe: Some("leek-soup".into()), servings: Some(6.0), ..Default::default() }).await;
-    let bread = add(&fx.svc, EntryCreate { day: "2026-12-22".into(), recipe: Some("flat-bread".into()), factor: Some(2.0), ..Default::default() }).await;
-    let left = add(&fx.svc, EntryCreate { day: "2026-12-22".into(), leftover_of: Some(soup.clone()), ..Default::default() }).await;
-    let note = add(&fx.svc, EntryCreate { day: "2026-12-23".into(), note: Some("Eating out".into()), ..Default::default() }).await;
-    let gone = add(&fx.svc, EntryCreate { day: "2026-12-23".into(), note: Some("Removed".into()), ..Default::default() }).await;
+    let soup = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-21".into())), recipe: Some("leek-soup".into()), servings: Some(6.0), ..Default::default() }).await;
+    let bread = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-22".into())), recipe: Some("flat-bread".into()), factor: Some(2.0), ..Default::default() }).await;
+    let left = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-22".into())), leftover_of: Some(soup.clone()), ..Default::default() }).await;
+    let note = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-23".into())), note: Some("Eating out".into()), ..Default::default() }).await;
+    let gone = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-23".into())), note: Some("Removed".into()), ..Default::default() }).await;
     fx.svc.meal_plan_remove(&gone, None).await.unwrap();
     // a list built from the plan: its recipe's day and factor, and an entry it declined
     user_state::import(pool, &doc(user_state::EXPORT_VERSION, json!({ "shopping": shopping(&soup, true) }))).await.unwrap();
 
     let d = user_state::export(pool).await.unwrap();
-    assert_eq!(d["version"], user_state::EXPORT_VERSION);
+    assert_eq!(d["version"], user_state::EXPORT_VERSION_WITHOUT_SHELF);
     let entries = d["meal_plan"]["entries"].clone();
     assert_eq!(entries.as_array().unwrap().len(), 4, "a removed entry is not exported: {entries}");
     let cols: Vec<&str> = entry(&entries, &soup).as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(cols.len(), mx::ENTRIES.cols.len());
+    assert_eq!(cols.len(), mx::ENTRIES_V5.cols.len(), "version 5: no done_at");
     assert!(!cols.contains(&"removed_at"));
     let s = entry(&entries, &soup);
     assert_eq!((s["day"].as_str(), s["kind"].as_str(), s["servings"].as_f64(), s["base_servings"].as_f64(), s["scale_factor"].as_f64()), (Some("2026-12-21"), Some("recipe"), Some(6.0), Some(4.0), Some(1.5)));
@@ -249,7 +257,7 @@ async fn a_round_trip_carries_the_plan_with_its_ids() {
     assert_eq!((p.entries.in_file, p.entries.inserted, p.entries.replaced, p.references_cleared), (4, 4, 0, 0), "{p:?}");
     assert_eq!(p.change, before + 1);
     assert_eq!(change(pool).await, before + 1, "open pages read again");
-    assert_eq!(plan(pool).await, entries);
+    assert_eq!(v5(plan(pool).await), entries);
     assert_eq!(plan_values(pool).await, (want_lr.clone(), want_declined.clone()));
     assert_eq!(r.shopping.unwrap().tables["plan_declined"].inserted, 1);
 
@@ -257,16 +265,16 @@ async fn a_round_trip_carries_the_plan_with_its_ids() {
     let bytes = archive(&fx.svc, true, true).await;
     assert_eq!(zip_names(&bytes), ["meal-plan/user-state.json", "recipes/flat-bread.cook", "recipes/leek-soup.cook", "shopping/user-state.json", "simmer-backup.json"]);
     let m = zip_json(&bytes, "simmer-backup.json");
-    assert_eq!((m["version"].as_u64(), m["meal_plan"].as_bool(), m["shopping"].as_bool()), (Some(simmer::backup::VERSION), Some(true), Some(true)), "{m}");
+    assert_eq!((m["version"].as_u64(), m["meal_plan"].as_bool(), m["shopping"].as_bool()), (Some(simmer::backup::VERSION_WITHOUT_SHELF), Some(true), Some(true)), "{m}");
     let part = zip_json(&bytes, "meal-plan/user-state.json");
-    assert_eq!((part["version"].as_u64(), part.get("shopping"), part.get("accounts")), (Some(user_state::EXPORT_VERSION), None, None));
+    assert_eq!((part["version"].as_u64(), part.get("shopping"), part.get("accounts")), (Some(user_state::EXPORT_VERSION_WITHOUT_SHELF), None, None));
     assert_eq!(part["meal_plan"]["entries"], entries);
-    assert_eq!(zip_json(&bytes, "shopping/user-state.json")["version"], user_state::EXPORT_VERSION, "the shopping part has the plan's values");
+    assert_eq!(zip_json(&bytes, "shopping/user-state.json")["version"], user_state::EXPORT_VERSION_WITHOUT_SHELF, "the shopping part has the plan's values");
     wipe(pool).await;
     let r = import_bytes(&fx, &bytes).await;
     assert_eq!((r.meal_plan.present, r.meal_plan.status, r.can.meal_plan), (true, "imported", true), "{:?}", r.meal_plan);
     assert_eq!(r.meal_plan.report.as_ref().unwrap()["entries"]["inserted"], 4);
-    assert_eq!(plan(pool).await, entries);
+    assert_eq!(v5(plan(pool).await), entries);
     assert_eq!(plan_values(pool).await, (want_lr, want_declined));
 
     // a chosen recipe never carries the plan
@@ -292,23 +300,23 @@ async fn without_plan_data_the_old_version_numbers_are_written() {
     assert_eq!(zip_json(&bytes, "shopping/user-state.json")["version"], user_state::EXPORT_VERSION_WITHOUT_PLAN);
 
     // a plan the exporter may not see is left out, and the archive keeps the old number
-    add(&fx.svc, EntryCreate { day: "2026-12-21".into(), note: Some("Out".into()), ..Default::default() }).await;
+    add(&fx.svc, EntryCreate { day: Some(Some("2026-12-21".into())), note: Some("Out".into()), ..Default::default() }).await;
     let m = zip_json(&archive(&fx.svc, true, false).await, "simmer-backup.json");
     assert_eq!(m["version"], simmer::backup::VERSION_WITHOUT_PLAN);
     // the plan alone makes it version 3; so does a shopping part with plan values alone
-    assert_eq!(zip_json(&archive(&fx.svc, false, true).await, "simmer-backup.json")["version"], simmer::backup::VERSION);
+    assert_eq!(zip_json(&archive(&fx.svc, false, true).await, "simmer-backup.json")["version"], simmer::backup::VERSION_WITHOUT_SHELF);
     wipe(pool).await;
     user_state::import(pool, &doc(user_state::EXPORT_VERSION, json!({ "shopping": shopping("7d000000-0000-4000-8000-000000000001", true) }))).await.unwrap();
     let bytes = archive(&fx.svc, true, true).await;
     let m = zip_json(&bytes, "simmer-backup.json");
-    assert_eq!((m["version"].as_u64(), m.get("meal_plan")), (Some(simmer::backup::VERSION), None), "{m}");
+    assert_eq!((m["version"].as_u64(), m.get("meal_plan")), (Some(simmer::backup::VERSION_WITHOUT_SHELF), None), "{m}");
     // switched off, the plan is backed up all the same
     let off = fx.service_with({
         let mut c = fx.cfg.clone();
         c.meal_plan.enabled = false;
         c
     });
-    add(&fx.svc, EntryCreate { day: "2026-12-21".into(), note: Some("Out".into()), ..Default::default() }).await;
+    add(&fx.svc, EntryCreate { day: Some(Some("2026-12-21".into())), note: Some("Out".into()), ..Default::default() }).await;
     let (m, _) = off.export_backup(std::io::Cursor::new(Vec::new()), false).await.unwrap();
     assert!(m.meal_plan);
 }
@@ -317,7 +325,7 @@ async fn without_plan_data_the_old_version_numbers_are_written() {
 async fn older_documents_and_archives_leave_the_plan_alone_and_newer_are_refused() {
     let (fx, _g) = fixture!();
     let pool = &fx.svc.pool;
-    let soup = add(&fx.svc, EntryCreate { day: "2026-12-21".into(), recipe: Some("leek-soup".into()), ..Default::default() }).await;
+    let soup = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-21".into())), recipe: Some("leek-soup".into()), ..Default::default() }).await;
     user_state::import(pool, &doc(user_state::EXPORT_VERSION, json!({ "shopping": shopping(&soup, true) }))).await.unwrap();
     let (entries, values, at) = (plan(pool).await, plan_values(pool).await, change(pool).await);
 
@@ -367,10 +375,10 @@ async fn older_documents_and_archives_leave_the_plan_alone_and_newer_are_refused
 async fn the_merge_keeps_ids_replaces_by_id_and_sets_leftovers_last() {
     let (fx, _g) = fixture!();
     let pool = &fx.svc.pool;
-    let meal = add(&fx.svc, EntryCreate { day: "2026-12-21".into(), recipe: Some("leek-soup".into()), servings: Some(4.0), ..Default::default() }).await;
-    let stored_left = add(&fx.svc, EntryCreate { day: "2026-12-22".into(), leftover_of: Some(meal.clone()), ..Default::default() }).await;
-    let only_here = add(&fx.svc, EntryCreate { day: "2026-12-23".into(), note: Some("Only in the database".into()), ..Default::default() }).await;
-    let was_removed = add(&fx.svc, EntryCreate { day: "2026-12-24".into(), note: Some("Removed here".into()), ..Default::default() }).await;
+    let meal = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-21".into())), recipe: Some("leek-soup".into()), servings: Some(4.0), ..Default::default() }).await;
+    let stored_left = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-22".into())), leftover_of: Some(meal.clone()), ..Default::default() }).await;
+    let only_here = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-23".into())), note: Some("Only in the database".into()), ..Default::default() }).await;
+    let was_removed = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-24".into())), note: Some("Removed here".into()), ..Default::default() }).await;
     // three writes raise the meal's revision to 4
     for s in [5.0, 6.0, 8.0] {
         fx.svc.meal_plan_update(&meal, &simmer::service::meal_plan::EntryUpdate { servings: Some(s), ..Default::default() }, None).await.unwrap();
@@ -501,7 +509,8 @@ async fn the_part_follows_meal_plan_read_and_meal_plan_write() {
     assert_eq!(zip_json(&plain, "simmer-backup.json")["version"], simmer::backup::VERSION_WITHOUT_PLAN);
     let (_, all) = admin.send("GET", "/api/backup/export", "application/json", vec![]).await;
     assert!(zip_names(&all).contains(&"meal-plan/user-state.json".to_string()), "{:?}", zip_names(&all));
-    assert_eq!(zip_json(&all, "meal-plan/user-state.json")["meal_plan"]["entries"], stored);
+    // a plan without a shelf entry or a tick is written as user-state version 5, without done_at
+    assert_eq!(zip_json(&all, "meal-plan/user-state.json")["meal_plan"]["entries"], v5(stored.clone()));
 
     // import without meal_plan_write: the recipes go in, the plan is skipped and the report says so
     wipe(pool).await;
@@ -526,4 +535,105 @@ async fn the_part_follows_meal_plan_read_and_meal_plan_write() {
     assert_eq!((r["summary"]["added"].as_u64(), r["meal_plan"]["status"].as_str()), (Some(1), Some("failed")), "{r}");
     assert!(r["meal_plan"]["error"].as_str().unwrap_or_default().contains("meal_plan.entries[0].id"), "{r}");
     assert_eq!(plan(pool).await, stored);
+}
+
+// ----- the shelf and the tick (docs/MEAL_PLAN.md section 14.9) -----------------------------------
+
+#[tokio::test]
+async fn the_shelf_and_the_tick_make_version_six_and_come_back() {
+    let (fx, _g) = fixture!();
+    let pool = &fx.svc.pool;
+    let shelf = add(&fx.svc, EntryCreate { day: Some(None), recipe: Some("leek-soup".into()), ..Default::default() }).await;
+    let d = user_state::export(pool).await.unwrap();
+    assert_eq!(d["version"], user_state::EXPORT_VERSION, "a shelf entry: version 6");
+    assert!(entry(&d["meal_plan"]["entries"], &shelf)["day"].is_null());
+    let m = zip_json(&archive(&fx.svc, false, true).await, "simmer-backup.json");
+    assert_eq!(m["version"], simmer::backup::VERSION, "the archive: version 4");
+
+    // a tick alone makes version 6 too, and it is carried
+    wipe(pool).await;
+    let bread = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-21".into())), recipe: Some("flat-bread".into()), ..Default::default() }).await;
+    fx.svc
+        .meal_plan_update(&bread, &simmer::service::meal_plan::EntryUpdate { done: Some(true), ..Default::default() }, None)
+        .await
+        .unwrap();
+    let d = user_state::export(pool).await.unwrap();
+    assert_eq!(d["version"], user_state::EXPORT_VERSION);
+    let done = entry(&d["meal_plan"]["entries"], &bread)["done_at"].clone();
+    assert!(done.is_string(), "{d}");
+    let bytes = archive(&fx.svc, false, true).await;
+    assert_eq!(zip_json(&bytes, "simmer-backup.json")["version"], simmer::backup::VERSION);
+    wipe(pool).await;
+    let r = import_bytes(&fx, &bytes).await;
+    assert_eq!(r.meal_plan.status, "imported", "{:?}", r.meal_plan);
+    let now = plan(pool).await;
+    assert_eq!(entry(&now, &bread)["done_at"], done, "the tick comes back with its time");
+
+    // a list recipe built from the shelf (a plan entry and no day) is said by version 5 as well:
+    // an older release wrote such rows too
+    wipe(pool).await;
+    let mut s = shopping("7d000000-0000-4000-8000-000000000001", true);
+    s["list_recipes"][0]["plan_day"] = Value::Null;
+    user_state::import(pool, &doc(user_state::EXPORT_VERSION, json!({ "shopping": s }))).await.unwrap();
+    let d = user_state::export_parts(pool, false, true).await.unwrap();
+    assert_eq!(d["version"], user_state::EXPORT_VERSION_WITHOUT_SHELF);
+    assert_eq!(zip_json(&archive(&fx.svc, true, false).await, "simmer-backup.json")["version"], simmer::backup::VERSION_WITHOUT_SHELF);
+}
+
+#[tokio::test]
+async fn an_import_keeps_the_states_of_an_entry() {
+    let (fx, _g) = fixture!();
+    let pool = &fx.svc.pool;
+    let id = |n: u32| format!("7d000000-0000-4000-8000-{n:012}");
+    let file = |rows: Vec<Value>| doc(user_state::EXPORT_VERSION, json!({ "meal_plan": { "entries": rows } }));
+    let recipe = json!({ "recipe_id": "r", "recipe_title": "Soup" });
+    let null_day = |n: u32, kind: &str, extra: Value| {
+        let mut r = plan_row(&id(n), "2026-12-21", kind, extra);
+        r["day"] = Value::Null;
+        r
+    };
+    for (rows, needle) in [
+        (vec![null_day(1, "note", json!({ "note": "Out" }))], "only a recipe entry can be on the shelf"),
+        (vec![null_day(1, "recipe", json!({ "recipe_id": "r", "done_at": T1 }))], "cannot be ticked"),
+        (vec![plan_row(&id(1), "2026-12-21", "note", json!({ "note": "Out", "done_at": T1 }))], "a note cannot be ticked"),
+        (vec![null_day(1, "recipe", recipe.clone()), plan_row(&id(2), "2026-12-22", "leftover", json!({ "leftover_of": id(1) }))], "on the shelf"),
+        ((1..=41).map(|n| null_day(n, "recipe", recipe.clone())).collect(), "the shelf holds at most 40"),
+    ] {
+        let e = user_state::import(pool, &file(rows)).await.unwrap_err();
+        assert!(e.to_string().contains(needle), "{needle}: {e}");
+        assert_eq!(plan(pool).await, json!([]), "nothing written");
+    }
+    // two imports that each fit, but not together: the second is refused after the merge
+    user_state::import(pool, &file((1..=30).map(|n| null_day(n, "recipe", recipe.clone())).collect())).await.unwrap();
+    let e = user_state::import(pool, &file((31..=50).map(|n| null_day(n, "recipe", recipe.clone())).collect())).await.unwrap_err();
+    assert!(e.to_string().contains("shelf"), "{e}");
+    assert_eq!(plan(pool).await.as_array().unwrap().len(), 30);
+    // a stored leftovers entry whose meal the file sends to the shelf is refused
+    wipe(pool).await;
+    let meal = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-21".into())), recipe: Some("leek-soup".into()), ..Default::default() }).await;
+    add(&fx.svc, EntryCreate { day: Some(Some("2026-12-22".into())), leftover_of: Some(meal.clone()), ..Default::default() }).await;
+    let mut r = plan_row(&meal, "2026-12-21", "recipe", recipe.clone());
+    r["day"] = Value::Null;
+    let e = user_state::import(pool, &file(vec![r])).await.unwrap_err();
+    assert!(e.to_string().contains("leftovers"), "{e}");
+}
+
+#[tokio::test]
+async fn a_version_five_document_still_imports_and_its_row_takes_a_tick_off() {
+    let (fx, _g) = fixture!();
+    let pool = &fx.svc.pool;
+    let bread = add(&fx.svc, EntryCreate { day: Some(Some("2026-12-21".into())), recipe: Some("flat-bread".into()), ..Default::default() }).await;
+    fx.svc
+        .meal_plan_update(&bread, &simmer::service::meal_plan::EntryUpdate { done: Some(true), ..Default::default() }, None)
+        .await
+        .unwrap();
+    let mut row = plan_row(&bread, "2026-12-22", "recipe", json!({ "recipe_id": "r", "recipe_title": "Bread" }));
+    row.as_object_mut().unwrap().remove("done_at");
+    user_state::import(pool, &doc(user_state::EXPORT_VERSION_WITHOUT_SHELF, json!({ "meal_plan": { "entries": [row.clone()] } }))).await.unwrap();
+    let e = entry(&plan(pool).await, &bread).clone();
+    assert_eq!((e["day"].as_str(), &e["done_at"]), (Some("2026-12-22"), &Value::Null), "the file's row wins: {e}");
+    // a version 5 row must have a day
+    row["day"] = Value::Null;
+    let err = user_state::import(pool, &doc(user_state::EXPORT_VERSION_WITHOUT_SHELF, json!({ "meal_plan": { "entries": [row] } }))).await.unwrap_err();
+    assert!(err.to_string().contains("meal_plan.entries[0].day is missing"), "{err}");
 }

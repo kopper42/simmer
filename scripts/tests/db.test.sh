@@ -129,6 +129,21 @@ assert_eq "Groceries true 2" "$(PGDATABASE="$rebuild_db" q -c "SELECT name || ' 
 assert_eq "1" "$(PGDATABASE="$rebuild_db" q -c "SELECT count(*) FROM user_state.shopping_item WHERE removed_at IS NOT NULL")" "the removed line came along"
 assert_eq "Alice admin" "$(PGDATABASE="$rebuild_db" q -c "SELECT name || ' ' || role FROM user_state.accounts WHERE name_key = 'alice'")" "alice's account is in the restored database"
 assert_eq "1" "$(PGDATABASE="$rebuild_db" q -c "SELECT count(*) FROM user_state.accounts WHERE name_key = 'zed'")" "--reset kept schema user_state"
+# a shelf meal and a ticked meal: the export is user-state version 6 and the drill finds both
+PGDATABASE="$drill_db" q \
+  -c "INSERT INTO user_state.meal_plan_entry (id, day, kind, recipe_id, recipe_title, added_by, position) VALUES
+        ('7d000000-0000-4000-8000-000000000004', NULL, 'recipe', 'r', 'Soup', 'alice', 0)" \
+  -c "UPDATE user_state.meal_plan_entry SET done_at = now() WHERE id = '7d000000-0000-4000-8000-000000000001'"
+rs_cli "$drill_db" export-user-state > "$W/user-state-6.json"
+assert_contains "$W/user-state-6.json" '"version": 6' "with a shelf meal or a tick, user-state version 6"
+assert_contains "$W/user-state-6.json" '"day": null' "the shelf meal has no day"
+run_capture "$OUT" "$DRILL" --repo-url "$REPO" --database-url "$(url_for "$rebuild_db")" --confirm-disposable "$rebuild_db" \
+  --binary "$SIMMER_BIN" --workdir "$W/drill-us6" --reset --user-state "$W/user-state-6.json"
+assert_eq 0 "$RC" "drill with a version 6 backup passes"
+assert_contains "$W/drill-us6/report/SUMMARY.txt" "PASS  user state: all 3 meal plan entries of the backup restored" "the shelf meal and the tick survive the drill"
+assert_eq "1 1" "$(PGDATABASE="$rebuild_db" q -c "SELECT count(*) FILTER (WHERE day IS NULL) || ' ' || count(*) FILTER (WHERE done_at IS NOT NULL) FROM user_state.meal_plan_entry WHERE removed_at IS NULL")" "one shelf meal and one tick in the restored database"
+PGDATABASE="$drill_db" q -c "DELETE FROM user_state.meal_plan_entry WHERE id = '7d000000-0000-4000-8000-000000000004'" \
+  -c "UPDATE user_state.meal_plan_entry SET done_at = NULL WHERE id = '7d000000-0000-4000-8000-000000000001'"
 # an older export with saved colour themes still imports; the themes are ignored
 echo '{"format": "recipe-server-user-state", "version": 1, "user_preferences": [{"uid": "x", "prefs": {"mode": "dark"}}]}' > "$W/user-state-old.json"
 assert_contains "$(rs_cli "$rebuild_db" import-user-state "$W/user-state-old.json")" '"preferences_ignored": 1' "saved themes of an older export are ignored"

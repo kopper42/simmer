@@ -1664,6 +1664,12 @@ pub struct AskRequest {
     /// rejected; the number of turns and their total size are capped (400 when exceeded).
     #[serde(default)]
     pub history: Vec<ChatTurn>,
+    /// Only for the general Ask (`POST /api/ask`): the asker's own day, `YYYY-MM-DD`. With the
+    /// meal plan on, AI on and `meal_plan_read`, the plan from the day before it to two weeks
+    /// after it goes to the model (docs/MEAL_PLAN.md 14.6). Not sent: no plan; the server's own
+    /// day is never used. Ignored by the Ask of one recipe.
+    #[serde(default)]
+    pub today: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]

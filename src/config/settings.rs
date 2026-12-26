@@ -222,8 +222,11 @@ pub const SETTINGS: &[Setting] = &[
         "database.url",
         "DATABASE_URL",
         "The database. Unset: a SQLite file, simmer.db, in the data directory. A SQLite file elsewhere: sqlite:/path/to/simmer.db \
-         (on a local disk). A PostgreSQL server: postgres://user:password@host/database. It can hold a password, so it is a \
-         secret; the old variable name DATABASE_URL stays valid without a warning.",
+         (on a local disk). A PostgreSQL server: postgres://user:password@host/database. Without sslmode in the address \
+         (that is, sslmode=prefer) the connection is encrypted only if the server offers TLS, so nothing guarantees it; for a \
+         server on another computer add ?sslmode=require (always encrypted, the server's certificate not checked) or \
+         ?sslmode=verify-full (encrypted, and the certificate and host name checked; needs sslrootcert=/path/to/ca.crt or an \
+         authority the system trusts). It can hold a password, so it is a secret; the old variable name DATABASE_URL stays valid without a warning.",
     )),
     s(
         "database.sqlite_cache_bytes",
@@ -252,7 +255,7 @@ pub const SETTINGS: &[Setting] = &[
         "REPO_URL",
         Text,
         "file://<data directory>/recipes.git",
-        "Git address of the recipes repository. file://<path>: a local bare repository, created on the first start. ssh://...: a git server, with storage.ssh_key and storage.known_hosts.",
+        "Git address of the recipes repository. file://<path>: a local bare repository, created on the first start. ssh://...: a git server, with storage.ssh_key and storage.known_hosts. https://...: a git server, with storage.https_token_file when it asks for a password.",
     ),
     s("storage.repo_dir", "REPO_DIR", Path, "<data directory>/repo", "The server's working clone. Its lock file (<name>.lock) is created beside it."),
     s("storage.repo_branch", "REPO_BRANCH", Text, "main", "Branch the recipes are on."),
@@ -265,6 +268,18 @@ pub const SETTINGS: &[Setting] = &[
     ),
     s("storage.ssh_key", "GIT_SSH_KEY", Path, "", "Private SSH key for the git server. A plain path: no white space, %, ${, quotes or backslashes, and not starting with ~ or -. Unset: ssh's own default keys. No ssh configuration file (~/.ssh/config, /etc/ssh/ssh_config) is read."),
     s("storage.known_hosts", "GIT_KNOWN_HOSTS", Path, "", "known_hosts file with the git server's host key. A plain path, as for storage.ssh_key. Unset: ssh's own default file. Host keys are always checked."),
+    new(secret(
+        "storage.https_token",
+        "GIT_HTTPS_TOKEN",
+        "Password or access token for a recipes repository reached over https://. It is given only to the server named in storage.repo_url, and never over http:// to another machine. Git configuration files of the service account (~/.gitconfig) are not read, so a credential helper set there is not used. Unset: no credentials are sent.",
+    )),
+    new(s(
+        "storage.https_username",
+        "GIT_HTTPS_USERNAME",
+        Text,
+        "git",
+        "User name that goes with storage.https_token_file. Most git servers accept any name with an access token; some want the account's name. Unset: the user name in storage.repo_url, else git.",
+    )),
     s("storage.recipes_subdir", "RECIPES_SUBDIR", Text, "", "Directory inside the repository where new recipes are written. Unset: the repository root."),
     s("storage.sync_interval_secs", "SYNC_INTERVAL_SECS", Int, "300", "How often the server fetches the repository, in seconds (at least 10 is used)."),
     s("storage.author_name", "GIT_AUTHOR_NAME", Text, "Simmer", "Name on the server's commits."),
@@ -675,6 +690,14 @@ pub const SETTINGS: &[Setting] = &[
         "Shopping list suggestions: the aisle of a new food, and a result for amounts that cannot simply be added. \
          Without it a list still works, with rules alone. Needs shopping lists on (shopping.enabled).",
     )),
+    new(s(
+        "ai.features.plan_suggest",
+        "AI_FEATURE_PLAN_SUGGEST",
+        Bool,
+        "true",
+        "Meal plan suggestions: an AI model picks meals from your recipes for the free days of the plan. \
+         Nothing is planned until a person keeps a suggestion. Needs the meal plan on (meal_plan.enabled).",
+    )),
     // ----- [ai] --------------------------------------------------------------------------------
     s("ai.base_url", "LLM_BASE_URL", Text, "", "OpenAI-compatible endpoint, usually ending in /v1. Unset: the AI features are off."),
     s("ai.base_url_fallback", "LLM_BASE_URL_FALLBACK", Text, "", "Second endpoint tried when the first cannot be reached."),
@@ -688,6 +711,20 @@ pub const SETTINGS: &[Setting] = &[
         "300",
         "After this many idle seconds the model is assumed unloaded, so the next call is expected to be slow. Only used for the wait-time estimate.",
     ),
+    new(s(
+        "ai.draft_reasoning",
+        "LLM_DRAFT_REASONING",
+        Text,
+        "default",
+        "How much the model may reason before it answers, for recipe drafts only (from text, pictures, video links and web pages, \
+         variations of a recipe and the new dishes of a meal plan suggestion); \
+         Ask, scaling, shopping and meal plan suggestions and the Test buttons are not changed. default: nothing is added to the request. \
+         off: the request carries \"chat_template_kwargs\": {\"enable_thinking\": false}. low: the request carries \"reasoning_effort\": \"low\". \
+         off and low trade some care in the answer for speed: a model that reasons at length can take a minute or more even for a short caption. \
+         They are understood by llama.cpp's llama-server and some other OpenAI-compatible servers, and ignored or refused by others. \
+         An endpoint that refuses them (answers 400 or 422) is asked again without them, and without response_format if it refuses that too; \
+         this is done for each request and noted in the log. Changed in Settings without a restart.",
+    )),
     secret("ai.api_key", "LLM_API_KEY", "API key for the endpoint, if it needs one."),
     s("ai.max_question_chars", "LLM_MAX_QUESTION_CHARS", Int, "2000", "Longest question accepted by Ask."),
     s("ai.max_history_turns", "LLM_MAX_HISTORY_TURNS", Int, "8", "Most earlier turns sent with a question."),
@@ -742,6 +779,16 @@ pub const SETTINGS: &[Setting] = &[
         "off",
         "Check for a new yt-dlp release by itself: off (only when an administrator presses Check for updates), daily or weekly. Only the server checks, only while video links are on; it asks GitHub's API for the latest release and installs nothing. Changed in Settings, Video import tools, without a restart. docs/VIDEO_TOOLS.md.",
     ),
+    new(s(
+        "drafts.video_ytdlp_extra_key",
+        "DRAFT_VIDEO_YTDLP_EXTRA_KEY",
+        Path,
+        "",
+        "A file with one more OpenPGP public key (armored or binary) that may sign a yt-dlp release, besides yt-dlp's release key built into Simmer: \
+         for a change of key at yt-dlp before the next Simmer release. An update installs a release only when the signature of its SHA2-256SUMS \
+         verifies with one of the two keys. A file that is named but cannot be read or holds no usable key is a warning at start and refuses every \
+         update until it is fixed or the setting removed. Unset: only the built-in key. docs/VIDEO_TOOLS.md.",
+    )),
     // ----- [images] ----------------------------------------------------------------------------
     s("images.max_bytes", "IMAGE_MAX_BYTES", Int, "3145728", "Largest picture."),
     s("images.thumb_max_bytes", "IMAGE_THUMB_MAX_BYTES", Int, "307200", "Largest thumbnail."),
@@ -918,6 +965,30 @@ pub const SETTINGS: &[Setting] = &[
         Text,
         "monday",
         "The first day of a week on the meal plan's page: monday, sunday or saturday.",
+    )),
+    new(s(
+        "meal_plan.home_today",
+        "MEAL_PLAN_HOME_TODAY",
+        Bool,
+        "false",
+        "A line on Home with today's meals from the plan (recipes and leftovers), for everyone who may see the plan. Changed in Settings without a restart.",
+    )),
+    new(s(
+        "meal_plan.feed_enabled",
+        "MEAL_PLAN_FEED_ENABLED",
+        Bool,
+        "false",
+        "The calendar feed (docs/MEAL_PLAN.md 14.7): the plan as an iCalendar file at a private address, for a calendar app to subscribe to. \
+         Whoever has the address can read the plan without logging in. Switched off and on again, the address stays the same; \
+         Settings, Meal plan, Replace the address makes a new one. Changed in Settings without a restart.",
+    )),
+    new(s(
+        "meal_plan.feed_past_days",
+        "MEAL_PLAN_FEED_PAST_DAYS",
+        Int,
+        "30",
+        "How many past days the calendar feed keeps, 0 to 366; 0 keeps today and later only. The server counts from its own day (UTC in a container) and keeps one day more. \
+         Changed in Settings without a restart.",
     )),
 ];
 

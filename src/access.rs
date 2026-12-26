@@ -434,6 +434,10 @@ pub enum Rule {
     /// Not a visitor's request: the caller proves itself with a signature the handler
     /// checks (the git server's push webhook).
     Signed,
+    /// Not a visitor's request either: the caller holds a secret token in the address, which the
+    /// handler compares (the meal plan's calendar feed, docs/MEAL_PLAN.md 14.7). No access group
+    /// applies; a wrong token is the handler's 404.
+    Token,
     /// The logged-in user's own account (their password). Needs a session whatever the
     /// levels are, because there is nothing to act on without one.
     Account,
@@ -457,7 +461,7 @@ impl Rule {
     /// The groups the rule looks at.
     pub fn groups(&self) -> Vec<Group> {
         match self {
-            Rule::Always | Rule::Signed | Rule::Account => vec![],
+            Rule::Always | Rule::Signed | Rule::Token | Rule::Account => vec![],
             Rule::Group(g) => vec![*g],
             Rule::AnyOf(gs) | Rule::AllOf(gs) | Rule::Administrator(gs) => gs.to_vec(),
         }
@@ -466,7 +470,7 @@ impl Rule {
     /// May this visitor use an endpoint with this rule?
     pub fn decide(&self, cfg: &AccessConfig, v: Visitor) -> Decision {
         match self {
-            Rule::Always | Rule::Signed => Decision::Allow,
+            Rule::Always | Rule::Signed | Rule::Token => Decision::Allow,
             Rule::Account if v == Visitor::Anonymous => Decision::Login(None),
             Rule::Account => Decision::Allow,
             Rule::Group(g) => decide_group(cfg, *g, v),
@@ -526,6 +530,7 @@ impl Rule {
         match self {
             Rule::Always => "always".into(),
             Rule::Signed => "signature".into(),
+            Rule::Token => "the token in the address".into(),
             Rule::Account => "a login".into(),
             Rule::Group(g) => format!("`{}`", g.name()),
             Rule::AnyOf(gs) => join(gs, " or "),
@@ -773,6 +778,7 @@ mod tests {
             assert_eq!(d(Rule::Group(Group::Note), v), Off(Group::Note), "off is off for an administrator too");
             assert_eq!(d(Rule::Always, v), Allow);
             assert_eq!(d(Rule::Signed, v), Allow);
+            assert_eq!(d(Rule::Token, v), Allow);
             assert_eq!(d(Rule::AllOf(&[Group::Add, Group::Note]), v), Off(Group::Note));
         }
         assert_eq!(d(Rule::Account, Visitor::Anonymous), Login(None));

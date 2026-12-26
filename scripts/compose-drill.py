@@ -19,6 +19,11 @@ Scenarios (each for --backend sqlite or postgres):
                       copy back, and what was saved after the upgrade is lost as documented;
            unchanged  the older image starts on the same data ("If it starts, you are done")
                       and nothing is lost, in either direction.
+           When the baseline has the meal plan, the drill turns it on and plans a meal with
+           two leftovers, a note and a removed entry, and checks after the upgrade that every
+           entry is there with its day, place and kind, that every leftovers entry still names
+           its meal (SQLite makes the plan's table again in migration 13), and that the
+           removed entry can still be brought back.
 
 Everything runs under a project name starting with "drill-" in a temporary directory, with
 ports on 127.0.0.1 only, and is removed at the end unless --keep is given. Needs docker with
@@ -211,6 +216,40 @@ class Install:
         if st not in (200, 201):
             raise RuntimeError(f"staple: {st} {body}")
 
+    PLAN_FROM, PLAN_TO = "2026-12-21", "2026-12-27"
+
+    def add_meal_plan(self):
+        """Turn the meal plan on and plan a meal, its leftovers on two days, a note between
+        them and an entry that is then removed. False when the version has no meal plan."""
+        st, _ = self.request("PUT", "/api/settings", {"set": {"meal_plan.enabled": True}})
+        if st != 200:
+            return False
+        st, r = self.request("GET", "/api/recipes?limit=1")
+        items = (r.get("items") or r.get("recipes") or []) if isinstance(r, dict) else []
+        if st != 200 or not items:
+            raise RuntimeError(f"meal plan: no recipe to plan: {st} {r}")
+        def add(body):
+            st, b = self.request("POST", "/api/meal-plan/entries", body)
+            if st != 201:
+                raise RuntimeError(f"meal plan: add {body}: {st} {b}")
+            return b["entry"]["id"]
+        meal = add({"day": "2026-12-21", "recipe": items[0]["id"]})
+        add({"day": "2026-12-21", "leftover_of": meal})
+        add({"day": "2026-12-22", "note": "Out"})
+        add({"day": "2026-12-23", "leftover_of": meal})
+        gone = add({"day": "2026-12-22", "note": "Removed"})
+        st, b = self.request("DELETE", f"/api/meal-plan/entries/{gone}")
+        if st != 200:
+            raise RuntimeError(f"meal plan: remove: {st} {b}")
+        return gone
+
+    def meal_plan(self):
+        """Every entry of the drill's week: (id, day, position, kind, leftover_of)."""
+        st, b = self.request("GET", f"/api/meal-plan?from={self.PLAN_FROM}&to={self.PLAN_TO}")
+        if st != 200:
+            return f"status {st}"
+        return sorted((e["id"], e["day"], e["position"], e["kind"], e.get("leftover_of")) for e in b["entries"])
+
     def snapshot(self, shopping=True):
         """What the drill compares: titles, pictures served, accounts, shopping, history length."""
         snap = {}
@@ -396,6 +435,12 @@ def scenario_upgrade(work, args):
     check(u.login() == 200, "baseline: administrator logs in")
     u.add_recipe("Old bread", with_picture=True)
     u.add_account("cook", COOK_PASSWORD)
+    removed_entry = u.add_meal_plan()
+    plan0 = u.meal_plan() if removed_entry else None
+    if removed_entry:
+        check(len(plan0) == 4 and sum(1 for e in plan0 if e[4]) == 2, f"baseline: a meal plan with two leftovers ({plan0})")
+    else:
+        log("  baseline: no meal plan in this version; the plan is not drilled")
     s0 = u.snapshot(shopping=False)
     v0 = u.schema_version()
     log(f"  baseline: {s0}, database version {v0}")
@@ -414,6 +459,11 @@ def scenario_upgrade(work, args):
     s1 = u.snapshot(shopping=False)
     for k in s0:
         check(s0[k] == s1[k], f"upgraded: {k} kept")
+    if removed_entry:
+        plan1 = u.meal_plan()
+        check(plan1 == plan0, f"upgraded: every plan entry kept with its day, place and kind, every leftovers entry with its meal ({plan1})")
+        st, b = u.request("POST", f"/api/meal-plan/entries/{removed_entry}/restore")
+        check(st == 200, f"upgraded: the removed plan entry can still be brought back ({st})")
     v1 = u.schema_version()
     check(v1 >= v0, f"upgraded: the database version did not go down ({v0} -> {v1})")
     changed = v1 > v0

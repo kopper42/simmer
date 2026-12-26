@@ -97,7 +97,10 @@ When the last check (pressed or automatic) found a release newer than the yt-dlp
   (2026.12.20) is available; an administrator can install it in Settings, Video import
   tools." With `external`: "…; it should be updated the way it was installed." Nobody is asked
   and nothing more is run at that moment: only the recorded check and the version in use as
-  already known are used (so, as for the marker, not in the first minute after a start).
+  already known are used (so, as for the marker, not in the first minute after a start). Two
+  failures never get it, as a newer yt-dlp does not help with them: YouTube asking the server to
+  sign in to prove it is not a bot, and Vimeo asking for a login ([DRAFTS.md](DRAFTS.md), the
+  `fetch_failed` row of "Errors").
 
 Only an administrator sees the section, and the routes ask for one whatever `access.admin` says
 (like the rest of the settings API, [SETUP_API.md](SETUP_API.md#7-settings-api)). The changes
@@ -156,14 +159,22 @@ While an update runs, `job` is `{"state": "running", "action": "update", "step":
    anything else is refused before it is used anywhere. Every address after this one is built
    from that checked version (`https://github.com/yt-dlp/yt-dlp/releases/download/<version>/…`);
    no address is taken from the answer.
-2. **The checksum.** The release's `SHA2-256SUMS`, and in it the line for `yt-dlp`.
+2. **The checksum and its signature.** The release's `SHA2-256SUMS` and `SHA2-256SUMS.sig`. The
+   signature must verify over the exact bytes of `SHA2-256SUMS` with yt-dlp's release key, which
+   is built into Simmer (fingerprint `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`, the
+   `public.key` of yt-dlp's repository), or with the key in the file named by
+   `drafts.video_ytdlp_extra_key`. Only then is the line for `yt-dlp` taken from it. There is no
+   fallback: no signature, a signature that does not verify, or an additional key file that
+   cannot be read or holds no usable key refuses the update before the program is downloaded,
+   and the copy in use stays.
 3. **The download.** The release file `yt-dlp` (the Python zip program, the same file the image
    carries, about 3 MB) into a new staging directory `tools/yt-dlp/staging-<random>/` (mode 700),
    hashed while it is written.
 4. **The check.** The hash must be the one in `SHA2-256SUMS`; otherwise the file is deleted
    without ever being run.
 5. **The try.** The file is made runnable and run once as `yt-dlp --ignore-config --version`
-   (no shell, stdin closed, 30 seconds). It must print the release's version exactly. A program
+   (no shell, stdin closed, 30 seconds, in its own process group, which is killed with every
+   program it started when the run ends; output read with a cap of 4 KiB). It must print the release's version exactly. A program
    that does not start here (no Python 3.10 or newer, a data directory mounted `noexec`) or says
    another version is refused.
 6. **The switch.** The staging directory is renamed to `versions/<version>/`, and `state.json`
@@ -180,7 +191,7 @@ outcome says what went wrong ("The update failed, and the yt-dlp in use was not 
 **Limits.** Requests use HTTPS only, follow at most 5 redirects, each only to `api.github.com`,
 `github.com`, `objects.githubusercontent.com` or `release-assets.githubusercontent.com`, connect
 within 10 seconds, and finish within 30 seconds (the release) or 300 seconds (each download). The
-release answer may be at most 2 MiB, the checksum file 64 KiB, the program 32 MiB. Release notes
+release answer may be at most 2 MiB, the checksum file and its signature 64 KiB each, the program 32 MiB. Release notes
 are kept to 20,000 characters.
 
 **One at a time.** A second update, or a restore, while one runs answers 409. Settings changes

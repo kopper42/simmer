@@ -275,7 +275,13 @@ fn an_old_variable_name_still_works_and_is_reported_once() {
         let meal_plan = s.name.starts_with("MEAL_PLAN_");
         // (the sites that may frame the page)
         let frames = s.name == "FRAME_ORIGINS";
-        assert_eq!(s.legacy == Legacy::None, matches!(s.name, "DATA_DIR" | "CONFIG") || new_in_m4b || new_in_m5 || shopping || oidc || meal_plan || frames || s.name.starts_with("ACCESS_"), "{}", s.name);
+        // (the additional key of yt-dlp releases)
+        let ytdlp_key = s.name == "DRAFT_VIDEO_YTDLP_EXTRA_KEY";
+        // (the token of a recipe store reached over https)
+        let https_store = s.name.starts_with("GIT_HTTPS_");
+        // (the reasoning of recipe drafts)
+        let draft_reasoning = s.name == "LLM_DRAFT_REASONING";
+        assert_eq!(s.legacy == Legacy::None, matches!(s.name, "DATA_DIR" | "CONFIG") || new_in_m4b || new_in_m5 || shopping || oidc || meal_plan || frames || ytdlp_key || https_store || draft_reasoning || s.name.starts_with("ACCESS_"), "{}", s.name);
     }
     // a variable with the prefix that is no setting is pointed out, not silently ignored
     let l = load(dir.path(), &[("DATABASE_URL", DB), ("SIMMER_BNID", "x"), ("SIMMER_ENV_FILE", "/etc/simmer/env")]).unwrap();
@@ -330,7 +336,7 @@ fn a_secret_written_into_the_file_is_refused() {
         assert!(!e.contains("hunter2"), "the refusal does not repeat the secret: {e}");
     }
     let secrets: Vec<&str> = SETTINGS.iter().filter(|s| s.secret).map(|s| s.name).collect();
-    assert_eq!(secrets, ["DATABASE_URL", "WEBHOOK_SECRET", "SESSION_SECRET", "LDAP_BIND_PASSWORD", "ADMIN_PASSWORD", "MCP_TOKEN", "LLM_API_KEY", "IMAGE_GEN_API_KEY", "SHOPPING_DESTINATION_SECRET"]);
+    assert_eq!(secrets, ["DATABASE_URL", "GIT_HTTPS_TOKEN", "WEBHOOK_SECRET", "SESSION_SECRET", "LDAP_BIND_PASSWORD", "ADMIN_PASSWORD", "MCP_TOKEN", "LLM_API_KEY", "IMAGE_GEN_API_KEY", "SHOPPING_DESTINATION_SECRET"]);
 }
 
 /// The first password of the administrator is given by file only: there is no variable that
@@ -612,7 +618,7 @@ fn the_example_provider_file_is_valid_and_shows_every_field() {
     let list = simmer::providers::apply(simmer::providers::builtins(), &text).expect("the example file is valid");
     let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids, ["anthropic", "google", "mistral", "openai", "openrouter", "office-proxy"]);
-    for field in ["id", "name", "base_url", "needs_key", "key_url", "model", "vision_model", "pictures", "picture_model", "picture_path", "picture_models_path", "key_check_path", "no_temperature", "no_response_format", "picture_no_size", "picture_no_response_format", "hidden"] {
+    for field in ["id", "name", "base_url", "needs_key", "key_url", "model", "vision_model", "pictures", "picture_model", "picture_path", "picture_models_path", "key_check_path", "models_headers", "no_temperature", "no_response_format", "picture_no_size", "picture_no_response_format", "hidden"] {
         assert!(text.lines().any(|l| l.starts_with(&format!("{field} = "))), "the example shows {field}");
     }
 }
@@ -735,6 +741,24 @@ fn mcp_oidc_is_read_from_the_file_and_from_variables() {
     let empty = data_dir("version = 1\n");
     let c = load(empty.path(), &[]).unwrap().config;
     assert_eq!(c.mcp_oidc, simmer::oidc::OidcSettings::default());
+}
+
+#[test]
+fn draft_reasoning_is_read_from_the_file_and_from_a_variable_and_a_wrong_word_is_refused() {
+    use simmer::llm::DraftReasoning;
+    let empty = data_dir("version = 1\n");
+    let l = load(empty.path(), &[]).unwrap();
+    assert_eq!(l.config.llm_draft_reasoning, DraftReasoning::Default, "nothing set: the requests as before");
+    assert_eq!(source(&l, "LLM_DRAFT_REASONING"), Source::Default);
+    let dir = data_dir("version = 1\n[ai]\ndraft_reasoning = \"off\"\n");
+    let l = load(dir.path(), &[]).unwrap();
+    assert_eq!(l.config.llm_draft_reasoning, DraftReasoning::Off);
+    let l = load(dir.path(), &[("SIMMER_LLM_DRAFT_REASONING", "low")]).unwrap();
+    assert_eq!(l.config.llm_draft_reasoning, DraftReasoning::Low, "a variable wins over the file");
+    let e = load_err("version = 1\n[ai]\ndraft_reasoning = \"none\"\n", &[]);
+    assert!(e.contains("LLM_DRAFT_REASONING=\"none\" must be default, off or low"), "{e}");
+    let e = load_err("version = 1\n", &[("SIMMER_LLM_DRAFT_REASONING", "high")]);
+    assert!(e.contains("must be default, off or low"), "{e}");
 }
 
 #[test]
@@ -939,4 +963,59 @@ fn ssh_file_names_that_ssh_reads_differently_are_refused_at_load() {
     let dir = data_dir("version = 1\n[storage]\nssh_key = \"~/.ssh/id_ed25519\"\n");
     let (text, ok) = doc::check(&at(dir.path()), &env(&[("DATABASE_URL", DB)]));
     assert!(!ok && text.contains("GIT_SSH_KEY=~/.ssh/id_ed25519 cannot be used"), "{text}");
+}
+
+#[test]
+fn the_https_token_of_the_store_is_used_with_an_https_address_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let warned = |l: &simmer::config::Loaded| l.warnings.iter().find(|w| w.starts_with("GIT_HTTPS_TOKEN")).cloned();
+    let with = |more: &[(&str, &str)]| {
+        let mut vars = vec![("DATABASE_URL", DB), ("SIMMER_GIT_HTTPS_TOKEN", "s3cret-token")];
+        vars.extend_from_slice(more);
+        load(dir.path(), &vars).unwrap()
+    };
+    // an https store: the token is taken, with no warning, and is not in what is printed
+    let l = with(&[("SIMMER_REPO_URL", "https://git.example.org/me/recipes.git"), ("SIMMER_GIT_HTTPS_USERNAME", "me")]);
+    let shown = format!("{:?}", l.config.git_https);
+    assert!(shown.contains("https://git.example.org") && shown.contains("\"me\"") && !shown.contains("s3cret"), "{shown}");
+    assert_eq!(warned(&l), None);
+    // any other store: a warning, and the token is not used
+    for (url, why) in [("ssh://git@git.example.org/me/recipes.git", "not an https:// address"), ("http://git.example.org/me/recipes.git", "unencrypted")] {
+        let l = with(&[("SIMMER_REPO_URL", url)]);
+        assert!(l.config.git_https.is_none(), "{url}");
+        let w = warned(&l).expect("a warning");
+        assert!(w.contains(why) && !w.contains("s3cret"), "{w}");
+    }
+    // the local repository of a new installation
+    let l = with(&[]);
+    assert!(l.config.git_https.is_none() && warned(&l).is_some());
+    // no token: nothing
+    let l = load(dir.path(), &[("DATABASE_URL", DB), ("SIMMER_REPO_URL", "https://git.example.org/me/recipes.git")]).unwrap();
+    assert!(l.config.git_https.is_none() && warned(&l).is_none());
+}
+
+#[test]
+fn an_additional_yt_dlp_key_that_cannot_be_used_is_a_warning_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("extra.asc");
+    let key_s = key.display().to_string();
+    let warned = |l: &simmer::config::Loaded| l.warnings.iter().find(|w| w.starts_with("DRAFT_VIDEO_YTDLP_EXTRA_KEY")).cloned();
+    // named but missing
+    let l = load(dir.path(), &[("DATABASE_URL", DB), ("SIMMER_DRAFT_VIDEO_YTDLP_EXTRA_KEY", &key_s)]).unwrap();
+    assert_eq!(l.config.drafts.video_ytdlp_extra_key.as_deref(), Some(key.as_path()));
+    let w = warned(&l).expect("a warning");
+    assert!(w.contains("cannot be read") && !w.contains(&key_s), "{w}");
+    // not a key
+    std::fs::write(&key, "hello\n").unwrap();
+    let w = warned(&load(dir.path(), &[("DATABASE_URL", DB), ("SIMMER_DRAFT_VIDEO_YTDLP_EXTRA_KEY", &key_s)]).unwrap()).expect("a warning");
+    assert!(w.contains("not a usable OpenPGP public key"), "{w}");
+    // a key: no warning
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ytdlp-sig/extra.pub.asc"), &key).unwrap();
+    assert_eq!(warned(&load(dir.path(), &[("DATABASE_URL", DB), ("SIMMER_DRAFT_VIDEO_YTDLP_EXTRA_KEY", &key_s)]).unwrap()), None);
+    // unset and empty: nothing
+    let l = load(dir.path(), &[("DATABASE_URL", DB), ("SIMMER_DRAFT_VIDEO_YTDLP_EXTRA_KEY", "")]).unwrap();
+    assert_eq!((l.config.drafts.video_ytdlp_extra_key.clone(), warned(&l)), (None, None));
+    // a relative path stops the start
+    let e = load(dir.path(), &[("DATABASE_URL", DB), ("SIMMER_DRAFT_VIDEO_YTDLP_EXTRA_KEY", "extra.asc")]).unwrap_err().to_string();
+    assert!(e.contains("must be an absolute path"), "{e}");
 }

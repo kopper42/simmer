@@ -8,17 +8,19 @@ Simmer is developed in a private repository by its maintainer. The GitHub reposi
 
 - **Bugs and ideas:** open an issue on GitHub. The issue forms ask for what is needed.
 - **Security problems:** never in an issue; see [SECURITY.md](SECURITY.md).
-- **Pull requests are welcome.** A pull request is read and tested on GitHub, but it is not
-  merged there: an accepted change is applied to the development repository, with credit to
-  you in the commit and in the change log, and reaches GitHub with the next release. The pull
-  request is then closed with a note saying which release carries it. For anything larger
-  than a fix, open an issue first, so that nobody spends time on a change that does not fit.
-- By opening a pull request you agree that your change is published under the project's
-  licence ([LICENSE](LICENSE)).
+- **Pull requests are not accepted.** Only the maintainer can open one on GitHub. Nothing is
+  merged there: the public repository is an export, and a change made in it would be lost
+  with the next one. One maintainer cannot promise to read and test other people's code
+  either, and an issue costs you less than a change that is then refused.
+- **You have a fix?** Say so in the issue: describe it, paste the patch, or link the commit
+  in your fork. If it is taken, it is applied to the development repository with credit to
+  you in the commit and in the change log, and reaches GitHub with the next release. By
+  offering a change this way you agree that it is published under the project's licence
+  ([LICENSE](LICENSE)).
 
 ## Building and testing
 
-How to build and test. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) says how the code is laid
+How to build and test, for your own installation or fork. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) says how the code is laid
 out and how to add an endpoint; [docs/UI_HANDBOOK.md](docs/UI_HANDBOOK.md) covers the web UI.
 
 ### Building
@@ -42,7 +44,7 @@ debugger shows no variables.
 
 ### Tests
 
-Run what your change touches; before a pull request, run all four.
+Run what your change touches; before you offer a change, run all four.
 
 **Rust tests, on both databases.** Every query exists for PostgreSQL and for SQLite, so the
 suite must pass on both:

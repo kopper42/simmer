@@ -41,16 +41,24 @@
 // "Build shopping list" on the meal plan (docs/MEAL_PLAN.md sections 2.5 and 5, docs/SHOPPING_API.md
 // "From the meal plan") opens the same dialog for days of the plan (`openBuildList`):
 //
-// - The range: the week on screen, from today to its end, the next 7 days, or two dates. A range
-//   of more than 31 days is refused here before anything is asked; one with more than 60 recipes
-//   is refused by the server's preview (400 `too_many_recipes`), and the dialog says so.
-// - The request has `plan: { from, to, restore }` in place of `recipes`. With the preview it reads
-//   the plan's days (GET /api/meal-plan, for the leftovers and notes, which add nothing) and the
+// - The range (docs/MEAL_PLAN.md 14.5): the seven days on screen (named "This week", "Next week",
+//   "Last week" or "Week shown" when they are a calendar week, else "Days shown"), from today to
+//   their end, the next 7 days (left out when it is the days shown), or two dates. It starts on
+//   the days shown, from today when today is among them. A range of more than 31 days is refused
+//   here before anything is asked; one with more than 60 recipes is refused by the server's
+//   preview (400 `too_many_recipes`), and the dialog says so.
+// - "Meals on the shelf (N)", ticked: the shelf's recipes are built too (`plan.shelf`), after the
+//   days, with "Sometime" where the others have their day. N comes from the plan's read; without
+//   meals on the shelf the box is not shown.
+// - The request has `plan: { from, to, restore, shelf }` in place of `recipes`. With the preview it
+//   reads the plan's days (GET /api/meal-plan, for the leftovers and notes, which add nothing, and
+//   the shelf) and the
 //   list (GET …/lists/{list}, to say which recipes change their day and how many lines were added
 //   by hand); either may fail, the dialog then says less.
 // - "From the plan": each recipe entry of the days with what Update does to it (`plan.entries`):
 //   new, on the list, servings changed, comes off (moved out of the days or no longer planned),
-//   stays because it was partly bought, skipped because the recipe was deleted, and the recipes
+//   stays because it was partly bought, skipped because the recipe was deleted, cooked (ticked on
+//   the plan: not added, or kept on the list as it is), and the recipes
 //   that stay off (taken off the list by hand, or bought and cleared) with "Add again": a tick box
 //   that puts the entry into `restore` and asks for a new preview. Leftovers and notes say
 //   "nothing to buy".
@@ -120,9 +128,10 @@ export function openAddToList(recipe) {
 }
 
 /**
- * Open the dialog for days of the meal plan, starting at the week on screen.
- * @param {{ from: string, to: string, onClose?: () => void }} week the first and last day of the week on
- *   screen (yyyy-mm-dd); `onClose` is called when the dialog closes
+ * Open the dialog for days of the meal plan.
+ * @param {{ from: string, to: string, onClose?: () => void }} week the range it starts with
+ *   (yyyy-mm-dd): `to` is the last of the seven days on screen, `from` their first or today;
+ *   `onClose` is called when the dialog closes
  * @returns {ReturnType<typeof dialog>}
  */
 export function openBuildList(week) {
@@ -151,6 +160,7 @@ function openDialog(recipe, week) {
     follow: { timer: null, n: 0 }, // the quiet follow-up of a `suggesting` preview: its timer, how many in a row
     // the build from the plan
     range: plan ? { choice: 'week', from: week.from, to: week.to } : null,
+    shelf: true,        // "Meals on the shelf" ticked
     restore: new Set(), // entries that stay off, ticked "Add again"
     days: null,         // the plan's entries of the range (GET /api/meal-plan), for leftovers and notes
     detail: null,       // the list as it is (GET …/lists/{list})
@@ -259,7 +269,7 @@ function openDialog(recipe, week) {
   /** The AddRequest of the current choices. */
   function request() {
     if (plan) {
-      const req = { plan: { from: st.range.from, to: st.range.to, restore: [...st.restore] } };
+      const req = { plan: { from: st.range.from, to: st.range.to, restore: [...st.restore], shelf: st.shelf } };
       if (st.skipStaples !== null) req.skip_staples = st.skipStaples;
       return req;
     }
@@ -304,7 +314,7 @@ function openDialog(recipe, week) {
       // with the plan: the plan's days and the list as it is, read alongside (either may fail)
       const more = plan ? Promise.all([readDays(ctrl.signal), api(listPath(forList), { signal: ctrl.signal }).catch(() => null)]) : null;
       const p = await asked;
-      if (more) [st.days, st.detail] = await more;
+      if (more) { [st.days, st.detail] = await more; paintShelf(); }
       if (my !== st.seq || !ctl.isOpen()) return;
       // asked for `default` before the lists were in, and the lists name another list meanwhile
       if (forList === 'default' && st.listId !== 'default' && p.list && p.list.id !== st.listId) { refresh({ keepMark, said }); return; }
@@ -317,7 +327,7 @@ function openDialog(recipe, week) {
       const why = e.status === 400 && e.data && e.data.error && e.data.error.reason;
       if (plan && (why === 'too_many_recipes' || why === 'too_many_days')) {
         const x = e.data.error;
-        st.tooMany = { reason: why, n: why === 'too_many_days' ? x.days : x.recipes, limit: x.limit };
+        st.tooMany = { reason: why, n: why === 'too_many_days' ? x.days : x.recipes, limit: x.limit, shelf: !!x.shelf };
         st.preview = null;
         setKids(lines, limitNote());
         paintAdd();
@@ -390,6 +400,7 @@ function openDialog(recipe, week) {
     const had = !!st.preview;
     const was = st.preview ? chosenCount() : null;
     st.preview = p;
+    if (plan) paintShelf();
     st.listName = p.list ? p.list.name : st.listName;
     if (typeof p.skip_staples_default === 'boolean') st.householdSkip = p.skip_staples_default;
     const ids = new Set(allLines(p).map((l) => l.id));
@@ -472,25 +483,34 @@ function openDialog(recipe, week) {
 
   // ---- the build from the plan ------------------------------------------------------------------
 
-  /** The range: the week on screen, from today, the next 7 days, or two dates. */
+  /**
+   * The range: the seven days on screen, from today, the next 7 days, or two dates; and the tick
+   * box of the shelf. The days on screen can start on any day: they end on `week.to`.
+   */
   function rangeControls() {
     const t = today();
     const now = weekStart(t);
-    const weekName = week.from === now ? 'This week' : week.from === addDays(now, 7) ? 'Next week' : week.from === addDays(now, -7) ? 'Last week' : 'Week shown';
-    const choices = { week: { from: week.from, to: week.to } };
-    // "From today" runs to the end of the week on screen, so only while that end is ahead
-    if (t <= week.to && t !== week.from) choices.today = { from: t, to: week.to };
-    choices.next = { from: t, to: addDays(t, 6) };
+    const first = addDays(week.to, -6);
+    const calendar = first === weekStart(first);
+    const weekName = !calendar ? 'Days shown' : first === now ? 'This week' : first === addDays(now, 7) ? 'Next week' : first === addDays(now, -7) ? 'Last week' : 'Week shown';
+    const choices = { week: { from: first, to: week.to } };
+    // "From today" runs to the end of the days on screen, so only while that end is ahead
+    if (t <= week.to && t !== first) choices.today = { from: t, to: week.to };
+    // "Next 7 days" only when it is not the days on screen
+    if (t !== first) choices.next = { from: t, to: addDays(t, 6) };
     const options = [{ value: 'week', label: weekName }];
     if (choices.today) options.push({ value: 'today', label: 'From today' });
-    options.push({ value: 'next', label: 'Next 7 days' }, { value: 'dates', label: 'Dates…' });
+    if (choices.next) options.push({ value: 'next', label: 'Next 7 days' });
+    options.push({ value: 'dates', label: 'Dates…' });
+    const start = Object.keys(choices).find((k) => choices[k].from === st.range.from && choices[k].to === st.range.to) || 'dates';
+    st.range.choice = start;
     const words = el('strong', { class: 'shop-plan-range-text', 'aria-live': 'polite' }, rangeWords(st.range.from, st.range.to));
     const fromIn = input({ type: 'date', name: 'from', value: st.range.from, class: 'shop-plan-date', dataset: { fkey: 'from' } });
     const toIn = input({ type: 'date', name: 'to', value: st.range.to, class: 'shop-plan-date', dataset: { fkey: 'to' } });
     const fromField = field({ label: 'From', control: fromIn });
     const toField = field({ label: 'To', control: toIn, hint: `At most ${PLAN_DAYS} days.` });
-    const dates = el('div', { class: 'shop-plan-dates', hidden: true }, fromField, toField);
-    const seg = segmented({ label: 'Days', value: 'week', options, onChange: (v) => {
+    const dates = el('div', { class: 'shop-plan-dates', hidden: start !== 'dates' }, fromField, toField);
+    const seg = segmented({ label: 'Days', value: start, options, onChange: (v) => {
       st.range.choice = v;
       dates.hidden = v !== 'dates';
       if (v === 'dates') { fromIn.value = st.range.from; toIn.value = st.range.to; datesChanged(); return; }
@@ -506,9 +526,30 @@ function openDialog(recipe, week) {
       setRange({ from, to });
     }, PREVIEW_DELAY);
     for (const x of [fromIn, toIn]) { x.addEventListener('input', datesChanged); x.addEventListener('change', datesChanged); }
-    const box = el('div', { class: 'shop-plan-range' }, words, seg, dates);
+    // the shelf: shown once the plan's read says it holds meals
+    const shelfIn = el('input', { type: 'checkbox', checked: st.shelf, dataset: { fkey: 'shelf' } });
+    const shelfText = el('span', {}, 'Meals on the shelf');
+    const shelfBox = el('label', { class: 'check shop-plan-shelf', hidden: true }, shelfIn, shelfText);
+    shelfIn.addEventListener('change', () => {
+      st.shelf = shelfIn.checked;
+      // line ids follow the place of each recipe, which this changes
+      st.restore.clear(); st.notice = null; st.focusKey = 'shelf';
+      resetChoices();
+      refresh({ said: st.shelf ? 'The shelf is built too.' : 'The shelf is left out.' });
+    });
+    const box = el('div', { class: 'shop-plan-range' }, words, seg, dates, shelfBox);
     box.words = words;
+    box.shelf = { box: shelfBox, text: shelfText };
     return box;
+  }
+
+  /** The tick box of the shelf: its count from the plan's read; hidden while the shelf is empty. */
+  function paintShelf() {
+    if (!rangeBox || !st.days) return;
+    const n = st.days.shelf.length;
+    rangeBox.shelf.text.textContent = `Meals on the shelf (${n})`;
+    // a ticked box stays while the build still shows shelf meals, so it can be unticked
+    rangeBox.shelf.box.hidden = n === 0 && !(st.shelf && st.preview && st.preview.plan && st.preview.plan.entries.some((x) => x.day == null && x.action !== 'remove' && x.why !== 'partly_bought'));
   }
 
   /** A new range: the choices made on lines and "Add again" go (their ids no longer match). */
@@ -533,18 +574,21 @@ function openDialog(recipe, week) {
     const x = st.tooMany;
     const message = x.reason === 'too_many_days'
       ? `A shopping list is built from at most ${x.limit} days of the plan, and these are ${x.n}. Choose fewer days.`
-      : `A shopping list is built from at most ${x.limit} planned recipes, and these days hold ${x.n}. Choose fewer days.`;
-    return banner({ kind: 'warn', title: 'Too many days at once', message, role: 'status' });
+      : x.shelf
+        ? `A shopping list is built from at most ${x.limit} planned recipes, and these days and the shelf hold ${x.n}. Leave the shelf out or choose fewer days.`
+        : `A shopping list is built from at most ${x.limit} planned recipes, and these days hold ${x.n}. Choose fewer days.`;
+    return banner({ kind: 'warn', title: x.reason === 'too_many_days' ? 'Too many days at once' : 'Too many recipes at once', message, role: 'status' });
   }
 
-  /** The plan's entries of the range, by day and place (null when they cannot be read). */
+  /** The plan's entries of the range, by day and place, and the shelf (null when they cannot be read). */
   async function readDays(signal) {
     const key = st.range.from + '/' + st.range.to;
     if (st.days && st.days.key === key) return st.days;
     try {
       const r = await api(rangePath(st.range.from, st.range.to), { signal });
       const entries = (r.entries || []).slice().sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0) || Number(a.position) - Number(b.position));
-      return { key, entries };
+      const shelf = (Array.isArray(r.shelf) ? r.shelf : []).filter((e) => e.kind === 'recipe');
+      return { key, entries, shelf };
     } catch {
       return null;
     }
@@ -554,8 +598,8 @@ function openDialog(recipe, week) {
   function changes(p) {
     if (!p || !p.plan) return false;
     if (p.plan.removes.length || p.plan.entries.some((x) => ['add', 'rescale', 'remove'].includes(x.action))) return true;
-    // a recipe that stays but changes its day
-    return p.plan.entries.some((x) => x.action === 'keep' && x.day && listDayOf(x) !== undefined && listDayOf(x) !== x.day);
+    // a recipe that stays but changes its day (or goes to the shelf, or comes off it)
+    return p.plan.entries.some((x) => x.action === 'keep' && listDayOf(x) !== undefined && (listDayOf(x) || null) !== (x.day || null));
   }
 
   /** The day the list has for a recipe of this row (undefined when the list was not read). */
@@ -594,15 +638,18 @@ function openDialog(recipe, week) {
     // leftovers and notes come from the plan's own read, in their places of the day
     const days = st.days ? st.days.entries.filter((e) => e.day >= p.plan.from && e.day <= p.plan.to) : [];
     const place = new Map(days.map((e, i) => [e.id, i]));
-    // a recipe whose entry left the days sits at the day the list had for it (else at the end)
+    // a recipe whose entry left the days sits at the day the list had for it (else at the end);
+    // the shelf ("Sometime") comes after the days, in the preview's order
+    const SHELF = '~shelf';
     const items = [
-      ...wanted.map((x, i) => ({ day: x.day, at: place.has(x.entry) ? place.get(x.entry) : 1e6 + i, row: x })),
+      ...wanted.map((x, i) => ({ day: x.day || SHELF, at: place.has(x.entry) ? place.get(x.entry) : 1e6 + i, row: x })),
       ...days.filter((e) => e.kind !== 'recipe').map((e) => ({ day: e.day, at: place.get(e.id), entry: e })),
-      ...left.map((x, i) => ({ day: listDayOf(x) || '9999', at: 2e6 + i, row: x, gone: true })),
+      ...left.map((x, i) => ({ day: listDayOf(x) || (listDayOf(x) === null ? SHELF : '9999'), at: 2e6 + i, row: x, gone: true })),
     ].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0) || a.at - b.at);
     const leftovers = new Set(days.filter((e) => e.kind === 'leftover').map((e) => e.day)).size;
     const notes = days.filter((e) => e.kind === 'note').length;
-    const counts = [plural(wanted.length, 'recipe'), leftovers ? `${plural(leftovers, 'day')} of leftovers` : null, notes ? plural(notes, 'note') : null].filter(Boolean).join(', ');
+    const cooked = wanted.filter((x) => x.why === 'cooked').length;
+    const counts = [plural(wanted.length - cooked, 'recipe'), cooked ? `${cooked} cooked` : null, leftovers ? `${plural(leftovers, 'day')} of leftovers` : null, notes ? plural(notes, 'note') : null].filter(Boolean).join(', ');
     const id = uid('plan');
     const declined = rows.some((x) => x.action === 'declined' || st.restore.has(x.entry));
     return el('section', { class: 'shop-plan-entries', 'aria-labelledby': id },
@@ -620,17 +667,19 @@ function openDialog(recipe, week) {
   function entryRow(x, gone = false) {
     const notes = [];
     let tag = null, struck = false, box = null;
-    const elsewhere = x.day ? `moved to ${dayShortMonth(x.day)}` : 'no longer planned';
+    const elsewhere = x.day ? `moved to ${dayShortMonth(x.day)}` : x.why === 'not_planned' ? 'no longer planned' : 'moved to the shelf';
     if (x.action === 'add') tag = badge('new', 'new');
     else if (x.action === 'keep' && x.why === 'partly_bought') { tag = badge('stays', 'keep'); notes.push(`${elsewhere}, partly bought, so it stays on the list`); }
     else if (x.action === 'keep') {
       tag = badge('on the list', 'keep');
+      if (x.why === 'cooked') notes.push('cooked, so it stays on the list as it is');
       const was = listDayOf(x);
-      if (was && x.day && was !== x.day) notes.push(`on the list for ${dayShortMonth(was)}`);
+      if (was !== undefined && (was || null) !== (x.day || null)) notes.push(was ? `on the list for ${dayShortMonth(was)}` : 'on the list without a day');
     } else if (x.action === 'rescale') tag = badge('servings change', 'change');
     else if (x.action === 'remove') { tag = badge('comes off', 'off'); struck = true; notes.push(x.why === 'moved' ? elsewhere : 'no longer planned'); }
     else if (x.action === 'declined') notes.push(x.why === 'emptied' ? 'bought or cleared, so it stays off' : 'taken off the list by hand, so it stays off');
-    else if (x.action === 'skipped') { tag = badge('skipped', 'quiet'); notes.push('the recipe was deleted'); }
+    else if (x.action === 'skipped' && x.why === 'cooked') { tag = badge('nothing to buy', 'quiet'); notes.push('cooked'); }
+    else if (x.action === 'skipped') { tag = badge('skipped', 'quiet'); notes.push(x.why === 'bad_factor' ? 'its servings cannot be used; change them on the plan' : 'the recipe was deleted'); }
     if (x.recipe_deleted && x.action !== 'skipped') notes.push('the recipe is no longer in the collection; the list keeps it as it is');
     else if (x.recipe_changed) notes.push('the recipe changed since it was added');
     if (x.also_by_hand) notes.push('also on the list, added by hand');
@@ -646,7 +695,7 @@ function openDialog(recipe, week) {
       box = el('label', { class: 'check shop-plan-again' }, inp, el('span', {}, 'Add again'));
     }
     return el('li', { class: ['shop-plan-row', struck && 'is-struck', gone && 'is-left', (x.action === 'declined' || x.action === 'skipped') && 'is-quiet'], dataset: { entryId: x.entry, action: x.action } },
-      el('span', { class: 'shop-plan-day' }, gone ? (listDayOf(x) ? dayShort(listDayOf(x)) : '') : x.day ? dayShort(x.day) : ''),
+      el('span', { class: 'shop-plan-day' }, gone ? (listDayOf(x) ? dayShort(listDayOf(x)) : listDayOf(x) === null ? 'Sometime' : '') : x.day ? dayShort(x.day) : 'Sometime'),
       el('span', { class: 'shop-plan-main' },
         el('span', { class: 'shop-plan-title' }, x.title), ' ', el('span', { class: 'shop-plan-amount' }, amountOf(x)),
         notes.length ? el('span', { class: 'shop-plan-note' }, notes.join(' · ')) : null),

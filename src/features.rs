@@ -41,10 +41,13 @@ pub enum Feature {
     /// simply be added (docs/SHOPPING_LISTS.md, section 5). The caller of an add needs
     /// `shopping_write`, not `ai`; an add goes on with rules alone when this is not available.
     Shopping,
+    /// Suggestions for the free days of the meal plan (`POST /api/meal-plan/suggest`,
+    /// docs/MEAL_PLAN.md section 14.6; not an MCP tool). Needs the meal plan on as well.
+    PlanSuggest,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 5] = [Feature::Ask, Feature::SmartScale, Feature::Drafts, Feature::PictureGen, Feature::Shopping];
+    pub const ALL: [Feature; 6] = [Feature::Ask, Feature::SmartScale, Feature::Drafts, Feature::PictureGen, Feature::Shopping, Feature::PlanSuggest];
 
     /// The key in `[ai.features]`, in `GET /api/me` (`ai`) and in a `feature_off` error.
     pub fn key(self) -> &'static str {
@@ -54,6 +57,7 @@ impl Feature {
             Feature::Drafts => "drafts",
             Feature::PictureGen => "picture_gen",
             Feature::Shopping => "shopping",
+            Feature::PlanSuggest => "plan_suggest",
         }
     }
 
@@ -65,6 +69,7 @@ impl Feature {
             Feature::Drafts => "AI recipe drafts",
             Feature::PictureGen => "Pictures made by AI",
             Feature::Shopping => "Shopping list suggestions",
+            Feature::PlanSuggest => "Meal plan suggestions",
         }
     }
 
@@ -87,6 +92,8 @@ pub struct AiSwitches {
     pub drafts: bool,
     pub picture_gen: bool,
     pub shopping: bool,
+    /// `[ai.features] plan_suggest`: suggestions for the free days of the meal plan.
+    pub plan_suggest: bool,
     /// Not a setting: the draft route and the import from web addresses set it for one request
     /// (one batch) of a visitor who may not use the AI (the access group `ai`). Such a draft is
     /// made as far as it needs no model, and where
@@ -97,14 +104,14 @@ pub struct AiSwitches {
 
 impl Default for AiSwitches {
     fn default() -> Self {
-        Self { enabled: true, ask: true, smart_scale: true, drafts: true, picture_gen: true, shopping: true, drafts_withheld: false }
+        Self { enabled: true, ask: true, smart_scale: true, drafts: true, picture_gen: true, shopping: true, plan_suggest: true, drafts_withheld: false }
     }
 }
 
 impl AiSwitches {
     /// Every switch off (tests).
     pub fn all_off() -> Self {
-        Self { enabled: false, ask: false, smart_scale: false, drafts: false, picture_gen: false, shopping: false, drafts_withheld: false }
+        Self { enabled: false, ask: false, smart_scale: false, drafts: false, picture_gen: false, shopping: false, plan_suggest: false, drafts_withheld: false }
     }
 
     fn own(&self, f: Feature) -> bool {
@@ -114,6 +121,7 @@ impl AiSwitches {
             Feature::Drafts => self.drafts,
             Feature::PictureGen => self.picture_gen,
             Feature::Shopping => self.shopping,
+            Feature::PlanSuggest => self.plan_suggest,
         }
     }
 
@@ -156,7 +164,7 @@ impl Config {
             return Availability::SwitchedOff;
         }
         let configured = match f {
-            Feature::Ask | Feature::SmartScale | Feature::Drafts | Feature::Shopping => self.ai_configured(),
+            Feature::Ask | Feature::SmartScale | Feature::Drafts | Feature::Shopping | Feature::PlanSuggest => self.ai_configured(),
             Feature::PictureGen => self.image_gen.enabled(),
         };
         match configured {
@@ -257,9 +265,10 @@ impl AppService {
     }
 
     /// The `meal_plan` object of `GET /api/me`: `{"enabled": bool, "week_start": "monday" |
-    /// "sunday" | "saturday"}`.
+    /// "sunday" | "saturday", "home_today": bool, "feed_enabled": bool}` (`home_today`: the Today
+    /// line on Home; `feed_enabled`: the calendar feed, never true while the plan is off).
     pub fn meal_plan_features(&self) -> Value {
-        json!({ "enabled": self.cfg.meal_plan.enabled, "week_start": self.cfg.meal_plan.week_start.as_str() })
+        json!({ "enabled": self.cfg.meal_plan.enabled, "week_start": self.cfg.meal_plan.week_start.as_str(), "home_today": self.cfg.meal_plan.home_today, "feed_enabled": self.cfg.meal_plan.enabled && self.cfg.meal_plan.feed_enabled })
     }
 }
 
@@ -369,11 +378,17 @@ impl WeekStart {
 pub struct MealPlanSettings {
     pub enabled: bool,
     pub week_start: WeekStart,
+    /// `[meal_plan] home_today`: the Today line on Home (docs/MEAL_PLAN.md 14.10).
+    pub home_today: bool,
+    /// `[meal_plan] feed_enabled`: the calendar feed (docs/MEAL_PLAN.md 14.7).
+    pub feed_enabled: bool,
+    /// `[meal_plan] feed_past_days`: how many past days the feed keeps (0 to 366).
+    pub feed_past_days: u32,
 }
 
 impl Default for MealPlanSettings {
     fn default() -> Self {
-        Self { enabled: false, week_start: WeekStart::Monday }
+        Self { enabled: false, week_start: WeekStart::Monday, home_today: false, feed_enabled: false, feed_past_days: crate::service::meal_plan::feed::DEFAULT_PAST_DAYS }
     }
 }
 

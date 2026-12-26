@@ -3,8 +3,9 @@
 //! Contract:
 //! * One inference slot; a second concurrent call gets 429 (`Busy`).
 //! * One total time budget per call (`LLM_TIMEOUT_SECS`, default 180 s), shared by the primary
-//!   endpoint, the fallback endpoint and the retry without `response_format`. The slot is never
-//!   held longer than that budget.
+//!   endpoint, the fallback endpoint and the retries without fields the endpoint refused
+//!   (the reasoning fields of [`DraftReasoning`], `response_format`; see `LlmClient::attempt`).
+//!   The slot is never held longer than that budget.
 //! * Upstream bodies larger than `LLM_MAX_RESPONSE_BYTES` are refused with 502.
 //! * Cancellation: everything runs inside the caller's future. When Axum drops the handler future
 //!   (client disconnected), the in-flight reqwest future is dropped, which closes the upstream
@@ -75,6 +76,62 @@ pub fn ask_messages(limits: &LlmLimits, question: &str, history: &[ChatTurn]) ->
     }
     messages.push(("user".into(), q.to_string()));
     Ok(messages)
+}
+
+/// `ai.draft_reasoning` (`LLM_DRAFT_REASONING`): what the recipe-draft requests
+/// ([`LlmClient::draft_json_held`]) ask of the model's reasoning. Every other request is
+/// sent without these fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DraftReasoning {
+    /// Nothing is added: the model reasons as its server is set up to.
+    #[default]
+    Default,
+    /// `"chat_template_kwargs": {"enable_thinking": false}` (llama.cpp's llama-server and
+    /// others that pass it to the chat template).
+    Off,
+    /// `"reasoning_effort": "low"`.
+    Low,
+}
+
+/// The request fields [`DraftReasoning`] may add. On a 400 or 422 they are left out of the
+/// retry.
+pub const REASONING_FIELDS: &[&str] = &["chat_template_kwargs", "reasoning_effort"];
+/// Left out of the last retry: llama-server may not support it.
+const FORMAT_FIELD: &[&str] = &["response_format"];
+
+impl DraftReasoning {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "default" | "" => Ok(DraftReasoning::Default),
+            "off" => Ok(DraftReasoning::Off),
+            "low" => Ok(DraftReasoning::Low),
+            _ => Err(format!("LLM_DRAFT_REASONING={:?} must be default, off or low", s.trim())),
+        }
+    }
+
+    /// The field this value adds at the end of a draft request.
+    fn field(self) -> Option<(&'static str, Value)> {
+        match self {
+            DraftReasoning::Default => None,
+            DraftReasoning::Off => Some(("chat_template_kwargs", json!({"enable_thinking": false}))),
+            DraftReasoning::Low => Some(("reasoning_effort", json!("low"))),
+        }
+    }
+}
+
+/// The first request body of a call that asks for a JSON object ([`LlmClient::draft_json_held`],
+/// [`LlmClient::probe_json`]), with the field of `reasoning` last.
+fn draft_body(model: &str, system: &str, user: Value, reasoning: DraftReasoning) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "temperature": 0.1,
+        "response_format": {"type": "json_object"},
+    });
+    if let Some((k, v)) = reasoning.field() {
+        body[k] = v;
+    }
+    body
 }
 
 /// Endpoint and tuning settings for [`LlmClient`].
@@ -242,8 +299,8 @@ impl LlmClient {
     }
 
     /// Send `body` to each endpoint in turn until one answers. `body` is borrowed mutably only
-    /// to leave fields out of one request: the fields an endpoint's quirks name, and
-    /// `response_format` for the retry without it. Each is taken out for that request and put
+    /// to leave fields out of one request: the fields an endpoint's quirks name, and the
+    /// fields left out of a retry ([`Self::attempt`]). Each is taken out for that request and put
     /// back at its place, so the next endpoint (and the caller) get the body exactly as it
     /// was, without a copy of a conversation that may hold pictures.
     async fn try_endpoints(&self, body: &mut Value, detail: Detail) -> AppResult<Value> {
@@ -271,19 +328,34 @@ impl LlmClient {
         Err(last)
     }
 
-    /// One endpoint: the request, and on 400 the retry without `response_format`.
+    /// One endpoint: the request, and while it is refused with 400 or 422 at most two retries
+    /// on this endpoint, each leaving out more of the fields an endpoint may not know:
+    ///
+    /// 1. the reasoning fields ([`DraftReasoning`]), when the body has any, `response_format`
+    ///    kept;
+    /// 2. `response_format` too, when the body has it (llama-server may not support it).
+    ///
+    /// So an endpoint that refuses only `response_format` while reasoning fields are sent gets
+    /// its answer at the second retry, without both. Each retry is logged at info once. Every
+    /// field goes back at its place afterwards.
     async fn attempt(&self, url: &str, body: &mut Value, detail: Detail) -> Result<Value, Attempt> {
-        match self.post_one(url, body, detail).await {
-            Err(Attempt::Status(400, e)) if body.get("response_format").is_some() => {
-                // llama-server may not support response_format; retry this endpoint without it
-                tracing::info!(url = %crate::draft::fetch::loggable_str(url), error = %e, "retrying LLM call without response_format");
-                let taken = take_fields(body, &["response_format"]);
-                let r = self.post_one(url, body, detail).await;
-                put_back(body, taken);
-                r
+        let mut r = self.post_one(url, body, detail).await;
+        let mut left_out = vec![];
+        for (fields, what) in [(REASONING_FIELDS, "the reasoning fields"), (FORMAT_FIELD, "response_format")] {
+            let Err(Attempt::Status(400 | 422, e)) = &r else { break };
+            let taken = take_fields(body, fields);
+            if taken.is_empty() {
+                continue;
             }
-            r => r,
+            tracing::info!(url = %crate::draft::fetch::loggable_str(url), error = %e, "retrying LLM call without {what}");
+            // the fields taken later go back first, so each finds its old place
+            left_out.splice(0..0, [taken]);
+            r = self.post_one(url, body, detail).await;
         }
+        for taken in left_out {
+            put_back(body, taken);
+        }
+        r
     }
 
     async fn post_one(&self, base: &str, body: &Value, detail: Detail) -> Result<Value, Attempt> {
@@ -366,6 +438,7 @@ impl LlmClient {
     ///
     /// The outer error is transport/availability (429/502/503); the inner `Err` is the last
     /// reason `check` gave when no round produced an acceptable answer.
+    ///
     pub async fn chat_json_repair<T>(
         &self,
         model: &str,
@@ -401,18 +474,29 @@ impl LlmClient {
         system: &str,
         user: Value,
         repairs: usize,
+        check: impl FnMut(Result<Value, String>) -> Result<T, String>,
+    ) -> AppResult<Result<T, String>> {
+        self.draft_json_held(slot, DraftReasoning::Default, model, system, user, repairs, check).await
+    }
+
+    /// [`Self::chat_json_repair_held`] for a recipe draft: the request also carries the field
+    /// of `reasoning` (`ai.draft_reasoning`), which no other request does.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn draft_json_held<T>(
+        &self,
+        slot: &HeldSlot,
+        reasoning: DraftReasoning,
+        model: &str,
+        system: &str,
+        user: Value,
+        repairs: usize,
         mut check: impl FnMut(Result<Value, String>) -> Result<T, String>,
     ) -> AppResult<Result<T, String>> {
         let rounds = async {
             // one request body for every round: a repair round appends two messages to it
             // instead of building it again from a deep copy of the conversation (the first user
             // message can hold pictures of several MiB)
-            let mut body = json!({
-                "model": model,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                "temperature": 0.1,
-                "response_format": {"type": "json_object"},
-            });
+            let mut body = draft_body(model, system, user, reasoning);
             let mut round = 0usize;
             loop {
                 let v = self.try_endpoints(&mut body, Detail::User).await?;
@@ -443,16 +527,10 @@ impl LlmClient {
 
     /// One request in the form the drafts and smart scaling send ([`Self::chat_json_repair`]:
     /// a JSON object asked for, the retry without `response_format`, the endpoints' quirks),
-    /// without repair rounds, for the settings Test ([`crate::setup::probe`]). `user` is a
-    /// string or a list of content parts, as there.
+    /// without repair rounds and without the fields of `ai.draft_reasoning`, for the settings
+    /// Test ([`crate::setup::probe`]). `user` is a string or a list of content parts, as there.
     pub async fn probe_json(&self, model: &str, system: &str, user: Value) -> AppResult<ProbeAnswer> {
-        let body = json!({
-            "model": model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "temperature": 0.1,
-            "response_format": {"type": "json_object"},
-        });
-        let v = self.post_chat(body, Detail::Admin).await?;
+        let v = self.post_chat(draft_body(model, system, user, DraftReasoning::Default), Detail::Admin).await?;
         let raw = message_content(&v).unwrap_or_default();
         let said = strip_think(&raw);
         let message = &v["choices"][0]["message"];
@@ -670,6 +748,25 @@ mod tests {
         let taken = take_fields(&mut body, &[]);
         put_back(&mut body, taken);
         assert_eq!(body.to_string(), before);
+    }
+
+    #[test]
+    fn the_draft_reasoning_setting_reads_three_words() {
+        assert_eq!(DraftReasoning::parse("default"), Ok(DraftReasoning::Default));
+        assert_eq!(DraftReasoning::parse(" OFF "), Ok(DraftReasoning::Off));
+        assert_eq!(DraftReasoning::parse("low"), Ok(DraftReasoning::Low));
+        let e = DraftReasoning::parse("none").unwrap_err();
+        assert_eq!(e, "LLM_DRAFT_REASONING=\"none\" must be default, off or low");
+        assert_eq!(DraftReasoning::default(), DraftReasoning::Default);
+    }
+
+    #[test]
+    fn the_draft_body_carries_the_fields_of_the_setting_and_nothing_else() {
+        let base = r#""model":"m","messages":[{"role":"system","content":"sys"},{"role":"user","content":"u"}],"temperature":0.1,"response_format":{"type":"json_object"}"#;
+        let body = |r| draft_body("m", "sys", json!("u"), r).to_string();
+        assert_eq!(body(DraftReasoning::Default), format!("{{{base}}}"), "default: the body as before the setting");
+        assert_eq!(body(DraftReasoning::Off), format!(r#"{{{base},"chat_template_kwargs":{{"enable_thinking":false}}}}"#));
+        assert_eq!(body(DraftReasoning::Low), format!(r#"{{{base},"reasoning_effort":"low"}}"#));
     }
 
     #[test]

@@ -43,13 +43,13 @@ const UNITS: &[&str] = &[
     "package", "packages", "pkg", "pkgs", "packet", "packets", "stick", "sticks", "slice", "slices", "bunch", "bunches", "sprig", "sprigs", "handful", "handfuls",
     "quart", "quarts", "qt", "pint", "pints", "pt", "gallon", "gallons", "piece", "pieces", "head", "heads", "stalk", "stalks", "jar", "jars", "bottle", "bottles",
     "envelope", "envelopes", "drop", "drops", "sheet", "sheets", "knob", "cube", "cubes", "leaf", "leaves", "el", "tl", "msp", "prise", "bund", "zehe", "zehen",
-    "becher", "dose", "dosen", "stück", "stk", "scheibe", "scheiben",
+    "becher", "dose", "dosen", "stück", "stk", "scheibe", "scheiben", "inch", "inches",
 ];
 
 /// Phrases at the end of a name that are a note, not part of the name.
 const TRAILING_NOTES: &[&str] = &[
     "or to taste", "to taste", "for serving", "to serve", "for garnish", "to garnish", "for decoration", "for dusting", "for frying", "for greasing", "for topping",
-    "as needed", "optional",
+    "as needed", "optional", "if desired", "see notes", "see note", "at room temperature", "room temperature",
 ];
 
 /// Preparation words at the end of a name ("yellow onion diced", "chicken breast boneless
@@ -103,12 +103,16 @@ fn normalize(line: &str) -> String {
     let mut s = String::with_capacity(line.len());
     let mut prev: Option<char> = None;
     for c in line.chars() {
+        // characters without width (a page's soft hyphens, zero-width spaces, a byte order mark)
+        if matches!(c, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{00ad}') {
+            continue;
+        }
         if let Some(f) = unicode_fraction(c) {
             if prev.is_some_and(|p| p.is_ascii_digit()) {
                 s.push(' ');
             }
             s.push_str(f);
-        } else if c == '⁄' {
+        } else if c == '⁄' || c == '∕' {
             s.push('/');
         } else {
             s.push(c);
@@ -116,7 +120,7 @@ fn normalize(line: &str) -> String {
         prev = Some(c);
     }
     let s = super::one_line(&s);
-    s.trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '▢' | '☐' | '□' | '◦' | '·') || c.is_whitespace()).to_string()
+    s.trim_start_matches(|c: char| matches!(c, '-' | '–' | '—' | '*' | '•' | '▢' | '☐' | '□' | '◦' | '·' | '▪' | '‣' | '>' | '~') || c.is_whitespace()).to_string()
 }
 
 /// Byte length of a number at the start of `s`: `12`, `1.5`, `1,5`, `1/2`.
@@ -141,7 +145,7 @@ fn number_len(s: &str) -> usize {
 }
 
 /// Length of an amount at the start of `s`: a number, optionally a mixed fraction
-/// (`1 1/2`), optionally a range (`1-2`, `1 - 2`, `1 to 2`, `1–2`). Returns the byte length
+/// (`1 1/2`, also written `1 and 1/2`), optionally a range (`1-2`, `1 - 2`, `1 to 2`, `1–2`). Returns the byte length
 /// and the normalised text.
 pub(crate) fn amount(s: &str) -> Option<(usize, String)> {
     let first = number_len(s);
@@ -155,10 +159,19 @@ pub(crate) fn amount(s: &str) -> Option<(usize, String)> {
         let rest = &s[end..];
         let ws = rest.len() - rest.trim_start().len();
         if ws > 0 {
-            let n = number_len(&rest[ws..]);
-            if n > 0 && rest[ws..ws + n].contains('/') {
-                text = format!("{text} {}", &rest[ws..ws + n]);
-                end += ws + n;
+            // "1 1/2", and the same written out: "1 and 1/2", "1 & 1/2"
+            let mut skip = ws;
+            for joiner in ["and ", "& "] {
+                if rest[ws..].get(..joiner.len()).is_some_and(|p| p.eq_ignore_ascii_case(joiner)) {
+                    let after = &rest[ws + joiner.len()..];
+                    skip = ws + joiner.len() + (after.len() - after.trim_start().len());
+                    break;
+                }
+            }
+            let n = number_len(&rest[skip..]);
+            if n > 0 && rest[skip..skip + n].contains('/') {
+                text = format!("{text} {}", &rest[skip..skip + n]);
+                end += skip + n;
             }
         }
     }
@@ -227,6 +240,15 @@ pub fn parse_line(line: &str) -> IngredientLine {
     let mut quantity = None;
     let mut unit = None;
 
+    // "Optional: 1/2 cup chopped walnuts"
+    if rest.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("optional")) {
+        let after = &rest[8..];
+        let t = after.trim_start_matches(|c: char| matches!(c, ':' | ',' | '-' | '–') || c.is_whitespace());
+        if t.len() < after.len() && (after.starts_with([':', ',']) || t.starts_with(|c: char| c.is_ascii_digit())) && !t.is_empty() {
+            notes.push("optional".to_string());
+            rest = t;
+        }
+    }
     if let Some((len, q)) = amount(rest) {
         quantity = Some(q);
         rest = &rest[len..];
@@ -271,6 +293,12 @@ pub fn parse_line(line: &str) -> IngredientLine {
                 notes.push(c.to_string());
                 rest = &rest[off + c.len()..];
             }
+        } else if let Some((size, container, after)) = sized_container(rest) {
+            // "1 28oz can crushed tomatoes", "3 8 ounce cans tomato sauce", "1 14-ounce can ...":
+            // the container is the unit and its size a note
+            unit = Some(container);
+            notes.push(size);
+            rest = after;
         } else if (w.eq_ignore_ascii_case("fl") || w.eq_ignore_ascii_case("fl.")) && !article_unit {
             let after = &rest[w.len()..];
             let w2 = first_word(after.trim_start());
@@ -280,6 +308,25 @@ pub fn parse_line(line: &str) -> IngredientLine {
             }
         }
         rest = take_parens(rest.trim_start(), &mut notes);
+        // a second amount after the first: "1 cup plus 2 tablespoons milk", "2 teaspoons / 6 g
+        // yeast", "1 cup or 240 ml water". It is a note; the first amount stays the quantity.
+        while unit.is_some() {
+            let t = rest.trim_start();
+            let Some((word, after)) = [("plus ", "plus "), ("+ ", "plus "), ("/", ""), ("or ", "or ")]
+                .iter()
+                .find_map(|(k, w)| t.get(..k.len()).filter(|p| p.eq_ignore_ascii_case(k)).map(|_| (*w, t[k.len()..].trim_start())))
+            else {
+                break;
+            };
+            let Some((len, q)) = amount(after) else { break };
+            let w = first_word(&after[len..]);
+            if !is_unit(w) {
+                break;
+            }
+            notes.push(format!("{word}{q} {}", w.trim_end_matches('.')));
+            let tail = &after[len..];
+            rest = take_parens(&tail[tail.find(w).unwrap_or(0) + w.len()..], &mut notes);
+        }
         let t = rest.trim_start();
         if t.len() >= 3 && t[..3].eq_ignore_ascii_case("of ") {
             rest = &t[3..];
@@ -310,6 +357,12 @@ pub fn parse_line(line: &str) -> IngredientLine {
     if let Some(n) = comma_note {
         notes.push(n);
     }
+    // "yuca starch - sometimes called tapioca starch", "butter; softened": the rest is a note
+    if let Some(p) = [" - ", " – ", " — ", "; "].iter().filter_map(|sep| name_part.find(sep)).min().filter(|p| *p > 0) {
+        let tail = name_part[p..].trim_start_matches(|c: char| matches!(c, '-' | '–' | '—' | ';') || c.is_whitespace()).to_string();
+        notes.push(tail);
+        name_part = name_part[..p].to_string();
+    }
     // " plus a little extra", " with juices": the rest is a note
     for sep in [" plus ", " with "] {
         if let Some(p) = find_ascii_ci(&name_part, sep).filter(|p| *p > 0) {
@@ -317,16 +370,21 @@ pub fn parse_line(line: &str) -> IngredientLine {
             name_part = name_part[..p].to_string();
         }
     }
-    let lower = super::one_line(&name_part).to_lowercase();
-    for t in TRAILING_NOTES {
-        if lower.ends_with(&format!(" {t}")) && lower.len() > t.len() + 1 {
-            let keep = super::one_line(&name_part);
-            let cut = keep.len() - t.len() - 1;
-            notes.insert(0, keep[cut + 1..].to_string());
-            name_part = keep[..cut].to_string();
-            break;
+    let mut trailing: Vec<String> = vec![];
+    'trailing: loop {
+        let keep = super::one_line(&name_part);
+        let lower = keep.to_lowercase();
+        for t in TRAILING_NOTES {
+            if lower.ends_with(&format!(" {t}")) && lower.len() > t.len() + 1 && keep.is_char_boundary(keep.len() - t.len() - 1) {
+                let cut = keep.len() - t.len() - 1;
+                trailing.insert(0, keep[cut + 1..].to_string());
+                name_part = keep[..cut].to_string();
+                continue 'trailing;
+            }
         }
+        break;
     }
+    notes.splice(0..0, trailing);
     // trailing preparation words
     let mut words: Vec<&str> = name_part.split_whitespace().collect();
     let mut prep: Vec<&str> = vec![];
@@ -341,7 +399,7 @@ pub fn parse_line(line: &str) -> IngredientLine {
         name_part = words.join(" ");
     }
     // "boneless & skinless, $2.57**": keep the words, drop the price
-    let notes: Vec<String> = notes.iter().flat_map(|n| n.split(',')).map(str::trim).filter(|n| !n.is_empty() && !is_price(n)).map(str::to_string).collect();
+    let notes: Vec<String> = notes.iter().flat_map(|n| n.split(',')).map(str::trim).filter(|n| !n.is_empty() && !is_price(n) && !n.eq_ignore_ascii_case("s")).map(str::to_string).collect();
     let mut name = clean_name(&name_part);
     // a capitalised first word from list formatting: "Salt" -> "salt" (not "Parmesan Reggiano")
     if let Some(first) = name.split(' ').next()
@@ -355,6 +413,25 @@ pub fn parse_line(line: &str) -> IngredientLine {
     }
     let note = clean_note(&notes.iter().map(|n| n.trim()).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", "));
     IngredientLine { quantity, unit, name, note, original }
+}
+
+/// "28oz can ...", "8 ounce cans ...", "14-ounce can ..." at the start of `s`: the size
+/// ("28 oz"), the container ("can") and what follows it.
+fn sized_container(s: &str) -> Option<(String, String, &str)> {
+    let t = s.trim_start();
+    let (len, q) = amount(t)?;
+    let after = t[len..].trim_start_matches(['-', ' ']);
+    let u = first_word(after);
+    if !is_unit(u) {
+        return None;
+    }
+    let after = &after[u.len()..];
+    let c = first_word(after);
+    if !CONTAINERS.contains(&c.to_lowercase().as_str()) {
+        return None;
+    }
+    let off = after.find(c)?;
+    Some((format!("{q} {}", u.trim_end_matches('.')), c.to_string(), &after[off + c.len()..]))
 }
 
 fn first_word(s: &str) -> &str {
@@ -433,6 +510,40 @@ mod tests {
         assert_eq!(p("¼ tsp black pepper (coarse ground, $0.02)"), q(Some("1/4"), Some("tsp"), "black pepper", Some("coarse ground")));
         assert_eq!(p("15 oz. can fire roasted diced tomatoes (with juices, $1.23)"), q(Some("15"), Some("oz"), "fire roasted diced tomatoes", Some("can, with juices")));
         assert_eq!(p("3 green onions (sliced, $0.37****)"), q(Some("3"), None, "green onions", Some("sliced")));
+    }
+
+    #[test]
+    fn amounts_written_in_words_and_twice() {
+        // shapes of a real export that came out as names ("and 1 2 cups whole milk")
+        assert_eq!(p("1 and 1/2 cups (360ml) whole milk, warmed"), q(Some("1 1/2"), Some("cups"), "whole milk", Some("360ml, warmed")));
+        assert_eq!(p("2 and 1/4 teaspoons Red Star Platinum yeast"), q(Some("2 1/4"), Some("teaspoons"), "Red Star Platinum yeast", None));
+        assert_eq!(p("1 & 3/4 cups sugar"), q(Some("1 3/4"), Some("cups"), "sugar", None));
+        assert_eq!(p("1 and 2 eggs").0.as_deref(), Some("1"), "only a fraction makes a mixed number");
+        assert_eq!(p("1 cup plus 2 tablespoons low fat milk"), q(Some("1"), Some("cup"), "low fat milk", Some("plus 2 tablespoons")));
+        assert_eq!(p("1 Tbsp plus 1/2 tsp instant yeast"), q(Some("1"), Some("Tbsp"), "instant yeast", Some("plus 1/2 tsp")));
+        assert_eq!(p("2 teaspoons / 6 g active dry yeast"), q(Some("2"), Some("teaspoons"), "active dry yeast", Some("6 g")));
+        assert_eq!(p("3 1/2 cups / 440 g bread flour (see below)"), q(Some("3 1/2"), Some("cups"), "bread flour", Some("440 g, see below")));
+        assert_eq!(p("1 cup or 240 ml water"), q(Some("1"), Some("cup"), "water", Some("or 240 ml")));
+        assert_eq!(p("1 cup plus extra flour"), q(Some("1"), Some("cup"), "plus extra flour", None), "no second amount: nothing is taken");
+        assert_eq!(p("Optional: 1/2 cup (64g) chopped toasted walnuts"), q(Some("1/2"), Some("cup"), "chopped toasted walnuts", Some("optional, 64g")));
+        assert_eq!(p("optional pinch of salt"), q(None, None, "optional pinch of salt", None));
+        assert_eq!(p("\u{feff}3/4 cup granulated sugar"), q(Some("3/4"), Some("cup"), "granulated sugar", None));
+        assert_eq!(p("– 2 1/4 cups all-purpose flour"), q(Some("2 1/4"), Some("cups"), "all-purpose flour", None));
+        assert_eq!(p("1 28oz can crushed tomatoes"), q(Some("1"), Some("can"), "crushed tomatoes", Some("28 oz")));
+        assert_eq!(p("3 8 ounce cans tomato sauce"), q(Some("3"), Some("cans"), "tomato sauce", Some("8 ounce")));
+        assert_eq!(p("1 14-ounce can diced tomatoes, with juices"), q(Some("1"), Some("can"), "diced tomatoes", Some("14 ounce, with juices")));
+        assert_eq!(p("2 Tablespoon(s) + 1 teaspoon(s) all-purpose flour (18 g)"), q(Some("2"), Some("Tablespoon"), "all-purpose flour", Some("plus 1 teaspoon, 18 g")));
+        assert_eq!(p("1 inch ginger root, peeled"), q(Some("1"), Some("inch"), "ginger root", Some("peeled")));
+        assert_eq!(p("3∕4 cup packed brown sugar"), q(Some("3/4"), Some("cup"), "packed brown sugar", None));
+    }
+
+    #[test]
+    fn notes_without_a_comma() {
+        assert_eq!(p("2 1/2 cups yuca starch - sometimes also called tapioca starch"), q(Some("2 1/2"), Some("cups"), "yuca starch", Some("sometimes also called tapioca starch")));
+        assert_eq!(p("2 cups dry pinto beans SEE NOTES"), q(Some("2"), Some("cups"), "dry pinto beans", Some("SEE NOTES")));
+        assert_eq!(p("1/2 cup diced pecans toasted if desired"), q(Some("1/2"), Some("cup"), "diced pecans", Some("toasted, if desired")));
+        assert_eq!(p("5 tablespoons unsalted butter room temperature"), q(Some("5"), Some("tablespoons"), "unsalted butter", Some("room temperature")));
+        assert_eq!(p("1 all-purpose flour"), q(Some("1"), None, "all-purpose flour", None), "a hyphen in a name is not a dash");
     }
 
     #[test]

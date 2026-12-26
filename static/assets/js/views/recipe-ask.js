@@ -2,14 +2,23 @@
 // recipe page with openAsk(recipe), a small chat about that recipe, and from the home screen with
 // openAsk(), a chat about cooking in general and about using the app (POST /api/ask: the model sees a
 // guide to the app, src/app_help.md, but no recipe and not the
-// collection). The history sent with each question follows the server's limits (trimHistory), answers go through
+// collection; with the meal plan on and `meal_plan_read` it also sees the plan, so the question
+// carries the browser's own day, `today`: docs/MEAL_PLAN.md 14.6). The history sent with each question follows the server's limits (trimHistory), answers go through
 // core/markdown.js setMarkdown() (the only HTML sink), and a visible note says AI answers need
 // checking. Asking needs a login, as before: logged out, sending goes to the login page.
 // The conversation is kept while the page lives, so closing and reopening the panel keeps it: the
-// one of the recipe last asked about, and the general one beside it.
+// one of the recipe last asked about, and the general one beside it. "New conversation", an icon
+// button in the header that is there once something was asked, empties it: the next question is
+// sent without the earlier turns. A line above the question box says so and offers Undo until the
+// next question is sent or the panel is closed (a toast would sit under the open sheet). A question
+// being typed stays.
 // Under each answer about a recipe, a quiet "Make this a variation" opens the Variation sheet
 // (views/recipe-variation.js) with the question as the request and the answer as the plan, where
 // the visitor may make variations.
+// Under an answer of the general Ask that looks like a recipe (looksLikeRecipe), a quiet "Save as
+// a recipe" closes the panel and hands the answer to "From text" on the Add screen
+// (views/add.js draftFromText), which sorts it into a draft for the editor; nothing is saved by
+// it. Shown where the visitor may add recipes and use AI drafts (state.textDraftsOffered).
 // The Substitute button on an ingredient row opens openAsk(recipe, { about: ingredient }): the same
 // panel, with a pill naming the ingredient above the question box, the question "What can I use
 // instead of 240 ml buttermilk here?" filled in (not sent), and chips that add a wish to it
@@ -25,6 +34,8 @@ import { sheet, button, setBusy, errorBanner, spinner } from '../core/ui.js';
 import { qtyText } from '../core/format.js';
 import { swapName } from '../core/render.js';
 import { openVariation, variationsOffered } from './recipe-variation.js';
+import * as state from '../core/state.js';
+import { today } from './meal-plan-common.js';
 
 // the recipe page names the Substitute buttons without loading this module
 export { swapName };
@@ -68,6 +79,8 @@ const TEXT = {
     title: 'Ask a question',
     lead: 'Ask anything about cooking (techniques, swaps, timings, converting amounts) or about using Simmer.',
     scope: 'It does not see your recipes. To ask about one, open it and choose Ask there.',
+    // with the meal plan on and `meal_plan_read`: the server sends the plan with every question
+    scopePlan: 'It sees the meal plan, not your recipes. To ask about a recipe, open it and choose Ask there.',
     placeholder: 'e.g. How do I keep rice from sticking?',
   },
 };
@@ -115,7 +128,7 @@ export function openAsk(recipe, { about = null } = {}) {
   const empty = el('div', { class: 'ask-empty' },
     el('div', { class: 'empty-icon' }, icon('chat')),
     el('p', {}, t.lead),
-    el('p', { class: 'muted small' }, t.scope));
+    el('p', { class: 'muted small' }, !recipe && t.scopePlan && state.mealPlanOn() ? t.scopePlan : t.scope));
   const err = el('div', { class: 'ask-error' });
   const q = el('input', {
     type: 'text', class: 'input', name: 'question', maxlength: '2000', autocomplete: 'off',
@@ -135,9 +148,38 @@ export function openAsk(recipe, { about = null } = {}) {
     if (!recipe || !variationsOffered() || !m || m.role !== 'assistant' || !q || q.role !== 'user') return null;
     return () => openVariation(recipe, { instruction: q.content, context: m.content });
   };
+  // the general answer at `i`, when it reads like a recipe, as the text of a new draft
+  let ctl = null;
+  const saveFor = (i) => {
+    if (recipe || !state.textDraftsOffered()) return null;
+    const text = recipeText(c.messages, i);
+    if (!text) return null;
+    return async () => {
+      const { draftFromText } = await import('./add.js');
+      ctl?.close();
+      draftFromText(text);
+    };
+  };
+  // "Conversation cleared. Undo": a live region that is there before its words are
+  const cleared = el('div', { class: 'ask-cleared', role: 'status' });
+  const startOver = button({ label: 'New conversation', icon: 'chat-new', iconOnly: true, variant: 'quiet', class: 'ask-new', onClick: () => {
+    if (!c.messages.length || go.disabled) return;
+    const kept = { history: c.history, messages: c.messages };
+    c.history = [];
+    c.messages = [];
+    setKids(err);
+    paint();
+    const done = () => { setKids(cleared); q.focus(); };
+    setKids(cleared, el('div', { class: 'toast' }, icon('check-circle'), el('span', { class: 'toast-msg' }, 'Conversation cleared.'),
+      button({ label: 'Undo', size: 'sm', class: 'toast-action', onClick: () => { c.history = kept.history; c.messages = kept.messages; paint(); done(); scrollDown(); } }),
+      button({ label: 'Dismiss', icon: 'close', iconOnly: true, size: 'sm', onClick: done })));
+    // the button has gone with the conversation: the focus goes to the question
+    q.focus();
+  } });
   const paint = () => {
-    setKids(chat, c.messages.map((m, i) => messageNode(m, varyFor(i))));
+    setKids(chat, c.messages.map((m, i) => messageNode(m, varyFor(i), saveFor(i))));
     empty.hidden = c.messages.length > 0;
+    startOver.hidden = !c.messages.length;
   };
 
   form.addEventListener('submit', async (e) => {
@@ -145,7 +187,10 @@ export function openAsk(recipe, { about = null } = {}) {
     const question = q.value.trim();
     if (!question || go.disabled) return;
     setBusy(go, true, 'Asking…');
+    startOver.disabled = true;
     setKids(err);
+    // a new question ends the offer to bring the cleared conversation back
+    setKids(cleared);
     const mine = messageNode({ role: 'user', content: question });
     const waitText = el('span', {}, 'Thinking (the model may need a minute to load)…');
     const pending = el('div', { class: 'msg msg-assistant' },
@@ -161,16 +206,19 @@ export function openAsk(recipe, { about = null } = {}) {
       whenEta('ask', pending, (s) => { waitText.textContent = `Thinking… ${s}`; });
       const res = await api(url, {
         method: 'POST',
-        body: { question, history: c.history.slice() },
+        // the general Ask of someone who may see the plan gets the browser's day: the plan it
+        // carries is read around it
+        body: !recipe && state.mealPlanOn() ? { question, history: c.history.slice(), today: today() } : { question, history: c.history.slice() },
       });
       const answer = String(res.answer ?? '');
       c.history.push({ role: 'user', content: question }, { role: 'assistant', content: answer });
       trimHistory(c.history);
       c.messages.push({ role: 'user', content: question }, { role: 'assistant', content: answer, model: res.model || null });
       c.draft = '';
+      startOver.hidden = false;
       swap?.remove();
       if (!chat.isConnected) return;
-      pending.replaceWith(messageNode(c.messages[c.messages.length - 1], varyFor(c.messages.length - 1)));
+      pending.replaceWith(messageNode(c.messages[c.messages.length - 1], varyFor(c.messages.length - 1), saveFor(c.messages.length - 1)));
       q.value = '';
       scrollDown();
     } catch (ex) {
@@ -181,6 +229,7 @@ export function openAsk(recipe, { about = null } = {}) {
       setKids(err, errorBanner(ex));
     } finally {
       setBusy(go, false);
+      startOver.disabled = false;
       if (chat.isConnected) q.focus();
     }
   });
@@ -189,7 +238,7 @@ export function openAsk(recipe, { about = null } = {}) {
   const body = el('div', { class: 'ask stack' },
     el('p', { class: 'ask-note small' }, icon('info'), el('span', {}, 'AI answer, check it. The model can be wrong about amounts, times and safety.')),
     empty, chat);
-  const ctl = sheet({ title: t.title, class: 'ask-sheet', body, actions: [el('div', { class: 'ask-foot' }, err, swap, form)], initialFocus: q });
+  ctl = sheet({ title: t.title, class: 'ask-sheet', body, headActions: [startOver], actions: [el('div', { class: 'ask-foot' }, cleared, err, swap, form)], initialFocus: q });
   requestAnimationFrame(scrollDown);
   // from a Substitute button the caret waits at the end of the question
   if (swap) caretToEnd(q);
@@ -233,14 +282,51 @@ function swapContext(i, q, c) {
   return box;
 }
 
+const LIST_LINE = /^\s*(?:[-*•+]|\d{1,2}[.)])\s+(.*)$/;
+const AMOUNT = /\d|[½⅓⅔¼¾⅛⅜⅝⅞]/;
+
+/**
+ * Whether an answer reads like a recipe: at least five list lines (bullets or numbered steps),
+ * three of them with an amount. A rough test, on the generous side: text that turns out to be no
+ * recipe is said so by the draft, and nothing is saved either way.
+ * @param {string} text an answer, as Markdown
+ * @returns {boolean}
+ */
+export function looksLikeRecipe(text) {
+  const items = String(text).split('\n').map((l) => LIST_LINE.exec(l)).filter(Boolean).map((m) => m[1]);
+  return items.length >= 5 && items.filter((t) => AMOUNT.test(t)).length >= 3;
+}
+
+/**
+ * The text "Save as a recipe" under message `i` makes a draft from, or null when there is no
+ * button: the answer itself when it reads like a recipe. An answer that does not, but lists
+ * something (two list lines or more) after an earlier answer that does, is taken as changes to
+ * that recipe: the text is then the recipe followed by what was asked and answered since.
+ * @param {Array<{ role: string, content: string }>} messages
+ * @param {number} i
+ * @returns {string|null}
+ */
+export function recipeText(messages, i) {
+  const m = messages[i];
+  if (!m || m.role !== 'assistant') return null;
+  if (looksLikeRecipe(m.content)) return m.content;
+  if (m.content.split('\n').filter((l) => LIST_LINE.test(l)).length < 2) return null;
+  let from = i - 1;
+  while (from >= 0 && !(messages[from].role === 'assistant' && looksLikeRecipe(messages[from].content))) from--;
+  if (from < 0) return null;
+  const since = messages.slice(from + 1, i + 1).map((t) => (t.role === 'user' ? 'Asked: ' : 'Answer: ') + t.content);
+  return [messages[from].content, 'Changes to this recipe, asked for afterwards; apply them to the recipe:', ...since].join('\n\n');
+}
+
 /**
  * One chat message: the user's question as text, or an answer through the safe Markdown renderer,
- * with "Make this a variation" when `onVary` is given.
+ * with "Make this a variation" when `onVary` is given and "Save as a recipe" when `onSave` is.
  */
-function messageNode(m, onVary) {
+function messageNode(m, onVary, onSave) {
   if (m.role === 'user') return el('div', { class: 'msg msg-user' }, el('div', { class: 'bubble user' }, m.content));
   return el('div', { class: 'msg msg-assistant' },
     setMarkdown(el('div', { class: 'bubble assistant prose' }), m.content),
     el('div', { class: 'msg-meta xsmall muted' }, 'AI answer' + (m.model ? ' · ' + m.model : '')),
-    onVary ? button({ label: 'Make this a variation', icon: 'variation', variant: 'quiet', size: 'sm', class: 'msg-vary', onClick: onVary }) : null);
+    onVary ? button({ label: 'Make this a variation', icon: 'variation', variant: 'quiet', size: 'sm', class: 'msg-vary', onClick: onVary }) : null,
+    onSave ? button({ label: 'Save as a recipe', icon: 'plus', variant: 'quiet', size: 'sm', class: 'msg-vary msg-save', onClick: onSave }) : null);
 }

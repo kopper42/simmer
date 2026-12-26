@@ -811,8 +811,12 @@ function refreshRecipe(stub, s, list, lr, body, actor) {
 
 // ---- from the meal plan (docs/SHOPPING_API.md "From the meal plan") -----------------------------
 //
-// The body has `plan: { from, to, restore }` in place of `recipes`. The recipe entries of the days
-// come from stub-meal-plan.cjs (`stub.planState()`); each list remembers which of its recipes
+// The body has `plan: { from, to, restore, shelf }` in place of `recipes`. The recipe entries of the
+// days, and with `shelf` those of the shelf after them, come from stub-meal-plan.cjs
+// (`stub.planState()`); a ticked entry (`done_at`) is never added nor rescaled: on the list it is
+// kept as it is (`keep`, `why: 'cooked'`), else skipped (`why: 'cooked'`), and it does not count
+// towards the 60. A recipe built from the shelf has a `plan_entry_id` and no `plan_day`; a build
+// without `shelf` leaves it alone. Each list remembers which of its recipes
 // belong to which entry (`plan_entry_id`, `plan_day`, `plan_factor`) and which entries stay off
 // (`declined`: 'removed' by "Remove recipe", 'emptied' when the recipe left the list by itself).
 // What Update does follows the table of that section; the preview is the add of the arriving
@@ -825,7 +829,7 @@ const PLAN_DAYS = 31;
 const PLAN_RECIPES = 60;
 const dayOk = (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) && new Date(d + 'T00:00:00Z').toISOString().slice(0, 10) === d;
 const declinedOf = (s, list) => s.declined.get(list.id) || s.declined.set(list.id, new Map()).get(list.id);
-const planOrder = (a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0) || a.position - b.position || String(a.added_at).localeCompare(String(b.added_at)) || a.id.localeCompare(b.id);
+const planOrder = (a, b) => (a.day == null) - (b.day == null) || (a.day < b.day ? -1 : a.day > b.day ? 1 : 0) || a.position - b.position || String(a.added_at).localeCompare(String(b.added_at)) || a.id.localeCompare(b.id);
 const sameFactor = (a, b) => Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b), 1);
 
 /** Does a live line of this recipe on the list (or of its sub-recipes) stand ticked? */
@@ -859,8 +863,14 @@ function planBuild(stub, s, list, body, asked = false) {
   if (!stub.mealPlan().enabled) return { error: err(403, 'feature_off', 'this feature is switched off on this server: the meal plan (setting meal_plan.enabled)', { feature: 'meal_plan' }) };
   const P = stub.planState();
   const all = [...P.entries.values()];
-  const wanted = all.filter((e) => !e.removed_at && e.kind === 'recipe' && e.day >= plan.from && e.day <= plan.to).sort(planOrder);
-  if (wanted.length > PLAN_RECIPES) return { error: err(400, 'bad_request', `a shopping list is built from at most ${PLAN_RECIPES} planned recipes; these days hold ${wanted.length}`, { reason: 'too_many_recipes', recipes: wanted.length, limit: PLAN_RECIPES }) };
+  const shelf = plan.shelf === true;
+  const built = (day) => (day == null ? shelf : day >= plan.from && day <= plan.to);
+  const wanted = all.filter((e) => !e.removed_at && e.kind === 'recipe' && built(e.day)).sort(planOrder);
+  const open = wanted.filter((e) => !e.done_at).length;
+  if (open > PLAN_RECIPES) {
+    const where = shelf ? 'these days and the shelf hold' : 'these days hold';
+    return { error: err(400, 'bad_request', `a shopping list is built from at most ${PLAN_RECIPES} planned recipes; ${where} ${open}`, { reason: 'too_many_recipes', recipes: open, limit: PLAN_RECIPES, shelf }) };
+  }
   const restore = new Set((plan.restore || []).map(String));
   const declined = declinedOf(s, list);
   const managed = listRecipes(s, list).filter((r) => !r.parent_id && r.plan_entry_id);
@@ -872,7 +882,11 @@ function planBuild(stub, s, list, body, asked = false) {
     const row = { entry: e.id, day: e.day, recipe: e.recipe_id, title: d ? d.title : e.recipe_title, servings: e.servings, factor: e.factor,
       action: '', why: null, index: null, list_recipe_id: null, recipe_deleted: !d, recipe_changed: false, also_by_hand: byHand.has(e.recipe_id) };
     const lr = managed.find((r) => r.plan_entry_id === e.id);
-    if (lr) {
+    if (e.done_at) {
+      // cooked: kept as it is when on the list, never added
+      row.action = lr ? 'keep' : 'skipped'; row.why = 'cooked';
+      if (lr) { row.list_recipe_id = lr.id; row.title = lr.recipe_title; if (lr.plan_day !== e.day) net.marks.push({ lr: lr.id, day: e.day, factor: lr.plan_factor ?? lr.scale_factor }); }
+    } else if (lr) {
       row.list_recipe_id = lr.id; row.title = lr.recipe_title;
       row.recipe_deleted = !live(lr.recipe_id); row.recipe_changed = !!lr.recipe_changed;
       const last = lr.plan_factor ?? lr.scale_factor;
@@ -897,8 +911,8 @@ function planBuild(stub, s, list, body, asked = false) {
   }
   // the recipes on the list whose entry left these days
   const ids = new Set(wanted.map((e) => e.id));
-  const left = managed.filter((r) => !ids.has(r.plan_entry_id) && r.plan_day && r.plan_day >= plan.from && r.plan_day <= plan.to)
-    .sort((a, b) => (a.plan_day < b.plan_day ? -1 : a.plan_day > b.plan_day ? 1 : 0) || String(a.added_at).localeCompare(String(b.added_at)) || a.id.localeCompare(b.id));
+  const left = managed.filter((r) => !ids.has(r.plan_entry_id) && built(r.plan_day ?? null))
+    .sort((a, b) => (a.plan_day == null) - (b.plan_day == null) || (a.plan_day < b.plan_day ? -1 : a.plan_day > b.plan_day ? 1 : 0) || String(a.added_at).localeCompare(String(b.added_at)) || a.id.localeCompare(b.id));
   for (const lr of left) {
     const o = P.entries.get(lr.plan_entry_id);
     const other = o && !o.removed_at && o.kind === 'recipe' ? o : null;
@@ -944,7 +958,8 @@ function planBuild(stub, s, list, body, asked = false) {
   for (const l of out.recipes.flatMap((r) => r.lines)) if (l.item_id && s.items.has(l.item_id)) touched[l.item_id] = s.items.get(l.item_id).revision;
   for (const id of touchedIds) touched[id] = s.items.get(id).revision;
   const digest = JSON.stringify({
-    wanted: wanted.map((e) => [e.id, e.revision, e.day, e.recipe_id, e.factor, !!live(e.recipe_id)]),
+    shelf,
+    wanted: wanted.map((e) => [e.id, e.revision, e.day, e.recipe_id, e.factor, !!e.done_at, !!live(e.recipe_id)]),
     present: managed.filter((r) => net.rows.some((x) => x.list_recipe_id === r.id)).map((r) => [r.id, r.plan_day, r.plan_factor, r.scale_factor, hasTicked(s, list, r)]),
     declined: [...declined.entries()].sort(),
   });
@@ -1387,6 +1402,29 @@ function install(Stub) {
   Stub.prototype.shopExpirePreviews = function (n = 1) { state(this).expire = n; };
   /** The next `n` previews say `suggesting: true`; the ones after give `aisles`/`suggestions` (see the top of the file). */
   Stub.prototype.shopSuggesting = function (n = 1, answers = {}) { state(this).suggest = { left: n, aisles: answers.aisles || {}, suggestions: answers.suggestions || {} }; };
+  /**
+   * `on_lists` of a tick (docs/MEAL_PLAN.md 14.5, as src/service/shopping/recipes/plan.rs
+   * meal_plan_on_lists): the lists, not archived, on which the recipe built from this plan entry
+   * still has open lines; [] with shopping off or for a visitor without `shopping_write`.
+   */
+  Stub.prototype.shopOnLists = function (entryId, visitor) {
+    const lv = this.levels().shopping_write;
+    const may = visitor === 'admin' ? lv !== 'off' : lv === 'anyone' || (lv === 'user' && visitor !== 'anonymous');
+    if (!this.shopping().enabled || !may) return [];
+    const s = state(this);
+    const out = [];
+    const lists = [...s.lists.values()].filter((l) => !l.archived).sort((a, b) => (b.is_default ? 1 : 0) - (a.is_default ? 1 : 0) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    for (const list of lists) {
+      const all = listRecipes(s, list);
+      const top = all.find((r) => !r.parent_id && r.plan_entry_id === entryId);
+      if (!top) continue;
+      const fam = new Set([top.id]);
+      for (let grew = true; grew;) { grew = false; for (const r of all) if (r.parent_id && fam.has(r.parent_id) && !fam.has(r.id)) { fam.add(r.id); grew = true; } }
+      const open = itemsOf(s, list).filter((i) => !i.checked && i.sources.some((src) => fam.has(src.list_recipe_id))).length;
+      if (open) out.push({ list: list.id, name: list.name, recipe: top.id, revision: list.revision, open_lines: open });
+    }
+    return out;
+  };
   Stub.prototype.shopEdit = function (listId, fn) {
     const s = state(this);
     const list = findList(s, listId);

@@ -279,6 +279,7 @@ fn preset(url: &str, no_temperature: bool, no_response_format: bool) -> Provider
         picture_path: None,
         picture_models_path: None,
         key_check_path: None,
+        models_headers: vec![],
         quirks: Quirks { no_temperature, no_response_format },
         picture_quirks: Default::default(),
     }
@@ -431,6 +432,170 @@ fn service() -> AppService {
     let url = "postgres://nobody:nothing@127.0.0.1:1/none";
     let pool: simmer::db::Pool = sqlx::postgres::PgPoolOptions::new().acquire_timeout(Duration::from_millis(300)).connect_lazy(url).unwrap().into();
     AppService::from_parts(pool, Config::for_tests(url))
+}
+
+#[tokio::test]
+async fn a_change_of_draft_reasoning_keeps_the_client_and_its_one_inference_slot() {
+    use simmer::llm::DraftReasoning;
+    let svc = service();
+    let mut cfg = (*svc.cfg).clone();
+    cfg.llm_draft_reasoning = DraftReasoning::Off;
+    let next = svc.with_settings(cfg, None);
+    assert_eq!(next.cfg.llm_draft_reasoning, DraftReasoning::Off, "read by the next draft, without a restart");
+    assert!(Arc::ptr_eq(&svc.llm, &next.llm), "the same client: no second inference slot");
+    assert!(Arc::ptr_eq(&svc.shopping_suggestions, &next.shopping_suggestions), "the same model: what it said about aisles is kept");
+    // a draft in flight on the old settings holds the slot of the new ones too
+    let _held = svc.llm.take_slot().unwrap();
+    assert!(matches!(next.llm.take_slot(), Err(AppError::Busy(_))));
+}
+
+// ----- the reasoning of recipe drafts ----------------------------------------------------------
+
+use simmer::llm::{DraftReasoning, REASONING_FIELDS};
+
+/// A mock that refuses with `status` every body holding one of `refused`, and answers the
+/// others with `{"ok": true}`.
+async fn refusing(status: u16, refused: &'static [&'static str]) -> Mock {
+    mock_llm(move |b| {
+        if refused.iter().any(|k| b.get(*k).is_some()) {
+            (status, json!({"error": "unknown field"}).to_string())
+        } else {
+            (200, completion("{\"ok\": true}"))
+        }
+    })
+    .await
+}
+
+fn one_endpoint(mock: &Mock) -> Arc<LlmClient> {
+    client(&mock.url, "", Duration::from_secs(10), LlmLimits::default())
+}
+
+/// One draft call (no repair rounds); the answer `{"ok": true}` or why there is none.
+async fn draft(llm: &LlmClient, r: DraftReasoning) -> Result<Result<Value, String>, AppError> {
+    let slot = llm.take_slot()?;
+    llm.draft_json_held(&slot, r, "m", "sys", json!("u"), 0, |a| a).await
+}
+
+/// The messages logged at info or above while `f` runs.
+async fn logged<F: std::future::Future>(f: F) -> (F::Output, Vec<String>) {
+    use tracing_subscriber::layer::SubscriberExt;
+    let buf = Arc::new(simmer::logbuf::LogBuffer::new());
+    let sub = tracing_subscriber::registry().with(simmer::logbuf::CaptureLayer::new(buf.clone()));
+    let out = {
+        let _g = tracing::subscriber::set_default(sub);
+        f.await
+    };
+    let lines = buf.snapshot(0, Some(tracing::Level::INFO), 100).entries.iter().map(|r| r.message.clone()).collect();
+    (out, lines)
+}
+
+const RETRY_REASONING: &str = "retrying LLM call without the reasoning fields";
+const RETRY_FORMAT: &str = "retrying LLM call without response_format";
+
+#[tokio::test]
+async fn each_value_sends_its_field_on_drafts_only() {
+    let mock = refusing(400, &[]).await;
+    let llm = one_endpoint(&mock);
+    for (r, field, value) in [(DraftReasoning::Off, "chat_template_kwargs", json!({"enable_thinking": false})), (DraftReasoning::Low, "reasoning_effort", json!("low"))] {
+        mock.bodies.lock().unwrap().clear();
+        assert_eq!(draft(&llm, r).await.unwrap().unwrap(), json!({"ok": true}));
+        // the other requests of the client: Ask, smart scaling and shopping, the meal plan's
+        // suggestions, the settings Test
+        llm.chat_text("sys", &msgs("q")).await.unwrap();
+        llm.chat_json("sys", "u").await.unwrap().unwrap();
+        llm.chat_json_repair("m", "sys", json!("u"), 0, |a| a).await.unwrap().unwrap();
+        llm.probe_json("m", "sys", json!("u")).await.unwrap();
+        let b = mock.bodies.lock().unwrap().clone();
+        assert_eq!(b.len(), 5);
+        assert_eq!(b[0][field], value, "{r:?}: {}", b[0]);
+        for other in &b[1..] {
+            assert!(REASONING_FIELDS.iter().all(|k| other.get(*k).is_none()), "{r:?}: {other}");
+        }
+    }
+    mock.bodies.lock().unwrap().clear();
+    assert_eq!(draft(&llm, DraftReasoning::Default).await.unwrap().unwrap(), json!({"ok": true}));
+    let b = mock.bodies.lock().unwrap().clone();
+    assert!(REASONING_FIELDS.iter().all(|k| b[0].get(*k).is_none()), "default adds nothing: {}", b[0]);
+}
+
+#[tokio::test]
+async fn an_endpoint_that_refuses_the_reasoning_field_is_asked_again_without_it() {
+    // 400, and 422 as some services answer to a field they do not know
+    for status in [400, 422] {
+        for (r, field) in [(DraftReasoning::Off, "chat_template_kwargs"), (DraftReasoning::Low, "reasoning_effort")] {
+            let mock = refusing(status, &["chat_template_kwargs", "reasoning_effort"]).await;
+            let (answer, lines) = logged(draft(&one_endpoint(&mock), r)).await;
+            assert_eq!(answer.unwrap().unwrap(), json!({"ok": true}), "{status}");
+            let b = mock.bodies.lock().unwrap().clone();
+            assert_eq!(b.len(), 2, "one retry");
+            assert!(b[0].get(field).is_some());
+            let mut plain = b[0].clone();
+            plain.as_object_mut().unwrap().shift_remove(field);
+            assert_eq!(b[1], plain, "the retry is the same body without the field, response_format kept");
+            assert!(b[1].get("response_format").is_some());
+            assert_eq!(lines.iter().filter(|l| l.as_str() == RETRY_REASONING).count(), 1, "{lines:?}");
+            assert!(!lines.iter().any(|l| l == RETRY_FORMAT), "{lines:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_endpoint_that_refuses_both_is_asked_at_most_twice_more() {
+    // refuses the reasoning field and response_format: the second retry has neither
+    let mock = refusing(422, &["chat_template_kwargs", "response_format"]).await;
+    let (answer, lines) = logged(draft(&one_endpoint(&mock), DraftReasoning::Off)).await;
+    assert_eq!(answer.unwrap().unwrap(), json!({"ok": true}));
+    let b = mock.bodies.lock().unwrap().clone();
+    assert_eq!(b.len(), 3);
+    assert!(b[1].get("chat_template_kwargs").is_none() && b[1].get("response_format").is_some(), "{}", b[1]);
+    assert!(b[2].get("chat_template_kwargs").is_none() && b[2].get("response_format").is_none(), "{}", b[2]);
+    assert_eq!(lines.iter().filter(|l| l.as_str() == RETRY_REASONING).count(), 1, "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.as_str() == RETRY_FORMAT).count(), 1, "{lines:?}");
+
+    // refuses response_format only: the reasoning field is left out first, so the answer
+    // comes at the second retry, without both
+    let mock = refusing(400, &["response_format"]).await;
+    assert_eq!(draft(&one_endpoint(&mock), DraftReasoning::Low).await.unwrap().unwrap(), json!({"ok": true}));
+    let b = mock.bodies.lock().unwrap().clone();
+    assert_eq!(b.len(), 3);
+    assert!(b[2].get("reasoning_effort").is_none() && b[2].get("response_format").is_none(), "{}", b[2]);
+
+    // refuses everything: three requests, then the refusal is the error
+    for status in [400, 422] {
+        let mock = refusing(status, &["model"]).await;
+        let e = draft(&one_endpoint(&mock), DraftReasoning::Off).await.unwrap_err();
+        assert!(e.to_string().contains(&status.to_string()), "{e}");
+        assert_eq!(mock.bodies.lock().unwrap().len(), 3, "never more than two retries");
+    }
+
+    // another refusal is not retried
+    let mock = refusing(403, &["model"]).await;
+    draft(&one_endpoint(&mock), DraftReasoning::Off).await.unwrap_err();
+    assert_eq!(mock.bodies.lock().unwrap().len(), 1);
+
+    // without reasoning fields nothing changes: one retry without response_format
+    let mock = refusing(400, &["response_format"]).await;
+    let (answer, lines) = logged(draft(&one_endpoint(&mock), DraftReasoning::Default)).await;
+    assert_eq!(answer.unwrap().unwrap(), json!({"ok": true}));
+    assert_eq!(mock.bodies.lock().unwrap().len(), 2);
+    assert!(!lines.iter().any(|l| l == RETRY_REASONING), "{lines:?}");
+}
+
+#[tokio::test]
+async fn the_fields_go_back_for_the_next_round_of_a_draft() {
+    // a repair round after a retry without the field: the field is sent again, at its place
+    let mock = refusing(400, &["reasoning_effort"]).await;
+    let llm = one_endpoint(&mock);
+    let slot = llm.take_slot().unwrap();
+    let mut first = true;
+    let r = llm.draft_json_held(&slot, DraftReasoning::Low, "m", "sys", json!("u"), 1, |a| if std::mem::take(&mut first) { Err("again".to_string()) } else { a }).await;
+    assert_eq!(r.unwrap().unwrap(), json!({"ok": true}));
+    let b = mock.bodies.lock().unwrap().clone();
+    assert_eq!(b.len(), 4, "two rounds, each with one retry");
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&b[2]), keys(&b[0]), "the second round has every field, in the same order");
+    assert_eq!(b[2]["reasoning_effort"], "low");
+    assert_eq!(b[2]["messages"].as_array().unwrap().len(), 4);
 }
 
 async fn post_ask(body: Value) -> (StatusCode, Value) {

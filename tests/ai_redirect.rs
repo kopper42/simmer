@@ -105,6 +105,7 @@ async fn the_settings_test_reports_a_redirect() {
         pictures: false,
         part: AiPart::Text,
         models_path: "models".into(),
+        models_headers: vec![],
         list_only: false,
         make_picture: false,
         key_check: None,

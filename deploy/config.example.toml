@@ -65,8 +65,13 @@ version = 1
 [database]
 # The database. Unset: a SQLite file, simmer.db, in the data directory. A SQLite file elsewhere:
 # sqlite:/path/to/simmer.db (on a local disk). A PostgreSQL server:
-# postgres://user:password@host/database. It can hold a password, so it is a secret; the old
-# variable name DATABASE_URL stays valid without a warning.
+# postgres://user:password@host/database. Without sslmode in the address (that is,
+# sslmode=prefer) the connection is encrypted only if the server offers TLS, so nothing
+# guarantees it; for a server on another computer add ?sslmode=require (always encrypted, the
+# server's certificate not checked) or ?sslmode=verify-full (encrypted, and the certificate and
+# host name checked; needs sslrootcert=/path/to/ca.crt or an authority the system trusts). It
+# can hold a password, so it is a secret; the old variable name DATABASE_URL stays valid without
+# a warning.
 #url_file = "/data/secrets/database-url"
 
 # SQLite only: page cache of each database connection (up to 8 are open), 1 MiB to 1 GiB.
@@ -83,6 +88,7 @@ version = 1
 [storage]
 # Git address of the recipes repository. file://<path>: a local bare repository, created on the
 # first start. ssh://...: a git server, with storage.ssh_key and storage.known_hosts.
+# https://...: a git server, with storage.https_token_file when it asks for a password.
 #repo_url = "file:///data/recipes.git"
 
 # The server's working clone. Its lock file (<name>.lock) is created beside it.
@@ -103,6 +109,17 @@ version = 1
 # known_hosts file with the git server's host key. A plain path, as for storage.ssh_key. Unset:
 # ssh's own default file. Host keys are always checked.
 #known_hosts = "/data/ssh/known_hosts"
+
+# Password or access token for a recipes repository reached over https://. It is given only to
+# the server named in storage.repo_url, and never over http:// to another machine. Git
+# configuration files of the service account (~/.gitconfig) are not read, so a credential helper
+# set there is not used. Unset: no credentials are sent.
+#https_token_file = "/data/secrets/git-https-token"
+
+# User name that goes with storage.https_token_file. Most git servers accept any name with an
+# access token; some want the account's name. Unset: the user name in storage.repo_url, else
+# git.
+#https_username = "git"
 
 # Directory inside the repository where new recipes are written. Unset: the repository root.
 #recipes_subdir = "recipes"
@@ -412,6 +429,19 @@ version = 1
 # slow. Only used for the wait-time estimate.
 #idle_cold_secs = 300
 
+# How much the model may reason before it answers, for recipe drafts only (from text, pictures,
+# video links and web pages, variations of a recipe and the new dishes of a meal plan
+# suggestion); Ask, scaling, shopping and meal plan suggestions and the Test buttons are not
+# changed. default: nothing is added to the request. off: the request carries
+# "chat_template_kwargs": {"enable_thinking": false}. low: the request carries
+# "reasoning_effort": "low". off and low trade some care in the answer for speed: a model that
+# reasons at length can take a minute or more even for a short caption. They are understood by
+# llama.cpp's llama-server and some other OpenAI-compatible servers, and ignored or refused by
+# others. An endpoint that refuses them (answers 400 or 422) is asked again without them, and
+# without response_format if it refuses that too; this is done for each request and noted in the
+# log. Changed in Settings without a restart.
+#draft_reasoning = "default"
+
 # API key for the endpoint, if it needs one.
 #api_key_file = "/data/secrets/ai-api-key"
 
@@ -448,6 +478,11 @@ version = 1
 # simply be added. Without it a list still works, with rules alone. Needs shopping lists on
 # (shopping.enabled).
 #shopping = true
+
+# Meal plan suggestions: an AI model picks meals from your recipes for the free days of the
+# plan. Nothing is planned until a person keeps a suggestion. Needs the meal plan on
+# (meal_plan.enabled).
+#plan_suggest = true
 
 # ----- Pictures made by AI -----
 [ai.picture_gen]
@@ -516,6 +551,14 @@ version = 1
 # GitHub's API for the latest release and installs nothing. Changed in Settings, Video import
 # tools, without a restart. docs/VIDEO_TOOLS.md.
 #video_ytdlp_check = "off"
+
+# A file with one more OpenPGP public key (armored or binary) that may sign a yt-dlp release,
+# besides yt-dlp's release key built into Simmer: for a change of key at yt-dlp before the next
+# Simmer release. An update installs a release only when the signature of its SHA2-256SUMS
+# verifies with one of the two keys. A file that is named but cannot be read or holds no usable
+# key is a warning at start and refuses every update until it is fixed or the setting removed.
+# Unset: only the built-in key. docs/VIDEO_TOOLS.md.
+#video_ytdlp_extra_key = "/data/yt-dlp-extra-key.asc"
 
 # ----- Recipe pictures -----
 [images]
@@ -681,3 +724,18 @@ version = 1
 
 # The first day of a week on the meal plan's page: monday, sunday or saturday.
 #week_start = "monday"
+
+# A line on Home with today's meals from the plan (recipes and leftovers), for everyone who may
+# see the plan. Changed in Settings without a restart.
+#home_today = false
+
+# The calendar feed (docs/MEAL_PLAN.md 14.7): the plan as an iCalendar file at a private
+# address, for a calendar app to subscribe to. Whoever has the address can read the plan without
+# logging in. Switched off and on again, the address stays the same; Settings, Meal plan,
+# Replace the address makes a new one. Changed in Settings without a restart.
+#feed_enabled = false
+
+# How many past days the calendar feed keeps, 0 to 366; 0 keeps today and later only. The server
+# counts from its own day (UTC in a container) and keeps one day more. Changed in Settings
+# without a restart.
+#feed_past_days = 30

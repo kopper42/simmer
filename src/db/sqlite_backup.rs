@@ -322,4 +322,48 @@ mod tests {
         assert!(has_table(&pool, "user_state_accounts").await);
         assert_eq!(copies(dir.path()).len(), 1);
     }
+
+    /// Migration 13 makes the plan's table again (SQLite cannot drop NOT NULL): every row comes
+    /// across with its leftovers link, and the new states are checked by the table.
+    #[tokio::test]
+    async fn the_meal_plan_table_is_made_again_with_every_leftovers_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = sqlite::connect(&url(dir.path()), &Default::default()).await.unwrap();
+        sqlite::migrate_with(&pool, &first(12)).await.unwrap();
+        let ins = "INSERT INTO user_state_meal_plan_entry (id, day, position, kind, recipe_id, recipe_title, leftover_of, added_by, removed_at) VALUES ($1, $2, $3, $4, 'r', 'Soup', $5, 'a', $6)";
+        for (id, day, pos, kind, of, removed) in [
+            ("m1", "2026-12-21", 1.0, "recipe", None, None),
+            ("l1", "2026-12-22", 2.5, "leftover", Some("m1"), None),
+            ("l2", "2026-12-23", 1.0, "leftover", Some("m1"), Some("2026-12-20T00:00:00Z")),
+            ("m2", "2026-12-24", 1.0, "recipe", None, None),
+            ("l3", "2026-12-24", 2.0, "leftover", Some("m2"), None),
+        ] {
+            sqlx::query(ins).bind(id).bind(day).bind(pos).bind(kind).bind(of).bind(removed).execute(&pool).await.unwrap();
+        }
+        let links = "SELECT id || ':' || coalesce(leftover_of, '-') || ':' || day || ':' || position || ':' || coalesce(removed_at, '-') FROM user_state_meal_plan_entry ORDER BY id";
+        let before: Vec<String> = sqlx::query_scalar(links).fetch_all(&pool).await.unwrap();
+        sqlite::migrate(&pool).await.unwrap();
+        let after: Vec<String> = sqlx::query_scalar(links).fetch_all(&pool).await.unwrap();
+        assert_eq!(after, before);
+        // the reference names the table under its own name, so deleting a meal still empties the link
+        sqlx::query("DELETE FROM user_state_meal_plan_entry WHERE id = 'm2'").execute(&pool).await.unwrap();
+        let of: Option<String> = sqlx::query_scalar("SELECT leftover_of FROM user_state_meal_plan_entry WHERE id = 'l3'").fetch_one(&pool).await.unwrap();
+        assert_eq!(of, None);
+        let fk: Vec<String> = sqlx::query_scalar("SELECT \"table\" FROM pragma_foreign_key_list('user_state_meal_plan_entry')").fetch_all(&pool).await.unwrap();
+        assert_eq!(fk, ["user_state_meal_plan_entry"]);
+        // the states: no day only for a recipe without a tick, a tick only with a day
+        let bad = [
+            "INSERT INTO user_state_meal_plan_entry (id, day, kind, added_by) VALUES ('n', NULL, 'note', 'a')",
+            "INSERT INTO user_state_meal_plan_entry (id, day, kind, recipe_id, added_by, done_at) VALUES ('s', NULL, 'recipe', 'r', 'a', 'x')",
+            "INSERT INTO user_state_meal_plan_entry (id, day, kind, added_by, done_at) VALUES ('t', '2026-12-21', 'note', 'a', 'x')",
+        ];
+        for b in bad {
+            assert!(sqlx::query(b).execute(&pool).await.is_err(), "{b}");
+        }
+        sqlx::query("INSERT INTO user_state_meal_plan_entry (id, day, kind, recipe_id, added_by) VALUES ('shelf', NULL, 'recipe', 'r', 'a')").execute(&pool).await.unwrap();
+        for index in ["meal_plan_entry_day_idx", "meal_plan_entry_leftover_idx", "meal_plan_entry_shelf_idx"] {
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = $1").bind(index).fetch_one(&pool).await.unwrap();
+            assert_eq!(n, 1, "{index}");
+        }
+    }
 }

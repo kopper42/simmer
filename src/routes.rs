@@ -29,6 +29,7 @@ use crate::service::AppService;
 mod backup;
 mod compression;
 mod meal_plan;
+mod meal_plan_feed;
 mod shopping;
 mod shopping_sync;
 pub mod etag;
@@ -270,6 +271,7 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
     t.extend(shopping::routes());
     t.extend(shopping_sync::routes());
     t.extend(meal_plan::routes());
+    t.extend(meal_plan_feed::routes());
 
     // recipes
     t.push((
@@ -283,7 +285,6 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
         ep(Rule::Group(Group::Add), "Create a recipe", "POST", "/api/recipes", "recipes_create", "structured JSON or a raw .cook text; optional Idempotency-Key header; commits to Forgejo"),
         post(|State(s): State<AppService>, actor: Option<Extension<Actor>>, headers: HeaderMap, Json(b): Json<RecipeInput>| async move {
             let opts = write_options(&headers, None)?;
-            s.check_recipe_input(&b)?;
             s.as_caller(caller_of(&actor)).create_recipe_opts(b, opts).await.map(|r| (StatusCode::CREATED, Json(r)))
         }),
     ));
@@ -342,7 +343,7 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
             "POST",
             "/api/recipes/draft",
             "recipes_draft, recipes_draft_variation",
-            "does not write or commit; answers kind=draft, or kind=choose (choices: 2-12 recipes) when choices=true and the material holds several; send one back as pick to draft it; combine=true drafts everything as one recipe; source=url uses the page's schema.org data, else the AI; a draft that needs the AI also needs the access group ai (a page with schema.org data does not); a video link (YouTube, Facebook, Instagram, TikTok, Vimeo, Dailymotion) is read as a video when SIMMER_DRAFT_VIDEO_YTDLP is set (else 503); text and image need the AI (image: SIMMER_LLM_VISION_MODEL); a draft from pictures keeps them (re-encoded, without metadata) as pending uploads in draft.source_images; source=variation rewrites a saved recipe (recipe, instruction, optional context, optional copy_image to keep the original's main picture) as a new draft with adapted_from, and needs the Ask feature too; body limit sized for SIMMER_DRAFT_MAX_IMAGES pictures; one AI request at a time (429 busy); docs/DRAFTS.md",
+            "does not write or commit; answers kind=draft, or kind=choose (choices: 2-12 recipes) when choices=true and the material holds several; send one back as pick to draft it; combine=true drafts everything as one recipe; source=url uses the page's schema.org data, else the AI; a draft that needs the AI also needs the access group ai (a page with schema.org data does not); a video link (YouTube, Facebook, Instagram, TikTok, Vimeo, Dailymotion) is read as a video when SIMMER_DRAFT_VIDEO_YTDLP is set (else 503); text and image need the AI (image: SIMMER_LLM_VISION_MODEL); a draft from pictures keeps them (re-encoded, without metadata) as pending uploads in draft.source_images; source=variation rewrites a saved recipe (recipe, instruction, optional context, optional copy_image to keep the original's main picture) as a new draft with adapted_from, and needs the Ask feature too; source=dish writes a new recipe for a dish that is not in the collection (dish: {title, description, servings, wishes}, as a meal plan suggestion names it); body limit sized for SIMMER_DRAFT_MAX_IMAGES pictures; one AI request at a time (429 busy); docs/DRAFTS.md",
         ),
         post(draft),
     ));
@@ -366,14 +367,18 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
         post(ask),
     ));
     t.push((
-        ep(Rule::Group(Group::Ai), "Ask a cooking question or one about the app (no recipe)", "POST", "/api/ask", "", "needs the access group ai; the model sees no recipe and not the collection, only a guide to the web UI (src/app_help.md, the sections for the features that are on); same question and history limits as POST /api/recipes/{id}/ask; not an MCP tool (the MCP client is the assistant); does not commit"),
-        post(|State(s): State<AppService>, Json(b): Json<AskRequest>| async move { s.ask_general(b).await.map(Json) }),
+        ep(Rule::Group(Group::Ai), "Ask a cooking question or one about the app (no recipe)", "POST", "/api/ask", "", "needs the access group ai; the model sees no recipe and not the collection, only a guide to the web UI (src/app_help.md, the sections for the features that are on); with the meal plan on and the access group meal_plan_read, every question also carries the plan to the AI provider: the shelf and the days from the day before today to two weeks after it, with servings, ticks and the text of notes (docs/MEAL_PLAN.md 14.6); today is the asker's day, sent as today (YYYY-MM-DD; without it no plan is sent); reads the plan, changes nothing; same question and history limits as POST /api/recipes/{id}/ask; not an MCP tool (the MCP client is the assistant); does not commit"),
+        post(|State(s): State<AppService>, granted: Option<Extension<Granted>>, Json(b): Json<AskRequest>| async move {
+            // who may see the plan is decided here, before the service puts any of it together;
+            // without the gate (tests through `api_router`) nobody is known, so no plan
+            let sees_plan = granted.is_some_and(|Extension(g)| g.require(Group::MealPlanRead).is_ok());
+            s.ask_general(b, sees_plan).await.map(Json)
+        }),
     ));
     t.push((
         ep(Rule::Group(Group::Modify), "Edit a recipe", "PUT", "/api/recipes/{id}", "recipes_update", "replaces the .cook file; needs expected_revision (body) or If-Match; optional variation_instruction (the text replaces the recipe with an AI variation; commit subject Replace recipe with a variation); optional converted_to_weights (true: the amounts were converted to weights; commit subject Convert recipe amounts to weights; not with variation_instruction); optional Idempotency-Key; commits to Forgejo"),
         put(|State(s): State<AppService>, Path(id): Path<String>, actor: Option<Extension<Actor>>, headers: HeaderMap, Json(b): Json<UpdateRequest>| async move {
             let opts = write_options(&headers, b.expected_revision)?;
-            s.check_recipe_input(&b.recipe)?;
             s.as_caller(caller_of(&actor)).update_recipe_labelled(&id, b.recipe, b.variation_instruction.as_deref(), b.converted_to_weights, opts).await.map(Json)
         }),
     ));
@@ -627,9 +632,18 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
 
     // sync
     t.push((
-        ep(Rule::Group(Group::Modify), "Sync / reindex from the repo", "POST", "/api/sync", "repo_sync", "body {\"full\": true} re-parses every file"),
-        post(|State(s): State<AppService>, body: Option<Json<SyncRequest>>| async move {
-            s.sync(body.map(|b| b.0).unwrap_or_default()).await.map(Json)
+        ep(Rule::Group(Group::Modify), "Sync / reindex from the repo", "POST", "/api/sync", "repo_sync", "body {\"full\": true} re-parses every file and needs the administrator role whatever access.admin says (MCP: the shared token or stdio, not a sign-in); one full sync at a time, 409 while one runs; CLI: simmer sync [--full]"),
+        post(|State(s): State<AppService>, granted: Option<Extension<Granted>>, body: Option<Json<SyncRequest>>| async move {
+            let req = body.map(|b| b.0).unwrap_or_default();
+            // a full reindex reads and parses every file: the administrator role, not the
+            // `modify` level (the rule cannot see the body, so it is asked here)
+            if req.full
+                && let Some(Extension(g)) = &granted
+                && let Err(refusal) = g.require_administrator(&[Group::Modify])
+            {
+                return Ok(refusal);
+            }
+            s.sync(req).await.map(|r| Json(r).into_response())
         }),
     ));
     t.push((
@@ -643,7 +657,7 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
             "GET",
             "/api/ai/status",
             "",
-            "task = draft_text, draft_picture, ask, scale, weights or picture_gen; median and 90th percentile of recent successful calls, cold or warm, busy; null estimates with fewer than three calls; not exposed over MCP",
+            "task = draft_text, draft_picture, ask, scale, weights, picture_gen or plan_suggest; median and 90th percentile of recent successful calls, cold or warm, busy; null estimates with fewer than three calls; not exposed over MCP",
         ),
         get(|State(s): State<AppService>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
             s.ai_status(q.get("task").map(String::as_str).unwrap_or("")).map(Json)
@@ -661,7 +675,7 @@ pub fn table() -> Vec<(Endpoint, MethodRouter<Live>)> {
         get(|State(s): State<AppService>, Path(id): Path<String>| async move { s.operation_status_checked(&id).await.map(Json) }),
     ));
     t.push((
-        ep(Rule::Signed, "Forgejo push webhook", "POST", "/api/webhooks/forgejo", "", "called by Forgejo (HMAC signature), not a user action; 401 before the body is read when no webhook secret is set; body at most 1 MiB (413)"),
+        ep(Rule::Signed, "Forgejo push webhook", "POST", "/api/webhooks/forgejo", "", "called by Forgejo (HMAC signature), not a user action; 401 before the body is read when no webhook secret is set; body at most 1 MiB (413); deliveries coalesce: while a webhook sync runs a delivery is answered at once as queued and at most one more run follows"),
         post(webhook),
     ));
     t
@@ -771,7 +785,7 @@ fn settings_routes() -> Vec<(Endpoint, MethodRouter<Live>)> {
                 "POST",
                 "/api/settings/yt-dlp/update",
                 "",
-                "202 with the answer of GET while the latest release is downloaded in the background into <data directory>/tools/yt-dlp, checked against SHA2-256SUMS, run once with --version and only then made the active copy; follow job and last_action with GET; no body; 409 conflict while an update or restore runs, when drafts.video_ytdlp_updates = external, and when drafts.video_ytdlp is unset; a logged-in administrator with the CSRF token; not exposed over MCP; docs/VIDEO_TOOLS.md",
+                "202 with the answer of GET while the latest release is downloaded in the background into <data directory>/tools/yt-dlp, checked against SHA2-256SUMS after its OpenPGP signature verifies with yt-dlp's release key (or drafts.video_ytdlp_extra_key), run once with --version and only then made the active copy; follow job and last_action with GET; no body; 409 conflict while an update or restore runs, when drafts.video_ytdlp_updates = external, and when drafts.video_ytdlp is unset; a logged-in administrator with the CSRF token; not exposed over MCP; docs/VIDEO_TOOLS.md",
             ),
             post(ytdlp_update).layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT)),
         ),
@@ -1184,11 +1198,11 @@ impl Granted {
 
 /// Reads that are answered only to the one who started the thing they ask about: a batch of web
 /// addresses and a staged upload (`GET /api/backup/import/{id}/...`), a picture job
-/// (`GET /api/images/generate/{job}`). Their handlers compare the caller with the owner, so the
+/// (`GET /api/images/generate/{job}`), a suggestion job (`/api/meal-plan/suggest/{job}`). Their handlers compare the caller with the owner, so the
 /// gate must know who is logged in also where the route is open to everyone: taken for a
 /// visitor, a logged-in user would be told that their own batch does not exist.
 fn answers_its_owner(path: &str) -> bool {
-    path.starts_with("/api/backup/import/") || path.starts_with("/api/images/generate/")
+    path.starts_with("/api/backup/import/") || path.starts_with("/api/images/generate/") || path.starts_with("/api/meal-plan/suggest/")
 }
 
 /// 401 with `WWW-Authenticate: <challenge>` and the usual `unauthorized` body. The challenge
@@ -1435,11 +1449,11 @@ async fn auth(AxState(route): AxState<RouteGate>, mut req: Request, next: Next) 
         // without a session, and is let through because a group is open to everyone
         if write && rule.open_to_everyone(levels) {
             if let Err(why) = access::open_write_check(req.headers(), request_host(&req).as_deref(), sec.public_origin.as_deref()) {
-                tracing::warn!(peer = ?client.peer, path = %path, why, "change without a login refused");
+                tracing::warn!(peer = ?client.peer, path = %log_path(&path), why, "change without a login refused");
                 return access::cross_site(why);
             }
             if let Err(wait) = gate.open_writes.hit(auth::now(), &client.key()) {
-                tracing::warn!(client = %client.key(), path = %path, "too many changes without a login from this address");
+                tracing::warn!(client = %client.key(), path = %log_path(&path), "too many changes without a login from this address");
                 return access::too_many(wait);
             }
         }
@@ -1609,8 +1623,8 @@ async fn preview(State(s): State<AppService>, actor: Option<Extension<Actor>>, h
 
 /// The current web session, plus the server features the web UI reads at start-up
 /// (`drafts`: which draft sources are available and their limits; `shopping`: whether shopping
-/// lists are on, and their unit hint; `meal_plan`: whether the meal plan is on, and the first
-/// day of its week; present for anonymous callers too), plus what this visitor may do: `can` (one true/false per access group) and
+/// lists are on, and their unit hint; `meal_plan`: whether the meal plan is on, the first
+/// day of its week, whether Home shows its Today line and whether its calendar feed is on; present for anonymous callers too), plus what this visitor may do: `can` (one true/false per access group) and
 /// `access` (`preset`, `levels`, and `login`: whether anybody can log in at all, which
 /// needs the session key and a login method), plus `local` (the logged-in account is a local
 /// one, so its password can be changed here) and `login` (`local`, `ldap`: the login methods
@@ -1968,7 +1982,7 @@ async fn host_check(AxState(live): AxState<Live>, req: Request, next: Next) -> R
             let peer_loopback = req.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|c| c.0.ip().to_canonical().is_loopback());
             let probe = matches!(req.uri().path(), "/health" | "/ready");
             if !(peer_loopback && probe) {
-                tracing::warn!(host = ?host, path = %req.uri().path(), "request refused: Host is not PUBLIC_ORIGIN or ALLOWED_HOSTS");
+                tracing::warn!(host = ?host, path = %log_path(req.uri().path()), "request refused: Host is not PUBLIC_ORIGIN or ALLOWED_HOSTS");
                 return AppError::Forbidden("this server does not answer to that host name (PUBLIC_ORIGIN / ALLOWED_HOSTS)".into()).into_response();
             }
         }
@@ -2039,7 +2053,20 @@ pub fn app_live_with(live: Live, limits: crate::overload::Limits) -> Router {
         r = r.layer(cors);
     }
     // the security headers (src/security_headers.rs) outside the host check, so its refusals get them too
-    r.layer(middleware::from_fn_with_state(live, host_check)).layer(middleware::from_fn(crate::security_headers::layer)).layer(TraceLayer::new_for_http())
+    r.layer(middleware::from_fn_with_state(live, host_check)).layer(middleware::from_fn(crate::security_headers::layer)).layer(TraceLayer::new_for_http().make_span_with(request_span))
+}
+
+/// The paths of the server's own log lines: the calendar feed's token left out (docs/MEAL_PLAN.md
+/// 14.7; the reverse proxy's access log still has it).
+use crate::service::meal_plan::feed::log_path;
+
+/// tower-http's request span, as its default one (method, uri, version, at debug), with the
+/// calendar feed's token left out of the uri.
+fn request_span<B>(req: &axum::http::Request<B>) -> tracing::Span {
+    let path = req.uri().path();
+    let shown = log_path(path);
+    let uri = if matches!(shown, std::borrow::Cow::Borrowed(_)) { req.uri().to_string() } else { shown.into_owned() };
+    tracing::debug_span!(target: "tower_http::trace::make_span", "request", method = %req.method(), uri = %uri, version = ?req.version())
 }
 
 /// Markdown table for docs/MCP.md, generated from the router table and the MCP tool list.

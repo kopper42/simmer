@@ -3,17 +3,20 @@
 // "From the meal plan"): "Build shopping list" on the week, the build dialog of
 // views/shopping-add.js (the range, the list picker, a first build, an Update with a recipe that
 // left, one rescaled and one new, recipes that stay off added again, a build that changes nothing,
-// a range that is too long), the day of a plan's recipe on the list page and the grouping by day,
-// and the journey: plan a recipe from its page, build the list, see the day on the list. Against
-// tests/ui/lib/stub-meal-plan.cjs and stub-shopping.cjs; the clock is fixed on Wednesday 16
-// December 2026, so the week on screen is Mon 14 to Sun 20.
+// a range that is too long), the second version of MEAL_PLAN.md 14.5 (the shelf box, a cooked
+// meal, the range of a row that starts on any day, the question after a tick with one and with two
+// lists, "Sometime" on the list page), the day of a plan's recipe on the list page and the
+// grouping by day, and the journey: plan a recipe from its page, build the list, see the day on the list. Against
+// tests/ui/lib/stub-meal-plan.cjs and stub-shopping.cjs; the clock is fixed on Sunday 13 December
+// 2026 and the plan opens on Mon 14, so the seven days on screen are Mon 14 to Sun 20 and today is
+// not among them (the build then takes the seven days as they are, MEAL_PLAN.md 14.5).
 const { test, after } = require('node:test');
 const { withPage, closeBrowser, waitForRequests, assert } = require('./lib/harness.cjs');
 const { PLAN_ON } = require('./lib/stub-meal-plan.cjs');
 const { ON } = require('./lib/stub-shopping.cjs');
 after(closeBrowser);
 
-const NOW = '2026-12-16T12:00:00';
+const NOW = '2026-12-13T12:00:00';
 const D = (n) => `2026-12-${String(n).padStart(2, '0')}`;
 const PASTA = '4380bdd6-9afa-53d0-b469-947a22366a98';
 const ENTRIES = [
@@ -41,7 +44,7 @@ const STUB = { pictures: true, mealPlan: PLAN_ON, mealPlanSeed: { entries: ENTRI
 const DESKTOP = { width: 1280, height: 900 };
 const PHONE = { width: 360, height: 800 };
 // Winter Stew's picture fails to load on purpose (stub-server.cjs): the 404 is expected
-const opts = (more = {}) => ({ hash: '#/plan', login: 'alice', fixedTime: NOW, viewport: DESKTOP, ...more, stub: { ...STUB, ...(more.stub || {}) }, allowHttp: [404, ...(more.allowHttp || [])] });
+const opts = (more = {}) => ({ hash: '#/plan/2026-12-14', login: 'alice', fixedTime: NOW, viewport: DESKTOP, ...more, stub: { ...STUB, ...(more.stub || {}) }, allowHttp: [404, ...(more.allowHttp || [])] });
 
 const dlg = (page) => page.getByRole('dialog', { name: 'Shopping list from the plan' });
 const row = (page, id) => dlg(page).locator(`.shop-plan-row[data-entry-id="${id}"]`);
@@ -51,8 +54,8 @@ const toast = (page, text) => page.locator('#toasts .toast', { hasText: text });
 const listRecipes = (stub, list = 'groceries') => stub.shopState().recipes.get(list) || [];
 
 async function ready(page) {
-  await page.getByRole('heading', { name: 'This week', level: 1 }).waitFor();
   await page.locator('.plan-week').waitFor();
+  await page.getByRole('heading', { name: 'Meal plan', level: 1 }).waitFor();
 }
 /** The dialog's preview is in and not being updated. */
 async function idle(page) {
@@ -104,12 +107,12 @@ test('the dialog: the week on screen, every entry of the days, the default list 
     const d = dlg(page);
     assert.equal(await d.locator('.shop-plan-range-text').textContent(), 'Mon 14 – Sun 20 December');
     const choices = await d.getByRole('radiogroup', { name: 'Days' }).getByRole('radio').allTextContents();
-    assert.deepEqual(choices, ['This week', 'From today', 'Next 7 days', 'Dates…']);
-    assert.equal(await d.getByRole('radio', { name: 'This week' }).getAttribute('aria-checked'), 'true');
+    assert.deepEqual(choices, ['Next week', 'From today', 'Next 7 days', 'Dates…']);
+    assert.equal(await d.getByRole('radio', { name: 'Next week' }).getAttribute('aria-checked'), 'true');
     // the focus starts on the range
-    assert.equal(await page.evaluate(() => document.activeElement.textContent), 'This week');
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Next week');
     // the request: the days, nothing restored
-    assert.deepEqual(previews(stub)[0].body, { plan: { from: D(14), to: D(20), restore: [] } });
+    assert.deepEqual(previews(stub)[0].body, { plan: { from: D(14), to: D(20), restore: [], shelf: true } });
     // the list: the default first, the picker holds the others
     const picker = d.getByRole('combobox', { name: 'Adds to' });
     assert.deepEqual(await picker.locator('option').allTextContents(), ['Groceries (default)', 'Costco run']);
@@ -159,7 +162,7 @@ test('a first build: Update sends the preview\'s token, the answers and the line
     await waitForRequests(stub, 'POST', '/api/shopping/lists/groceries/recipes');
     const c = commits(stub)[0];
     const p = previews(stub).at(-1);
-    assert.deepEqual(c.body.plan, { from: D(14), to: D(20), restore: [] });
+    assert.deepEqual(c.body.plan, { from: D(14), to: D(20), restore: [], shelf: true });
     assert.ok(c.body.preview_token && c.body.preview_token.startsWith('sp1.'));
     assert.deepEqual(c.body.answers, { q1: { use: 'suggestion' } });
     assert.deepEqual(c.body.exclude, ['r0-l1']);
@@ -199,21 +202,21 @@ test('the range: from today, the next 7 days and two dates each ask for their da
     await openBuild(page);
     const d = dlg(page);
     await d.getByRole('radio', { name: 'From today' }).click();
-    await page.waitForFunction(() => document.querySelector('.shop-plan-range-text').textContent === 'Wed 16 – Sun 20 December');
+    await page.waitForFunction(() => document.querySelector('.shop-plan-range-text').textContent === 'Sun 13 – Sun 20 December');
     await idle(page);
-    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(16), to: D(20), restore: [] });
-    assert.deepEqual((await rows(page)).map((r) => r[0]), ['m2', 'm3', 'n1', 'm4', 'm5']);
+    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(13), to: D(20), restore: [], shelf: true });
+    assert.deepEqual((await rows(page)).map((r) => r[0]), ['m1', 'l1', 'm2', 'm3', 'n1', 'm4', 'm5']);
     // the arrow keys move along the choices
     await page.keyboard.press('ArrowRight');
-    await page.waitForFunction(() => document.querySelector('.shop-plan-range-text').textContent === 'Wed 16 – Tue 22 December');
+    await page.waitForFunction(() => document.querySelector('.shop-plan-range-text').textContent === 'Sun 13 – Sat 19 December');
     await idle(page);
-    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(16), to: D(22), restore: [] });
+    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(13), to: D(19), restore: [], shelf: true });
     await d.getByRole('radio', { name: 'Dates…' }).click();
     await dateField(page, 'From').fill(D(19));
     await dateField(page, 'To').fill(D(19));
     await page.waitForFunction(() => document.querySelector('.shop-plan-range-text').textContent === 'Sat 19 December');
     await idle(page);
-    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(19), to: D(19), restore: [] });
+    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(19), to: D(19), restore: [], shelf: true });
     assert.deepEqual((await rows(page)).map((r) => r[0]), ['m4', 'm5']);
     // a last day before the first is said at the field and asks nothing
     const n = previews(stub).length;
@@ -281,7 +284,7 @@ test('Update: a recipe that left the plan comes off with its lines, one rescaled
     await dlg(page).getByRole('button', { name: 'Update the list' }).click();
     await toast(page, 'Groceries is updated: 1 recipe added, 1 recipe taken off, 1 recipe with new servings.').waitFor();
     const c = commits(stub).at(-1);
-    assert.deepEqual(c.body.plan, { from: D(14), to: D(20), restore: [] });
+    assert.deepEqual(c.body.plan, { from: D(14), to: D(20), restore: [], shelf: true });
     assert.equal(lr('m4'), undefined);
     assert.equal(lr('m5').servings, 4);
     assert.equal(lr('m7').plan_day, D(20));
@@ -358,6 +361,141 @@ test('the list changed between preview and Update: the fresh preview is shown wi
     await toast(page, 'Groceries is updated: 5 recipes added.').waitFor();
   }));
 
+// ---- the shelf and cooked meals (docs/MEAL_PLAN.md 14.5) -------------------------------------------
+
+const SHELVED = [
+  ...ENTRIES.map((e) => (e.id === 'm3' ? { ...e, done: true } : e)),
+  { id: 's1', day: null, recipe: 'pancakes', servings: 4 },
+  { id: 's2', day: null, recipe: 'shakshuka' },
+];
+
+test('the build dialog: "Meals on the shelf (2)", ticked, builds the shelf after the days as "Sometime"; a cooked meal adds nothing; unticked leaves the shelf out', () =>
+  withPage(opts({ stub: { mealPlanSeed: { entries: SHELVED } } }), async ({ page, stub }) => {
+    await openBuild(page);
+    const d = dlg(page);
+    const box = d.getByRole('checkbox', { name: 'Meals on the shelf (2)' });
+    await box.waitFor();
+    assert.equal(await box.isChecked(), true);
+    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(14), to: D(20), restore: [], shelf: true });
+    // the cooked meal is named among what adds nothing; the shelf comes after the days
+    assert.deepEqual(await rows(page), [
+      ['m1', 'add', 'new', ''], ['l1', 'leftover', 'nothing to buy', ''], ['m2', 'add', 'new', ''], ['m3', 'skipped', 'nothing to buy', 'cooked'],
+      ['n1', 'note', 'nothing to buy', ''], ['m4', 'add', 'new', ''], ['m5', 'add', 'new', ''], ['s1', 'add', 'new', ''], ['s2', 'add', 'new', ''],
+    ]);
+    assert.match(await row(page, 's1').locator('.shop-plan-day').textContent(), /^Sometime$/);
+    assert.match(await d.locator('.shop-plan-entries h3').textContent(), /From the plan · 6 recipes, 1 cooked, 1 day of leftovers, 1 note/);
+    // unticked: the shelf is left out, and asked for again without it
+    await box.uncheck();
+    await page.waitForFunction(() => !document.querySelector('.shop-plan-row[data-entry-id="s1"]'));
+    await idle(page);
+    assert.equal(previews(stub).at(-1).body.plan.shelf, false);
+    assert.equal(await row(page, 's2').count(), 0);
+    // ticked again and built: the shelf's recipes are on the list without a day
+    await box.check();
+    await row(page, 's1').waitFor();
+    await idle(page);
+    await d.getByRole('button', { name: 'Update the list' }).click();
+    await toast(page, 'Groceries is updated').waitFor();
+    assert.equal(commits(stub).at(-1).body.plan.shelf, true);
+    const shelf = listRecipes(stub).filter((x) => x.plan_entry_id === 's1' || x.plan_entry_id === 's2');
+    assert.deepEqual(shelf.map((x) => [x.plan_entry_id, x.plan_day]), [['s1', null], ['s2', null]]);
+    assert.equal(listRecipes(stub).some((x) => x.plan_entry_id === 'm3'), false, 'the cooked meal is not added');
+  }));
+
+test('the build dialog without meals on the shelf has no shelf box', () =>
+  withPage(opts(), async ({ page }) => {
+    await openBuild(page);
+    assert.equal(await dlg(page).locator('.shop-plan-shelf').isHidden(), true);
+  }));
+
+test('the range of a row that does not start on the first day of the week: "Days shown", from today when today is among them', () =>
+  withPage(opts({ hash: '#/plan/2026-12-16', fixedTime: '2026-12-17T12:00:00' }), async ({ page, stub }) => {
+    await openBuild(page);
+    const d = dlg(page);
+    assert.deepEqual(await d.getByRole('radiogroup', { name: 'Days' }).getByRole('radio').allTextContents(), ['Days shown', 'From today', 'Next 7 days', 'Dates…']);
+    assert.equal(await d.getByRole('radio', { name: 'From today' }).getAttribute('aria-checked'), 'true');
+    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(17), to: D(22), restore: [], shelf: true });
+    await d.getByRole('radio', { name: 'Days shown' }).click();
+    await page.waitForFunction(() => document.querySelector('.shop-plan-range-text').textContent === 'Wed 16 – Tue 22 December');
+    await idle(page);
+    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(16), to: D(22), restore: [], shelf: true });
+  }).then(() => withPage(opts({ hash: '#/plan/2026-12-17', fixedTime: '2026-12-17T12:00:00' }), async ({ page, stub }) => {
+    // the row starts on today: the days shown are the next 7 days, and there is no "From today"
+    await openBuild(page);
+    assert.deepEqual(await dlg(page).getByRole('radiogroup', { name: 'Days' }).getByRole('radio').allTextContents(), ['Days shown', 'Dates…']);
+    assert.equal(await dlg(page).getByRole('radio', { name: 'Days shown' }).getAttribute('aria-checked'), 'true');
+    assert.deepEqual(previews(stub).at(-1).body.plan, { from: D(17), to: D(23), restore: [], shelf: true });
+  })));
+
+// ---- the question after a tick (docs/MEAL_PLAN.md 14.5) --------------------------------------------
+
+const STEW_LINES = [
+  { id: 'beef', name: 'beef', amount_text: '800 g', sources: [{ kind: 'recipe', list_recipe_id: 'lr-stew', recipe_title: 'Winter Stew', amount_text: '800 g' }] },
+  { id: 'carrots', name: 'carrots', amount_text: '4', sources: [{ kind: 'recipe', list_recipe_id: 'lr-stew', recipe_title: 'Winter Stew', amount_text: '4' }] },
+  { id: 'onions', name: 'onions', amount_text: '2', checked: true, sources: [{ kind: 'recipe', list_recipe_id: 'lr-stew', recipe_title: 'Winter Stew', amount_text: '2' }] },
+];
+const stewOn = (id) => ({ id, recipe_id: 'stew-1', recipe_title: 'Winter Stew', servings: 6, base_servings: 6, scale_factor: 1, plan_entry_id: 'm1', plan_day: D(14) });
+const tickCard = (page, id, name) => page.locator(`.plan-card[data-entry-id="${id}"]`).getByRole('button', { name });
+const asked = (page) => page.locator('#toasts .plan-on-lists-toast');
+
+test('a tick of a meal still on the list asks: "Remove from the list" sends Remove recipe with the list\'s revision; taking the tick off asks nothing', () =>
+  withPage(opts({ stub: { shoppingSeed: { offers: OFFERS, lists: [{ id: 'groceries', name: 'Groceries', is_default: true, revision: 7, recipes: [stewOn('lr-stew')], items: STEW_LINES }] } } }), async ({ page, stub }) => {
+    await ready(page);
+    await tickCard(page, 'm1', 'Cooked: Winter Stew').click();
+    const t = asked(page);
+    await t.waitFor();
+    // the ticked line is bought, not "to buy"
+    assert.match(await t.textContent(), /Winter Stew is cooked\. It is still on the shopping list \(2 lines to buy\)\./);
+    assert.deepEqual(await t.getByRole('button').allTextContents(), ['Remove from the list', 'Keep', '']);
+    await t.getByRole('button', { name: 'Remove from the list' }).click();
+    await waitForRequests(stub, 'DELETE', /\/api\/shopping\/lists\/groceries\/recipes\/lr-stew/);
+    const del = stub.log.find((r) => r.method === 'DELETE' && /recipes\/lr-stew/.test(r.path));
+    assert.equal(del.query.expected_revision, '7');
+    await t.waitFor({ state: 'detached' });
+    assert.equal(listRecipes(stub).length, 0);
+    assert.equal(stub.shopState().declined.get('groceries').get('m1'), 'removed', 'remembered as a recipe taken off by hand');
+    // taking the tick off asks nothing
+    await tickCard(page, 'm1', 'Cooked: Winter Stew').click();
+    await page.waitForFunction(() => document.querySelector('.plan-card[data-entry-id="m1"] .plan-tick')?.getAttribute('aria-pressed') === 'false');
+    assert.equal(await asked(page).count(), 0);
+  }));
+
+test('a meal on two lists gets one line per list, each with its own Remove; Keep changes nothing; all bought asks nothing', () =>
+  withPage(opts({ stub: { shoppingSeed: { offers: OFFERS, lists: [
+    { id: 'groceries', name: 'Groceries', is_default: true, recipes: [stewOn('lr-stew')], items: STEW_LINES },
+    { id: 'costco', name: 'Costco run', recipes: [stewOn('lr-stew2')], items: [{ id: 'beef2', name: 'beef', amount_text: '800 g', sources: [{ kind: 'recipe', list_recipe_id: 'lr-stew2', recipe_title: 'Winter Stew', amount_text: '800 g' }] }] },
+    { id: 'market', name: 'Market', recipes: [{ ...stewOn('lr-stew3'), plan_entry_id: 'm4' }], items: [{ id: 'flour', name: 'flour', checked: true, sources: [{ kind: 'recipe', list_recipe_id: 'lr-stew3', recipe_title: 'Pancakes', amount_text: '300 g' }] }] },
+  ] } } }), async ({ page, stub }) => {
+    await ready(page);
+    await tickCard(page, 'm1', 'Cooked: Winter Stew').click();
+    const t = asked(page);
+    await t.waitFor();
+    assert.match(await t.textContent(), /Winter Stew is cooked\. It is still on 2 shopping lists:/);
+    assert.deepEqual(await t.locator('.plan-on-lists li > span:first-child').allTextContents(), ['Groceries: 2 lines to buy', 'Costco run: 1 line to buy']);
+    await t.getByRole('button', { name: 'Remove from Costco run' }).click();
+    await waitForRequests(stub, 'DELETE', /\/api\/shopping\/lists\/costco\/recipes\/lr-stew2/);
+    await t.locator('li[data-list-id="costco"]', { hasText: 'removed' }).waitFor();
+    assert.equal(listRecipes(stub, 'costco').length, 0);
+    await t.getByRole('button', { name: 'Keep' }).click();
+    await t.waitFor({ state: 'detached' });
+    assert.equal(listRecipes(stub, 'groceries').length, 1, 'Keep changes nothing');
+    assert.equal(stub.log.filter((r) => r.method === 'DELETE').length, 1);
+    // every line bought: nothing is asked
+    await tickCard(page, 'm4', 'Cooked: Pancakes').click();
+    await page.waitForFunction(() => document.querySelector('.plan-card[data-entry-id="m4"] .plan-tick')?.getAttribute('aria-pressed') === 'true');
+    const patch = stub.log.filter((r) => r.method === 'PATCH').at(-1);
+    assert.ok(patch);
+    assert.equal(await asked(page).count(), 0);
+  }));
+
+test('no question for a visitor who may not change the lists', () =>
+  withPage(opts({ stub: { access: { levels: { shopping_write: 'admin' } }, shoppingSeed: { offers: OFFERS, lists: [{ id: 'groceries', name: 'Groceries', is_default: true, recipes: [stewOn('lr-stew')], items: STEW_LINES }] } } }), async ({ page }) => {
+    await ready(page);
+    await tickCard(page, 'm1', 'Cooked: Winter Stew').click();
+    await page.waitForFunction(() => document.querySelector('.plan-card[data-entry-id="m1"] .plan-tick')?.getAttribute('aria-pressed') === 'true');
+    assert.equal(await asked(page).count(), 0);
+  }));
+
 // ---- the list page ------------------------------------------------------------------------------------
 
 const PLANNED = { lists: [{ id: 'groceries', name: 'Groceries', is_default: true,
@@ -391,6 +529,20 @@ test('the list page: a recipe from the plan carries its day; by recipe, the plan
     // the heading reads as one: the day, then the recipe
     const name = await page.getByRole('heading', { name: /^Mon 14 Dec\s*,\s*Winter Stew · 1 line$/ }).count();
     assert.equal(name, 1);
+  }));
+
+test('the list page: a recipe built from the shelf carries "Sometime"; by recipe it comes after the days\' recipes', () =>
+  withPage({ hash: '#/shopping', login: 'alice', fixedTime: NOW, viewport: DESKTOP, stub: { shopping: ON, shoppingSeed: { lists: [{ ...PLANNED.lists[0],
+    recipes: [{ id: 'lr-rice', recipe_id: 'rice-1', recipe_title: 'Lemon Rice', servings: 2, base_servings: 2, scale_factor: 1, plan_entry_id: 's1', plan_day: null, item_ids: ['rice'] }, ...PLANNED.lists[0].recipes],
+    items: [...PLANNED.lists[0].items, { id: 'rice', name: 'rice', amount_text: '300 g', sources: [{ kind: 'recipe', list_recipe_id: 'lr-rice', recipe_title: 'Lemon Rice', amount_text: '300 g' }] }] }] } } }, async ({ page }) => {
+    const side = page.locator('.shop-recipes');
+    await side.locator('.shop-recipe').first().waitFor();
+    const days = await side.locator('.shop-recipe').evaluateAll((all) => all.map((x) => [x.querySelector('.shop-recipe-title').textContent, (x.querySelector('.shop-plan-day-tag') || {}).textContent || null]));
+    assert.deepEqual(days, [['Winter Stew', 'Mon 14 Dec, '], ['Garlic Pasta', 'Sat 19 Dec, '], ['Shepherd’s Pie', 'Sat 19 Dec, '], ['Lemon Rice', 'Sometime, '], ['Tomato Soup', null]]);
+    await page.getByRole('radio', { name: 'By recipe' }).click();
+    const groups = await page.locator('.shop-group').evaluateAll((all) => all.map((g) => [g.querySelector('.shop-group-title > span:not(.shop-count):not(.shop-plan-day-tag)')?.textContent, (g.querySelector('.shop-plan-day-tag') || {}).textContent || null]));
+    assert.deepEqual(groups.slice(0, 5), [['Winter Stew', 'Mon 14 Dec, '], ['Garlic Pasta', 'Sat 19 Dec, '], ['Shepherd’s Pie', 'Sat 19 Dec, '], ['Lemon Rice', 'Sometime, '], ['Tomato Soup', null]]);
+    assert.equal(await page.getByRole('heading', { name: /^Sometime\s*,\s*Lemon Rice · 1 line$/ }).count(), 1);
   }));
 
 // ---- the journey ----------------------------------------------------------------------------------------

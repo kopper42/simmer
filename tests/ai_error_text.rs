@@ -104,6 +104,7 @@ async fn the_settings_test_still_says_why_with_the_key_masked() {
         pictures: false,
         part: AiPart::Text,
         models_path: "models".into(),
+        models_headers: vec![],
         list_only: false,
         make_picture: false,
         key_check: None,

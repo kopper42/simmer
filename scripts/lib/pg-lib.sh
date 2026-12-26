@@ -3,7 +3,7 @@
 #
 # The database URL is turned into libpq PG* environment variables, so the password never
 # appears on a command line (visible in `ps`) or in output. Supported form:
-#   postgres[ql]://[user[:password]@][host][:port]/dbname[?host=..&port=..&sslmode=..]
+#   postgres[ql]://[user[:password]@][host][:port]/dbname[?host=..&port=..&sslmode=..&sslrootcert=..]
 
 # shellcheck disable=SC2034  # PG_DBNAME is used by the scripts that source this file
 PSQL="${PSQL:-psql}"
@@ -18,7 +18,7 @@ pg_use_url() {
     echo "ERROR: database URL is not of the form postgres://user:password@host:port/dbname" >&2
     exit 2
   fi
-  unset PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGSSLMODE
+  unset PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGSSLMODE PGSSLROOTCERT
   local m3="${BASH_REMATCH[3]}" m5="${BASH_REMATCH[5]}" m6="${BASH_REMATCH[6]}" m8="${BASH_REMATCH[8]}"
   local m9="${BASH_REMATCH[9]}" query="${BASH_REMATCH[11]}" kv k v
   if [ -n "$m3" ]; then PGUSER="$(urldecode "$m3")"; export PGUSER; fi
@@ -35,6 +35,7 @@ pg_use_url() {
         host) export PGHOST="$v" ;;
         port) export PGPORT="$v" ;;
         sslmode) export PGSSLMODE="$v" ;;
+        sslrootcert) export PGSSLROOTCERT="$v" ;;
         user) export PGUSER="$v" ;;
         password) export PGPASSWORD="$v" ;;
       esac

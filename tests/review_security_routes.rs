@@ -120,7 +120,7 @@ fn needs_login(ep: &routes::Endpoint) -> bool {
     !ep.rule.decide(&AccessConfig::default(), Visitor::Anonymous).allowed()
 }
 
-const ADMIN_ONLY: [&str; 33] = [
+const ADMIN_ONLY: [&str; 34] = [
     "/api/sessions/revoke",
     "/api/sessions/revoke-all",
     "/api/admin/assign-ids",
@@ -157,6 +157,8 @@ const ADMIN_ONLY: [&str; 33] = [
     "/api/shopping/destination/test",
     "/api/shopping/destination/lists",
     "/api/shopping/lists/{list}/destination",
+    // a new address of the meal plan's calendar feed
+    "/api/meal-plan/feed/replace",
 ];
 
 // ----- 1. authorization matrix over the whole route table ----------------------------------

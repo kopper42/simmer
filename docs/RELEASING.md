@@ -6,9 +6,9 @@ publishing itself is done by a workflow (`.github/workflows/release.yml`), start
 Where things live: the project is **developed in a private repository**, and the public
 repository on GitHub, <https://github.com/kopper42/simmer>, receives an export of it for each
 release, without the development history and without the documents that belong to one
-installation. Pull requests on GitHub are carried back into the development repository by hand
-([CONTRIBUTING.md](../CONTRIBUTING.md#where-changes-go)); nothing is developed in the public
-repository directly.
+installation. GitHub takes issues, not pull requests; a fix offered in an issue is applied to
+the development repository by hand ([CONTRIBUTING.md](../CONTRIBUTING.md#where-changes-go)).
+Nothing is developed in the public repository directly.
 
 ## The version number
 

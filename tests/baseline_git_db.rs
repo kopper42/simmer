@@ -97,7 +97,7 @@ async fn ambiguous_slug_silently_resolves_to_the_lexicographically_first_path() 
 // ----- webhook processing --------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn webhook_trusts_head_commit_author_and_starts_one_sync_per_delivery() {
+async fn webhook_trusts_head_commit_author_and_coalesces_deliveries() {
     let (fx, _g) = fixture!(&[]);
     // our own push is recognised by its commit id (the server knows what it pushed)
     let own = fx.svc.create_recipe(simmer::models::RecipeInput { cook: Some("---\ntitle: Own\n---\n\nStep.\n".into()), ..Default::default() }).await.unwrap();
@@ -116,10 +116,14 @@ async fn webhook_trusts_head_commit_author_and_starts_one_sync_per_delivery() {
     let r = fx.svc.handle_push_webhook(&payload("simmer@example.org")).await.unwrap();
     assert_eq!(r, "accepted: sync started");
     assert!(!fx.svc.git.pushed_by_us(&head));
-    // Duplicate deliveries each spawn a sync (harmless: both converge on the same head).
+    // FIXED: duplicate deliveries no longer each spawn a sync: while a webhook sync runs a
+    // delivery is queued (one more run follows), so each answer is one of the two
+    // (tests/sync_import_limits.rs counts the runs).
     let p = payload("someone@example.invalid");
-    assert_eq!(fx.svc.handle_push_webhook(&p).await.unwrap(), "accepted: sync started");
-    assert_eq!(fx.svc.handle_push_webhook(&p).await.unwrap(), "accepted: sync started");
+    for _ in 0..2 {
+        let r = fx.svc.handle_push_webhook(&p).await.unwrap();
+        assert!(r == "accepted: sync started" || r == simmer::service::WEBHOOK_QUEUED || r == "ignored: own push or already indexed", "{r}");
+    }
     for _ in 0..100 {
         if fx.indexed_head().await.as_deref() == Some(head.as_str()) {
             break;

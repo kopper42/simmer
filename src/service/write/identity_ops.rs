@@ -337,7 +337,8 @@ impl AppService {
         let mut shas: Vec<String> = readable.values().cloned().collect();
         shas.sort();
         shas.dedup();
-        let blobs = crate::service::read_blobs(repo.dir(), &shas).await?;
+        // sizes checked on the tree listing above; the cap holds git to them
+        let blobs = crate::service::read_blobs_capped(repo.dir(), &shas, max, crate::service::OverCap::Fail).await?;
         // the same blobs: no second `cat-file --batch`
         let mut taken: HashSet<Uuid> = crate::service::ids::persistent_ids_in(&readable, &blobs).into_keys().collect();
         let mut files = vec![];

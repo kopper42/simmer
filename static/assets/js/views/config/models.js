@@ -52,13 +52,21 @@ export function modelList(ctx, opts) {
   let turn = 0;
   let repaint = null;    // the open dialog's redraw
 
+  /** Whether the list is still to be asked for: an address that was not asked yet (the part has not come into view). */
+  const due = () => {
+    if (!opts.active() || !model.field(opts.url)) return false;
+    const url = String(model.get(opts.url) || '').trim();
+    return web(url) && asked !== url + '\n' + model.secret(opts.key).trim();
+  };
   const show = () => {
     status.dataset.state = state;
     setKids(status,
       state === 'reading' ? 'Reading the models the endpoint offers…'
         : state === 'ready' ? [icon('check', { size: 'sm' }), el('span', {}, el('strong', {}, 'The endpoint answers: '), `it offers ${count(names.length)}. Pick one with "Choose…", or type a name.`)]
           : state === 'failed' ? [icon('alert', { size: 'sm' }), el('span', {}, el('strong', {}, 'The models could not be listed'), why ? [': ', why] : '.', ' Check the address and the key. You can still type a name.')]
-            : '');
+            // the line keeps its room while the list is still to be read, so that what is below
+            // it (a Test button) does not move under the pointer when the part comes into view
+            : due() ? '\u00a0' : '');
     if (repaint) repaint();
   };
   const set = (next, list, reason, about) => {
@@ -195,6 +203,7 @@ export function modelList(ctx, opts) {
     // The list is read when the fields come into view: not for a section of the settings that
     // is not shown, and not for the pictures while their part is folded away.
     const seen = fieldOf(opts.url) || root;
+    show();
     if (typeof IntersectionObserver === 'function') new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) load(); }).observe(seen);
     else setTimeout(() => load(), 0);
   };

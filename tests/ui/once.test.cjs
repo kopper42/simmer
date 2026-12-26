@@ -310,6 +310,9 @@ test('use once: another user does not see it, nor does a visitor see a user\'s',
     await page.getByRole('menuitem', { name: 'Log out' }).click();
     await page.getByRole('button', { name: 'Menu', exact: true }).waitFor();
     await page.goto('/#/');
+    // Home is waited for: the recipe page left behind shows the visitor's variation already (it
+    // was drawn again at the logout), and would answer the wait below before it is replaced
+    await page.locator('.recipe-card').first().waitFor();
     await page.goto('/#/r/' + BREAD);
     await page.locator('.recipe-variations .once-item a', { hasText: 'Visitor bread' }).waitFor();
     assert.deepEqual(await page.locator('.once-item a').allTextContents(), ['Visitor bread']);
@@ -320,7 +323,56 @@ test('use once: another user does not see it, nor does a visitor see a user\'s',
     // a visitor may not add here: no Save as new, no Replace
     assert.equal(await page.getByRole('button', { name: 'Save as new' }).count(), 0);
     assert.equal(await page.getByRole('button', { name: 'Replace original…' }).count(), 0);
-    assert.equal((await stored(page)).length, 3, 'nothing dropped for others');
+    // alice's entry left this browser with her session; the others' are still there
+    assert.deepEqual((await stored(page)).map((e) => e.key).sort(), [bobs.key, visitors.key].sort(), 'only the entries of the user who logged out are deleted');
+  }));
+
+test('use once: logging out deletes the entries of the user who logs out, with their ticks', () =>
+  withPage({ hash: '#/', login: 'alice' }, async ({ page }) => {
+    const a1 = entry({ owner: 'alice' });
+    const a2 = entry({ owner: 'alice', recipeId: 'other-recipe' });
+    const bobs = entry({ owner: 'bob' });
+    const visitors = entry({ owner: null });
+    await seed(page, [a1, a2, bobs, visitors]);
+    await page.evaluate((k) => sessionStorage.setItem('simmer-ticks:once-' + k, '[1]'), a1.key);
+    await page.evaluate(() => sessionStorage.setItem('simmer-plan-suggest', JSON.stringify({ days: [], shelf: [], asked: 'x', offered: [], until: Date.now() + 600000 })));
+    await page.getByRole('button', { name: 'Menu, logged in as alice' }).click();
+    await page.getByRole('menuitem', { name: 'Log out' }).click();
+    await page.getByRole('button', { name: 'Menu', exact: true }).waitFor();
+    assert.deepEqual((await stored(page)).map((e) => e.key).sort(), [bobs.key, visitors.key].sort());
+    assert.equal(await page.evaluate((k) => sessionStorage.getItem('simmer-ticks:once-' + k), a1.key), null, 'the ticks of a deleted entry go too');
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('simmer-plan-suggest')), null, 'the meal plan suggestions made for that user go too');
+    // a reload as a visitor brings nothing back
+    await page.reload();
+    await page.getByRole('button', { name: 'Menu', exact: true }).waitFor();
+    assert.equal((await stored(page)).length, 2);
+  }));
+
+test('use once: when the server ends the session (401), that user\'s entries are deleted', () =>
+  withPage({ hash: '#/r/bread', login: 'alice', allowHttp: [401] }, async ({ page, stub }) => {
+    await page.getByRole('heading', { name: 'Bread', level: 1, exact: true }).waitFor();
+    const mine = entry({ owner: 'alice' });
+    const bobs = entry({ owner: 'bob' });
+    await seed(page, [mine, bobs]);
+    stub.sessions.clear(); // the server no longer knows the session
+    const status = await page.evaluate(async () => {
+      const { api, describeError } = await import('/assets/js/core/api.js');
+      try { await api('/api/recipes/bread/ask', { method: 'POST', body: { question: 'Spelt?', history: [] } }); return 'ok'; } catch (e) { describeError(e); return e.status; }
+    });
+    assert.equal(status, 401);
+    await page.getByRole('button', { name: 'Menu', exact: true }).waitFor();
+    assert.deepEqual((await stored(page)).map((e) => e.key), [bobs.key]);
+  }));
+
+test('use once: a failed request without an answer keeps the entries', () =>
+  withPage({ hash: '#/r/bread', login: 'alice' }, async ({ page }) => {
+    await page.getByRole('heading', { name: 'Bread', level: 1, exact: true }).waitFor();
+    const mine = entry({ owner: 'alice' });
+    await seed(page, [mine]);
+    // the session is forgotten here without the server saying so (no logout, no 401)
+    await page.evaluate(async () => { (await import('/assets/js/core/state.js')).clearSession(); });
+    await page.getByRole('button', { name: 'Menu', exact: true }).waitFor();
+    assert.deepEqual((await stored(page)).map((e) => e.key), [mine.key]);
   }));
 
 test('use once: "Replace original…" only for the Modify group', async () => {

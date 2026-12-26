@@ -35,10 +35,12 @@ pub enum Task {
     Weights,
     /// A picture made by AI (prompt and picture together).
     PictureGen,
+    /// Suggestions for the free days of the meal plan (docs/MEAL_PLAN.md section 14.6).
+    PlanSuggest,
 }
 
 impl Task {
-    pub const ALL: [Task; 6] = [Task::DraftText, Task::DraftPicture, Task::Ask, Task::Scale, Task::Weights, Task::PictureGen];
+    pub const ALL: [Task; 7] = [Task::DraftText, Task::DraftPicture, Task::Ask, Task::Scale, Task::Weights, Task::PictureGen, Task::PlanSuggest];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -48,6 +50,7 @@ impl Task {
             Task::Scale => "scale",
             Task::Weights => "weights",
             Task::PictureGen => "picture_gen",
+            Task::PlanSuggest => "plan_suggest",
         }
     }
 

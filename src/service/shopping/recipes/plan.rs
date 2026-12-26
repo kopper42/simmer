@@ -1,20 +1,32 @@
 //! Building a shopping list from the meal plan (`docs/MEAL_PLAN.md`, section 5; the web API is
 //! `docs/SHOPPING_API.md`, "From the meal plan"). The preview and the commit of an add take
-//! `plan: {from, to, restore}` in place of `recipes`; both compute the same net change, the
-//! preview in memory, the commit in its transaction.
+//! `plan: {from, to, restore, shelf}` in place of `recipes`; both compute the same net change,
+//! the preview in memory, the commit in its transaction.
 //!
 //! # Which recipe on the list belongs to which entry
 //!
-//! A recipe on the list is *managed* when it is a top-level entry with a `plan_entry_id`. An
-//! Update works on two sets: *wanted*, the recipe entries of the range (not removed, by day,
-//! position, the time they were added and id); *present*, the managed recipes whose entry is
-//! wanted (whatever their `plan_day`) and the managed recipes whose `plan_day` is in the range.
-//! Matching is by entry first; the stored day only finds what has left the range.
+//! A recipe on the list is *managed* when it is a top-level entry with a `plan_entry_id`. One
+//! with a `plan_entry_id` and no `plan_day` was built from the shelf (section 14.5: no column of
+//! its own). An Update works on two sets: *wanted*, the recipe entries of the range (not
+//! removed, by day, position, the time they were added and id), and with `shelf` after them
+//! the entries of the shelf (by position, the time they were added and id); *present*, the
+//! managed recipes whose entry is wanted (whatever their `plan_day`), the managed recipes whose
+//! `plan_day` is in the range, and with `shelf` the managed recipes without a `plan_day`.
+//! Matching is by entry first; the stored day (or its absence) only finds what has left what is
+//! built. So a recipe built from the shelf is never touched by a build without `shelf`, unless
+//! its entry has moved onto a day of the range (then it is kept and gets that day); and a
+//! recipe of a day whose entry went to the shelf is kept (its `plan_day` cleared) by a build
+//! with `shelf`, and treated as moved out by one without.
 //!
 //! # What an Update does
 //!
 //! Per wanted entry, in order:
 //!
+//! * ticked (cooked, `done_at`; docs/MEAL_PLAN.md section 14.5): never added and never rescaled.
+//!   On the list: `keep`, `why: "cooked"`, lines and amounts untouched (only a person takes it
+//!   off); not on the list: `skipped`, `why: "cooked"`. A ticked entry that was removed from the
+//!   plan or moved out of what is built is treated as an unticked one (below). Ticked entries
+//!   do not count towards [`MAX_PLAN_RECIPES`]; the shelf's entries do;
 //! * on the list, its factor (`scale_factor` of the entry) equal to `plan_factor`: `keep`; the
 //!   stored day follows the entry's day;
 //! * on the list, its factor changed: `rescale`. The recipe on the list changes by the
@@ -29,10 +41,11 @@
 //!   no absurd amount reaches the list or a linked Home Assistant or CalDAV list. Changing the
 //!   entry's servings or factor on the plan fixes it;
 //! * else `add`: a new recipe on the list (`if_present: again`, nothing expanded), with
-//!   `plan_entry_id`, `plan_day` and `plan_factor`; a declined entry in `restore` loses its
-//!   declined row.
+//!   `plan_entry_id`, `plan_day` (none for a shelf entry) and `plan_factor`; a declined entry
+//!   in `restore` loses its declined row.
 //!
-//! Per present recipe whose entry is not wanted (its `plan_day` is in the range):
+//! Per present recipe whose entry is not wanted (its `plan_day` is in the range, or it has none
+//! and the shelf is built), the days' first, then the shelf's:
 //!
 //! * the entry was moved out of the range and a line of the recipe (or of its sub-recipes) is
 //!   ticked: `keep`, `why: "partly_bought"`; lines untouched, `plan_day` follows the entry;
@@ -58,8 +71,8 @@
 //! `skipped_staples`, `learned`), computed on the list as it is after the removals and rescales,
 //! plus `plan`: every entry with its `action`, and `removes`, the lines that the removals and
 //! rescales change (go, shrink or grow) and no arriving line joins. The token covers what the
-//! token of an add covers, plus the request's `plan`, the wanted entries (id, revision, day,
-//! recipe, factor), the present recipes (id, `plan_day`, `plan_factor`, factor, whether a line
+//! token of an add covers, plus the request's `plan` (`shelf` included), the wanted entries (id,
+//! revision, day or none, recipe, factor, ticked or not), the present recipes (id, `plan_day`, `plan_factor`, factor, whether a line
 //! is ticked), the declined entries, whether each wanted recipe is in the collection, and every
 //! line the removals and rescales touch (id, revision, removed or not).
 
@@ -78,6 +91,8 @@ pub(super) struct Range {
     from: NaiveDate,
     to: NaiveDate,
     restore: HashSet<String>,
+    /// Also the shelf (the entries without a day).
+    shelf: bool,
 }
 
 fn too_many(reason: &str, what: &str, n: i64, limit: i64, message: String) -> AppError {
@@ -106,12 +121,12 @@ pub(super) fn plan_range(req: &AddRequest) -> AppResult<Option<Range>> {
     if p.restore.len() > MAX_IDS {
         return Err(bad(format!("at most {MAX_IDS} ids in `plan.restore`")));
     }
-    Ok(Some(Range { from, to, restore: p.restore.iter().map(|s| s.trim().to_string()).collect() }))
+    Ok(Some(Range { from, to, restore: p.restore.iter().map(|s| s.trim().to_string()).collect(), shelf: p.shelf }))
 }
 
 /// What is read for a build before the list: the wanted entries and their recipes.
 pub(super) struct PlanInput {
-    /// The recipe entries of the range, in order.
+    /// The recipe entries of the range, in order, then those of the shelf when it is built.
     wanted: Vec<EntryRow>,
     /// Per wanted entry whose recipe is in the collection: the recipe, as an entry of an add
     /// (its `index` is set when it is added).
@@ -142,8 +157,9 @@ struct Net {
     removes: Vec<Uuid>,
     /// `(list recipe, new factor on the list, the plan's factor)`.
     rescales: Vec<(Uuid, f64, f64)>,
-    /// `plan_day` and `plan_factor` to store on recipes that stay (kept or rescaled).
-    marks: Vec<(Uuid, NaiveDate, f64)>,
+    /// `plan_day` and `plan_factor` to store on recipes that stay (kept or rescaled); a day of
+    /// `None` is an entry that went to the shelf.
+    marks: Vec<(Uuid, Option<NaiveDate>, f64)>,
     /// The entries that arrive, in order.
     adds: Vec<EntryRow>,
     /// Declined entries that are added again (their rows go).
@@ -192,10 +208,33 @@ fn net_change(ctx: &PlanCtx, input: &PlanInput, range: &Range) -> Net {
     for e in &input.wanted {
         let key = e.id.to_string();
         let read = input.recipes.get(&e.id);
+        if e.done_at.is_some() {
+            // cooked: kept as it is when on the list, never added
+            let lr = by_entry.get(key.as_str());
+            if let Some(lr) = lr.filter(|lr| lr.plan_day != e.day) {
+                net.marks.push((lr.id, e.day, lr.plan_factor.unwrap_or(lr.scale_factor)));
+            }
+            net.rows.push(PreviewPlanEntry {
+                entry: key.clone(),
+                day: e.day.map(day_text),
+                recipe: e.recipe_id.clone(),
+                title: lr.map(|lr| lr.recipe_title.clone()).or_else(|| read.map(|r| r.read.title.clone())).unwrap_or_else(|| e.recipe_title.clone()),
+                servings: e.servings.filter(|s| s.is_finite()),
+                factor: if e.scale_factor.is_finite() { e.scale_factor } else { 0.0 },
+                action: if lr.is_some() { "keep".into() } else { "skipped".into() },
+                why: Some("cooked".into()),
+                index: None,
+                list_recipe_id: lr.map(|lr| lr.id.to_string()),
+                recipe_deleted: lr.map_or(read.is_none(), |lr| !ctx.index.contains_key(&lr.recipe_id)),
+                recipe_changed: lr.is_some_and(|lr| ctx.index.get(&lr.recipe_id).is_some_and(|(_, sha)| *sha != lr.recipe_revision)),
+                also_by_hand: by_hand.contains(e.recipe_id.as_str()),
+            });
+            continue;
+        }
         if !crate::scale::factor_in_range(e.scale_factor) {
             net.rows.push(PreviewPlanEntry {
                 entry: key.clone(),
-                day: Some(day_text(e.day)),
+                day: e.day.map(day_text),
                 recipe: e.recipe_id.clone(),
                 title: read.map(|r| r.read.title.clone()).unwrap_or_else(|| e.recipe_title.clone()),
                 servings: e.servings.filter(|s| s.is_finite()),
@@ -213,7 +252,7 @@ fn net_change(ctx: &PlanCtx, input: &PlanInput, range: &Range) -> Net {
         }
         let mut row = PreviewPlanEntry {
             entry: key.clone(),
-            day: Some(day_text(e.day)),
+            day: e.day.map(day_text),
             recipe: e.recipe_id.clone(),
             title: read.map(|r| r.read.title.clone()).unwrap_or_else(|| e.recipe_title.clone()),
             servings: e.servings,
@@ -235,7 +274,7 @@ fn net_change(ctx: &PlanCtx, input: &PlanInput, range: &Range) -> Net {
             let last = lr.plan_factor.unwrap_or(lr.scale_factor);
             if same_factor(e.scale_factor, last) {
                 row.action = "keep".into();
-                if lr.plan_day != Some(e.day) || lr.plan_factor.is_none_or(|f| !same_factor(f, e.scale_factor)) {
+                if lr.plan_day != e.day || lr.plan_factor.is_none_or(|f| !same_factor(f, e.scale_factor)) {
                     net.marks.push((lr.id, e.day, e.scale_factor));
                 }
             } else {
@@ -260,19 +299,20 @@ fn net_change(ctx: &PlanCtx, input: &PlanInput, range: &Range) -> Net {
         }
         net.rows.push(row);
     }
-    // the recipes whose entry left the range
-    let mut left: Vec<&ListRecipeRow> = managed
-        .iter()
-        .filter(|r| !wanted_ids.contains(r.plan_entry_id.as_deref().unwrap_or("")) && r.plan_day.is_some_and(|d| d >= range.from && d <= range.to))
-        .collect();
-    left.sort_by(|a, b| a.plan_day.cmp(&b.plan_day).then(a.added_at.cmp(&b.added_at)).then(a.id.cmp(&b.id)));
+    // the recipes whose entry left the range (or the shelf, when it is built): the days' first
+    let built = |d: Option<NaiveDate>| match d {
+        Some(d) => d >= range.from && d <= range.to,
+        None => range.shelf,
+    };
+    let mut left: Vec<&ListRecipeRow> = managed.iter().filter(|r| !wanted_ids.contains(r.plan_entry_id.as_deref().unwrap_or("")) && built(r.plan_day)).collect();
+    left.sort_by(|a, b| a.plan_day.is_none().cmp(&b.plan_day.is_none()).then(a.plan_day.cmp(&b.plan_day)).then(a.added_at.cmp(&b.added_at)).then(a.id.cmp(&b.id)));
     for lr in left {
         let entry = lr.plan_entry_id.clone().unwrap_or_default();
         let other = Uuid::parse_str(&entry).ok().and_then(|id| ctx.others.get(&id)).filter(|o| o.removed_at.is_none() && o.kind == "recipe");
         let found = ctx.index.get(&lr.recipe_id);
         let mut row = PreviewPlanEntry {
             entry,
-            day: other.map(|o| day_text(o.day)),
+            day: other.and_then(|o| o.day).map(day_text),
             recipe: lr.recipe_id.clone(),
             title: lr.recipe_title.clone(),
             servings: lr.servings,
@@ -356,7 +396,7 @@ fn build(ctx: &PlanCtx, input: &PlanInput, range: &Range, req: &AddRequest, lear
     let wanted: Vec<Value> = input
         .wanted
         .iter()
-        .map(|e| json!([e.id.to_string(), e.revision, day_text(e.day), e.recipe_id, e.scale_factor, input.recipes.get(&e.id).map(|x| x.read.revision.clone())]))
+        .map(|e| json!([e.id.to_string(), e.revision, e.day.map(day_text), e.recipe_id, e.scale_factor, e.done_at.is_some(), input.recipes.get(&e.id).map(|x| x.read.revision.clone())]))
         .collect();
     let digest_input = json!({
         "add": p.digest,
@@ -526,7 +566,7 @@ impl AppService {
             }
         }
         for (id, day, f) in &b.net.marks {
-            q::set_plan_mark(&mut tx, *id, Some(*day), Some(*f)).await?;
+            q::set_plan_mark(&mut tx, *id, *day, Some(*f)).await?;
         }
         // 3. the sources of the recipes that arrive
         let mut ids: HashMap<usize, Uuid> = HashMap::new();
@@ -546,7 +586,7 @@ impl AppService {
                 scale_factor: x.factor,
                 parent_id: None,
                 plan_entry_id: Some(e.id.to_string()),
-                plan_day: Some(e.day),
+                plan_day: e.day,
                 plan_factor: Some(e.scale_factor),
                 added_by: by.clone(),
                 added_at: at + chrono::Duration::microseconds(k as i64),
@@ -604,12 +644,63 @@ impl AppService {
     }
 }
 
-/// The recipe entries of a range, in order; 400 over [`MAX_PLAN_RECIPES`].
+impl AppService {
+    /// What the question after a tick needs (docs/MEAL_PLAN.md section 14.5; the answer of
+    /// `PATCH /api/meal-plan/entries/{id}` with `done: true`): the lists, not archived, on which
+    /// the recipe built from this entry still has lines to buy, `[{list, name, recipe,
+    /// revision, open_lines}]`. `recipe` is the recipe on the list (for "Remove recipe" with
+    /// the list's `revision`); `open_lines` counts the lines that are neither ticked nor removed
+    /// and have a source of it or of its sub-recipes. A list whose lines of it are all bought is
+    /// left out. Empty with shopping off or for a caller who may not change lists (`may_change`,
+    /// decided by the route), and for an entry that is not a plan entry of any list.
+    pub async fn meal_plan_on_lists(&self, entry: &str, may_change: bool) -> AppResult<Value> {
+        if !self.shopping_enabled() || !may_change {
+            return Ok(json!([]));
+        }
+        let Ok(id) = Uuid::parse_str(entry.trim()) else { return Ok(json!([])) };
+        let key = id.to_string();
+        let mut c = db::acquire(&self.pool).await?;
+        let mut out = vec![];
+        for list in q::lists_with_plan_entry(&mut c, &key).await? {
+            let all = q::list_recipes(&mut c, list.id).await?;
+            let Some(top) = all.iter().find(|r| r.parent_id.is_none() && r.plan_entry_id.as_deref() == Some(key.as_str())) else { continue };
+            let family: HashSet<Uuid> = family_of(&all, top.id).into_iter().collect();
+            let items = q::items_of_list(&mut c, list.id, false).await?;
+            let sources = q::sources_of_list(&mut c, list.id).await?;
+            let open = items
+                .iter()
+                .filter(|i| i.checked_at.is_none() && i.removed_at.is_none())
+                .filter(|i| sources.get(&i.id).is_some_and(|v| v.iter().any(|s| s.list_recipe_id.is_some_and(|r| family.contains(&r)))))
+                .count();
+            if open > 0 {
+                out.push(json!({"list": list.id.to_string(), "name": list.name, "recipe": top.id.to_string(), "revision": list.revision, "open_lines": open}));
+            }
+        }
+        Ok(Value::Array(out))
+    }
+}
+
+/// The recipe entries of a range, in order, ticked ones too (they keep what is on the list),
+/// then with `shelf` the shelf's in its order; 400 over [`MAX_PLAN_RECIPES`] entries that are
+/// not ticked (the shelf's count; the answer says whether it was built, as `shelf`).
 async fn wanted_entries(conn: &mut Conn, range: &Range) -> AppResult<Vec<EntryRow>> {
-    let wanted: Vec<EntryRow> = mp::entries_between(conn, range.from, range.to).await?.into_iter().filter(|e| e.kind == "recipe").collect();
-    if wanted.len() > MAX_PLAN_RECIPES {
-        let n = wanted.len() as i64;
-        return Err(too_many("too_many_recipes", "recipes", n, MAX_PLAN_RECIPES as i64, format!("a shopping list is built from at most {MAX_PLAN_RECIPES} planned recipes; these days hold {n}")));
+    let mut wanted: Vec<EntryRow> = mp::entries_between(conn, range.from, range.to).await?.into_iter().filter(|e| e.kind == "recipe").collect();
+    if range.shelf {
+        wanted.extend(mp::shelf(conn).await?.into_iter().filter(|e| e.kind == "recipe"));
+    }
+    let open = wanted.iter().filter(|e| e.done_at.is_none()).count();
+    if open > MAX_PLAN_RECIPES {
+        let n = open as i64;
+        let message = if range.shelf {
+            format!("a shopping list is built from at most {MAX_PLAN_RECIPES} planned recipes; these days and the shelf hold {n}: leave the shelf out or choose fewer days")
+        } else {
+            format!("a shopping list is built from at most {MAX_PLAN_RECIPES} planned recipes; these days hold {n}")
+        };
+        let mut e = too_many("too_many_recipes", "recipes", n, MAX_PLAN_RECIPES as i64, message);
+        if let AppError::BadRequestWith { details, .. } = &mut e {
+            details.insert("shelf".into(), json!(range.shelf));
+        }
+        return Err(e);
     }
     Ok(wanted)
 }

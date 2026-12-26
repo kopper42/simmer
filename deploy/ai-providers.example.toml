@@ -47,6 +47,10 @@ picture_models_path = "models"
 # without a key cannot pass a test with a wrong key. Optional. Default: none, and then the
 # key is not checked on its own.
 key_check_path = "auth/key"
+# Headers to send with the request for the list of models, besides the key, for a provider
+# that lists its models only with them (Anthropic wants anthropic-version). At most 8; not
+# authorization, host or cookie. Optional. Default: none.
+models_headers = { x-api-version = "2026-01-01" }
 # Quirks: request fields this provider refuses. The AI client leaves them out of every
 # request to this address. Default: false.
 no_temperature = false

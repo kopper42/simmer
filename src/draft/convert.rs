@@ -4,7 +4,8 @@
 //! the ingredients inline in the steps. This is done literally: each line is parsed
 //! ([`super::ingredients::parse_line`]); its first mention by name in the step text becomes
 //! `@name{qty%unit}`; ingredients no step names go into a first "Gather ..." step, so every
-//! ingredient keeps its quantity; every guess is named in a warning. Nothing is invented: a
+//! ingredient keeps its quantity; every guess is named in a warning. A line of the list that
+//! is a heading ("For the dough:", "FILLING") is left out. Nothing is invented: a
 //! quantity is only ever copied from the ingredient line.
 
 use super::ingredients::{parse_line, IngredientLine};
@@ -159,6 +160,28 @@ const NOT_A_HEAD: &[&str] = &[
     "extra", "cooked", "uncooked", "divided", "powder", "leaves", "seeds", "oil", "sauce", "stock", "broth", "paste", "cream", "water", "mix", "pieces", "can",
 ];
 
+/// A name of more words than this is a name with a note run into it ("salted butter Half a
+/// cup can be used for softer rolls"): it is never matched by a shorter form, since its last
+/// words say nothing about the ingredient.
+const MAX_WORDS_FOR_SHORT: usize = 5;
+
+/// True for a line of an ingredient list that is a heading, not an ingredient: no digit, and
+/// either it ends with a colon ("For the dough:") or all its letters are capitals ("DOUGH").
+/// The second kind counts only when the list has two or more of them (`caps_headings`), so a
+/// single "MSG" stays an ingredient.
+fn is_heading(line: &str, caps_headings: bool) -> bool {
+    let t = one_line(line);
+    let t = t.trim_matches(|c: char| matches!(c, '*' | '_' | '#' | '-' | '=') || c.is_whitespace());
+    if t.chars().any(|c| c.is_ascii_digit()) || t.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+        return false;
+    }
+    t.ends_with(':') || (caps_headings && is_all_caps(t))
+}
+
+fn is_all_caps(t: &str) -> bool {
+    !t.chars().any(|c| c.is_ascii_digit()) && t.chars().filter(|c| c.is_alphabetic()).count() >= 3 && t.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase)
+}
+
 /// Singular/plural spellings of the last word of `name` ("eggs" <-> "egg", "berries" <->
 /// "berry", "tomatoes" <-> "tomato").
 fn number_variants(name: &str) -> Vec<String> {
@@ -236,7 +259,9 @@ pub fn structured_draft_from(r: &LdRecipe, page_url: &str, material: Material) -
     let mut warnings = vec![first.to_string()];
 
     // ingredients
-    let lines: Vec<IngredientLine> = r.ingredients.iter().map(|l| parse_line(l)).collect();
+    let caps_headings = r.ingredients.iter().filter(|l| is_all_caps(one_line(l).trim())).count() >= 2;
+    let headings: Vec<String> = r.ingredients.iter().filter(|l| is_heading(l, caps_headings)).map(|l| plain_cooklang_text(l)).collect();
+    let lines: Vec<IngredientLine> = r.ingredients.iter().filter(|l| !is_heading(l, caps_headings)).map(|l| parse_line(l)).collect();
     let usable: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].name.is_empty()).collect();
     let unusable: Vec<String> = lines.iter().filter(|l| l.name.is_empty()).map(|l| plain_cooklang_text(&l.original)).filter(|s| !s.is_empty()).collect();
 
@@ -274,37 +299,98 @@ pub fn structured_draft_from(r: &LdRecipe, page_url: &str, material: Material) -
     // place each ingredient at its first mention; longest names first, so "brown sugar"
     // claims its words before "sugar" looks
     let last_word = |n: &str| n.rsplit(' ').next().unwrap_or(n).to_lowercase();
+    let word_count = |n: &str| n.split(' ').count();
     let mut order = usable.clone();
     order.sort_by_key(|&i| std::cmp::Reverse(lines[i].name.chars().count()));
     let mut placed = vec![false; lines.len()];
     let mut shortened: Vec<String> = vec![];
-    for &i in &order {
-        let l = &lines[i];
-        let token = l.markup();
-        let amounts = amount_spellings(l);
-        let mut candidates: Vec<(String, bool)> = vec![(l.name.clone(), false)];
-        candidates.extend(number_variants(&l.name).into_iter().map(|v| (v, false)));
-        if l.name.contains(' ') {
-            let head = last_word(&l.name);
-            let shared = usable.iter().any(|&j| j != i && last_word(&lines[j].name) == head);
-            if !shared && head.chars().count() > 2 && !NOT_A_HEAD.contains(&head.as_str()) {
-                candidates.push((head.clone(), true));
-                candidates.extend(number_variants(&head).into_iter().map(|v| (v, true)));
+    let place_in = |blocks: &mut Vec<Block>, phrase: &str, l: &IngredientLine| -> bool {
+        let (token, amounts) = (l.markup(), amount_spellings(l));
+        for b in blocks.iter_mut() {
+            if let Block::Step(st) = b
+                && st.place(phrase, &token, &amounts)
+            {
+                return true;
             }
         }
-        'found: for (phrase, short) in &candidates {
-            for b in blocks.iter_mut() {
-                if let Block::Step(st) = b
-                    && st.place(phrase, &token, &amounts)
-                {
+        false
+    };
+    // 1. by the whole name
+    for &i in &order {
+        let l = &lines[i];
+        let candidates = std::iter::once(l.name.clone()).chain(number_variants(&l.name));
+        for phrase in candidates {
+            if place_in(&mut blocks, &phrase, l) {
+                placed[i] = true;
+                break;
+            }
+        }
+    }
+    // 2. by the end of the name: "packed brown sugar" as "brown sugar", then as its last word
+    // ("all-purpose flour" as "flour"). Only when no other ingredient that is still to be
+    // placed could be meant by the same words.
+    let ends_with_words = |name: &str, phrase: &str| {
+        let (n, p) = (name.to_lowercase(), phrase.to_lowercase());
+        n == p || n.ends_with(&format!(" {p}"))
+    };
+    // (all the longer endings first, so "sugar" is free for the granulated sugar once the
+    // brown sugar has its place)
+    for (heads_round, &i) in [false, true].into_iter().flat_map(|h| order.iter().map(move |i| (h, i))) {
+        let l = &lines[i];
+        let words: Vec<&str> = l.name.split(' ').collect();
+        if placed[i] || words.len() < 2 || words.len() > MAX_WORDS_FOR_SHORT {
+            continue;
+        }
+        let starts = if heads_round { words.len() - 1..words.len() } else { 1..words.len() - 1 };
+        'found: for start in starts {
+            let phrase = words[start..].join(" ");
+            let head = last_word(&phrase);
+            if heads_round && (head.chars().count() <= 2 || NOT_A_HEAD.contains(&head.as_str())) {
+                break;
+            }
+            if usable.iter().any(|&j| j != i && !placed[j] && ends_with_words(&lines[j].name, &phrase)) {
+                continue;
+            }
+            for cand in std::iter::once(phrase.clone()).chain(number_variants(&phrase)) {
+                if place_in(&mut blocks, &cand, l) {
                     placed[i] = true;
-                    if *short {
-                        shortened.push(format!("{} (as \"{phrase}\")", l.name));
-                    }
+                    shortened.push(format!("{} (as \"{cand}\")", l.name));
                     break 'found;
                 }
             }
         }
+    }
+    // 3. several ingredients that end in the same word ("salted butter" for the dough, the
+    // filling and the frosting) and that many steps naming it: one each, in the list's order
+    let mut in_order: Vec<String> = vec![];
+    let mut heads: Vec<String> = vec![];
+    for &i in &usable {
+        let head = last_word(&lines[i].name);
+        if !placed[i] && !heads.contains(&head) {
+            heads.push(head);
+        }
+    }
+    for head in heads {
+        let group: Vec<usize> = usable.iter().copied().filter(|&i| !placed[i] && last_word(&lines[i].name) == head).collect();
+        if group.len() < 2 || head.chars().count() <= 2 || NOT_A_HEAD.contains(&head.as_str()) || group.iter().any(|&i| word_count(&lines[i].name) > MAX_WORDS_FOR_SHORT) {
+            continue;
+        }
+        let phrases: Vec<String> = std::iter::once(head.clone()).chain(number_variants(&head)).collect();
+        let mentions = |st: &MarkedStep| st.pieces.iter().any(|p| matches!(p, Piece::Text(t) if phrases.iter().any(|ph| find_word(t, ph).is_some())));
+        let steps_naming: Vec<usize> = (0..blocks.len()).filter(|&k| matches!(&blocks[k], Block::Step(st) if mentions(st))).collect();
+        if steps_naming.len() != group.len() {
+            continue;
+        }
+        for (&i, &k) in group.iter().zip(&steps_naming) {
+            let l = &lines[i];
+            let (token, amounts) = (l.markup(), amount_spellings(l));
+            if let Block::Step(st) = &mut blocks[k]
+                && phrases.iter().any(|ph| st.place(ph, &token, &amounts))
+            {
+                placed[i] = true;
+            }
+        }
+        in_order.push(format!("{} (\"{head}\")", group.iter().map(|&i| lines[i].name.as_str()).collect::<Vec<_>>().join(", ")));
     }
     let gather: Vec<String> = usable.iter().filter(|&&i| !placed[i]).map(|&i| lines[i].markup()).collect();
     let gather_names: Vec<String> = usable.iter().filter(|&&i| !placed[i]).map(|&i| lines[i].name.clone()).collect();
@@ -362,6 +448,12 @@ pub fn structured_draft_from(r: &LdRecipe, page_url: &str, material: Material) -
     }
     if !shortened.is_empty() {
         warnings.push(format!("Matched to a shorter name in the steps (check these): {}.", shortened.join(", ")));
+    }
+    if !in_order.is_empty() {
+        warnings.push(format!("Several ingredients are named by the same word in the steps; they were placed in the order of the ingredient list (check these): {}.", in_order.join("; ")));
+    }
+    if !headings.is_empty() {
+        warnings.push(format!("These lines of the ingredient list read as headings and were left out: {}.", headings.join("; ")));
     }
     if !unusable.is_empty() {
         warnings.push(format!("These ingredient lines could not be read as ingredients and are kept as plain text in the first step: {}.", unusable.join("; ")));
@@ -484,6 +576,57 @@ mod tests {
         assert_eq!(ings.len(), 6, "{ings:?}");
         assert!(ings.contains(&("all-purpose flour".into(), Some("2".into()))));
         assert!(ings.contains(&("salt".into(), None)));
+    }
+
+    /// The shapes of a real import (Cinnamon Rolls, 2026-12-20) that went wrong: headings read
+    /// as ingredients, a note run into a name and matched by its last word, three butters.
+    #[test]
+    fn headings_long_names_and_shared_names() {
+        let r = recipe(
+            &[
+                "DOUGH",
+                "1 cup warm milk",
+                "2 1/2 teaspoons instant dry yeast Different yeast requires different proofing methods Consult the manufacturer's instructions",
+                "1/3 cup salted butter",
+                "1/2 cup granulated sugar",
+                "FILLING",
+                "1/2 cup salted butter",
+                "1 cup packed brown sugar",
+                "FROSTING",
+                "1/3 cup salted butter",
+                "2 cups powdered sugar",
+            ],
+            &[
+                "Pour the warm milk in a bowl and sprinkle the yeast over top.",
+                "Add the butter and sugar. Knead the dough.",
+                "For the filling, combine the soft butter and brown sugar.",
+                "For the frosting, beat the butter with the powdered sugar.",
+                "Overnight Instructions: refrigerate.",
+            ],
+        );
+        let c = structured_draft(&r, "u").unwrap();
+        assert_eq!(
+            c.draft.body,
+            "Gather @instant dry yeast Different yeast requires different proofing methods Consult the manufacturer's instructions{2 1/2%teaspoons}.\n\n\
+             Pour the @warm milk{1%cup} in a bowl and sprinkle the yeast over top.\n\n\
+             Add the @salted butter{1/3%cup} and @granulated sugar{1/2%cup}. Knead the dough.\n\n\
+             For the filling, combine the soft @salted butter{1/2%cup} and @packed brown sugar{1%cup}.\n\n\
+             For the frosting, beat the @salted butter{1/3%cup} with the @powdered sugar{2%cups}.\n\n\
+             Overnight Instructions: refrigerate.\n"
+        );
+        let w = c.warnings.join("\n");
+        assert!(w.contains("read as headings and were left out: DOUGH; FILLING; FROSTING."), "{w}");
+        assert!(w.contains("placed in the order of the ingredient list (check these): salted butter, salted butter, salted butter (\"butter\")"), "{w}");
+        assert!(w.contains("packed brown sugar (as \"brown sugar\")") && w.contains("granulated sugar (as \"sugar\")"), "{w}");
+
+        // not as many steps naming the word as ingredients sharing it: nothing is guessed
+        let r = recipe(&["1/3 cup salted butter", "1/2 cup unsalted butter"], &["Melt the butter.", "Fry."]);
+        let c = structured_draft(&r, "u").unwrap();
+        assert_eq!(c.draft.body, "Gather @salted butter{1/3%cup}, @unsalted butter{1/2%cup}.\n\nMelt the butter.\n\nFry.\n");
+        // one line in capitals is an ingredient; a line ending in a colon is a heading
+        let r = recipe(&["MSG", "For the sauce:", "1 tbsp soy sauce"], &["Stir the MSG into the soy sauce."]);
+        let c = structured_draft(&r, "u").unwrap();
+        assert_eq!(c.draft.body, "Stir the @MSG{} into the @soy sauce{1%tbsp}.\n");
     }
 
     #[test]

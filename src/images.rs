@@ -900,7 +900,8 @@ fn decode_upload(data: &str, max: usize, what: &str) -> AppResult<Vec<u8>> {
 }
 
 /// The checks every picture gets, whichever way it came: not empty, at most `max` bytes,
-/// magic number equal to the declared type, width and height readable from the header.
+/// magic number equal to the declared type, width and height readable from the header; then
+/// its hidden data is removed ([`without_hidden_data`]).
 fn check_picture_bytes(declared: MediaType, bytes: Vec<u8>, max: usize, what: &str) -> AppResult<CheckedPicture> {
     if bytes.is_empty() {
         return Err(AppError::BadRequest(format!("{what} is empty")));
@@ -914,7 +915,22 @@ fn check_picture_bytes(declared: MediaType, bytes: Vec<u8>, max: usize, what: &s
         None => return Err(AppError::BadRequest(format!("{what}: the data is not a JPEG, PNG or WebP picture"))),
     }
     let (width, height) = dimensions(&bytes).ok_or_else(|| AppError::BadRequest(format!("{what}: the picture's header cannot be read (width and height)")))?;
+    let bytes = without_hidden_data(bytes, what)?;
     Ok(CheckedPicture { bytes, media_type: declared, width, height })
+}
+
+/// The picture without its hidden data (EXIF with the place it was taken, XMP, comments, text
+/// chunks; [`crate::picture_metadata`]), the pixel data unchanged; the bytes as they are when
+/// there is nothing to remove. Every picture that is stored passes here, so the content hash
+/// (its name) is that of the cleaned file. A file whose structure cannot be followed is refused
+/// rather than stored with data that could not be removed.
+pub fn without_hidden_data(bytes: Vec<u8>, what: &str) -> AppResult<Vec<u8>> {
+    match crate::picture_metadata::strip(&bytes) {
+        Ok(s) => Ok(s.bytes.unwrap_or(bytes)),
+        Err(_) => Err(AppError::BadRequest(format!(
+            "{what}: the file's structure cannot be read, so its hidden data (such as where a photo was taken) cannot be removed; save the picture again in an image program and upload that"
+        ))),
+    }
 }
 
 /// SHA-256 of the bytes, lowercase hex.

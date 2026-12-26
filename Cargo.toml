@@ -38,7 +38,7 @@ schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.3"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "sqlite", "migrate", "uuid", "chrono", "json", "macros", "tls-none"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "sqlite", "migrate", "uuid", "chrono", "json", "macros", "tls-native-tls"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tower = { version = "0.5.3", features = ["util"] }
@@ -83,6 +83,10 @@ quick-xml = { version = "0.42", default-features = false }
 # signature checks with public keys; pure-Rust crypto, so no C toolchain for the arm64 image.
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 
+# Checking the OpenPGP signature of a yt-dlp release's checksum file against yt-dlp's release key
+# (src/ytdlp/signature.rs). Pure Rust, MIT OR Apache-2.0; without the default `bzip2` feature.
+pgp = { version = "0.23.0", default-features = false }
+
 [dev-dependencies]
 # This package itself, with the `testing` feature: see [features].
 simmer = { path = ".", features = ["testing"] }
@@ -95,6 +99,12 @@ axum = { version = "0.8.9", features = ["multipart", "ws"] }
 # through tower-http, zstd through tower-http).
 brotli = "9.1.5"
 zstd = "0.14.5"
+# Signing test data with the test keys of tests/fixtures/ytdlp-sig (src/ytdlp/signature.rs,
+# tests/ytdlp_updates.rs); already in the tree through pgp.
+rand = "0.10"
+# Reading the meal plan's calendar feed back in tests/meal_plan_feed.rs with a reader Simmer did
+# not write (unfolding, unescaping). Only thiserror besides.
+ical = { version = "0.11", default-features = false, features = ["ical"] }
 
 # build.rs compresses the text assets of the web UI once per build (gzip and Brotli copies,
 # served by src/assets.rs) and names each by its SHA-256. All four are in the tree already.

@@ -89,9 +89,12 @@ The contract between the server and the web pages for shopping lists
 `recipe_changed` is true when the recipe's revision is no longer the one stored.
 `plan_entry_id` and `plan_day` are set on a recipe built from the meal plan ("From the meal
 plan", below): the entry's id and its day (`YYYY-MM-DD`) when the list was last built. They
-are null on every other recipe. The day belongs to the list: everyone who may read the list
+are null on every other recipe. A recipe built from a meal on the plan's shelf ("Sometime",
+planned without a day) has a `plan_entry_id` and no `plan_day`; the list page shows "Sometime"
+where the others show their day. The day belongs to the list: everyone who may read the list
 sees it, also when the plan is switched off or the entry is gone. A list built from the plan
-lists its recipes in the plan's order (day, then the place in the day) within one build.
+lists its recipes in the plan's order (day, then the place in the day, then the shelf) within
+one build.
 
 **Full list** (`ListDetail`), the answer of the list read and of every write that changes more
 than one item:
@@ -321,19 +324,22 @@ needs `shopping_write`, not `ai`.
 ### From the meal plan
 
 The same two endpoints build a list from the meal plan ([MEAL_PLAN.md](MEAL_PLAN.md), section
-5) when the body has `plan` in place of `recipes`:
+5, and 14.5 for the shelf and ticked meals) when the body has `plan` in place of `recipes`:
 
 ```json
-{"plan": {"from": "2026-12-21", "to": "2026-12-27", "restore": ["<entry id>"]},
+{"plan": {"from": "2026-12-21", "to": "2026-12-27", "restore": ["<entry id>"], "shelf": true},
  "skip_staples": true}
 ```
 
 - `plan` and `recipes` exclude each other; exactly one is sent. `from` and `to` are dates
   (`YYYY-MM-DD`), both included, at most 31 days. `restore` names declined entries to add
-  again (at most 1000; an id that is not declined is ignored).
-- The days may hold at most 60 recipe entries. Leftovers and notes count for nothing.
+  again (at most 1000; an id that is not declined is ignored). `shelf: true` builds the meals
+  on the shelf too, after the days; left out or `false`, the shelf is not looked at.
+- The days (and the shelf, when it is built) may hold at most 60 recipe entries that are not
+  ticked as cooked. Leftovers, notes and ticked meals count for nothing.
 - Over a limit the answer is 400 `bad_request` with `reason: "too_many_days"` and `days`, or
-  `reason: "too_many_recipes"` and `recipes`, and `limit`. A day that is not a date, `to`
+  `reason: "too_many_recipes"`, `recipes` and `shelf` (whether the shelf was counted), and
+  `limit`. A day that is not a date, `to`
   before `from`, or both `plan` and `recipes` are 400 too.
 - Access: `shopping_write` as always, and also `meal_plan_read` (403 as the gate answers it:
   `forbidden`, `unauthorized` or `switched_off`). The plan's switch must be on (403
@@ -344,7 +350,9 @@ The same two endpoints build a list from the meal plan ([MEAL_PLAN.md](MEAL_PLAN
   `answers`, `exclude` and `include`, as for recipes.
 
 What is counted: every recipe entry of the days that is not removed, with its servings and
-factor, in the order day, place in the day, time added, id. Each entry is a recipe of its own on
+factor, in the order day, place in the day, time added, id; with `shelf`, then every recipe
+entry of the shelf, by its place there, time added and id. A meal ticked as cooked (`done_at`)
+is never added nor rescaled. Each entry is a recipe of its own on
 the list (as `if_present: "again"`), also when the same recipe is on the list from another day
 or by hand: nothing is raised and nothing is asked about it. References to other recipes are not
 expanded.
@@ -363,6 +371,18 @@ and list). What Update does with each entry, as the preview's `plan.entries` nam
 | `remove` | `moved` | a recipe on the list with `plan_day` in the days, whose entry is now on a day outside them, nothing of it ticked | takes it off as `DELETE .../recipes/{list_recipe}` does (not declined) |
 | `keep` | `partly_bought` | the same, but a line of it is ticked | nothing to its lines; `plan_day` follows the entry's new day |
 | `remove` | `not_planned` | a recipe on the list with `plan_day` in the days, whose entry was removed from the plan | takes it off as above |
+| `skipped` | `cooked` | the entry is ticked as cooked and has no recipe on the list | nothing |
+| `keep` | `cooked` | the entry is ticked as cooked and its recipe is on the list | nothing: lines and amounts stay, also when the plan's servings changed. Only a person takes it off |
+
+With `shelf`, a recipe on the list without a `plan_day` (built from the shelf) counts as one
+"in the days" in the last three `remove` and `keep` rows: whose entry is gone, or now on a day
+outside the days, comes off (or stays, partly bought). Without `shelf` such a recipe is never
+touched, unless its entry is now on one of the days: then it is found by its entry and kept,
+and `plan_day` becomes that day. A recipe of the days whose entry went to the shelf is kept
+with `shelf` (its `plan_day` is cleared) and is `remove` `moved` without it. A ticked entry that
+was removed from the plan or moved out of what is built is treated as an unticked one; a tick
+taken off makes the entry wanted again (one taken off the list by hand meanwhile stays
+`declined`).
 
 A recipe whose entry moved into the days from another week is found by its entry and kept, so
 it is never on the list twice. Recipes that did not come from the plan, lines added by hand
@@ -395,9 +415,10 @@ change in `before_text` and `after_text`. It also has `plan`:
   "removes": [{"item": "…", "name": "cream", "before": "200 ml cream", "after": null}]}
 ```
 
-- `entries`: the recipe entries of the days in order, then the recipes on the list whose entry
-  left the days (`remove`, or `keep` with `partly_bought`). `entry` is the plan entry's id (the
-  id `restore` takes), `day` its day now (null when it was removed from the plan), `recipe` the
+- `entries`: the recipe entries of the days in order, then those of the shelf when it is built,
+  then the recipes on the list whose entry left the days (`remove`, or `keep` with
+  `partly_bought`). `entry` is the plan entry's id (the id `restore` takes), `day` its day now
+  (null when it is on the shelf or was removed from the plan), `recipe` the
   recipe's id, `servings` and `factor` what the plan asks for (for a recipe whose entry left
   the days: what the list holds). `index` is set for `add`: the recipe's place in `recipes`.
   `list_recipe_id` names the recipe on the list for `keep`, `rescale` and `remove`.
@@ -408,8 +429,9 @@ change in `before_text` and `after_text`. It also has `plan`:
   (a rescale up) is in it too. A ticked line is not changed; its extra line is, and when a new
   extra line would be made, the row names the ticked line with `after` "<line> + <extra>".
 
-The token covers what it covers for recipes, plus the `plan` of the request, the recipe entries
-of the days (id, revision, day, recipe, factor) and whether each recipe is in the collection,
+The token covers what it covers for recipes, plus the `plan` of the request (`shelf` included),
+the recipe entries of the days and the shelf (id, revision, day or none, recipe, factor,
+ticked or not) and whether each recipe is in the collection,
 the recipes on the list the build looks at (id, `plan_day`, the plan's last factor, factor,
 whether a line is ticked), the declined entries, and every line the removals and rescales touch
 (id, revision, removed or not). A change to any of them between preview and commit answers 409
@@ -419,6 +441,23 @@ The commit answers `{"detail": ListDetail, "added": [ListRecipe ids], "raised": 
 "removed": [ListRecipe ids, sub-recipes included], "rescaled": [ListRecipe ids], "skipped":
 [{"line_id", "item_id", "reason": "removed"}], "change"}`. An entry in `restore` that is added
 is no longer declined.
+
+**After a tick.** `PATCH /api/meal-plan/entries/{id}` with `done: true` (the meal is cooked)
+answers, besides `entry` and `change`, `on_lists`: the lists (not archived, the default first,
+then by name) on which the recipe built from that entry still has lines to buy:
+
+```json
+"on_lists": [{"list": "…", "name": "Groceries", "recipe": "<ListRecipe id>", "revision": 12, "open_lines": 5}]
+```
+
+`open_lines` counts the lines that are neither ticked nor removed and have a source of that
+recipe or its sub-recipes; a list whose lines of it are all bought is left out (the recipe stays
+on it until the cart is cleared). It is empty with shopping lists switched off, for a caller
+without `shopping_write`, and for an entry that is on no list; a `PATCH` without `done: true`
+has no `on_lists`. To take the recipe off, the page sends `DELETE
+.../lists/{list}/recipes/{recipe}?expected_revision={revision}` (remove a recipe, above), which
+also declines the entry. Leaving it there needs nothing: Update keeps a ticked meal's recipe as
+it is (`keep`, `cooked`).
 
 ## Staples, aisles and household settings
 

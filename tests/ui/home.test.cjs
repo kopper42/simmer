@@ -633,6 +633,88 @@ test('ask: the toolbar opens the general panel; it asks /api/ask and keeps its o
     assert.equal(await (await openHomeAsk(page)).locator('.bubble').count(), 4);
   }));
 
+test('ask: "New conversation" empties the panel, the next question goes without the earlier turns, Undo brings them back', () =>
+  withPage({ login: 'alice' }, async ({ page, stub }) => {
+    await cardCount(page, 3);
+    const d = await openHomeAsk(page);
+    const fresh = d.getByRole('button', { name: 'New conversation' });
+    const q = d.getByLabel('Your question');
+    const ask = async (text, n) => {
+      await q.fill(text);
+      await q.press('Enter');
+      await d.locator('.bubble.assistant:not(.is-pending)').nth(n).waitFor();
+    };
+    const histories = () => stub.log.filter((r) => r.method === 'POST' && r.path === '/api/ask').map((r) => r.body.history.length);
+    // nothing asked yet: nothing to clear, no button
+    assert.equal(await fresh.count(), 0);
+    await ask('How long do I rest dough?', 0);
+    // in the header, before Close, with its name as the tooltip
+    assert.deepEqual(await d.locator('.dialog-head button').evaluateAll((bs) => bs.map((b) => b.getAttribute('aria-label'))), ['New conversation', 'Close']);
+    assert.equal(await fresh.getAttribute('title'), 'New conversation');
+    // Undo: the conversation is back, and the next question carries it
+    await q.fill('And in the');
+    await fresh.click();
+    assert.equal(await d.locator('.bubble').count(), 0);
+    assert.equal(await d.locator('.ask-empty').isVisible(), true);
+    assert.equal(await fresh.count(), 0, 'the button goes with the conversation');
+    assert.equal(await q.inputValue(), 'And in the', 'the question being typed stays');
+    assert.equal(await page.evaluate(() => document.activeElement.name), 'question');
+    assert.match(await d.getByRole('status').textContent(), /Conversation cleared\./);
+    await d.getByRole('button', { name: 'Undo' }).click();
+    assert.equal(await d.locator('.bubble').count(), 2);
+    assert.equal(await d.locator('.ask-cleared').isVisible(), false);
+    assert.equal(await fresh.count(), 1);
+    await ask('And in the fridge?', 1);
+    assert.deepEqual(histories(), [0, 2]);
+    // cleared for good: the next question starts fresh, and the offer to undo ends with it
+    await fresh.click();
+    await d.getByRole('button', { name: 'Undo' }).waitFor();
+    await ask('Can I freeze cooked rice?', 0);
+    assert.deepEqual(histories(), [0, 2, 0]);
+    assert.equal(await d.getByRole('button', { name: 'Undo' }).count(), 0);
+    assert.equal(await d.locator('.bubble').count(), 2);
+    // cleared, then closed: it stays cleared
+    await fresh.click();
+    await page.keyboard.press('Escape');
+    await d.waitFor({ state: 'detached' });
+    const again = await openHomeAsk(page);
+    assert.equal(await again.locator('.bubble').count(), 0);
+    assert.equal(await again.getByRole('button', { name: 'Undo' }).count(), 0);
+  }));
+
+test('ask: a recipe\'s panel has "New conversation" too, and it leaves the general conversation alone', () =>
+  withPage({ login: 'alice' }, async ({ page, stub }) => {
+    await cardCount(page, 3);
+    const d = await openHomeAsk(page);
+    await d.getByLabel('Your question').fill('How long do I rest dough?');
+    await d.getByLabel('Your question').press('Enter');
+    await d.locator('.bubble.assistant:not(.is-pending)').waitFor();
+    await page.keyboard.press('Escape');
+    await d.waitFor({ state: 'detached' });
+    await page.evaluate(() => { location.hash = '#/r/bread'; });
+    await page.getByRole('heading', { name: 'Bread', level: 1 }).waitFor();
+    await page.getByRole('button', { name: 'Ask', exact: true }).click();
+    const r = page.getByRole('dialog', { name: 'Ask about this recipe' });
+    await r.waitFor();
+    const q = r.getByLabel('Your question');
+    await q.fill('Spelt?');
+    await q.press('Enter');
+    await r.locator('.bubble.assistant:not(.is-pending)').waitFor();
+    await r.getByRole('button', { name: 'New conversation' }).click();
+    assert.equal(await r.locator('.bubble').count(), 0);
+    await q.fill('Rye?');
+    await q.press('Enter');
+    await r.locator('.bubble.assistant:not(.is-pending)').waitFor();
+    const last = stub.log.filter((x) => x.method === 'POST' && x.path.endsWith('/ask')).at(-1);
+    assert.match(last.path, /^\/api\/recipes\/[^/]+\/ask$/);
+    assert.deepEqual(last.body.history, []);
+    await page.keyboard.press('Escape');
+    await r.waitFor({ state: 'detached' });
+    await page.evaluate(() => { location.hash = '#/'; });
+    await cardCount(page, 3);
+    assert.equal(await (await openHomeAsk(page)).locator('.bubble').count(), 2);
+  }));
+
 test('ask: not offered to a visitor who may not use the AI; a session that ended leads to the login; Ask stays when nothing matches', async () => {
   await withPage({}, async ({ page, stub }) => {
     await cardCount(page, 3);
@@ -657,6 +739,23 @@ test('ask: not offered to a visitor who may not use the AI; a session that ended
 });
 
 // ---- start-up: the list is asked for next to GET /api/me where the visitor could read before ----
+
+test('start-up: an early list request that comes after Home is shown is not kept for a later showing', () =>
+  withPage({}, async ({ page, stub }) => {
+    await cardCount(page, 3);
+    // When GET /api/me answers before the Home module is loaded, Home asks for the list itself
+    // and the early request (router.preload) comes after it. The browser chooses that order, so
+    // the late call is made here outright.
+    const before = listRequests(stub).length;
+    await page.evaluate(async () => { (await import('/assets/js/views/home.js')).prefetch({ query: {} }); });
+    await page.waitForTimeout(150);
+    assert.equal(listRequests(stub).length, before, 'no list is asked for early once Home is shown');
+    stub.addRecipe(detailFromSource({ id: 'late-1', path: 'late.cook', slug: 'late', created_at: '2026-11-01T10:00:00Z' }, '---\ntitle: Late Cake\n---\n\nMix @flour{200%g}.\n'));
+    // Home shown again without leaving, as after a removal: the list on the server, not an answer kept from before
+    await page.evaluate(async () => { (await import('/assets/js/core/router.js')).reload(); });
+    await cardCount(page, 4);
+    assert.ok((await page.locator('.recipe-card h2').allTextContents()).includes('Late Cake'), 'the list was asked for again');
+  }));
 
 test('start-up: where the visitor could read last time, the list is asked for while /api/me is on its way; nothing shows before it answers', () =>
   withPage({}, async ({ page, stub }) => {

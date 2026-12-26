@@ -1,8 +1,10 @@
 //! yt-dlp updates from Settings, Video import tools (src/ytdlp.rs, docs/VIDEO_TOOLS.md): who may
 //! use them, a check, an update that is checked and tried before it is used, the failures that
 //! leave the copy in use alone, restore, a restart, a copy changed on disk, two updates at once,
-//! and the video reader running the copy that is active. Releases come from a stub on 127.0.0.1;
-//! the "programs" are shell scripts. Never the network, never a database.
+//! and the video reader running the copy that is active; the signature of the checksum file, by
+//! the release key or the additional key, and every way it can be missing or wrong. Releases come
+//! from a stub on 127.0.0.1, signed with the test keys of tests/fixtures/ytdlp-sig; the
+//! "programs" are shell scripts. Never the network, never a database.
 
 #[path = "common/session.rs"]
 mod session;
@@ -54,6 +56,42 @@ fn sha(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+// ----- signatures -----------------------------------------------------------------------------
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ytdlp-sig").join(name)).unwrap()
+}
+
+/// The key the stub's releases are signed with, in the place of yt-dlp's release key.
+fn release_key() -> String {
+    fixture("release.pub.asc")
+}
+
+/// A binary detached signature of `data` by the test secret key `name` (`release`, `extra`,
+/// `other`).
+fn sign(name: &str, data: &[u8]) -> Vec<u8> {
+    use pgp::composed::{Deserializable, DetachedSignature, SignedSecretKey};
+    let (key, _) = SignedSecretKey::from_armor_single(fixture(&format!("{name}.sec.asc")).as_bytes()).unwrap();
+    let sig = DetachedSignature::sign_binary_data(&mut rand::rng(), &key.primary_key, &pgp::types::Password::empty(), pgp::crypto::hash::HashAlgorithm::Sha256, data).unwrap();
+    pgp::ser::Serialize::to_bytes(&sig).unwrap()
+}
+
+/// What the stub serves as SHA2-256SUMS.sig.
+#[derive(Clone, Default)]
+enum Sig {
+    /// Signed with the release key.
+    #[default]
+    Release,
+    /// Signed with this test key instead.
+    By(&'static str),
+    /// No such file (404).
+    Missing,
+    /// These bytes.
+    Bytes(Vec<u8>),
+    /// A good signature, but over other bytes than the SHA2-256SUMS that is served.
+    OverOther,
+}
+
 // ----- the release stub -----------------------------------------------------------------------
 
 #[derive(Clone, Default)]
@@ -66,6 +104,7 @@ struct Release {
     redirect: Option<String>,
     /// The program download waits this long.
     delay: Duration,
+    sig: Sig,
 }
 
 #[derive(Clone, Default)]
@@ -118,9 +157,16 @@ async fn download(State(st): State<Stub>, AxPath((v, file)): AxPath<(String, Str
         return StatusCode::NOT_FOUND.into_response();
     }
     match file.as_str() {
-        "SHA2-256SUMS" => {
-            let h = r.sums_override.clone().unwrap_or_else(|| sha(&r.program));
-            format!("{}  yt-dlp.exe\n{h}  yt-dlp\n{}  yt-dlp_linux\n", "0".repeat(64), "1".repeat(64)).into_response()
+        "SHA2-256SUMS" => sums_of(&r).into_response(),
+        "SHA2-256SUMS.sig" => {
+            let sums = sums_of(&r);
+            match r.sig {
+                Sig::Release => sign("release", sums.as_bytes()).into_response(),
+                Sig::By(key) => sign(key, sums.as_bytes()).into_response(),
+                Sig::Missing => StatusCode::NOT_FOUND.into_response(),
+                Sig::Bytes(b) => b.into_response(),
+                Sig::OverOther => sign("release", format!("{sums}{}  evil\n", "2".repeat(64)).as_bytes()).into_response(),
+            }
         }
         "yt-dlp" => {
             tokio::time::sleep(r.delay).await;
@@ -128,6 +174,12 @@ async fn download(State(st): State<Stub>, AxPath((v, file)): AxPath<(String, Str
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// The SHA2-256SUMS of a release.
+fn sums_of(r: &Release) -> String {
+    let h = r.sums_override.clone().unwrap_or_else(|| sha(&r.program));
+    format!("{}  yt-dlp.exe\n{h}  yt-dlp\n{}  yt-dlp_linux\n", "0".repeat(64), "1".repeat(64))
 }
 
 async fn stub() -> (Stub, String) {
@@ -185,7 +237,7 @@ impl World {
         cfg.llm_base_url_fallback = String::new();
         more(&mut cfg);
         let svc = AppService::from_parts(pool, cfg);
-        svc.ytdlp.set_upstream(Upstream::for_tests(&self.base));
+        svc.ytdlp.set_upstream(Upstream::for_tests(&self.base).with_release_key(&release_key()));
         svc
     }
 
@@ -408,6 +460,87 @@ async fn a_download_that_does_not_match_the_checksum_is_never_run() {
     let msg = v["last_action"]["message"].as_str().unwrap();
     assert!(msg.contains("does not match the release's checksum") && msg.contains("was not changed"), "{msg}");
     assert!(!tripwire.exists(), "the file was run");
+}
+
+#[tokio::test]
+async fn an_update_needs_a_signature_that_verifies_and_never_falls_back_to_the_checksum() {
+    let w = World::new().await;
+    let tripwire = w.bin.path().join("tripwire");
+    // a program that would leave a trace if it were run at all; its checksum is right
+    let evil = format!("#!/bin/sh\ntouch '{}'\necho {NEW}\n", tripwire.display());
+    let svc = w.service(UpdateMode::Managed);
+    let not_verified = "the signature of the release's checksum file does not verify with yt-dlp's release key or the additional key; the update is refused";
+    let cases: [(Sig, &str); 6] = [
+        (Sig::Missing, "the release has no signature of its checksum file (SHA2-256SUMS.sig), or it could not be downloaded; without it the update is refused"),
+        (Sig::By("other"), not_verified),
+        // the extra key is trusted only when its file is named
+        (Sig::By("extra"), not_verified),
+        (Sig::OverOther, not_verified),
+        (Sig::Bytes(b"garbage, not a signature".to_vec()), "the signature of the release's checksum file (SHA2-256SUMS.sig) is not an OpenPGP signature that can be read; the update is refused"),
+        (Sig::Bytes(sign("release", b"x")[..40].to_vec()), "the signature of the release's checksum file (SHA2-256SUMS.sig) is not an OpenPGP signature that can be read; the update is refused"),
+    ];
+    for (sig, why) in cases {
+        let program = evil.clone().into_bytes();
+        w.stub.set(|r| {
+            r.program = program;
+            r.sig = sig;
+        });
+        let v = failed_update(&w, &svc).await;
+        assert_eq!(v["last_action"]["message"], json!(format!("The update failed, and the yt-dlp in use was not changed: {why}")), "{v}");
+        assert!(!tripwire.exists(), "the file was run");
+        assert!(!w.stub.hits().iter().any(|h| h.ends_with("/yt-dlp")), "the program was not even downloaded: {:?}", w.stub.hits());
+    }
+    // a truncated signature can also parse as nothing at all: refused the same way
+    let full = sign("release", sums_of(&w.stub.release.lock().unwrap()).as_bytes());
+    w.stub.set(|r| r.sig = Sig::Bytes(full[..full.len() - 1].to_vec()));
+    let v = failed_update(&w, &svc).await;
+    assert!(v["last_action"]["message"].as_str().unwrap().ends_with("the update is refused"), "{v}");
+
+    // the right signature: installed
+    w.publish(NEW);
+    let (app, login) = admin_app(&svc);
+    let (st, _) = as_admin(&app, &login, "POST", "/api/settings/yt-dlp/update").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let v = settle(&app, &login).await;
+    assert_eq!((v["last_action"]["ok"].as_bool(), v["active"]["version"].as_str()), (Some(true), Some(NEW)), "{v}");
+    assert!(v["release_keys"]["builtin"].is_string() && v["release_keys"]["extra"].is_null(), "{v}");
+}
+
+#[tokio::test]
+async fn the_additional_key_is_trusted_and_a_file_that_cannot_be_used_refuses_every_update() {
+    let w = World::new().await;
+    let svc = w.service(UpdateMode::Managed);
+    let (app, login) = admin_app(&svc);
+    let key = w.bin.path().join("extra.asc");
+
+    // named but missing: refused, even with a release signed by the release key
+    svc.ytdlp.set_extra_key(Some(key.clone()));
+    let v = failed_update(&w, &svc).await;
+    assert_eq!(
+        v["last_action"]["message"],
+        "The update failed, and the yt-dlp in use was not changed: the additional release key (drafts.video_ytdlp_extra_key) cannot be read; fix or remove the setting. The update is refused"
+    );
+    assert_eq!(v["release_keys"]["extra"]["problem"], "the additional release key (drafts.video_ytdlp_extra_key) cannot be read; fix or remove the setting. The update is refused");
+    // not a key
+    std::fs::write(&key, "this is not a key\n").unwrap();
+    let v = failed_update(&w, &svc).await;
+    assert!(v["last_action"]["message"].as_str().unwrap().contains("is not a usable OpenPGP public key"), "{v}");
+
+    // the key file put right: a release signed by the extra key is installed
+    std::fs::write(&key, fixture("extra.pub.asc")).unwrap();
+    w.stub.set(|r| r.sig = Sig::By("extra"));
+    let (st, _) = as_admin(&app, &login, "POST", "/api/settings/yt-dlp/update").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let v = settle(&app, &login).await;
+    assert_eq!((v["last_action"]["ok"].as_bool(), v["active"]["version"].as_str()), (Some(true), Some(NEW)), "{v}");
+    assert!(v["release_keys"]["extra"]["fingerprint"].as_str().is_some_and(|f| f.len() == 40) && v["release_keys"]["extra"]["problem"].is_null(), "{v}");
+
+    // and one signed by the release key still is
+    w.publish(NEWER);
+    let (st, _) = as_admin(&app, &login, "POST", "/api/settings/yt-dlp/update").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let v = settle(&app, &login).await;
+    assert_eq!((v["last_action"]["ok"].as_bool(), v["active"]["version"].as_str()), (Some(true), Some(NEWER)), "{v}");
 }
 
 #[tokio::test]
@@ -719,7 +852,7 @@ async fn restoring_a_copy_older_than_the_bundled_one_says_the_bundled_one_stays_
 /// A manager of its own on the world's data directory, as a second process has.
 fn process(w: &World) -> Arc<YtdlpManager> {
     let m = Arc::new(YtdlpManager::open(w.data.path(), UpdateMode::Managed));
-    m.set_upstream(Upstream::for_tests(&w.base));
+    m.set_upstream(Upstream::for_tests(&w.base).with_release_key(&release_key()));
     m
 }
 
@@ -1067,6 +1200,32 @@ async fn the_marker_is_back_after_a_restart_without_opening_the_section() {
     let me = as_admin(&app, &login, "GET", "/api/me").await.1;
     assert_eq!(me["ytdlp_update"], NEW, "{me}");
     assert_eq!(w.stub.hits().len(), hits, "and nobody was asked");
+}
+
+/// A newer yt-dlp does not help against YouTube's bot check, so that failure keeps its plain
+/// words and gets no hint (docs/VIDEO_TOOLS.md).
+#[tokio::test]
+async fn youtubes_refusal_gets_no_hint_about_a_newer_yt_dlp() {
+    let w = World::new().await;
+    // the bundled program fails as usual until the file `refuse` exists, then as YouTube's bot check
+    let refuse = w.bin.path().join("refuse");
+    write_program(
+        &w.bundled,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = --ignore-config ] && shift\nif [ \"$1\" = --version ]; then echo '{BUNDLED}'; exit 0; fi\nif [ -e '{}' ]; then echo \"ERROR: [youtube] Upd8Test001: Sign in to confirm you're not a bot.\" >&2; else echo 'ERROR: fake' >&2; fi\nexit 1\n",
+            refuse.display()
+        ),
+    );
+    let svc = w.service(UpdateMode::Managed);
+    let (app, login) = admin_app(&svc);
+    let (st, _) = as_admin(&app, &login, "POST", "/api/settings/yt-dlp/check").await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, v) = draft_video(&svc).await;
+    assert!(v["error"]["message"].as_str().unwrap().contains("A newer yt-dlp"), "the hint is known: {v}");
+    std::fs::write(&refuse, "").unwrap();
+    let (st, v) = draft_video(&svc).await;
+    assert_eq!((st, code(&v)), (StatusCode::BAD_GATEWAY, "fetch_failed"), "{v}");
+    assert_eq!(v["error"]["message"], simmer::draft::video::YOUTUBE_REFUSAL, "no hint");
 }
 
 #[tokio::test]

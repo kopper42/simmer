@@ -13,6 +13,11 @@ assert_eq db.example "$PGHOST" "host"
 assert_eq 5433 "$PGPORT" "port"
 assert_eq recipes_dev "$PG_DBNAME" "database"
 assert_eq require "$PGSSLMODE" "sslmode"
+assert_eq "" "${PGSSLROOTCERT:-}" "no authority file unless the address names one"
+pg_use_url 'postgres://u@db.example/d?sslmode=verify-full&sslrootcert=%2Fetc%2Fsimmer%2Fca.crt'
+assert_eq /etc/simmer/ca.crt "$PGSSLROOTCERT" "sslrootcert, percent-decoded"
+pg_use_url 'postgres://u@db.example/d'
+assert_eq "" "${PGSSLROOTCERT:-}" "the authority file of an earlier address is forgotten"
 pg_use_url 'postgresql:///recipes?host=/run/postgresql'
 assert_eq /run/postgresql "$PGHOST" "socket host from query"
 assert_eq "" "${PGUSER:-}" "no user"

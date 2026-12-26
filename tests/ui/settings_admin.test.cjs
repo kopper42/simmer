@@ -53,6 +53,7 @@ test('server settings: an administrator has a section for each group, all filled
     assert.equal(await sourceOf(ai, 'ai.vision_model'), 'Not saved: the default applies.');
     // a secret is "saved" or "not saved", never a value
     assert.match(await ai.locator('[data-setting="ai.api_key"]').textContent(), /Nothing is saved yet\./);
+    assert.equal(await ai.locator('input[name="ai.api_key"]').getAttribute('placeholder'), null, 'no key saved: the field is plainly empty');
     assert.equal(await ai.locator('input[name="ai.api_key"]').inputValue(), '');
   }));
 
@@ -153,6 +154,9 @@ test('server settings: a secret is typed, saved and then only reported as saved;
     ai = region(page, 'AI features');
     assert.equal(await ai.locator('input[name="ai.api_key"]').inputValue(), '');
     assert.match(await ai.locator('[data-setting="ai.api_key"]').textContent(), /A value is saved; it is not shown\./);
+    // the field itself says so, and holds nothing
+    const keyInput = ai.locator('input[name="ai.api_key"]');
+    assert.deepEqual([await keyInput.getAttribute('placeholder'), await keyInput.inputValue()], ['Saved. Type a new one to replace it.', '']);
     assert.ok(!(await page.content()).includes('sk-typed-once'));
     await ai.locator('input[name="ai.api_key.remove"]').check();
     await save(ai).click();

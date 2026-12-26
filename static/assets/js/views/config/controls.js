@@ -89,7 +89,10 @@ export function settingField(model, key, opts = {}) {
   let f, target;
 
   if (d.secret) {
-    target = input({ ...common, type: 'password', autocomplete: 'new-password' });
+    // a saved secret is said in the field itself, where the eye lands: an empty box reads as
+    // "fill me in"
+    const SAVED = 'Saved. Type a new one to replace it.';
+    target = input({ ...common, type: 'password', autocomplete: 'new-password', ...(d.set ? { placeholder: SAVED } : {}) });
     const toggle = button({ label: 'Show', icon: 'eye', size: 'sm', variant: 'quiet', class: 'pw-toggle', attrs: { 'aria-pressed': 'false' } });
     const paint = (on) => {
       target.type = on ? 'text' : 'password';
@@ -106,7 +109,7 @@ export function settingField(model, key, opts = {}) {
     target.addEventListener('input', () => { f.setError(null); model.setSecret(key, target.value); });
     if (d.set) {
       const box = el('input', { type: 'checkbox', name: key + '.remove' });
-      box.addEventListener('change', () => { model.removeSecret(key, box.checked); target.disabled = box.checked; if (box.checked) { target.value = ''; model.setSecret(key, ''); } });
+      box.addEventListener('change', () => { model.removeSecret(key, box.checked); target.disabled = box.checked; target.placeholder = box.checked ? '' : SAVED; if (box.checked) { target.value = ''; model.setSecret(key, ''); } });
       f.append(el('label', { class: 'check cfg-secret-remove' }, box, el('span', {}, `Remove the saved ${label.toLowerCase()}`)));
     }
   } else if (d.kind === 'boolean') {

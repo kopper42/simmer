@@ -12,6 +12,44 @@ export const rangePath = (from, to) => `/api/meal-plan?from=${encodeURIComponent
 /** An entry's path: `entryPath(id)`, `entryPath(id, '/restore')`. */
 export const entryPath = (id, sub = '') => '/api/meal-plan/entries/' + encodeURIComponent(id) + sub;
 export const ENTRIES = '/api/meal-plan/entries';
+/** POST: `{ from }`, `{ entry }` or `{ undo }`, with `reach` (docs/MEAL_PLAN.md 14.4, 14.9). */
+export const SHIFT = '/api/meal-plan/shift';
+
+// ---- the answers of the second version (docs/MEAL_PLAN.md 14.9) ---------------------------------
+// The document leaves some names open; every one the page relies on is read here, so a change of
+// the server's names is a change of this block only.
+
+/** The shelf of a read of the plan (`GET /api/meal-plan`): the entries without a day. */
+export const shelfOf = (r) => (r && Array.isArray(r.shelf) ? r.shelf : []);
+/** Is the entry on the shelf (no day)? */
+export const onShelf = (e) => e.day == null;
+/** Is the entry ticked ("Cooked", "Eaten")? */
+export const isDone = (e) => !!e.done_at;
+/** The ids of the leftovers a move to the shelf removed (`PATCH` with `day: null`). */
+export const removedLeftovers = (r) => (r && Array.isArray(r.removed_leftovers) ? r.removed_leftovers : []);
+/**
+ * What a shift answered (src/service/meal_plan/shift.rs): the entries it moved (`day` the new day,
+ * `from_day` the old one), the meals that stayed (`why: "leftovers"`), `up_to` (the latest day a
+ * meal moved to) and `undo` (each moved entry with the day and position it had before and the
+ * revision the shift left it with), which is sent back as it is for Undo.
+ * @returns {{ moved: Array<{ id: string, day: string, from_day: string, revision: number }>,
+ *   stayed: Array<{ id: string, day?: string, title?: string, why?: string }>, upTo: string|null,
+ *   undo: Array<{ id: string, day: string|null, position: number, revision: number }> }}
+ */
+export const shiftAnswer = (r) => ({ moved: (r && r.moved) || [], stayed: (r && r.stayed) || [],
+  upTo: (r && r.up_to) || null, undo: (r && r.undo) || [] });
+/**
+ * The question of a shift that would pass a free day: 409 `choice_needed` with the free day and the
+ * meals before and after it; null for any other error.
+ * @returns {{ freeDay: string, before: number, after: number }|null}
+ */
+export function shiftChoice(e) {
+  const x = e && e.status === 409 && e.data && e.data.error;
+  if (!x || x.code !== 'choice_needed') return null;
+  return { freeDay: x.free_day, before: Number(x.before) || 0, after: Number(x.after) || 0 };
+}
+/** The answers to that question, as `reach`. */
+export const REACH = Object.freeze({ stop: 'free_day', all: 'all' });
 
 /**
  * A write to the plan: JSON, with an `Idempotency-Key` (a retry after a lost answer is answered once).
@@ -67,6 +105,8 @@ export const dow = (s) => DAYS[parseDay(s).getDay()].slice(0, 3);
 export const dom = (s) => String(parseDay(s).getDate());
 /** "Mon 14" */
 export const dayShort = (s) => `${dow(s)} ${dom(s)}`;
+/** "Thursday" */
+export const dayName = (s) => DAYS[parseDay(s).getDay()];
 /** "Thursday 17" */
 export const dayLong = (s) => `${DAYS[parseDay(s).getDay()]} ${dom(s)}`;
 /** "Sat 19 December" */

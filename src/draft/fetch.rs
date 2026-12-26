@@ -519,13 +519,27 @@ pub async fn fetch_page(raw: &str, s: &FetchSettings) -> AppResult<Page> {
     fetch_page_via(Via::Shared, raw, s).await
 }
 
+/// [`fetch_page`] that also tells, when the page is not read, the last address that was asked
+/// (after the redirects followed so far); `None` when `raw` itself is refused. For a link
+/// whose destination matters even then (a shortener link in a video description).
+pub async fn fetch_page_or_reached(raw: &str, s: &FetchSettings) -> Result<Page, (AppError, Option<Url>)> {
+    let mut reached = None;
+    fetch_page_tracking(Via::Shared, raw, s, &mut reached).await.map_err(|e| (e, reached))
+}
+
 async fn fetch_page_via(via: Via, raw: &str, s: &FetchSettings) -> AppResult<Page> {
-    let first = check_url(raw)?;
+    fetch_page_tracking(via, raw, s, &mut None).await
+}
+
+/// `reached` is the address being asked: set once `raw` passed [`check_url`], and moved on
+/// with every redirect that is followed.
+async fn fetch_page_tracking(via: Via, raw: &str, s: &FetchSettings, reached: &mut Option<Url>) -> AppResult<Page> {
+    let url = reached.insert(check_url(raw)?);
     let limit = s.timeout;
     // before the clock starts: the time limit is for the server that is asked, and the first
     // fetch after a start waits here until the clients are built
     let hop = via.hop(s).await?;
-    match tokio::time::timeout(limit, fetch_inner(first, s, &hop)).await {
+    match tokio::time::timeout(limit, fetch_inner(url, s, &hop)).await {
         Ok(r) => r,
         Err(_) => Err(AppError::FetchFailed(format!("the page did not load within {} s (DRAFT_FETCH_TIMEOUT_SECS)", limit.as_secs()))),
     }
@@ -579,16 +593,17 @@ fn send_error(e: reqwest::Error, url: &Url, kind: Kind) -> AppError {
 }
 
 /// GET `url`, following at most [`MAX_REDIRECTS`] redirects by hand so that every hop's
-/// address is checked. Returns the final address and its successful response.
-async fn get_following_redirects(mut url: Url, s: &FetchSettings, kind: Kind, hop: &Hop) -> AppResult<(Url, reqwest::Response)> {
+/// address is checked. Returns the successful response; `url` is then the final address, and
+/// after a failure the last address that was asked.
+async fn get_following_redirects(url: &mut Url, s: &FetchSettings, kind: Kind, hop: &Hop) -> AppResult<reqwest::Response> {
     let what = kind.noun();
     url.set_fragment(None);
     let mut hops = 0;
     loop {
-        let req = hop.request(&url, s).await?;
-        tracing::info!(url = %loggable(&url), hop = hops, "draft: fetching {what}");
-        let res = req.header(reqwest::header::ACCEPT, kind.accept()).send().await.map_err(|e| send_error(e, &url, kind))?;
-        hop.check_peer(&url, &res, s)?;
+        let req = hop.request(url, s).await?;
+        tracing::info!(url = %loggable(url), hop = hops, "draft: fetching {what}");
+        let res = req.header(reqwest::header::ACCEPT, kind.accept()).send().await.map_err(|e| send_error(e, url, kind))?;
+        hop.check_peer(url, &res, s)?;
         let status = res.status();
         if status.is_redirection() && status != reqwest::StatusCode::NOT_MODIFIED {
             if hops >= MAX_REDIRECTS {
@@ -605,19 +620,19 @@ async fn get_following_redirects(mut url: Url, s: &FetchSettings, kind: Kind, ho
             if next.as_str().chars().count() > MAX_URL_CHARS {
                 return Err(AppError::FetchFailed(format!("the {what} redirected to an overlong address")));
             }
-            url = next;
+            *url = next;
             hops += 1;
             continue;
         }
         if !status.is_success() {
             return Err(AppError::FetchFailed(format!("the {what} answered HTTP {}", status.as_u16())));
         }
-        return Ok((url, res));
+        return Ok(res);
     }
 }
 
-async fn fetch_inner(url: Url, s: &FetchSettings, hop: &Hop) -> AppResult<Page> {
-    let (url, res) = get_following_redirects(url, s, Kind::Page, hop).await?;
+async fn fetch_inner(url: &mut Url, s: &FetchSettings, hop: &Hop) -> AppResult<Page> {
+    let res = get_following_redirects(url, s, Kind::Page, hop).await?;
     let ct = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
     if !is_html(ct.as_deref()) {
         return Err(AppError::FetchFailed(format!(
@@ -630,8 +645,8 @@ async fn fetch_inner(url: Url, s: &FetchSettings, hop: &Hop) -> AppResult<Page> 
         BodyError::TooLarge => AppError::FetchFailed(format!("the page is larger than {max} bytes (DRAFT_FETCH_MAX_BYTES)")),
         BodyError::Read(_) => AppError::FetchFailed("the page could not be read completely".into()),
     })?;
-    tracing::info!(url = %loggable(&url), bytes = buf.len(), "draft: page fetched");
-    Ok(Page { url, html: decode(&buf, charset(ct.as_deref()).as_deref()) })
+    tracing::info!(url = %loggable(url), bytes = buf.len(), "draft: page fetched");
+    Ok(Page { url: url.clone(), html: decode(&buf, charset(ct.as_deref()).as_deref()) })
 }
 
 /// Fetch a picture (a recipe page's `image`) under the same address, redirect and time rules
@@ -650,8 +665,8 @@ async fn fetch_image_via(via: Via, raw: &str, s: &FetchSettings, max: usize) -> 
     }
 }
 
-async fn fetch_image_inner(url: Url, s: &FetchSettings, max: usize, hop: &Hop) -> AppResult<(crate::images::MediaType, Vec<u8>)> {
-    let (url, res) = get_following_redirects(url, s, Kind::Picture, hop).await?;
+async fn fetch_image_inner(mut url: Url, s: &FetchSettings, max: usize, hop: &Hop) -> AppResult<(crate::images::MediaType, Vec<u8>)> {
+    let res = get_following_redirects(&mut url, s, Kind::Picture, hop).await?;
     let buf = read_capped(res, max).await.map_err(|e| match e {
         BodyError::TooLarge => AppError::PayloadTooLarge(format!("the picture is larger than {max} bytes (IMAGE_MAX_BYTES)")),
         BodyError::Read(_) => AppError::FetchFailed("the picture could not be read completely".into()),

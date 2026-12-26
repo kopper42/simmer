@@ -1,8 +1,9 @@
 //! Mealie's recipe export: `recipes/<slug>/<slug>.json`, picture `images/original.<ext>`
 //! beside it (`min-original.*` and `tiny-original.*` are smaller copies and are not read).
 //!
-//! An ingredient is one line: `display` or `originalText` when present, else quantity, unit
-//! name, food name and note. A `title` on an ingredient (a heading) is not kept; a `title`
+//! An ingredient is one line: quantity, unit name, food name and note when it names a food
+//! (the note after a comma: Mealie's `display` runs it into the name), else `display` or
+//! `originalText`, else whatever of quantity, unit and note there is. A `title` on an ingredient (a heading) is not kept; a `title`
 //! on an instruction is a section. Times are free text ("30 Minutes", "1 hour 15 minutes").
 
 use serde_json::Value;
@@ -83,9 +84,11 @@ fn ingredient_line(ing: &Value) -> Option<String> {
         Value::Object(o) => o,
         _ => return None,
     };
-    for k in ["display", "originalText"] {
-        if let Some(t) = text(o.get(k)) {
-            return Some(t);
+    if o.get("food").and_then(name_of).is_none() {
+        for k in ["display", "originalText"] {
+            if let Some(t) = text(o.get(k)) {
+                return Some(t);
+            }
         }
     }
     let mut parts: Vec<String> = vec![];
@@ -121,7 +124,8 @@ mod tests {
             "recipeIngredient": [
                 {"title": "Batter", "quantity": 2, "unit": {"name": "cups"}, "food": {"name": "flour"}, "note": "sifted", "display": "", "originalText": null},
                 {"quantity": 0, "unit": null, "food": null, "note": "a pinch of salt"},
-                {"display": "1 egg", "quantity": 1}
+                {"display": "1 egg", "quantity": 1},
+                {"quantity": 0.5, "unit": {"name": "cup"}, "food": {"name": "salted butter"}, "note": "Half a cup makes softer rolls (melted)", "display": "½ cup salted butter Half a cup makes softer rolls (melted)"}
             ],
             "recipeInstructions": [{"title": "Mix", "text": "Whisk the flour and egg."}, {"text": "Fry."}],
             "notes": [{"title": "Tip", "text": "Rest the batter."}],
@@ -129,7 +133,7 @@ mod tests {
             "orgURL": "https://example.org/pancakes", "nutrition": {"calories": "300"}
         });
         let c = convert(&v, "recipes/pancakes/pancakes.json");
-        assert_eq!(c.ld.ingredients, ["2 cups flour, sifted", "a pinch of salt", "1 egg"]);
+        assert_eq!(c.ld.ingredients, ["2 cups flour, sifted", "a pinch of salt", "1 egg", "0.5 cup salted butter, Half a cup makes softer rolls (melted)"]);
         assert_eq!(c.ld.instructions[0], Instruction::Section("Mix".into()));
         assert_eq!(c.ld.instructions.last(), Some(&Instruction::Tip("Tip: Rest the batter.".into())));
         assert_eq!((c.ld.prep_minutes, c.ld.cook_minutes, c.ld.total_minutes), (Some(10), Some(65), None));

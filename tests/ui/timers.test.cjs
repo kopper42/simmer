@@ -34,6 +34,9 @@ test('timer chips count down and finish', () =>
 test('the dock: one row per timer with pause/resume, +1 minute and cancel', () =>
   withPage({ hash: '#/r/garlic-pasta', clock: true }, async ({ page }) => {
     await page.getByRole('heading', { name: 'Garlic Pasta', level: 1 }).waitFor();
+    // Time moves only with runFor below: an installed clock also follows real time, and on a
+    // busy machine (parallel test files) a second could pass between the clicks.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
     const dock = page.getByRole('region', { name: 'Timers' });
     assert.equal(await dock.locator('.timer-item').count(), 0);
     assert.equal(await dock.isVisible(), false, 'an empty dock is not shown');

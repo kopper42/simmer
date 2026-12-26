@@ -77,6 +77,10 @@ services:
       - "${SIMMER_LISTEN_ADDRESS:-127.0.0.1}:${SIMMER_PORT:-8080}:8080"
     environment:
       # A file that holds the database address, password included (a secret, below).
+      # The two containers talk on this installation's own network, unencrypted. For a
+      # PostgreSQL on another computer add ?sslmode=verify-full (or at least require) to the
+      # address: without sslmode nothing guarantees encryption (docs/OPERATIONS.md,
+      # "Encrypted connections to PostgreSQL").
       SIMMER_DATABASE_URL_FILE: /run/secrets/database-url
       # Unattended: no setup screen. The administrator's first password, from a file.
       #SIMMER_SETUP: skip
